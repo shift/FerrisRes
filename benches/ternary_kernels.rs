@@ -19,6 +19,7 @@ use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion
 use ferrisres::inference::student_kv_cache::ModelKVCache;
 use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel};
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
+use ferrisres::model::cpu_moe::{CpuMoELayer, TernaryExpert};
 use ferrisres::model::gemma_mapper::gelu_tanh;
 use ferrisres::model::ternary::{
     pack_ternary, ternary_matmul, ternary_matmul_parallel, ternary_matmul_packed_parallel,
@@ -586,6 +587,43 @@ fn bench_layer_ffn(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time the MoE FFN at prefill (`seq = 8`). `baseline` is the serial
+/// `CpuMoELayer::forward` that the prefill call site used before this change;
+/// `current` is `CpuMoELayer::forward_parallel`, which is what the dispatch
+/// (`moe_ffn`) now selects for `seq > 1`. Same router weights, same experts,
+/// same input — only the expert matmul kernel differs.
+fn bench_moe_prefill(c: &mut Criterion) {
+    const MOE_EXPERTS: usize = 4;
+    const MOE_TOP_K: usize = 2;
+    const MOE_SEQ: usize = 8;
+
+    let mut rng = Rng(0xB10C_0004);
+    let mut moe = CpuMoELayer::new(MODEL_HIDDEN, MODEL_INTER, MOE_EXPERTS, MOE_TOP_K);
+    for w in moe.gate_weights.iter_mut() {
+        *w = rng.unit() * 0.2 - 0.1;
+    }
+    for e in 0..MOE_EXPERTS {
+        let gate: Vec<f32> = (0..MODEL_INTER * MODEL_HIDDEN).map(|_| rng.unit() * 0.2 - 0.1).collect();
+        moe.expert_gate[e] = TernaryExpert::from_fp32(&gate, MODEL_INTER, MODEL_HIDDEN);
+        let up: Vec<f32> = (0..MODEL_INTER * MODEL_HIDDEN).map(|_| rng.unit() * 0.2 - 0.1).collect();
+        moe.expert_up[e] = TernaryExpert::from_fp32(&up, MODEL_INTER, MODEL_HIDDEN);
+        let down: Vec<f32> = (0..MODEL_HIDDEN * MODEL_INTER).map(|_| rng.unit() * 0.2 - 0.1).collect();
+        moe.expert_down[e] = TernaryExpert::from_fp32(&down, MODEL_HIDDEN, MODEL_INTER);
+    }
+
+    let input: Vec<f32> = (0..MOE_SEQ * MODEL_HIDDEN).map(|_| rng.unit() * 2.0 - 1.0).collect();
+
+    let mut group = c.benchmark_group("moe_prefill");
+    group.sample_size(20);
+    group.bench_function(format!("seq{MOE_SEQ}/baseline_serial"), |b| {
+        b.iter(|| black_box(moe.forward(black_box(&input), MOE_SEQ)))
+    });
+    group.bench_function(format!("seq{MOE_SEQ}/current_parallel"), |b| {
+        b.iter(|| black_box(moe.forward_parallel(black_box(&input), MOE_SEQ)))
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_unpacked_serial,
@@ -595,5 +633,6 @@ criterion_group!(
     bench_model_prefill,
     bench_layer_attention,
     bench_layer_ffn,
+    bench_moe_prefill,
 );
 criterion_main!(benches);

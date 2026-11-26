@@ -49,6 +49,23 @@ fn projection(linear: &CpuLinear, input: &[f32], seq: usize) -> Vec<f32> {
     }
 }
 
+/// One MoE FFN on the CPU inference path, without routing collection or LoRA.
+///
+/// This is the MoE counterpart of [`projection`]: decode (`seq == 1`) reads the
+/// 2-bit packed weights, prefill (`seq > 1`) uses the unpacked parallel expert
+/// kernel. Both compute the same arithmetic as the serial `CpuMoELayer::forward`
+/// — the unpacked kernel is bit-identical, the packed one differs only in the
+/// last few bits of the dot product. Routing is untouched: all three paths call
+/// `top_k_select_with_probs` on the same FP32 router logits.
+#[inline]
+fn moe_ffn(moe: &CpuMoELayer, input: &[f32], seq: usize) -> Vec<f32> {
+    if seq == 1 {
+        moe.forward_packed_parallel(input, seq)
+    } else {
+        moe.forward_parallel(input, seq)
+    }
+}
+
 /// Stored activations from a forward pass, used for proper backward.
 ///
 /// Rather than storing ALL intermediate tensors (which would be ~4GB for 35 layers),
@@ -302,7 +319,7 @@ impl CpuBlockAttnResLayer {
         let normed2 = self.pre_ffn_norm.forward(hidden);
 
         let ffn_out = if let Some(ref moe) = self.moe {
-            moe.forward_packed_parallel(&normed2, seq)
+            moe_ffn(moe, &normed2, seq)
         } else {
             self.cpu_ffn(&normed2, seq)
         };
@@ -358,7 +375,7 @@ impl CpuBlockAttnResLayer {
             if routing_collector.is_some() || lora_manager.is_some() {
                 moe.forward_with_routing(&normed2, seq, routing_collector, layer_idx, lora_manager).0
             } else {
-                moe.forward(&normed2, seq)
+                moe_ffn(moe, &normed2, seq)
             }
         } else {
             self.cpu_ffn(&normed2, seq)

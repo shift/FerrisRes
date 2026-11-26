@@ -505,6 +505,144 @@ impl CpuMoELayer {
 mod tests {
     use super::*;
 
+    /// Deterministic SplitMix64 — same generator as the kernel bench, so a
+    /// failing case can be reproduced without a fixture.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// Uniform in [-1, 1).
+        fn unit(&mut self) -> f32 {
+            (self.next_u64() >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        }
+    }
+
+    fn random_expert(rng: &mut Rng, rows: usize, cols: usize) -> TernaryExpert {
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng.unit()).collect();
+        TernaryExpert::from_fp32(&w, rows, cols)
+    }
+
+    /// Build a layer whose router and every expert are random and distinct, so
+    /// the top-k choice and the expert weight applied to it both matter.
+    fn random_moe(
+        rng: &mut Rng,
+        hidden_dim: usize,
+        intermediate_dim: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) -> CpuMoELayer {
+        let mut moe = CpuMoELayer::new(hidden_dim, intermediate_dim, num_experts, top_k);
+        for w in moe.gate_weights.iter_mut() {
+            *w = rng.unit();
+        }
+        for e in 0..num_experts {
+            moe.expert_gate[e] = random_expert(rng, intermediate_dim, hidden_dim);
+            moe.expert_up[e] = random_expert(rng, intermediate_dim, hidden_dim);
+            moe.expert_down[e] = random_expert(rng, hidden_dim, intermediate_dim);
+        }
+        moe
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max)
+    }
+
+    /// The prefill kernel must not change the MoE result: `forward_parallel`
+    /// (seq > 1) and the packed decode kernel (seq == 1) both have to match the
+    /// serial `forward` within 1e-5 on the same router logits and expert weights.
+    #[test]
+    fn moe_parallel_matches_serial() {
+        let (hd, id, ne, tk, seq) = (16usize, 32usize, 4usize, 2usize, 8usize);
+        let mut rng = Rng(0xE0E0_0001);
+        let moe = random_moe(&mut rng, hd, id, ne, tk);
+
+        let input: Vec<f32> = (0..seq * hd).map(|_| rng.unit()).collect();
+
+        let serial = moe.forward(&input, seq);
+        let parallel = moe.forward_parallel(&input, seq);
+
+        let diff = max_abs_diff(&serial, &parallel);
+        println!("moe seq={seq} serial vs parallel: max |diff| = {diff:.3e}");
+        assert!(
+            diff <= 1e-5,
+            "parallel MoE differs from serial by {diff} (seq={seq}, top_k={tk})"
+        );
+        assert!(
+            serial.iter().any(|x| x.abs() > 1e-6),
+            "test input produced no output, the comparison would be vacuous"
+        );
+
+        // Decode branch used by the dispatch: packed weights, one token.
+        let token = &input[..hd];
+        let serial_one = moe.forward(token, 1);
+        let packed_one = moe.forward_packed_parallel(token, 1);
+        let diff_one = max_abs_diff(&serial_one, &packed_one);
+        println!("moe seq=1 serial vs packed: max |diff| = {diff_one:.3e}");
+        assert!(
+            diff_one <= 1e-5,
+            "packed decode MoE differs from serial by {diff_one}"
+        );
+    }
+
+    /// Routing is data-dependent and the experts differ, so a token's output
+    /// depends on which experts the router picked and in which order the top-k
+    /// weights are applied. Assert the test case really exercises that, then
+    /// check the parallel path reproduces it exactly.
+    #[test]
+    fn moe_parallel_matches_serial_with_distinct_routing() {
+        let (hd, id, ne, tk, seq) = (16usize, 32usize, 4usize, 2usize, 8usize);
+        let mut rng = Rng(0xE0E0_0002);
+        let moe = random_moe(&mut rng, hd, id, ne, tk);
+
+        let input: Vec<f32> = (0..seq * hd).map(|_| rng.unit()).collect();
+
+        // The router must select more than one expert pair across the batch,
+        // otherwise "routing order matters" would not be exercised.
+        let logits = matmul(&input, &moe.gate_weights, seq, hd, ne);
+        let (selected, weights, _) = moe.top_k_select_with_probs(&logits, seq);
+        let mut pairs: Vec<Vec<usize>> = (0..seq)
+            .map(|t| selected[t * tk..(t + 1) * tk].to_vec())
+            .collect();
+        pairs.sort();
+        pairs.dedup();
+        assert!(
+            pairs.len() > 1,
+            "router selected the same expert pair for every token: {pairs:?}"
+        );
+
+        // The runner-up expert must carry real weight for at least one token,
+        // so dropping top_k to 1 would change the result.
+        assert!(
+            weights.iter().skip(1).step_by(tk).any(|&w| w > 0.05),
+            "top-k weights are degenerate, the comparison would not cover k > 1"
+        );
+
+        let mut top1 = random_moe(&mut Rng(0xE0E0_0002), hd, id, ne, tk);
+        top1.top_k = 1;
+        let serial = moe.forward(&input, seq);
+        let one_expert = top1.forward(&input, seq);
+        assert!(
+            max_abs_diff(&serial, &one_expert) > 1e-4,
+            "top-2 and top-1 outputs are identical, expert order does not matter"
+        );
+
+        let parallel = moe.forward_parallel(&input, seq);
+        let diff = max_abs_diff(&serial, &parallel);
+        println!("moe distinct-routing seq={seq} serial vs parallel: max |diff| = {diff:.3e}");
+        assert!(
+            diff <= 1e-5,
+            "parallel MoE differs from serial by {diff} with distinct routing"
+        );
+    }
+
     #[test]
     fn test_cpu_moe_basic() {
         let hd = 4;
