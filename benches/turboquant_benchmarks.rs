@@ -5,12 +5,11 @@
 //! - Compression/decompression latency
 //! - Attention accuracy comparison
 
-use std::time::Instant;
 
 #[cfg(test)]
 mod benchmarks {
     use super::*;
-    use crate::compute::turboquant::{TurboQuantConfig, TurboQuantEngine, OutlierChannelSplitter};
+    use ferrisres::compute::turboquant::{TurboQuantConfig, TurboQuantEngine, OutlierChannelSplitter};
     
     /// Memory savings benchmark
     #[test]
@@ -176,3 +175,5 @@ mod benchmarks {
         assert!(true);
     }
 }
+// The file is a `#[cfg(test)]` module; a bench target still needs a main.
+fn main() {}
