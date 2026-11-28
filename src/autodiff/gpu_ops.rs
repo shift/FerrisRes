@@ -1,0 +1,1201 @@
+//! GPU kernels for the graph ops the reference transformer needs.
+//!
+//! Every op here has a CPU-reference test (`tests/gpu_train_ops.rs`). The
+//! backward shaders are the transpose of the forward data flow, not a copy of
+//! an untested kernel: the parity test in `tests/gpu_train_parity.rs` checks
+//! the whole graph against [`crate::training::f32_trainer`].
+//!
+//! Layout conventions match the CPU reference:
+//! * activations are row-major `[rows, cols]`, weights `[in, out]`,
+//! * Q/K/V heads are time-major: row `t * heads + h`, then `head_dim`,
+//! * RoPE is the half-split rotation `(d, d + head_dim/2)`.
+
+use std::sync::Arc;
+
+use wgpu::{BindGroupLayout, BufferDescriptor, BufferUsages, ComputePipeline, Device, Queue};
+
+use crate::compute::buffer::GpuBuffer;
+use crate::error::Result;
+
+struct Kernel {
+    pipeline: ComputePipeline,
+    label: &'static str,
+    layout: BindGroupLayout,
+    /// Number of storage bindings; the uniform params buffer, when present,
+    /// always takes the next binding.
+    storage: usize,
+}
+
+fn kernel(
+    device: &Device,
+    label: &'static str,
+    wgsl: &str,
+    entry: &str,
+    storage: &[bool],
+    has_params: bool,
+) -> Kernel {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+
+    let mut entries = Vec::with_capacity(storage.len() + 1);
+    for (binding, read_only) in storage.iter().enumerate() {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: binding as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage {
+                    read_only: *read_only,
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+    }
+    if has_params {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: storage.len() as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+    }
+
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some(entry),
+        cache: None,
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+    });
+
+    Kernel {
+        pipeline,
+        label,
+        layout,
+        storage: storage.len(),
+    }
+}
+
+fn groups(n: u32, size: u32) -> u32 {
+    if n == 0 {
+        0
+    } else {
+        (n + size - 1) / size
+    }
+}
+
+/// The WebGPU spec caps every dispatch dimension at 65,535 workgroups. A
+/// vocabulary x hidden tensor (the 32k head gradient is 25.2M elements) needs
+/// more than that in the fast dimension alone, so the flat workgroup count is
+/// folded into a 2D grid and each shader flattens it again with `grid_x`.
+const MAX_WORKGROUPS: u32 = 65_535;
+
+/// Split a flat workgroup count over a 2D grid. `gx` is the fast dimension and
+/// must be passed to the shader in its params; `gy` is the slow dimension.
+fn grid(groups: u32) -> (u32, u32) {
+    let gx = groups.min(MAX_WORKGROUPS);
+    let gy = if groups == 0 {
+        0
+    } else {
+        (groups + MAX_WORKGROUPS - 1) / MAX_WORKGROUPS
+    };
+    (gx, gy)
+}
+
+// ---------------------------------------------------------------------------
+// WGSL
+// ---------------------------------------------------------------------------
+
+const RMSNORM_FWD: &str = r#"
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+var<workgroup> sh: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+    let c = lid.x;
+    var ss = 0.0;
+    for (var i = c; i < p.dim; i = i + 256u) {
+        let v = x[row.x * p.dim + i];
+        ss = ss + v * v;
+    }
+    sh[c] = ss;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (c < stride) { sh[c] = sh[c] + sh[c + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    let inv = inverseSqrt(sh[0] / f32(p.dim) + p.eps);
+    for (var i = c; i < p.dim; i = i + 256u) {
+        let idx = row.x * p.dim + i;
+        y[idx] = x[idx] * inv;
+    }
+}
+"#;
+
+const RMSNORM_BWD: &str = r#"
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+@group(0) @binding(0) var<storage, read> dy: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+var<workgroup> ssq: array<f32, 256>;
+var<workgroup> sdx: array<f32, 256>;
+var<workgroup> inv_shared: f32;
+var<workgroup> c_shared: f32;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+    let c = lid.x;
+    var a = 0.0;
+    var b = 0.0;
+    for (var i = c; i < p.dim; i = i + 256u) {
+        let idx = row.x * p.dim + i;
+        let v = x[idx];
+        a = a + v * v;
+        b = b + dy[idx] * v;
+    }
+    ssq[c] = a;
+    sdx[c] = b;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (c < stride) {
+            ssq[c] = ssq[c] + ssq[c + stride];
+            sdx[c] = sdx[c] + sdx[c + stride];
+        }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    if (c == 0u) {
+        let inv = inverseSqrt(ssq[0] / f32(p.dim) + p.eps);
+        inv_shared = inv;
+        // mean(dy * x_hat) = inv * mean(dy * x)
+        c_shared = inv * inv * inv * sdx[0] / f32(p.dim);
+    }
+    workgroupBarrier();
+    let inv = inv_shared;
+    let cc = c_shared;
+    for (var i = c; i < p.dim; i = i + 256u) {
+        let idx = row.x * p.dim + i;
+        dx[idx] = dx[idx] + inv * dy[idx] - cc * x[idx];
+    }
+}
+"#;
+
+const MUL_BCAST_FWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    out[i] = a[i] * w[i % p.cols];
+}
+"#;
+
+const MUL_BCAST_GRAD_A: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> da: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    da[i] = da[i] + dout[i] * w[i % p.cols];
+}
+"#;
+
+const MUL_BCAST_GRAD_W: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dw: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let c = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (c >= p.cols) { return; }
+    var s = 0.0;
+    for (var r = 0u; r < p.rows; r = r + 1u) {
+        s = s + dout[r * p.cols + c] * a[r * p.cols + c];
+    }
+    dw[c] = dw[c] + s;
+}
+"#;
+
+const SILU_MUL_FWD: &str = r#"
+struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32, _f: u32 }
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let g = gate[i];
+    out[i] = (g / (1.0 + exp(-g))) * up[i];
+}
+"#;
+
+const SILU_MUL_BWD: &str = r#"
+struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32, _f: u32 }
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read> dout: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dgate: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dup: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let g = gate[i];
+    let s = 1.0 / (1.0 + exp(-g));
+    let silu = g * s;
+    // silu'(g) = s * (1 + g * (1 - s))
+    dgate[i] = dgate[i] + dout[i] * up[i] * s * (1.0 + g * (1.0 - s));
+    dup[i] = dup[i] + dout[i] * silu;
+}
+"#;
+
+const ROPE_FWD: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, offset: u32, theta: f32, grid_x: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let half = p.head_dim / 2u;
+    let total = p.seq * p.heads * half;
+    let i = (wid.y * p.grid_x + wid.x) * 64u + lid.x;
+    if (i >= total) { return; }
+    let d = i % half;
+    let rest = i / half;
+    let h = rest % p.heads;
+    let t = rest / p.heads;
+    let base = (t * p.heads + h) * p.head_dim;
+    let freq = pow(p.theta, -2.0 * f32(d) / f32(p.head_dim));
+    let angle = (f32(t) + f32(p.offset)) * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+    let a = x[base + d];
+    let b = x[base + d + half];
+    out[base + d] = a * c - b * s;
+    out[base + d + half] = b * c + a * s;
+}
+"#;
+
+const ROPE_BWD: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, offset: u32, theta: f32, grid_x: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dx: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dout: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let half = p.head_dim / 2u;
+    let total = p.seq * p.heads * half;
+    let i = (wid.y * p.grid_x + wid.x) * 64u + lid.x;
+    if (i >= total) { return; }
+    let d = i % half;
+    let rest = i / half;
+    let h = rest % p.heads;
+    let t = rest / p.heads;
+    let base = (t * p.heads + h) * p.head_dim;
+    let freq = pow(p.theta, -2.0 * f32(d) / f32(p.head_dim));
+    let angle = (f32(t) + f32(p.offset)) * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+    let da = dx[base + d];
+    let db = dx[base + d + half];
+    dout[base + d] = dout[base + d] + da * c + db * s;
+    dout[base + d + half] = dout[base + d + half] - da * s + db * c;
+}
+"#;
+
+const GQA_EXPAND_FWD: &str = r#"
+struct P { seq: u32, heads: u32, kv_heads: u32, head_dim: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> kv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let total = p.seq * p.heads * p.head_dim;
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= total) { return; }
+    let d = i % p.head_dim;
+    let rest = i / p.head_dim;
+    let h = rest % p.heads;
+    let t = rest / p.heads;
+    let group = p.heads / p.kv_heads;
+    let kvh = h / group;
+    out[i] = kv[(t * p.kv_heads + kvh) * p.head_dim + d];
+}
+"#;
+
+const GQA_EXPAND_BWD: &str = r#"
+struct P { seq: u32, heads: u32, kv_heads: u32, head_dim: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dkv: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let total = p.seq * p.kv_heads * p.head_dim;
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= total) { return; }
+    let d = i % p.head_dim;
+    let rest = i / p.head_dim;
+    let kvh = rest % p.kv_heads;
+    let t = rest / p.kv_heads;
+    let group = p.heads / p.kv_heads;
+    var s = 0.0;
+    for (var g = 0u; g < group; g = g + 1u) {
+        let h = kvh * group + g;
+        s = s + dout[(t * p.heads + h) * p.head_dim + d];
+    }
+    dkv[i] = dkv[i] + s;
+}
+"#;
+
+const ATTENTION_FWD: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.x;
+    let h = gid.y;
+    if (t >= p.seq || h >= p.heads) { return; }
+    let base = (t * p.heads + h) * p.head_dim;
+    var mx = -1.0e30;
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var dot = 0.0;
+        for (var d = 0u; d < p.head_dim; d = d + 1u) {
+            dot = dot + q[base + d] * k[kb + d];
+        }
+        mx = max(mx, dot * p.scale);
+    }
+    var sum = 0.0;
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var dot = 0.0;
+        for (var d = 0u; d < p.head_dim; d = d + 1u) {
+            dot = dot + q[base + d] * k[kb + d];
+        }
+        sum = sum + exp(dot * p.scale - mx);
+    }
+    // The dot product is loop-invariant in `d`. Computing it inside the
+    // output-dimension loop made this pass O(seq * head_dim^2) instead of
+    // O(seq * head_dim); at head_dim 64 that is 64x the work and was ~8 of the
+    // 10 seconds in a forward step. Accumulate into a per-lane array (the
+    // largest head_dim in the models is 256) so the `s` reduction order is
+    // unchanged.
+    var acc: array<f32, 256>;
+    for (var d = 0u; d < p.head_dim; d = d + 1u) {
+        acc[d] = 0.0;
+    }
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var dot = 0.0;
+        for (var i = 0u; i < p.head_dim; i = i + 1u) {
+            dot = dot + q[base + i] * k[kb + i];
+        }
+        let prob = exp(dot * p.scale - mx) / sum;
+        for (var d = 0u; d < p.head_dim; d = d + 1u) {
+            acc[d] = acc[d] + prob * v[kb + d];
+        }
+    }
+    for (var d = 0u; d < p.head_dim; d = d + 1u) {
+        out[base + d] = acc[d];
+    }
+}
+"#;
+
+const ATTENTION_BWD_A: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dq: array<f32>;
+@group(0) @binding(5) var<storage, read_write> probs: array<f32>;
+@group(0) @binding(6) var<storage, read_write> ds: array<f32>;
+@group(0) @binding(7) var<uniform> p: P;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
+    if (t >= p.seq || h >= p.heads) { return; }
+    let base = (t * p.heads + h) * p.head_dim;
+    let row = (h * p.seq + t) * p.seq;
+    // `probs` and `ds` are shared by the whole row, and computing them needs
+    // the QK and DO*V dots (reductions over d), so one lane computes them
+    // exactly as the previous single-invocation kernel did: the s order and
+    // the d order are unchanged. The other lanes wait at the barrier.
+    if (lane == 0u) {
+        var mx = -1.0e30;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var dot = 0.0;
+            for (var d = 0u; d < p.head_dim; d = d + 1u) {
+                dot = dot + q[base + d] * k[kb + d];
+            }
+            mx = max(mx, dot * p.scale);
+        }
+        // Keep the unnormalised exp values in `probs` so the next pass does
+        // not recompute the QK dot. Dividing `e` by `sum` gives the same f32
+        // value as the old `exp(dot * scale - mx) / sum`.
+        var sum = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var dot = 0.0;
+            for (var d = 0u; d < p.head_dim; d = d + 1u) {
+                dot = dot + q[base + d] * k[kb + d];
+            }
+            let e = exp(dot * p.scale - mx);
+            probs[row + s] = e;
+            sum = sum + e;
+        }
+        // First pass: normalise p, and accumulate sum_s(p * dp) for the
+        // softmax Jacobian. `ds` temporarily holds dp, so the second pass does
+        // not recompute the DO*V dot either. Both keep the same s order and
+        // therefore the same f32 result as before.
+        var weighted = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            let prob = probs[row + s] / sum;
+            probs[row + s] = prob;
+            var dpv = 0.0;
+            for (var d = 0u; d < p.head_dim; d = d + 1u) {
+                dpv = dpv + dout[base + d] * v[kb + d];
+            }
+            ds[row + s] = dpv;
+            weighted = weighted + prob * dpv;
+        }
+        for (var s = 0u; s <= t; s = s + 1u) {
+            ds[row + s] = probs[row + s] * (ds[row + s] - weighted);
+        }
+        for (var s = t + 1u; s < p.seq; s = s + 1u) {
+            probs[row + s] = 0.0;
+            ds[row + s] = 0.0;
+        }
+    }
+    workgroupBarrier();
+    storageBarrier();
+    // dq[t,h,d] only sums over s, so every lane owns a distinct d. Chunking
+    // by 64 keeps head_dim 128/256 correct without truncating any dimension.
+    // The s order is the same as the old per-lane loop, so each output element
+    // is bit-comparable with the previous kernel.
+    for (var d = lane; d < p.head_dim; d = d + 64u) {
+        var acc = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            acc = acc + ds[row + s] * p.scale * k[kb + d];
+        }
+        dq[base + d] = dq[base + d] + acc;
+    }
+}
+"#;
+
+const ATTENTION_BWD_B: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read> probs: array<f32>;
+@group(0) @binding(3) var<storage, read> ds: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dk: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dv: array<f32>;
+@group(0) @binding(6) var<uniform> p: P;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let s = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
+    if (s >= p.seq || h >= p.heads) { return; }
+    let base = (s * p.heads + h) * p.head_dim;
+    // dk[s,h,d] and dv[s,h,d] only sum over t, so every lane owns a distinct
+    // d. Chunking by 64 covers head_dim 128/256; the t order is unchanged and
+    // each lane still writes its own element, so no atomics are involved.
+    for (var d = lane; d < p.head_dim; d = d + 64u) {
+        var dk_acc = 0.0;
+        var dv_acc = 0.0;
+        for (var t = s; t < p.seq; t = t + 1u) {
+            let tb = (t * p.heads + h) * p.head_dim;
+            let row = (h * p.seq + t) * p.seq;
+            dk_acc = dk_acc + ds[row + s] * p.scale * q[tb + d];
+            dv_acc = dv_acc + probs[row + s] * dout[tb + d];
+        }
+        dk[base + d] = dk[base + d] + dk_acc;
+        dv[base + d] = dv[base + d] + dv_acc;
+    }
+}
+"#;
+
+const EMBEDDING_FWD: &str = r#"
+struct P { seq: u32, vocab: u32, hidden: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
+@group(0) @binding(0) var<storage, read> ids: array<u32>;
+@group(0) @binding(1) var<storage, read> table: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let total = p.seq * p.hidden;
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= total) { return; }
+    let d = i % p.hidden;
+    let t = i / p.hidden;
+    out[i] = table[ids[t] * p.hidden + d];
+}
+"#;
+
+const EMBEDDING_BWD: &str = r#"
+struct P { seq: u32, vocab: u32, hidden: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
+@group(0) @binding(0) var<storage, read> ids: array<u32>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dtable: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let total = p.vocab * p.hidden;
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= total) { return; }
+    let v = i / p.hidden;
+    let d = i % p.hidden;
+    var s = 0.0;
+    for (var t = 0u; t < p.seq; t = t + 1u) {
+        if (ids[t] == v) { s = s + dout[t * p.hidden + d]; }
+    }
+    dtable[i] = dtable[i] + s;
+}
+"#;
+
+const LAYER_SCALE_FWD: &str = r#"
+struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32, _f: u32 }
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> scalar: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    out[i] = x[i] * scalar[0];
+}
+"#;
+
+const LAYER_SCALE_BWD_X: &str = r#"
+struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32, _f: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> scalar: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dx: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    dx[i] = dx[i] + dout[i] * scalar[0];
+}
+"#;
+
+const LAYER_SCALE_BWD_S: &str = r#"
+struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32, _f: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dscalar: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(1)
+fn main() {
+    // Deliberately sequential and in ascending index order. The CPU oracle
+    // sums this gradient the same way; a tree reduction changes the low bits,
+    // and Adam divides by |g| + eps, so with |g| ~ 1e-7 the parameter moved
+    // 1.5e-3 differently when the order changed. Exact order costs one thread
+    // over `seq * hidden` per layer and removes that noise.
+    var s = 0.0;
+    for (var i = 0u; i < p.numel; i = i + 1u) {
+        s = s + dout[i] * x[i];
+    }
+    dscalar[0] = dscalar[0] + s;
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// TrainOps
+// ---------------------------------------------------------------------------
+
+/// Pipelines for the transformer-specific graph ops. Constructing once per
+/// model keeps shader compilation out of the training step.
+pub struct TrainOps {
+    device: Arc<Device>,
+    queue: Arc<Queue>,
+    rmsnorm_fwd: Kernel,
+    rmsnorm_bwd: Kernel,
+    mul_bcast_fwd: Kernel,
+    mul_bcast_grad_a: Kernel,
+    mul_bcast_grad_w: Kernel,
+    silu_mul_fwd: Kernel,
+    silu_mul_bwd: Kernel,
+    rope_fwd: Kernel,
+    rope_bwd: Kernel,
+    gqa_fwd: Kernel,
+    gqa_bwd: Kernel,
+    attention_fwd: Kernel,
+    attention_bwd_a: Kernel,
+    attention_bwd_b: Kernel,
+    embedding_fwd: Kernel,
+    embedding_bwd: Kernel,
+    layer_scale_fwd: Kernel,
+    layer_scale_bwd_x: Kernel,
+    layer_scale_bwd_s: Kernel,
+}
+
+impl TrainOps {
+    pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
+        let d = device.as_ref();
+        Self {
+            rmsnorm_fwd: kernel(d, "rmsnorm_no_scale_fwd", RMSNORM_FWD, "main", &[true, false], true),
+            rmsnorm_bwd: kernel(d, "rmsnorm_no_scale_bwd", RMSNORM_BWD, "main", &[true, true, false], true),
+            mul_bcast_fwd: kernel(d, "mul_bcast_fwd", MUL_BCAST_FWD, "main", &[true, true, false], true),
+            mul_bcast_grad_a: kernel(d, "mul_bcast_grad_a", MUL_BCAST_GRAD_A, "main", &[true, true, false], true),
+            mul_bcast_grad_w: kernel(d, "mul_bcast_grad_w", MUL_BCAST_GRAD_W, "main", &[true, true, false], true),
+            silu_mul_fwd: kernel(d, "silu_mul_fwd", SILU_MUL_FWD, "main", &[true, true, false], true),
+            silu_mul_bwd: kernel(d, "silu_mul_bwd", SILU_MUL_BWD, "main", &[true, true, true, false, false], true),
+            rope_fwd: kernel(d, "rope_fwd", ROPE_FWD, "main", &[true, false], true),
+            rope_bwd: kernel(d, "rope_bwd", ROPE_BWD, "main", &[true, false], true),
+            gqa_fwd: kernel(d, "gqa_expand_fwd", GQA_EXPAND_FWD, "main", &[true, false], true),
+            gqa_bwd: kernel(d, "gqa_expand_bwd", GQA_EXPAND_BWD, "main", &[true, false], true),
+            attention_fwd: kernel(d, "attention_fwd", ATTENTION_FWD, "main", &[true, true, true, false], true),
+            attention_bwd_a: kernel(d, "attention_bwd_a", ATTENTION_BWD_A, "main", &[true, true, true, true, false, false, false], true),
+            attention_bwd_b: kernel(d, "attention_bwd_b", ATTENTION_BWD_B, "main", &[true, true, true, true, false, false], true),
+            embedding_fwd: kernel(d, "embedding_fwd", EMBEDDING_FWD, "main", &[true, true, false], true),
+            embedding_bwd: kernel(d, "embedding_bwd", EMBEDDING_BWD, "main", &[true, true, false], true),
+            layer_scale_fwd: kernel(d, "layer_scale_fwd", LAYER_SCALE_FWD, "main", &[true, true, false], true),
+            layer_scale_bwd_x: kernel(d, "layer_scale_bwd_x", LAYER_SCALE_BWD_X, "main", &[true, true, false], true),
+            layer_scale_bwd_s: kernel(d, "layer_scale_bwd_s", LAYER_SCALE_BWD_S, "main", &[true, true, false], true),
+            device,
+            queue,
+        }
+    }
+
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
+    fn params(&self, bytes: &[u8]) -> GpuBuffer {
+        let size = bytes.len().max(16);
+        let buffer = self.device.create_buffer(&BufferDescriptor {
+            label: Some("train_op_params"),
+            size: size as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut padded = bytes.to_vec();
+        padded.resize(size, 0);
+        self.queue.write_buffer(&buffer, 0, &padded);
+        GpuBuffer::from_existing(buffer, size)
+    }
+
+    fn dispatch(
+        &self,
+        kernel: &Kernel,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &[&GpuBuffer],
+        params: &[u8],
+        elements: u32,
+        workgroups: (u32, u32, u32),
+    ) -> Result<()> {
+        assert_eq!(buffers.len(), kernel.storage);
+        assert!(
+            workgroups.0 <= MAX_WORKGROUPS
+                && workgroups.1 <= MAX_WORKGROUPS
+                && workgroups.2 <= MAX_WORKGROUPS,
+            "kernel '{}': {} elements dispatch workgroups {:?}, but every dimension is capped at {}",
+            kernel.label,
+            elements,
+            workgroups,
+            MAX_WORKGROUPS,
+        );
+        let params_buf = self.params(params);
+        let mut entries: Vec<wgpu::BindGroupEntry> = buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.buffer().as_entire_binding(),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: kernel.storage as u32,
+            resource: params_buf.buffer().as_entire_binding(),
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("train_op_bind_group"),
+            layout: &kernel.layout,
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("train_op"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
+        drop(pass);
+        Ok(())
+    }
+
+    pub fn rmsnorm_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        x: &GpuBuffer,
+        y: &GpuBuffer,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let p = params_rms(dim, rows, eps);
+        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (rows, 1, 1))
+    }
+
+    pub fn rmsnorm_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dy: &GpuBuffer,
+        x: &GpuBuffer,
+        dx: &GpuBuffer,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let p = params_rms(dim, rows, eps);
+        self.dispatch(&self.rmsnorm_bwd, enc, &[dy, x, dx], &p, rows * dim, (rows, 1, 1))
+    }
+
+    pub fn mul_broadcast_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        a: &GpuBuffer,
+        w: &GpuBuffer,
+        out: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let numel = rows * cols;
+        let g = groups(numel, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(numel, cols, rows, gx);
+        self.dispatch(&self.mul_bcast_fwd, enc, &[a, w, out], &p, numel, (gx, gy, 1))
+    }
+
+    pub fn mul_broadcast_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        a: &GpuBuffer,
+        w: &GpuBuffer,
+        da: &GpuBuffer,
+        dw: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let numel = rows * cols;
+        let g_a = groups(numel, 256);
+        let (gx_a, gy_a) = grid(g_a);
+        let p_a = params_mul(numel, cols, rows, gx_a);
+        self.dispatch(&self.mul_bcast_grad_a, enc, &[dout, w, da], &p_a, numel, (gx_a, gy_a, 1))?;
+        let g_w = groups(cols, 256);
+        let (gx_w, gy_w) = grid(g_w);
+        let p_w = params_mul(numel, cols, rows, gx_w);
+        self.dispatch(&self.mul_bcast_grad_w, enc, &[dout, a, dw], &p_w, cols, (gx_w, gy_w, 1))
+    }
+
+    pub fn silu_mul_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        gate: &GpuBuffer,
+        up: &GpuBuffer,
+        out: &GpuBuffer,
+        numel: u32,
+    ) -> Result<()> {
+        let g = groups(numel, 256);
+        let (gx, gy) = grid(g);
+        let p = params_n(numel, gx);
+        self.dispatch(&self.silu_mul_fwd, enc, &[gate, up, out], &p, numel, (gx, gy, 1))
+    }
+
+    pub fn silu_mul_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        gate: &GpuBuffer,
+        up: &GpuBuffer,
+        dout: &GpuBuffer,
+        dgate: &GpuBuffer,
+        dup: &GpuBuffer,
+        numel: u32,
+    ) -> Result<()> {
+        let g = groups(numel, 256);
+        let (gx, gy) = grid(g);
+        let p = params_n(numel, gx);
+        self.dispatch(
+            &self.silu_mul_bwd,
+            enc,
+            &[gate, up, dout, dgate, dup],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn rope_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        theta: f32,
+        offset: u32,
+    ) -> Result<()> {
+        let total = seq * heads * (head_dim / 2);
+        let g = groups(total, 64);
+        let (gx, gy) = grid(g);
+        let p = params_rope(seq, heads, head_dim, theta, offset, gx);
+        self.dispatch(&self.rope_fwd, enc, &[x, out], &p, total, (gx, gy, 1))
+    }
+
+    pub fn rope_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dx: &GpuBuffer,
+        dout: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        theta: f32,
+        offset: u32,
+    ) -> Result<()> {
+        let total = seq * heads * (head_dim / 2);
+        let g = groups(total, 64);
+        let (gx, gy) = grid(g);
+        let p = params_rope(seq, heads, head_dim, theta, offset, gx);
+        self.dispatch(&self.rope_bwd, enc, &[dx, dout], &p, total, (gx, gy, 1))
+    }
+
+    pub fn gqa_expand_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        kv: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let total = seq * heads * head_dim;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_gqa(seq, heads, kv_heads, head_dim, gx);
+        self.dispatch(&self.gqa_fwd, enc, &[kv, out], &p, total, (gx, gy, 1))
+    }
+
+    pub fn gqa_expand_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        dkv: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let total = seq * kv_heads * head_dim;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_gqa(seq, heads, kv_heads, head_dim, gx);
+        self.dispatch(&self.gqa_bwd, enc, &[dout, dkv], &p, total, (gx, gy, 1))
+    }
+
+    pub fn attention_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if head_dim > 256 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention head_dim {head_dim} exceeds the 256 accumulator slots"
+            )));
+        }
+        let p = params_attn(seq, heads, head_dim, scale);
+        let elements = seq * heads * head_dim;
+        self.dispatch(&self.attention_fwd, enc, &[q, k, v, out], &p, elements, (seq, heads, 1))
+    }
+
+    /// Backward over pre-expanded K/V. `probs` and `ds` are scratch buffers of
+    /// `heads * seq * seq` floats; the caller owns them.
+    ///
+    /// Both entry points use 64 lanes per `(position, head)` and stride the
+    /// head dimension by 64, so `head_dim` 128/256 is covered in several
+    /// iterations instead of being truncated. One lane still computes the
+    /// shared softmax rows in `bwd_a`; every lane computes its own `dq`, `dk`
+    /// or `dv` element.
+    pub fn attention_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        dq: &GpuBuffer,
+        dk: &GpuBuffer,
+        dv: &GpuBuffer,
+        probs: &GpuBuffer,
+        ds: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if head_dim == 0 {
+            return Err(crate::error::FerrisResError::Device(
+                "attention head_dim must be non-zero".into(),
+            ));
+        }
+        let p = params_attn(seq, heads, head_dim, scale);
+        let elements = seq * heads * head_dim;
+        self.dispatch(&self.attention_bwd_a, enc, &[dout, q, k, v, dq, probs, ds], &p, elements, (seq, heads, 1))?;
+        self.dispatch(&self.attention_bwd_b, enc, &[q, dout, probs, ds, dk, dv], &p, elements, (seq, heads, 1))
+    }
+
+    pub fn embedding_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        ids: &GpuBuffer,
+        table: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        vocab: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let total = seq * hidden;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_emb(seq, vocab, hidden, gx);
+        self.dispatch(&self.embedding_fwd, enc, &[ids, table, out], &p, total, (gx, gy, 1))
+    }
+
+    pub fn embedding_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        ids: &GpuBuffer,
+        dout: &GpuBuffer,
+        dtable: &GpuBuffer,
+        seq: u32,
+        vocab: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let total = vocab * hidden;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_emb(seq, vocab, hidden, gx);
+        self.dispatch(&self.embedding_bwd, enc, &[ids, dout, dtable], &p, total, (gx, gy, 1))
+    }
+
+    pub fn layer_scale_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        x: &GpuBuffer,
+        scalar: &GpuBuffer,
+        out: &GpuBuffer,
+        numel: u32,
+    ) -> Result<()> {
+        let g = groups(numel, 256);
+        let (gx, gy) = grid(g);
+        let p = params_n(numel, gx);
+        self.dispatch(&self.layer_scale_fwd, enc, &[x, scalar, out], &p, numel, (gx, gy, 1))
+    }
+
+    pub fn layer_scale_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        x: &GpuBuffer,
+        scalar: &GpuBuffer,
+        dx: &GpuBuffer,
+        dscalar: &GpuBuffer,
+        numel: u32,
+    ) -> Result<()> {
+        let g = groups(numel, 256);
+        let (gx, gy) = grid(g);
+        let p = params_n(numel, gx);
+        self.dispatch(&self.layer_scale_bwd_x, enc, &[dout, scalar, dx], &p, numel, (gx, gy, 1))?;
+        let p_s = params_n(numel, 1);
+        self.dispatch(&self.layer_scale_bwd_s, enc, &[dout, x, dscalar], &p_s, numel, (1, 1, 1))
+    }
+}
+
+fn params_rms(dim: u32, rows: u32, eps: f32) -> Vec<u8> {
+    [
+        dim.to_le_bytes(),
+        rows.to_le_bytes(),
+        eps.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_mul(numel: u32, cols: u32, rows: u32, grid_x: u32) -> Vec<u8> {
+    [
+        numel.to_le_bytes(),
+        cols.to_le_bytes(),
+        rows.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_n(numel: u32, grid_x: u32) -> Vec<u8> {
+    [
+        numel.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_rope(
+    seq: u32,
+    heads: u32,
+    head_dim: u32,
+    theta: f32,
+    offset: u32,
+    grid_x: u32,
+) -> Vec<u8> {
+    [
+        seq.to_le_bytes(),
+        heads.to_le_bytes(),
+        head_dim.to_le_bytes(),
+        offset.to_le_bytes(),
+        theta.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_gqa(seq: u32, heads: u32, kv_heads: u32, head_dim: u32, grid_x: u32) -> Vec<u8> {
+    [
+        seq.to_le_bytes(),
+        heads.to_le_bytes(),
+        kv_heads.to_le_bytes(),
+        head_dim.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_attn(seq: u32, heads: u32, head_dim: u32, scale: f32) -> Vec<u8> {
+    [
+        seq.to_le_bytes(),
+        heads.to_le_bytes(),
+        head_dim.to_le_bytes(),
+        scale.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
+    [
+        seq.to_le_bytes(),
+        vocab.to_le_bytes(),
+        hidden.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{grid, MAX_WORKGROUPS};
+
+    #[test]
+    fn grid_arithmetic_covers_every_element() {
+        let cases = [
+            1u32,
+            256,
+            MAX_WORKGROUPS * 256 - 1,
+            MAX_WORKGROUPS * 256,
+            MAX_WORKGROUPS * 256 + 1,
+            25_165_824,
+        ];
+        for numel in cases {
+            let g = (numel + 255) / 256;
+            let (gx, gy) = grid(g);
+            assert!(
+                gx <= MAX_WORKGROUPS,
+                "numel {numel}: gx {gx} exceeds the spec limit"
+            );
+            assert!(
+                gy <= MAX_WORKGROUPS,
+                "numel {numel}: gy {gy} exceeds the spec limit"
+            );
+            assert!(
+                gx as u64 * gy as u64 * 256 >= numel as u64,
+                "numel {numel}: grid {gx}x{gy}x256 covers less than the tensor"
+            );
+        }
+    }
+}

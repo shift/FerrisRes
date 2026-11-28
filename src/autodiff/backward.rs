@@ -3,7 +3,26 @@ use wgpu::{Device, Queue};
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::autodiff::graph::{ComputationGraph, NodeId, NodeKind};
+use crate::autodiff::gpu_ops::TrainOps;
 use crate::error::{FerrisResError, Result};
+
+
+/// The WebGPU spec caps each dispatch dimension at 65,535 workgroups. The loss
+/// gradient is `batch x vocab` elements; at 32k vocab that exceeds the fast
+/// dimension alone, which made the "2D grid so a 32k vocabulary trains" fix
+/// incomplete for the one tensor the head produces. These shaders read
+/// `num_workgroups` and flatten the 2D grid themselves, so no params change is
+/// needed and the host and shader cannot disagree about `grid_x`.
+const MAX_WORKGROUPS: u32 = 65_535;
+
+fn grid(groups: u32) -> (u32, u32) {
+    if groups == 0 {
+        return (0, 0);
+    }
+    let gx = groups.min(MAX_WORKGROUPS);
+    let gy = (groups + MAX_WORKGROUPS - 1) / MAX_WORKGROUPS;
+    (gx, gy)
+}
 
 const MATMUL_GRAD_A_WGSL: &str = r#"
 struct Params {
@@ -16,9 +35,9 @@ struct Params {
 @group(0) @binding(1) var<storage, read> b_transposed: array<f32>;
 @group(0) @binding(2) var<storage, read_write> grad_a: array<f32>;
 
-var<private> params: Params;
+var<immediate> params: Params;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(8, 8)
 fn matmul_grad_a(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.x;
     let col = gid.y;
@@ -29,7 +48,9 @@ fn matmul_grad_a(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var i: u32 = 0u; i < params.N; i = i + 1u) {
         acc = acc + grad_output[row * params.N + i] * b_transposed[col * params.N + i];
     }
-    grad_a[row * params.K + col] = acc;
+    // Accumulate: an activation can feed several consumers (h_attn feeds Q,
+    // K and V; x feeds the attention residual and the MLP residual).
+    grad_a[row * params.K + col] = grad_a[row * params.K + col] + acc;
 }
 "#;
 
@@ -44,9 +65,9 @@ struct Params {
 @group(0) @binding(1) var<storage, read> grad_output: array<f32>;
 @group(0) @binding(2) var<storage, read_write> grad_b: array<f32>;
 
-var<private> params: Params;
+var<immediate> params: Params;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(8, 8)
 fn matmul_grad_b(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.x;
     let col = gid.y;
@@ -55,9 +76,12 @@ fn matmul_grad_b(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var acc: f32 = 0.0;
     for (var i: u32 = 0u; i < params.M; i = i + 1u) {
-        acc = acc + a_transposed[row * params.M + i] * grad_output[i * params.N + col];
+        // `a_transposed` is the raw row-major A [M, K]. The original shader
+        // indexed it as [K, M], so every parameter gradient from a matmul was
+        // wrong until the parity test caught it.
+        acc = acc + a_transposed[i * params.K + row] * grad_output[i * params.N + col];
     }
-    grad_b[row * params.N + col] = acc;
+    grad_b[row * params.N + col] = grad_b[row * params.N + col] + acc;
 }
 "#;
 
@@ -71,11 +95,15 @@ struct Params {
 @group(0) @binding(1) var<storage, read> grad_output: array<f32>;
 @group(0) @binding(2) var<storage, read_write> grad_input: array<f32>;
 
-var<private> params: Params;
+var<immediate> params: Params;
 
 @compute @workgroup_size(256)
-fn softmax_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn softmax_grad(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
     let row = idx / params.cols;
     let col = idx % params.cols;
     if (row >= params.rows) {
@@ -117,7 +145,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> grad_output: array<f32>;
 @group(0) @binding(3) var<storage, read_write> grad_input: array<f32>;
 
-var<private> params: Params;
+var<immediate> params: Params;
 
 @compute @workgroup_size(256)
 fn rmsnorm_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -157,11 +185,15 @@ struct Params {
 @group(0) @binding(1) var<storage, read> targets: array<u32>;
 @group(0) @binding(2) var<storage, read_write> grad_input: array<f32>;
 
-var<private> params: Params;
+var<immediate> params: Params;
 
 @compute @workgroup_size(256)
-fn loss_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn loss_grad(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
     let row = idx / params.vocab_size;
     let col = idx % params.vocab_size;
     if (row >= params.batch_size) {
@@ -206,6 +238,10 @@ pub struct BackwardPass {
     rmsnorm_grad_layout: wgpu::BindGroupLayout,
     loss_grad_pipeline: wgpu::ComputePipeline,
     loss_grad_layout: wgpu::BindGroupLayout,
+    /// Transformer ops (RoPE, attention, SwiGLU, GQA, norms) added for the GPU
+    /// training loop. Constructing them here keeps one set of pipelines per
+    /// model, and the graph arms below just dispatch.
+    ops: TrainOps,
 }
 
 impl BackwardPass {
@@ -373,7 +409,20 @@ impl BackwardPass {
             entries: &[
                 read_entry.clone(),
                 read_entry_b.clone(),
-                rw_entry.clone(),
+                // `grad_output` is read-only in RMSNORM_GRAD_WGSL; only the
+                // fourth binding (grad_input) is written. Using the shared
+                // read-write entry here fails pipeline validation, which is
+                // why this pipeline had never been created by a test.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 rmsnorm_read_c,
             ],
         });
@@ -415,6 +464,8 @@ impl BackwardPass {
 
         tracing::info!(event = "backwardpass_all_gradient_pipelines_created", "BackwardPass: all gradient pipelines created");
 
+        let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
         Self {
             device,
             queue,
@@ -431,6 +482,7 @@ impl BackwardPass {
             rmsnorm_grad_layout,
             loss_grad_pipeline,
             loss_grad_layout,
+            ops,
         }
     }
 
@@ -504,8 +556,10 @@ impl BackwardPass {
                 let (b_buf, _) = Self::node_buf_info(graph, b_id)?;
                 let (b_grad, _) = Self::node_grad_info(graph, b_id)?;
 
-                let wg_x = (*m + 63) / 64;
-                let wg_y = (*k + 63) / 64;
+                // 8x8 workgroup: `gid.y` is the column, so a 1-D 64-thread
+                // group left every column but 0 unwritten.
+                let wg_x = (*m + 7) / 8;
+                let wg_y = (*k + 7) / 8;
 
                 let bg_a = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("MatMul Grad A Bind Group"),
@@ -527,8 +581,8 @@ impl BackwardPass {
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
                 drop(pass);
 
-                let wg_x_b = (*k + 63) / 64;
-                let wg_y_b = (*n + 63) / 64;
+                let wg_x_b = (*k + 7) / 8;
+                let wg_y_b = (*n + 7) / 8;
 
                 let bg_b = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("MatMul Grad B Bind Group"),
@@ -630,7 +684,7 @@ impl BackwardPass {
                 let (input_grad, input_grad_size) = Self::node_grad_info(graph, input_id)?;
 
                 let total = rows * cols;
-                let wg = (total + 255) / 256;
+                let (gx, gy) = grid((total + 255) / 256);
 
                 let output_ref = GpuBuffer::from_existing(output_buf, output_size);
                 let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
@@ -653,7 +707,7 @@ impl BackwardPass {
                 pass.set_pipeline(&self.softmax_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.set_immediates(0, &[rows.to_le_bytes(), cols.to_le_bytes()].concat());
-                pass.dispatch_workgroups(wg, 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
                 drop(pass);
 
                 tracing::debug!(event = "backward_softmax_grad_rows_cols", "Backward: softmax grad rows={} cols={}", rows, cols);
@@ -744,7 +798,7 @@ impl BackwardPass {
                 let (logits_grad, logits_grad_size) = Self::node_grad_info(graph, logits_id)?;
 
                 let total = batch_size * vocab_size;
-                let wg = (total + 255) / 256;
+                let (gx, gy) = grid((total + 255) / 256);
 
                 let logits_ref = GpuBuffer::from_existing(logits_buf, logits_size);
                 let targets_ref = GpuBuffer::from_existing(targets_buf, targets_size);
@@ -772,7 +826,7 @@ impl BackwardPass {
                     0u32.to_le_bytes(),
                     0u32.to_le_bytes(),
                 ].concat());
-                pass.dispatch_workgroups(wg, 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
                 drop(pass);
 
                 tracing::debug!(event = "backward_loss_grad_batch_vocab", "Backward: loss grad batch={} vocab={}", batch_size, vocab_size);
@@ -799,7 +853,7 @@ impl BackwardPass {
                     @group(0) @binding(0) var<storage, read> token_ids: array<u32>;
                     @group(0) @binding(1) var<storage, read> grad_out: array<f32>;
                     @group(0) @binding(2) var<storage, read_write> grad_emb: array<f32>;
-                    var<private> p: EP;
+                    var<immediate> p: EP;
 
                     @compute @workgroup_size(256)
                     fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1002,6 +1056,162 @@ impl BackwardPass {
                 tracing::debug!(event = "backward_block_summary_gpu_dispatch_nq", "Backward: block_summary GPU dispatch nq={} hd={} bs={}", nq, hd, bs);
             }
 
+            NodeKind::RmsNormNoScale { rows, dim, eps } => {
+                let input_id = inputs[0];
+                let (dy, dy_size) = Self::node_grad_info(graph, output_id)?;
+                let (x, x_size) = Self::node_buf_info(graph, input_id)?;
+                let (dx, dx_size) = Self::node_grad_info(graph, input_id)?;
+                let dy = GpuBuffer::from_existing(dy, dy_size);
+                let x = GpuBuffer::from_existing(x, x_size);
+                let dx = GpuBuffer::from_existing(dx, dx_size);
+                self.ops.rmsnorm_backward(encoder, &dy, &x, &dx, *rows, *dim, *eps)?;
+            }
+
+            NodeKind::MulBroadcast { rows, cols } => {
+                let a_id = inputs[0];
+                let w_id = inputs[1];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (a, a_size) = Self::node_buf_info(graph, a_id)?;
+                let (w, w_size) = Self::node_buf_info(graph, w_id)?;
+                let (da, da_size) = Self::node_grad_info(graph, a_id)?;
+                let (dw, dw_size) = Self::node_grad_info(graph, w_id)?;
+                self.ops.mul_broadcast_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(a, a_size),
+                    &GpuBuffer::from_existing(w, w_size),
+                    &GpuBuffer::from_existing(da, da_size),
+                    &GpuBuffer::from_existing(dw, dw_size),
+                    *rows,
+                    *cols,
+                )?;
+            }
+
+            NodeKind::SiluMul { numel } => {
+                let gate_id = inputs[0];
+                let up_id = inputs[1];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (gate, gate_size) = Self::node_buf_info(graph, gate_id)?;
+                let (up, up_size) = Self::node_buf_info(graph, up_id)?;
+                let (dgate, dgate_size) = Self::node_grad_info(graph, gate_id)?;
+                let (dup, dup_size) = Self::node_grad_info(graph, up_id)?;
+                self.ops.silu_mul_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(gate, gate_size),
+                    &GpuBuffer::from_existing(up, up_size),
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dgate, dgate_size),
+                    &GpuBuffer::from_existing(dup, dup_size),
+                    *numel,
+                )?;
+            }
+
+            NodeKind::Rope { seq, heads, head_dim, theta, offset } => {
+                let input_id = inputs[0];
+                let (dx, dx_size) = Self::node_grad_info(graph, output_id)?;
+                let (dout, dout_size) = Self::node_grad_info(graph, input_id)?;
+                self.ops.rope_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dx, dx_size),
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    *seq,
+                    *heads,
+                    *head_dim,
+                    *theta,
+                    *offset,
+                )?;
+            }
+
+            NodeKind::GqaExpand { seq, heads, kv_heads, head_dim } => {
+                let input_id = inputs[0];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (dkv, dkv_size) = Self::node_grad_info(graph, input_id)?;
+                self.ops.gqa_expand_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dkv, dkv_size),
+                    *seq,
+                    *heads,
+                    *kv_heads,
+                    *head_dim,
+                )?;
+            }
+
+            NodeKind::Attention { seq, heads, head_dim, scale } => {
+                let (q_id, k_id, v_id) = (inputs[0], inputs[1], inputs[2]);
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (q, q_size) = Self::node_buf_info(graph, q_id)?;
+                let (k, k_size) = Self::node_buf_info(graph, k_id)?;
+                let (v, v_size) = Self::node_buf_info(graph, v_id)?;
+                let (dq, dq_size) = Self::node_grad_info(graph, q_id)?;
+                let (dk, dk_size) = Self::node_grad_info(graph, k_id)?;
+                let (dv, dv_size) = Self::node_grad_info(graph, v_id)?;
+
+                // Softmax probabilities and d(score) for the generic attention
+                // backward. Both are per-call scratch; only the attention op
+                // needs them and they do not belong in the tape.
+                let scratch_bytes = (*heads as usize)
+                    * (*seq as usize)
+                    * (*seq as usize)
+                    * std::mem::size_of::<f32>();
+                let probs = GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_probs"))?;
+                let ds = GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_ds"))?;
+
+                self.ops.attention_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(q, q_size),
+                    &GpuBuffer::from_existing(k, k_size),
+                    &GpuBuffer::from_existing(v, v_size),
+                    &GpuBuffer::from_existing(dq, dq_size),
+                    &GpuBuffer::from_existing(dk, dk_size),
+                    &GpuBuffer::from_existing(dv, dv_size),
+                    &probs,
+                    &ds,
+                    *seq,
+                    *heads,
+                    *head_dim,
+                    *scale,
+                )?;
+            }
+
+            NodeKind::EmbeddingGather { vocab, hidden } => {
+                let ids_id = inputs[0];
+                let weight_id = inputs[1];
+                let (ids, ids_size) = Self::node_buf_info(graph, ids_id)?;
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (dweight, dweight_size) = Self::node_grad_info(graph, weight_id)?;
+                let seq = dout_size as u32 / (*hidden * std::mem::size_of::<f32>() as u32);
+                self.ops.embedding_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(ids, ids_size),
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dweight, dweight_size),
+                    seq,
+                    *vocab,
+                    *hidden,
+                )?;
+            }
+
+            NodeKind::LayerScale { numel } => {
+                let x_id = inputs[0];
+                let scalar_id = inputs[1];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (x, x_size) = Self::node_buf_info(graph, x_id)?;
+                let (scalar, scalar_size) = Self::node_buf_info(graph, scalar_id)?;
+                let (dx, dx_size) = Self::node_grad_info(graph, x_id)?;
+                let (dscalar, dscalar_size) = Self::node_grad_info(graph, scalar_id)?;
+                self.ops.layer_scale_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(x, x_size),
+                    &GpuBuffer::from_existing(scalar, scalar_size),
+                    &GpuBuffer::from_existing(dx, dx_size),
+                    &GpuBuffer::from_existing(dscalar, dscalar_size),
+                    *numel,
+                )?;
+            }
+
             NodeKind::Parameter { .. } | NodeKind::Input { .. } => {
                 tracing::debug!(event = "backward_skipping_leaf_node", "Backward: skipping leaf node");
             }
@@ -1020,8 +1230,8 @@ impl BackwardPass {
         n: u32,
         k: u32,
     ) -> Result<()> {
-        let wg_x = (m + 63) / 64;
-        let wg_y = (k + 63) / 64;
+        let wg_x = (m + 7) / 8;
+        let wg_y = (k + 7) / 8;
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MatMul Grad A Bind Group"),
@@ -1056,8 +1266,8 @@ impl BackwardPass {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        let wg_x = (k + 63) / 64;
-        let wg_y = (n + 63) / 64;
+        let wg_x = (k + 7) / 8;
+        let wg_y = (n + 7) / 8;
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MatMul Grad B Bind Group"),
@@ -1099,7 +1309,7 @@ impl BackwardPass {
             }
             @group(0) @binding(0) var<storage, read> grad_out: array<f32>;
             @group(0) @binding(1) var<storage, read_write> grad_bias: array<f32>;
-            var<private> p: BP;
+            var<immediate> p: BP;
 
             @compute @workgroup_size(256)
             fn sum_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1188,4 +1398,34 @@ fn input_size(graph: &ComputationGraph, id: NodeId) -> Result<usize> {
         FerrisResError::Device(format!("node {:?} not found", id))
     })?;
     Ok(node.buf.size())
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    /// The seq-1024, 32k-vocab case: 33,521,664 elements needs 130,944 groups,
+    /// which the 1D dispatch could not express. The old code would have been
+    /// rejected by WebGPU validation; this asserts the fold covers the tensor.
+    #[test]
+    fn a_32k_vocabulary_loss_gradient_fits_a_2d_grid() {
+        let total = 1023u32 * 32_768;
+        let groups = (total + 255) / 256;
+        assert!(groups > MAX_WORKGROUPS, "the case must actually overflow");
+        let (gx, gy) = grid(groups);
+        assert!(gx <= MAX_WORKGROUPS);
+        assert!(gy <= MAX_WORKGROUPS);
+        assert!(gx * gy * 256 >= total, "the grid must cover every element");
+    }
+
+    /// Catches a future revert of the shader to `global_invocation_id`, which
+    /// would silently reintroduce the 1D limit while the host still dispatches
+    /// a 2D grid.
+    #[test]
+    fn the_loss_and_softmax_shaders_read_the_grid_width() {
+        assert!(LOSS_GRAD_WGSL.contains("num_workgroups"));
+        assert!(LOSS_GRAD_WGSL.contains("workgroup_id"));
+        assert!(SOFTMAX_GRAD_WGSL.contains("num_workgroups"));
+        assert!(SOFTMAX_GRAD_WGSL.contains("workgroup_id"));
+    }
 }

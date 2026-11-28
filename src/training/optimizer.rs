@@ -6,8 +6,14 @@ use wgpu::{Device, Queue};
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::error::{FerrisResError, Result};
-#[allow(unused_imports)]
 
+/// The WebGPU spec caps every dispatch dimension at 65,535 workgroups. A 32k
+/// vocabulary parameter (25.2M floats) needs 98,304 groups, so the Adam update
+/// folds them over a 2D grid and reads the fast dimension from
+/// `@builtin(num_workgroups)`.
+const MAX_WORKGROUPS: u32 = 65_535;
+
+#[allow(unused_imports)]
 const ADAM_WGSL: &str = r#"
 struct Params {
     beta1: f32,
@@ -25,11 +31,16 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> v: array<f32>;
 @group(0) @binding(3) var<storage, read_write> param: array<f32>;
 
-var<private> p: Params;
+var<immediate> p: Params;
 
 @compute @workgroup_size(256)
-fn adam_update(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn adam_update(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
+    if (idx >= arrayLength(&grad)) { return; }
     let g = grad[idx];
 
     let old_m = m[idx];
@@ -60,7 +71,7 @@ struct LossParams {
 @group(0) @binding(1) var<storage, read> targets: array<u32>;
 @group(0) @binding(2) var<storage, read_write> loss_output: array<f32>;
 
-var<private> params: LossParams;
+var<immediate> params: LossParams;
 
 @compute @workgroup_size(64)
 fn cross_entropy(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -233,7 +244,10 @@ impl AdamOptimizer {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Adam Pipeline Layout"),
             bind_group_layouts: &[Some(&adam_bind_group_layout)],
-            immediate_size: 0,
+            // Must equal the WGSL `Params` struct (8 x f32 = 32 bytes) that the
+            // host writes with `set_immediates`. It was 0, so every update read
+            // zeros and the kernel was a no-op.
+            immediate_size: std::mem::size_of::<AdamParams>() as u32,
         });
 
         let adam_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -280,6 +294,36 @@ impl AdamOptimizer {
         numel: u32,
     ) -> Result<()> {
         let t = self.timestep.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatch_at(encoder, name, param, grad, numel, t)
+    }
+
+    /// One optimizer step over every parameter.
+    ///
+    /// `step()` advances the timestep per *parameter*, so the first parameter
+    /// uses t=1 and the last t=N and their bias corrections differ. The CPU
+    /// reference advances once per step and uses that t for all tensors; a
+    /// parity check of post-step weights needs the same rule here.
+    pub fn step_all(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        items: &[(&str, &GpuBuffer, &GpuBuffer, u32)],
+    ) -> Result<()> {
+        let t = self.timestep.fetch_add(1, Ordering::SeqCst) + 1;
+        for (name, param, grad, numel) in items {
+            self.dispatch_at(encoder, name, param, grad, *numel, t)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_at(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        name: &str,
+        param: &GpuBuffer,
+        grad: &GpuBuffer,
+        numel: u32,
+        t: u32,
+    ) -> Result<()> {
         let bias_correction_m = 1.0 - self.beta1.powi(t as i32);
         let bias_correction_v = 1.0 - self.beta2.powi(t as i32);
 
@@ -330,6 +374,12 @@ impl AdamOptimizer {
         });
 
         let workgroup_count = (numel + 255) / 256;
+        let gx = workgroup_count.min(MAX_WORKGROUPS);
+        let gy = if workgroup_count == 0 {
+            0
+        } else {
+            (workgroup_count + MAX_WORKGROUPS - 1) / MAX_WORKGROUPS
+        };
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(&format!("Adam Update: {}", name)),
@@ -342,11 +392,55 @@ impl AdamOptimizer {
             0,
             unsafe { std::slice::from_raw_parts(&params as *const AdamParams as *const u8, std::mem::size_of::<AdamParams>()) },
         );
-        pass.dispatch_workgroups(workgroup_count, 1, 1);
+        pass.dispatch_workgroups(gx, gy, 1);
 
         drop(pass);
 
         Ok(())
+    }
+
+    /// Read one parameter's first and second moments back to the CPU, for the
+    /// existing `FRTRAIN1` checkpoint. Returns `(m, v)`.
+    pub fn read_state(&self, name: &str, numel: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let m_buf = self.m_buffers.get(name).ok_or_else(|| {
+            FerrisResError::Device(format!("Adam: param '{}' not registered", name))
+        })?;
+        let v_buf = self.v_buffers.get(name).ok_or_else(|| {
+            FerrisResError::Device(format!("Adam: param '{}' not registered", name))
+        })?;
+        let mut m = vec![0u8; numel * std::mem::size_of::<f32>()];
+        let mut v = vec![0u8; numel * std::mem::size_of::<f32>()];
+        m_buf.read(&self.device, &self.queue, &mut m)?;
+        v_buf.read(&self.device, &self.queue, &mut v)?;
+        Ok((
+            bytemuck::cast_slice(&m).to_vec(),
+            bytemuck::cast_slice(&v).to_vec(),
+        ))
+    }
+
+    /// Restore one parameter's moments from a checkpoint.
+    pub fn load_state(&mut self, name: &str, m: &[f32], v: &[f32]) -> Result<()> {
+        let m_buf = self.m_buffers.get_mut(name).ok_or_else(|| {
+            FerrisResError::Device(format!("Adam: param '{}' not registered", name))
+        })?;
+        let v_buf = self.v_buffers.get_mut(name).ok_or_else(|| {
+            FerrisResError::Device(format!("Adam: param '{}' not registered", name))
+        })?;
+        self.queue.write_buffer(m_buf.buffer(), 0, bytemuck::cast_slice(m));
+        self.queue.write_buffer(v_buf.buffer(), 0, bytemuck::cast_slice(v));
+        Ok(())
+    }
+
+    pub fn set_timestep(&self, t: u32) {
+        self.timestep.store(t, Ordering::SeqCst);
+    }
+
+    pub fn set_learning_rate(&mut self, lr: f32) {
+        self.learning_rate = lr;
+    }
+
+    pub fn learning_rate(&self) -> f32 {
+        self.learning_rate
     }
 
     pub fn timestep(&self) -> u32 {
@@ -422,7 +516,8 @@ impl CrossEntropyLoss {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Cross Entropy Loss Pipeline Layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
+            // Must equal the WGSL `LossParams` struct (4 x u32 = 16 bytes).
+            immediate_size: std::mem::size_of::<LossParams>() as u32,
         });
 
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -631,3 +726,9 @@ mod tests {
         assert!(matches!(DeviceProfile::HighEnd.optimizer_hint(), OptimizerHint::AdaMeM { .. }));
     }
 }
+
+// The WGSL structs above are passed through `set_immediates`, so their byte
+// size is a contract with the host. If a field is added to either struct the
+// WGSL declaration must change too, and these assertions fail the build.
+const _: () = assert!(std::mem::size_of::<AdamParams>() == 32);
+const _: () = assert!(std::mem::size_of::<LossParams>() == 16);

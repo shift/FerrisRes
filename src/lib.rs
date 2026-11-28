@@ -2,10 +2,13 @@ pub mod error;
 pub mod device;
 pub mod tensor;
 pub mod compute;
+pub mod multi_gpu;
 pub mod model;
 pub mod inference;
 pub mod training;
 pub mod autodiff;
+pub mod corpus;
+pub mod tokenizer;
 
 pub use error::{FerrisResError, Result};
 pub use device::{DeviceProfile, Capability};

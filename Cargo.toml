@@ -1,6 +1,6 @@
 [package]
 name = "ferrisres"
-version = "0.2.3"
+version = "0.2.12"
 edition = "2021"
 description = "Block AttnRes runtime for distributed SLM/LLM training and inference"
 license = "AGPL-3.0-or-later"
@@ -33,6 +33,7 @@ ureq = { version = "2", features = ["json"] }
 matrixmultiply = "0.3"
 regex = "1"
 tokenizers = "0.21"
+sha2 = "0.10"
 
 [dev-dependencies]
 assert_matches = "1"
@@ -81,3 +82,8 @@ path = "benches/sparse_ternary_bench.rs"
 name = "ternary_bench"
 harness = false
 path = "benches/ternary_bench.rs"
+
+[[bench]]
+name = "prefill"
+harness = false
+path = "benches/prefill.rs"

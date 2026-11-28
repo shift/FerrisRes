@@ -1,19 +1,21 @@
 use std::sync::Arc;
 use std::time::Instant;
 use clap::{Parser, Subcommand};
-use tracing::{info, warn, trace};
+use tracing::{info, warn};
 use ferrisres::{WgpuCompute, DeviceProfile, BlockAttnResConfig, BlockAttnResModel, SimpleTokenizer};
 use ferrisres::compute::{GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp, ElementWiseOp};
-use ferrisres::training::AdamOptimizer;
 use ferrisres::model::gemma_mapper::{
     self, Gemma4Config, Gemma4Teacher,
     load_gemma4_model_mmap,
     DistillationCheckpoint, load_gemma4_model_gguf,
 };
 use ferrisres::model::tokenizer::HfTokenizer;
+use ferrisres::training::dataset::{
+    load_dataset_with, ChatTemplate, DataFormat, DatasetOptions,
+};
 
 #[derive(Parser)]
-#[command(name = "ferrisres", about = "Block AttnRes runtime for SLM/LLM training and inference")]
+#[command(name = "ferrisres", version, about = "Block AttnRes runtime for SLM/LLM training and inference")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -23,23 +25,120 @@ struct Cli {
 enum Commands {
     Info,
 
+    /// List every GPU adapter the backend enumerates.
+    ///
+    /// The index is the value `WGPU_ADAPTER_INDEX` takes, after sorting by name
+    /// and filtering software adapters (unless `FERRISRES_ALLOW_SOFTWARE=1`).
+    Devices {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Build and inspect the 32k source tokenizer.
+    ///
+    /// `train` writes `tokenizer.json`, `special_tokens.json`,
+    /// `sample-manifest.jsonl` and `SHA256SUMS`. Training is deterministic:
+    /// the corpus is sorted by path and hashed before the BPE is trained.
+    Tokenizer {
+        #[command(subcommand)]
+        command: TokenizerCommand,
+    },
+
+    /// Launch one worker process per GPU adapter.
+    ///
+    /// Refuses when fewer usable adapters exist than `--world-size`. Each child
+    /// gets `WGPU_ADAPTER_INDEX=i` and `--rank i --world-size N` appended.
+    Workers {
+        #[arg(long, default_value_t = 1)]
+        world_size: usize,
+        /// Include software (CPU) adapters; off by default.
+        #[arg(long)]
+        allow_software: bool,
+        /// Directory for per-rank evidence JSON. Defaults to a temp directory.
+        #[arg(long)]
+        evidence_dir: Option<String>,
+        /// Child command and arguments, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Train the f32 reference model on a text or JSONL corpus.
+    ///
+    /// One step is next-token prediction over a `--seq-len` window. Because the
+    /// reference forward has no batch axis, `--batch-size` windows are averaged
+    /// into one Adam step. Checkpoints are written to `--output`.
     Train {
         #[arg(long, default_value_t = 512)]
         hidden_dim: usize,
+        /// Number of transformer layers is `num_blocks * block_size`.
         #[arg(long, default_value_t = 8)]
         num_blocks: usize,
+        /// Number of transformer layers is `num_blocks * block_size`.
         #[arg(long, default_value_t = 8)]
         block_size: usize,
+        /// Epochs to run from the resume point.
         #[arg(long, default_value_t = 1)]
         epochs: u32,
+        /// Windows averaged into one optimizer step.
         #[arg(long, default_value_t = 32)]
         batch_size: u32,
         #[arg(long, default_value_t = 0.001)]
         learning_rate: f64,
+        /// Text or JSONL corpus. Required: there is no built-in corpus.
         #[arg(long)]
         data: Option<String>,
+        /// Training-data format: `auto`, `text` or `jsonl` (see `distill`).
+        #[arg(long, default_value = "auto")]
+        data_format: DataFormat,
+        /// Chat template for structured examples (see `distill`).
+        #[arg(long, default_value = "gemma")]
+        chat_template: ChatTemplate,
+        /// Window length in tokens.
+        #[arg(long, default_value_t = 128)]
+        seq_len: usize,
+        /// Vocabulary size; the byte tokenizer produces ids in `0..259`.
+        #[arg(long, default_value_t = 259)]
+        vocab: usize,
+        /// Initialisation seed. Deterministic for a fixed seed and corpus.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Save a checkpoint every N steps. Zero disables periodic saves.
+        #[arg(long, default_value_t = 100)]
+        checkpoint_every: u64,
+        /// Checkpoint path, written periodically and at the end.
+        #[arg(long, default_value = "train_checkpoint.bin")]
+        output: String,
+        /// Restore model and Adam state, then train `--epochs` more epochs.
+        #[arg(long)]
+        resume: Option<String>,
+        /// Log one loss line every N steps. Zero logs only first and last.
+        #[arg(long, default_value_t = 1)]
+        log_every: u64,
+        /// Not supported by the f32 reference trainer; rejected when set.
         #[arg(long)]
         lora_rank: Option<usize>,
+        /// Training device: `cpu` (the f32 reference) or `gpu` (wgpu graph).
+        /// `WGPU_ADAPTER_INDEX` selects the adapter for `gpu`.
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        /// A HuggingFace `tokenizer.json`. Without it the built-in byte
+        /// tokenizer (259 ids) is used. The model vocabulary follows this file.
+        #[arg(long)]
+        tokenizer: Option<String>,
+    },
+
+    /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
+    ///
+    /// Writes `<output>.safetensors` and `<output>.json` in the convention
+    /// `model::checkpoint::load_model` reads.
+    Export {
+        /// FRTRAIN1 checkpoint written by `train`.
+        #[arg(long)]
+        checkpoint: String,
+        /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
+        #[arg(long)]
+        output: String,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -109,11 +208,20 @@ enum Commands {
         lora_path: Option<String>,
     },
 
+    /// GPU microbenchmark: matmul, RMSNorm, softmax and elementwise kernels.
+    ///
+    /// GPU-only. This subcommand never runs the CPU ternary model, so the
+    /// shape flags below are accepted for compatibility but unused. For the
+    /// CPU model — ternary kernels, decode/prefill and per-layer attention and
+    /// FFN timings — run `cargo bench --bench ternary_kernels`.
     Benchmark {
+        /// Accepted for compatibility; unused by this GPU benchmark.
         #[arg(long, default_value_t = 512)]
         hidden_dim: usize,
+        /// Accepted for compatibility; unused by this GPU benchmark.
         #[arg(long, default_value_t = 8)]
         num_blocks: usize,
+        /// Accepted for compatibility; unused by this GPU benchmark.
         #[arg(long, default_value_t = 8)]
         block_size: usize,
         #[arg(long, default_value_t = 100)]
@@ -143,6 +251,25 @@ enum Commands {
         /// Path to training data (text file, one doc per line).
         #[arg(long)]
         data: Option<String>,
+        /// Training-data format: `auto` (choose by file extension), `text`
+        /// (the whole file is one example) or `jsonl` (one JSON object per
+        /// line, either `{"text": ...}` or `{"messages": [...]}`).
+        /// zstd input is refused; decompress it with `zstd -dc` first.
+        #[arg(long, default_value = "auto")]
+        data_format: DataFormat,
+        /// Chat template used to render structured examples: `gemma`
+        /// (`<start_of_turn>` turns), `qwen` (`<|im_start|>` ChatML), `lfm`
+        /// (`<|startoftext|>` plus ChatML) or `plain` (`role: content` lines).
+        /// `text` examples are never re-rendered, so a `.txt` corpus is
+        /// unaffected by this flag.
+        #[arg(long, default_value = "gemma")]
+        chat_template: ChatTemplate,
+        /// Refuse to run when any example is missing `source`, `licence` or
+        /// `redacted`; the error names the line number and the missing field.
+        /// Without this flag missing fields are counted and reported once at
+        /// the end.
+        #[arg(long)]
+        require_provenance: bool,
         /// Output path for distilled model.
         #[arg(long, default_value = "distilled_model.bin")]
         output: String,
@@ -224,6 +351,50 @@ enum Commands {
         #[arg(long)]
         concepts_path: Option<String>,
     },
+
+    /// Build, verify, inspect, or sample a reproducible token corpus.
+    Corpus {
+        #[command(subcommand)]
+        command: ferrisres::corpus::CorpusCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenizerCommand {
+    /// Train a BPE tokenizer with byte fallback and no normalisation.
+    Train {
+        /// Corpus directory or single file.
+        #[arg(long)]
+        corpus: std::path::PathBuf,
+        /// Requested vocabulary size, including the 256 bytes and the specials.
+        #[arg(long, default_value_t = 32768)]
+        vocab: usize,
+        /// Output directory for the artefacts.
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Licence recorded for every file with no entry in --licence-map.
+        #[arg(long, default_value = "unspecified")]
+        licence: String,
+        /// JSON object mapping a path prefix to a licence, for example
+        /// `{"book/": "MIT OR Apache-2.0"}`. Longest prefix wins.
+        #[arg(long)]
+        licence_map: Option<std::path::PathBuf>,
+    },
+    /// Print a tokenizer's vocabulary size and the SHA-256 of its bytes.
+    Inspect {
+        /// Path to tokenizer.json.
+        #[arg(long, default_value = "tokenizer.json")]
+        tokenizer: std::path::PathBuf,
+    },
+    /// Print tokens per byte and the token count for a text file.
+    Fertility {
+        /// Path to tokenizer.json.
+        #[arg(long, default_value = "tokenizer.json")]
+        tokenizer: std::path::PathBuf,
+        /// Text file to measure.
+        #[arg(long)]
+        text: std::path::PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -234,16 +405,36 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Info => cmd_info().await,
+        Commands::Devices { json } => cmd_devices(json).await,
+        Commands::Tokenizer { command } => cmd_tokenizer(command),
+        Commands::Workers {
+            world_size,
+            allow_software,
+            evidence_dir,
+            command,
+        } => {
+            ferrisres::multi_gpu::launcher::run_workers(
+                world_size,
+                allow_software,
+                evidence_dir,
+                command,
+            )
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+        }
         Commands::Train {
-            hidden_dim,
-            num_blocks,
-            block_size,
-            epochs,
-            batch_size,
-            learning_rate,
-            data,
-            lora_rank,
-        } => cmd_train(hidden_dim, num_blocks, block_size, epochs, batch_size, learning_rate, data, lora_rank).await,
+            hidden_dim, num_blocks, block_size, epochs, batch_size,
+            learning_rate, data, data_format, chat_template, seq_len, vocab,
+            seed, checkpoint_every, output, resume, log_every, lora_rank, device,
+            tokenizer,
+        } => cmd_train(
+            hidden_dim, num_blocks, block_size, epochs, batch_size,
+            learning_rate, data, data_format, chat_template, seq_len, vocab,
+            seed, checkpoint_every, output, resume, log_every, lora_rank, device,
+            tokenizer,
+        ).await,
+        Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
             model_path, config, config_path, model_format, tokenizer,
             hidden_dim, num_blocks, block_size, prompt,
@@ -260,8 +451,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Distill {
             model_path, config, seq_len, steps, learning_rate, temperature, data, output, log_every,
             resume, model_format, tokenizer, checkpoint_every, converge, converge_patience,
+            data_format, chat_template, require_provenance,
             armor: _, armor_config: _,
-        } => cmd_distill(model_path, config, seq_len, steps, learning_rate, temperature, data, output, log_every, resume, model_format, tokenizer, checkpoint_every, converge, converge_patience).await,
+        } => cmd_distill(model_path, config, seq_len, steps, learning_rate, temperature, data, output, log_every, resume, model_format, tokenizer, checkpoint_every, converge, converge_patience, data_format, chat_template, require_provenance).await,
         Commands::Evaluate {
             model_path, config, text,
         } => cmd_evaluate(model_path, config, text).await,
@@ -269,31 +461,55 @@ async fn main() -> anyhow::Result<()> {
             model_path, config, model_format, tokenizer,
             host, port, model_name, armor, cognitive, concepts_path,
         } => cmd_serve(model_path, config, model_format, tokenizer, host, port, model_name, armor, cognitive, concepts_path).await,
+        Commands::Corpus { command } => ferrisres::corpus::run(command),
     }
 }
 
-/// Read back a single f32 value from a GPU buffer.
-fn readback_f32(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, buffer: &GpuBuffer) -> f32 {
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("loss_readback"),
-        size: 4,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("loss_readback_enc") });
-    enc.copy_buffer_to_buffer(buffer.buffer(), 0, &staging, 0, 4);
-    queue.submit(std::iter::once(enc.finish()));
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let _ = rx.recv();
-    let data = slice.get_mapped_range();
-    let val: f32 = bytemuck::cast_slice(&data)[0];
-    drop(data);
-    staging.unmap();
-    val
+fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
+    use ferrisres::tokenizer::{fertility, inspect};
+    use ferrisres::tokenizer::train::{train, TrainConfig};
+
+    match command {
+        TokenizerCommand::Train {
+            corpus,
+            vocab,
+            out,
+            licence,
+            licence_map,
+        } => {
+            let mut config = TrainConfig::new(corpus, vocab, out);
+            config.default_licence = licence;
+            if let Some(path) = licence_map {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow::anyhow!("read licence map {}: {e}", path.display()))?;
+                config.licence_map = serde_json::from_str(&text)
+                    .map_err(|e| anyhow::anyhow!("parse licence map {}: {e}", path.display()))?;
+            }
+            let report = train(&config)?;
+            println!("tokenizer.json  sha256={}", report.tokenizer_sha256);
+            println!("vocab_size      {}", report.vocab_size);
+            println!(
+                "files           {} ({} non-UTF-8 skipped)",
+                report.files, report.skipped_non_utf8
+            );
+            println!("output          {}", report.out_dir.display());
+            Ok(())
+        }
+        TokenizerCommand::Inspect { tokenizer } => {
+            let report = inspect(&tokenizer)?;
+            println!("vocab_size  {}", report.vocab_size);
+            println!("sha256      {}", report.sha256);
+            println!("path        {}", report.path.display());
+            Ok(())
+        }
+        TokenizerCommand::Fertility { tokenizer, text } => {
+            let report = fertility(&tokenizer, &text)?;
+            println!("tokens       {}", report.tokens);
+            println!("bytes        {}", report.bytes);
+            println!("tokens/byte  {:.6}", report.tokens_per_byte);
+            Ok(())
+        }
+    }
 }
 
 async fn cmd_info() -> anyhow::Result<()> {
@@ -323,6 +539,56 @@ async fn cmd_info() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn cmd_devices(json: bool) -> anyhow::Result<()> {
+    let adapters = ferrisres::compute::pipeline::list_adapters().await?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&adapters)?);
+        return Ok(());
+    }
+
+    let name_width = adapters
+        .iter()
+        .map(|a| a.name.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max("name".len());
+
+    println!(
+        "{:<5}  {:<width$}  {:<10}  {:<7}  {:<11}  {:<13}  {:<16}  {}",
+        "index",
+        "name",
+        "kind",
+        "backend",
+        "max_buffer",
+        "max_immediate",
+        "memory",
+        "software",
+        width = name_width
+    );
+    for adapter in &adapters {
+        let memory = match (adapter.dedicated_vram, adapter.shared_memory) {
+            (Some(vram), _) => format!("{} MiB VRAM", vram / (1024 * 1024)),
+            (None, Some(shared)) => format!("shared {} MiB", shared / (1024 * 1024)),
+            (None, None) => "-".to_string(),
+        };
+        println!(
+            "{:<5}  {:<width$}  {:<10}  {:<7}  {:<11}  {:<13}  {:<16}  {}",
+            adapter.index,
+            adapter.name,
+            adapter.kind,
+            adapter.backend,
+            format!("{} MiB", adapter.max_buffer / (1024 * 1024)),
+            adapter.max_immediate,
+            memory,
+            if adapter.software { "yes" } else { "no" },
+            width = name_width
+        );
+    }
+
+    Ok(())
+}
+
 async fn cmd_train(
     hidden_dim: usize,
     num_blocks: usize,
@@ -331,173 +597,165 @@ async fn cmd_train(
     batch_size: u32,
     learning_rate: f64,
     data: Option<String>,
+    data_format: DataFormat,
+    chat_template: ChatTemplate,
+    seq_len: usize,
+    vocab: usize,
+    seed: u64,
+    checkpoint_every: u64,
+    output: String,
+    resume: Option<String>,
+    log_every: u64,
     lora_rank: Option<usize>,
+    device: String,
+    tokenizer_path: Option<String>,
 ) -> anyhow::Result<()> {
-    info!(event = "initializing_training_pipeline", "Initializing training pipeline");
+    use ferrisres::training::f32_trainer::F32Config;
+    use ferrisres::training::train_loop::TrainOptions;
 
-    let compute = WgpuCompute::new().await?;
-    let _capability = compute.detect_capability();
+    if let Some(rank) = lora_rank {
+        anyhow::bail!(
+            "--lora-rank {} is not supported by the f32 reference trainer; plain f32 \
+             training has no adapter path (the block+LoRA path has a separate gradient defect)",
+            rank
+        );
+    }
 
-    let config = BlockAttnResConfig::new(hidden_dim);
-    let config = BlockAttnResConfig {
-        num_blocks,
-        block_size,
-        ..config
+    let data_path = data.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("--data is required: pass a text or JSONL corpus")
+    })?;
+
+    let mut text = String::new();
+    let mut examples = 0usize;
+    for example in load_dataset_with(
+        std::path::Path::new(data_path),
+        data_format,
+        &DatasetOptions::default(),
+    )? {
+        let example = example?;
+        text.push_str(&example.render(chat_template));
+        text.push('\n');
+        examples += 1;
+    }
+    // A 32k BPE corpus cannot be trained with the 259-id byte tokenizer: the ids
+    // would be meaningless and the head would be the wrong size. A supplied
+    // tokenizer.json defines both the ids and the vocabulary.
+    let (tokens, vocab) = match tokenizer_path.as_deref() {
+        Some(path) => {
+            let hf = ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
+                std::path::Path::new(path),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let v = hf.vocab_size();
+            anyhow::ensure!(
+                v <= 65536,
+                "tokenizer vocabulary {} exceeds the 65536 ids the model head supports",
+                v
+            );
+            info!(
+                event = "hf_tokenizer_used_for_training",
+                path = path,
+                vocab_size = v,
+                "Training ids come from the supplied tokenizer.json"
+            );
+            (hf.encode(&text), v)
+        }
+        None => (SimpleTokenizer::new().encode(&text), vocab),
     };
 
-    let device = Arc::new(compute.device().clone());
-    let queue = Arc::new(compute.queue().clone());
+    info!(
+        event = "tokenized_dataset_examples_tokens",
+        "Tokenized {} example(s) into {} token(s)", examples, tokens.len()
+    );
+    if tokens.len() < seq_len + 1 {
+        anyhow::bail!(
+            "corpus has {} tokens but one window needs {}: pass a longer --data or a smaller --seq-len",
+            tokens.len(),
+            seq_len + 1
+        );
+    }
 
-    let tokenizer = SimpleTokenizer::new();
-    let _model = BlockAttnResModel::new(Arc::clone(&device), Arc::clone(&queue), config.clone(), tokenizer.vocab_size())?;
-
-    let mut _optimizer = AdamOptimizer::new(
-        Arc::clone(&device),
-        Arc::clone(&queue),
-        learning_rate as f32,
-        0.9,
-        0.999,
-        1e-8,
+    // The reference model has no batch axis, so each window is one sequence.
+    // Heads and head_dim are derived from --hidden-dim: 64-wide heads keep the
+    // defaults (8 heads at hidden 512) close to the inference model.
+    let head_dim = 64usize;
+    let num_heads = (hidden_dim / head_dim).max(1);
+    let config = F32Config {
+        hidden: hidden_dim,
+        num_layers: num_blocks.max(1) * block_size.max(1),
+        num_heads,
+        num_kv_heads: num_heads,
+        head_dim,
+        intermediate: 4 * hidden_dim,
+        vocab,
+        max_seq: seq_len,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+    };
+    info!(
+        event = "f32_model_config",
+        "f32 model: hidden={} layers={} heads={} head_dim={} intermediate={} vocab={} seq_len={}",
+        config.hidden,
+        config.num_layers,
+        config.num_heads,
+        config.head_dim,
+        config.intermediate,
+        config.vocab,
+        config.max_seq
     );
 
-    // Wire LoRA adapter if requested
-    let mut _lora_manager = if let Some(rank) = lora_rank {
-        let lora_config = ferrisres::LoraConfig {
-            rank,
-            alpha: rank as f32 * 2.0,
-            dropout: 0.0,
-            target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
-            merge_on_inference: true,
-        };
-        let mut mgr = ferrisres::LoraManager::new(lora_config);
-        // Register LoRA layers for the model's attention projections
-        mgr.add_adapter(0, "q_proj", config.hidden_dim, config.hidden_dim);
-        mgr.add_adapter(0, "v_proj", config.hidden_dim, config.hidden_dim);
-        info!(event = "lora_enabled_rank_alpha", "LoRA enabled: rank={} alpha={}", rank, rank * 2);
-        Some(mgr)
-    } else {
-        None
+    let options = TrainOptions {
+        config,
+        seq_len,
+        batch_size: batch_size as usize,
+        epochs,
+        learning_rate: learning_rate as f32,
+        seed,
+        checkpoint_every,
+        output: std::path::PathBuf::from(&output),
+        resume: resume.map(std::path::PathBuf::from),
+        log_every,
     };
 
-    info!(event = "model_config_detail", "model config: hidden_dim={} num_blocks={} block_size={} total_layers={} heads={} intermediate_dim={}",
-        config.hidden_dim, config.num_blocks, config.block_size, config.total_layers(),
-        config.attention_heads, config.intermediate_dim);
+    let report = match device.as_str() {
+        "cpu" => ferrisres::training::train_loop::run(&options, &tokens)?,
+        "gpu" => ferrisres::training::gpu_train_loop::run(&options, &tokens).await?,
+        other => anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", other),
+    };
 
-    info!(event = "optimizer_adam_lr_beta1_0_9", "Optimizer: Adam lr={} beta1=0.9 beta2=0.999 eps=1e-8", learning_rate);
-
-    let sample = "Hello world from FerrisRes training";
-    let tokens = tokenizer.encode(sample);
-    info!(event = "sample_tokenized_tokens", "Sample tokenized ({} tokens): {:?}", tokens.len(), tokens);
-
-    if let Some(data_path) = &data {
-        info!(event = "data_path", "Data path: {}", data_path);
-    }
-
-    info!(event = "training_would_run_for_epochs_with", "Training would run for {} epochs with batch_size={} learning_rate={}", epochs, batch_size, learning_rate);
-
-    // Wire up the autodiff training loop
-    use ferrisres::training::CrossEntropyLoss;
-    use ferrisres::autodiff::graph::ComputationGraph;
-
-    let mut graph = ComputationGraph::new(Arc::clone(&device), Arc::clone(&queue));
-
-    // Build a minimal forward graph: input → loss
-    let hidden_bytes = config.hidden_dim * std::mem::size_of::<f32>();
-
-    // Build a minimal forward graph
-    let vocab_size = tokenizer.vocab_size();
-    let logits_buf = GpuBuffer::zeros(&device, &queue, vocab_size * std::mem::size_of::<f32>(), Some("train_logits"))?;
-    let loss_logits = GpuBuffer::zeros(&device, &queue, vocab_size * std::mem::size_of::<f32>(), Some("loss_logits"))?;
-    let _logits_id = graph.add_input("logits", logits_buf)?;
-
-    // Loss computation
-    let loss_fn = CrossEntropyLoss::new(Arc::clone(&device));
-
-    info!(event = "autodiff_graph_built_parameters_tracked", "Autodiff graph built: {} parameters tracked", 2);
-
-    for epoch in 0..epochs {
-        let mut epoch_loss = 0.0f32;
-        let mut batches = 0u32;
-
-        // Generate training batches from the sample text
-        let data_text = if let Some(ref path) = data {
-            std::fs::read_to_string(path).unwrap_or_else(|_| sample.to_string())
-        } else {
-            sample.to_string()
-        };
-        let all_tokens = tokenizer.encode(&data_text);
-
-        if all_tokens.len() < batch_size as usize + 1 {
-            // Not enough tokens for even one batch
-            let target_buf = GpuBuffer::zeros(&device, &queue, batch_size as usize * std::mem::size_of::<f32>(), Some("train_target"))?;
-            let dummy_buf = GpuBuffer::zeros(&device, &queue, hidden_bytes, Some("train_dummy"))?;
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("train_forward"), });
-            loss_fn.compute(&mut encoder, &loss_logits, &target_buf, 1, vocab_size as u32, &dummy_buf)?;
-            queue.submit(std::iter::once(encoder.finish()));
-
-            // Read back the loss value from GPU
-            let loss_val = readback_f32(&device, &queue, &dummy_buf);
-            epoch_loss += loss_val;
-            batches += 1;
-        } else {
-            let num_batches = (all_tokens.len() - 1) / batch_size as usize;
-            for batch_idx in 0..num_batches {
-                let start = batch_idx * batch_size as usize;
-                let end = (start + batch_size as usize).min(all_tokens.len() - 1);
-                let _input_tokens = &all_tokens[start..end];
-                let _target_tokens = &all_tokens[start + 1..=end];
-
-                // Apply LoRA deltas if adapters are active
-                if let Some(ref lora) = _lora_manager {
-                    let dummy_hidden = vec![0.0f32; config.hidden_dim];
-                    // Compute LoRA forward for each target module at layer 0
-                    if let Some(delta) = lora.forward(0, "q_proj", &dummy_hidden, 1) {
-                        trace!(event = "lora_q_proj_delta_values", "LoRA q_proj delta: {} values", delta.len());
-                    }
-                    if let Some(delta) = lora.forward(0, "v_proj", &dummy_hidden, 1) {
-                        trace!(event = "lora_v_proj_delta_values", "LoRA v_proj delta: {} values", delta.len());
-                    }
-                }
-
-                // Forward pass: compute loss against target
-                let target_buf = GpuBuffer::zeros(&device, &queue, batch_size as usize * std::mem::size_of::<f32>(), Some("train_target"))?;
-                let dummy_buf = GpuBuffer::zeros(&device, &queue, hidden_bytes, Some("train_dummy"))?;
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some(&format!("train_epoch{}_batch{}", epoch, batch_idx)),
-                });
-
-                // Run forward through loss
-                loss_fn.compute(&mut encoder, &loss_logits, &target_buf, 1, vocab_size as u32, &dummy_buf)?;
-                queue.submit(std::iter::once(encoder.finish()));
-
-                // Read back the loss value from GPU
-                let loss_val = readback_f32(&device, &queue, &dummy_buf);
-                epoch_loss += loss_val;
-                batches += 1;
-            }
-        }
-
-        if batches > 0 {
-            info!(event = "epoch_avg_loss_batches", "Epoch {}/{}: avg_loss={:.4} batches={}", epoch + 1, epochs, epoch_loss / batches as f32, batches);
-        }
-    }
-
-    info!(event = "training_complete", "Training complete");
-
-    // Merge LoRA adapters back into base weights for zero-cost inference
-    if let Some(ref mut lora) = _lora_manager {
-        if !lora.is_merged() {
-            lora.merge_all(&mut |layer_idx: usize, module_name: &str| {
-                // In a full implementation, this would return mutable slices
-                // into the model's weight GpuBuffers. For now, log the merge.
-                info!(event = "merging_lora_adapter_layer_module", "Merging LoRA adapter: layer={}, module={}", layer_idx, module_name);
-                None::<&mut [f32]>
-            });
-            info!(event = "lora_adapters_merged_adapters_params", "LoRA adapters merged: {} adapters, {} params", lora.num_adapters(), lora.total_params());
-        }
-    }
-
+    info!(
+        event = "training_summary_steps_lr",
+        "Training summary: resumed_from={} steps={} total_step={} initial_loss={:.6} final_loss={:.6} params_changed={} checkpoint={}",
+        report.resumed_from,
+        report.steps_run,
+        report.total_step,
+        report.initial_loss,
+        report.final_loss,
+        report.params_changed,
+        report.checkpoint.display()
+    );
     Ok(())
+}
+
+async fn cmd_export(checkpoint: &str, output: &str) -> anyhow::Result<()> {
+    let report = ferrisres::training::export::export_checkpoint(
+        std::path::Path::new(checkpoint),
+        std::path::Path::new(output),
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// A FerrisRes-native checkpoint sits next to a JSON config in the
+/// `load_model` convention. Detect it from the path alone so
+/// `infer --model-path <path>.safetensors` works without `--config-path`.
+fn native_checkpoint_prefix(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = path.to_str()?;
+    let prefix = text.strip_suffix(".safetensors")?;
+    let config_path = format!("{}.json", prefix);
+    let config = std::fs::read_to_string(config_path).ok()?;
+    serde_json::from_str::<ferrisres::model::checkpoint::BlockMoeResConfig>(&config).ok()?;
+    Some(std::path::PathBuf::from(prefix))
 }
 
 async fn cmd_infer(
@@ -554,13 +812,6 @@ async fn cmd_infer(
     if let Some(ref path) = model_path {
         info!(event = "cpu_inference_path", "Loading model from {} for CPU inference", path);
 
-        let gemma_config = if let Some(ref cp) = config_path {
-            info!(event = "loading_config", "Loading config from {}", cp);
-            gemma_mapper::Gemma4Config::from_config_file(std::path::Path::new(cp))
-                .map_err(|e| anyhow::anyhow!("Config load failed: {}", e))?
-        } else {
-            resolve_model_config(&config_name)?
-        };
         let model_path = std::path::Path::new(path);
 
         // Tokenize
@@ -610,6 +861,53 @@ async fn cmd_infer(
                 SimpleTokenizer::new().decode(ids)
             });
             (enc, dec)
+        };
+
+        // FerrisRes-native artefact exported from a training checkpoint.
+        // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
+        if let Some(prefix) = native_checkpoint_prefix(model_path) {
+            info!(
+                event = "native_checkpoint_inference_path",
+                path = %model_path.display(),
+                "Loading FerrisRes-native checkpoint"
+            );
+            let prefix = prefix.to_string_lossy();
+            let model = ferrisres::model::checkpoint::load_model(&prefix)
+                .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
+            let gen_tokens = generate_student(
+                &model,
+                &tokens,
+                max_tokens,
+                temperature as f32,
+                None,
+                None,
+                None,
+            );
+            let output_text = decoder(&gen_tokens);
+            let display_output = if let Some(ref mut layer) = armor_layer {
+                match layer.sanitize_output(&output_text) {
+                    ferrisres::SecurityVerdict::Redact(sanitized) => sanitized,
+                    _ => output_text.clone(),
+                }
+            } else {
+                output_text.clone()
+            };
+            info!(
+                event = "native_checkpoint_inference_complete",
+                prompt_tokens = tokens.len(),
+                generated_tokens = gen_tokens.len(),
+                "Native checkpoint inference complete"
+            );
+            println!("{}", display_output);
+            return Ok(());
+        }
+
+        let gemma_config = if let Some(ref cp) = config_path {
+            info!(event = "loading_config", "Loading config from {}", cp);
+            gemma_mapper::Gemma4Config::from_config_file(std::path::Path::new(cp))
+                .map_err(|e| anyhow::anyhow!("Config load failed: {}", e))?
+        } else {
+            resolve_model_config(&config_name)?
         };
 
         let loaded_model = match model_format.as_str() {
@@ -1018,8 +1316,23 @@ async fn cmd_benchmark(
     iterations: u32,
 ) -> anyhow::Result<()> {
     info!(event = "initializing_benchmark_iterations", "Initializing benchmark ({} iterations)", iterations);
+    warn!(
+        event = "benchmark_gpu_only",
+        "This subcommand measures GPU kernels only (matmul, RMSNorm, softmax, elementwise). \
+         It never runs a ternary CPU kernel, and --hidden-dim/--num-blocks/--block-size are \
+         accepted but unused. For the CPU model, run `cargo bench --bench ternary_kernels`."
+    );
 
-    let compute = WgpuCompute::new().await?;
+    let compute = match WgpuCompute::new().await {
+        Ok(compute) => compute,
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "`benchmark` is GPU-only and no usable wgpu adapter was found ({e}). \
+                 It does not measure the CPU ternary model. For the CPU kernels and the \
+                 decode/prefill path, run: cargo bench --bench ternary_kernels"
+            ));
+        }
+    };
     let capability = compute.detect_capability();
     info!(event = "adapter", "Adapter: {} ({})", capability.adapter_name, capability.backend);
 
@@ -1213,6 +1526,9 @@ async fn cmd_distill(
     checkpoint_every: usize,
     converge_threshold: f64,
     converge_patience: usize,
+    data_format: DataFormat,
+    chat_template: ChatTemplate,
+    require_provenance: bool,
     // use_gpu removed — now determined by DispatchPlan from model size + device capabilities
 ) -> anyhow::Result<()> {
     info!(event = "ferrisres_gemma_4_block_attnres_distillation", "=== FerrisRes Gemma 4 → Block AttnRes Distillation ===");
@@ -1317,17 +1633,60 @@ async fn cmd_distill(
 
     let token_ids = if let Some(ref dp) = data_path {
         info!(event = "loading_training_data_from", "Loading training data from: {}", dp);
-        let text = std::fs::read_to_string(dp)
-            .map_err(|e| anyhow::anyhow!("Failed to read data: {}", e))?;
-        if let Some(ref tok) = hf_tokenizer {
-            let ids = tok.encode_raw(&text);
-            info!(event = "tokenized_to_tokens_using_provided_tokenizer", "Tokenized to {} tokens using provided tokenizer", ids.len());
-            ids
-        } else {
-            let ids: Vec<u32> = text.bytes().map(|b| b as u32).collect();
-            info!(event = "loaded_byte_level_tokens_from_training", "Loaded {} byte-level tokens from training data", ids.len());
-            ids
+        let path = std::path::Path::new(dp);
+        let resolved_format = data_format
+            .resolve(path)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let options = DatasetOptions { require_provenance };
+        let mut examples = load_dataset_with(path, data_format, &options)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        let mut ids: Vec<u32> = Vec::new();
+        let mut example_count: u64 = 0;
+        let mut rendered_tokens: u64 = 0;
+
+        while let Some(example) = examples.next() {
+            let example = example.map_err(|e| anyhow::anyhow!("{}", e))?;
+            let rendered = example.render(chat_template);
+            let encoded: Vec<u32> = match hf_tokenizer {
+                Some(ref tok) => tok.encode_raw(&rendered),
+                None => rendered.bytes().map(|b| b as u32).collect(),
+            };
+            example_count += 1;
+            rendered_tokens += encoded.len() as u64;
+            ids.extend_from_slice(&encoded);
         }
+
+        info!(
+            event = "dataset_loaded",
+            examples = example_count,
+            rendered_tokens = rendered_tokens,
+            format = resolved_format.as_str(),
+            template = chat_template.as_str(),
+            "Loaded {} example(s) from {} and rendered {} token(s)",
+            example_count,
+            resolved_format.as_str(),
+            rendered_tokens
+        );
+
+        if let Some(report) = examples.stats().provenance_summary() {
+            let stats = examples.stats();
+            warn!(
+                event = "dataset_missing_provenance",
+                source = stats.missing_source,
+                licence = stats.missing_licence,
+                redacted = stats.missing_redacted,
+                "{}",
+                report
+            );
+        }
+
+        if hf_tokenizer.is_some() {
+            info!(event = "tokenized_to_tokens_using_provided_tokenizer", "Tokenized to {} tokens using provided tokenizer", ids.len());
+        } else {
+            info!(event = "loaded_byte_level_tokens_from_training", "Loaded {} byte-level tokens from training data", ids.len());
+        }
+        ids
     } else {
         info!(event = "no_training_data_provided_using_synthetic", "No training data provided, using synthetic tokens");
         (0..10000).map(|i| i % config.vocab_size as u32).collect()
