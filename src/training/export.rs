@@ -45,7 +45,7 @@ use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -96,13 +96,21 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
     let version = read_u32(&mut r)?;
-    if version != CHECKPOINT_VERSION {
+    if version != 1 && version != CHECKPOINT_VERSION {
         return Err(export_error(
             "checkpoint_version",
-            format!("version {} is not supported (expected {})", version, CHECKPOINT_VERSION),
+            format!(
+                "version {} is not supported (expected 1 or {})",
+                version, CHECKPOINT_VERSION
+            ),
         ));
     }
     let step = read_u64(&mut r)?;
+    if version >= 2 {
+        // Precision code. The checkpoint stores the f32 master weights, so the
+        // export is well-defined regardless; the code is validated elsewhere.
+        let _precision = read_u32(&mut r)?;
+    }
     let config = read_config(&mut r)?;
     let block_config = F32BlockConfig {
         num_blocks: read_u64(&mut r)? as usize,
