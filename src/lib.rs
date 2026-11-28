@@ -6,6 +6,7 @@ pub mod model;
 pub mod inference;
 pub mod training;
 pub mod autodiff;
+pub mod corpus;
 pub mod tokenizer;
 
 pub use error::{FerrisResError, Result};
