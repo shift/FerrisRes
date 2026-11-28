@@ -45,6 +45,24 @@ enum Commands {
         command: TokenizerCommand,
     },
 
+    /// Launch one worker process per GPU adapter.
+    ///
+    /// Refuses when fewer usable adapters exist than `--world-size`. Each child
+    /// gets `WGPU_ADAPTER_INDEX=i` and `--rank i --world-size N` appended.
+    Workers {
+        #[arg(long, default_value_t = 1)]
+        world_size: usize,
+        /// Include software (CPU) adapters; off by default.
+        #[arg(long)]
+        allow_software: bool,
+        /// Directory for per-rank evidence JSON. Defaults to a temp directory.
+        #[arg(long)]
+        evidence_dir: Option<String>,
+        /// Child command and arguments, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
     /// Train the f32 reference model on a text or JSONL corpus.
     ///
     /// One step is next-token prediction over a `--seq-len` window. Because the
@@ -389,6 +407,22 @@ async fn main() -> anyhow::Result<()> {
         Commands::Info => cmd_info().await,
         Commands::Devices { json } => cmd_devices(json).await,
         Commands::Tokenizer { command } => cmd_tokenizer(command),
+        Commands::Workers {
+            world_size,
+            allow_software,
+            evidence_dir,
+            command,
+        } => {
+            ferrisres::multi_gpu::launcher::run_workers(
+                world_size,
+                allow_software,
+                evidence_dir,
+                command,
+            )
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+        }
         Commands::Train {
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
