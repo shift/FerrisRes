@@ -36,11 +36,11 @@ LOG_DIR = WORK / "logs"
 TOKENIZER_OUT = WORK / "tokenizer-32k"
 SUMMARY = WORK / "perf-summary.json"
 SEQ_LEN = 1024
-PROFILE_STEPS = int(os.environ.get("PROFILE_STEPS", "12"))
-# (refresh_every, quantise path). The first is the historical shape; the last
-# is the new default. The middle one isolates refresh cadence from device
+# (refresh_every, quantise path, steps). The first is the historical shape;
+# the last is the new default and runs long enough to report a loss trend over
+# 60 optimizer steps. The middle one isolates refresh cadence from device
 # quantisation.
-CONFIGS = [(1, "host"), (10, "host"), (10, "device")]
+CONFIGS = [(1, "host", 24), (10, "host", 12), (10, "device", 60)]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -48,7 +48,7 @@ STATE = {
     "kernel": "ferrisres-ternary-perf",
     "branch": BRANCH,
     "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    "profile_steps": PROFILE_STEPS,
+    "profile_steps": {f"{r}_{q}": n for r, q, n in CONFIGS},
     "seq_len": SEQ_LEN,
 }
 
@@ -245,7 +245,7 @@ def median_of(series, key):
     return round(statistics.median(values), 3) if values else None
 
 
-def profile_run(refresh_every, quantise):
+def profile_run(refresh_every, quantise, steps_limit):
     label = f"refresh{refresh_every}_{quantise}"
     out = Path(f"/tmp/perf_{label}.ckpt")
     cmd = [
@@ -303,13 +303,13 @@ def profile_run(refresh_every, quantise):
                     else:
                         rec[key] = float(value)
                 series.append(rec)
-                if len(series) >= PROFILE_STEPS:
-                    log(f"{label}: reached {PROFILE_STEPS} steps; stopping")
+                if len(series) >= steps_limit:
+                    log(f"{label}: reached {steps_limit} steps; stopping")
                     proc.terminate()
                     break
             if time.time() - started > 3600:
                 proc.kill()
-                fail("profile", f"{label}: exceeded 3600s before {PROFILE_STEPS} steps")
+                fail("profile", f"{label}: exceeded 3600s before {steps_limit} steps")
     try:
         proc.wait(timeout=120)
     except subprocess.TimeoutExpired:
@@ -339,8 +339,10 @@ def profile_run(refresh_every, quantise):
 
 
 STATE["runs"] = {}
-for refresh_every, quantise in CONFIGS:
-    STATE["runs"][f"{refresh_every}_{quantise}"] = profile_run(refresh_every, quantise)
+for refresh_every, quantise, steps_limit in CONFIGS:
+    STATE["runs"][f"{refresh_every}_{quantise}"] = profile_run(
+        refresh_every, quantise, steps_limit
+    )
     write_state()
 
 base = STATE["runs"].get("1_host", {})
