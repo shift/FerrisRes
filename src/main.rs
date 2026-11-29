@@ -244,6 +244,11 @@ enum Commands {
         /// Dequantize → merge LoRA → re-quantize, then run at full decode speed.
         #[arg(long)]
         lora_path: Option<String>,
+        /// Looped depth: how many times the stored layer stack is applied per
+        /// token. Defaults to the loaded checkpoint's trained `visits`. A
+        /// mismatch is logged and the flag wins.
+        #[arg(long)]
+        visits: Option<usize>,
     },
 
     /// GPU microbenchmark: matmul, RMSNorm, softmax and elementwise kernels.
@@ -482,8 +487,8 @@ async fn main() -> anyhow::Result<()> {
             hidden_dim, num_blocks, block_size, prompt,
             max_tokens, temperature, template, yarn_scale, image,
             armor, cognitive, concepts_path, persist_kv, kv_path,
-            student, moe_experts, lora_path,
-        } => cmd_infer(model_path, config, config_path, model_format, tokenizer, hidden_dim, num_blocks, block_size, prompt, max_tokens, temperature, template, yarn_scale, image, armor, cognitive, concepts_path, persist_kv, kv_path, student, moe_experts, lora_path).await,
+            student, moe_experts, lora_path, visits,
+        } => cmd_infer(model_path, config, config_path, model_format, tokenizer, hidden_dim, num_blocks, block_size, prompt, max_tokens, temperature, template, yarn_scale, image, armor, cognitive, concepts_path, persist_kv, kv_path, student, moe_experts, lora_path, visits).await,
         Commands::Benchmark {
             hidden_dim,
             num_blocks,
@@ -925,6 +930,7 @@ async fn cmd_infer(
     student: bool,
     moe_experts: usize,
     lora_path: Option<String>,
+    visits: Option<usize>,
 ) -> anyhow::Result<()> {
     info!(event = "initializing_inference_pipeline", "Initializing inference pipeline");
 
@@ -1018,15 +1024,22 @@ async fn cmd_infer(
             let prefix = prefix.to_string_lossy();
             let model = ferrisres::model::checkpoint::load_model(&prefix)
                 .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
-            let gen_tokens = generate_student(
-                &model,
+            let checkpoint_visits = model.visits.max(1);
+            let effective_visits = resolve_visits(visits, checkpoint_visits)?;
+            info!(
+                event = "cpu_generator_selected",
+                visits = effective_visits,
+                checkpoint_visits,
+                layers = model.layers.len(),
+                "Decoding the trained checkpoint with CpuTokenGenerator"
+            );
+            let gen_tokens = generate_cpu_generator(
+                model,
                 &tokens,
                 max_tokens,
                 temperature as f32,
-                None,
-                None,
-                None,
-            );
+                effective_visits,
+            )?;
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
                 match layer.sanitize_output(&output_text) {
@@ -1159,8 +1172,33 @@ async fn cmd_infer(
                 info!(event = "student_dispatch", "\n{}", plan.summary());
             }
 
-            // Autoregressive generation on student model
-            let gen_tokens = generate_student(&student_model, &tokens, max_tokens, temperature as f32, None, gpu_accel.as_ref(), gpu_dispatch.as_ref());
+            // Autoregressive generation on student model. The CPU generator is
+            // the only decode path that applies the looped stack `visits` times
+            // per token, so prefer it for a looped or tied model with no GPU.
+            let cpu_looped = student_model.visits > 1 || student_model.lm_head.is_empty();
+            let gen_tokens = if cpu_looped && gpu_accel.is_none() {
+                let effective_visits = resolve_visits(visits, student_model.visits.max(1))?;
+                info!(
+                    event = "cpu_generator_selected",
+                    visits = effective_visits,
+                    "Looped/tied student model: decoding with CpuTokenGenerator"
+                );
+                generate_cpu_generator(
+                    student_model,
+                    &tokens,
+                    max_tokens,
+                    temperature as f32,
+                    effective_visits,
+                )?
+            } else {
+                if visits.is_some() {
+                    warn!(
+                        event = "visits_ignored",
+                        "--visits applies to a loaded checkpoint's trained visits; this path has none"
+                    );
+                }
+                generate_student(&student_model, &tokens, max_tokens, temperature as f32, None, gpu_accel.as_ref(), gpu_dispatch.as_ref())
+            };
 
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -3221,6 +3259,78 @@ fn generate_cpu(
 
     info!(event = "cpu_gen_done", prompt_len = prompt_len, generated = all_tokens.len() - prompt_len, "Generation complete");
     all_tokens[prompt_len..].to_vec()
+}
+
+/// Resolve the effective looped depth for `infer`.
+///
+/// The default is the checkpoint's trained `visits`, so a saved model decodes
+/// as it was trained. An explicit flag wins, but a mismatch is logged (never
+/// silent). `0` is a named error.
+fn resolve_visits(requested: Option<usize>, checkpoint_visits: usize) -> anyhow::Result<usize> {
+    match requested {
+        Some(0) => anyhow::bail!("--visits must be > 0 (got 0)"),
+        Some(v) => {
+            if v != checkpoint_visits {
+                warn!(
+                    event = "visits_override",
+                    checkpoint_visits,
+                    requested_visits = v,
+                    "--visits differs from the checkpoint's trained visits; decoding with the flag"
+                );
+            }
+            Ok(v)
+        }
+        None => {
+            info!(
+                event = "visits_from_checkpoint",
+                visits = checkpoint_visits,
+                "Decoding with the checkpoint's trained visits"
+            );
+            Ok(checkpoint_visits)
+        }
+    }
+}
+
+/// Decode a trained-shape model with `CpuTokenGenerator`.
+///
+/// This is the CPU generator that runs the block stack `visits` times per
+/// token, matching `src/training/f32_trainer.rs`. The dense wgpu
+/// `TokenGenerator` cannot express a looped, ternary, tied-head model.
+fn generate_cpu_generator(
+    model: ferrisres::model::cpu_block_attn_res::CpuBlockAttnResModel,
+    prompt_tokens: &[u32],
+    max_new_tokens: usize,
+    temperature: f32,
+    visits: usize,
+) -> anyhow::Result<Vec<u32>> {
+    use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
+
+    let max_kv_len = prompt_tokens.len() + max_new_tokens + 8;
+    let mut generator = CpuTokenGenerator::new(model, max_kv_len);
+    let config = CpuGenerateConfig {
+        temperature,
+        max_tokens: max_new_tokens,
+        max_kv_len,
+        visits,
+        ..Default::default()
+    };
+    info!(
+        event = "cpu_generator_start",
+        prompt_len = prompt_tokens.len(),
+        max_new_tokens,
+        visits,
+        "Starting CpuTokenGenerator decode"
+    );
+    let tokens = generator
+        .generate(prompt_tokens, &config)
+        .map_err(|e| anyhow::anyhow!("CPU generator decode failed: {}", e))?;
+    info!(
+        event = "cpu_generator_complete",
+        generated_tokens = tokens.len(),
+        visits,
+        "CpuTokenGenerator decode complete"
+    );
+    Ok(tokens)
 }
 
 /// Simple random float in [lo, hi).

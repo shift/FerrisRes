@@ -745,7 +745,7 @@ impl CpuBlockAttnResModel {
     /// `logits[t, v] = hidden[t] . embed[v]`, i.e. `h @ embed^T`; otherwise it
     /// is the stored `[hidden, vocab]` head. No duplicate head tensor exists
     /// for a tied model.
-    fn head_logits(&self, hidden: &[f32], seq: usize) -> Vec<f32> {
+    pub(crate) fn head_logits(&self, hidden: &[f32], seq: usize) -> Vec<f32> {
         let hd = self.hidden_dim;
         let vs = self.vocab_size;
         if !self.lm_head.is_empty() {

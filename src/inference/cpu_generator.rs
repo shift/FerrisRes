@@ -4,13 +4,13 @@
 //! using a CPU KV cache with optional TurboQuant + recurrent block summaries.
 
 use std::collections::HashMap;
-use crate::error::Result;
+use crate::error::{FerrisResError, Result};
 use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
 use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means, running_means,
     CpuBlockAttnResModel,
 };
-use crate::model::gemma_mapper::{apply_rope, apply_rope_gqa, gelu_tanh, rms_norm, matmul, per_head_rms_norm, per_head_rms_norm_no_scale};
+use crate::model::gemma_mapper::{apply_rope, apply_rope_gqa, gelu_tanh, rms_norm, per_head_rms_norm, per_head_rms_norm_no_scale};
 
 /// Per-layer CPU KV cache: stores K and V as contiguous f32 buffers.
 ///
@@ -84,8 +84,16 @@ impl CpuLayerKVCache {
 }
 
 /// CPU model KV cache: one CpuLayerKVCache per layer.
+///
+/// A looped model needs one slot per `(visit, layer)` pair: a visit's
+/// attention must not see the previous visit's K/V, exactly as in
+/// `CpuBlockAttnResModel::forward_prefill` (`cache_idx = visit * layers.len()
+/// + layer_idx`). `ensure_layers` grows the cache to that count.
 pub struct CpuModelKVCache {
     layers: Vec<CpuLayerKVCache>,
+    max_seq_len: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
 }
 
 impl CpuModelKVCache {
@@ -94,6 +102,21 @@ impl CpuModelKVCache {
             layers: (0..num_layers)
                 .map(|_| CpuLayerKVCache::new(max_seq_len, num_kv_heads, head_dim))
                 .collect(),
+            max_seq_len,
+            num_kv_heads,
+            head_dim,
+        }
+    }
+
+    /// Grow the cache to at least `total_layers` slots, keeping the per-layer
+    /// geometry. Existing slots are untouched.
+    pub fn ensure_layers(&mut self, total_layers: usize) {
+        while self.layers.len() < total_layers {
+            self.layers.push(CpuLayerKVCache::new(
+                self.max_seq_len,
+                self.num_kv_heads,
+                self.head_dim,
+            ));
         }
     }
 
@@ -130,6 +153,11 @@ pub struct CpuGenerateConfig {
     pub repetition_window: usize,
     /// Maximum KV cache length. Defaults to 4096 if not set.
     pub max_kv_len: usize,
+    /// How many times the stored layer stack is applied per token (looped
+    /// depth). Training applies `for step in 0..visits * num_layers { layer =
+    /// step % num_layers }`, so decode must do the same or it generates from a
+    /// distribution the model was never trained on. `0` is rejected.
+    pub visits: usize,
 }
 
 impl Default for CpuGenerateConfig {
@@ -145,6 +173,7 @@ impl Default for CpuGenerateConfig {
             presence_penalty: 0.0,
             repetition_window: 0,
             max_kv_len: 4096,
+            visits: 1,
         }
     }
 }
@@ -173,32 +202,47 @@ impl CpuGenerateConfig {
 pub struct CpuTokenGenerator {
     model: CpuBlockAttnResModel,
     kv_cache: CpuModelKVCache,
-    /// Causal running sums for inter-block attention: entry 0 is the embedding
-    /// sum, entry `i + 1` is block `i`'s layer-output sum, all over every
-    /// processed position. See `CpuBlockAttnResModel`'s module docs.
-    block_reps: Vec<Vec<f32>>,
+    /// Causal running sums for inter-block attention, one snapshot per visit.
+    ///
+    /// `block_reps[v][e]` is entry `e`'s prefix sum over every processed
+    /// position after training's visits `0..=v` have run: entry 0 is the
+    /// embedding sum, entry `i + 1` is block `i`'s layer-output sum. Batch
+    /// training/forward is visit-major, so a boundary in visit `v` sees only
+    /// visits `0..=v` for the prefix. A single summed snapshot would let an
+    /// earlier visit's boundary read a later visit's block output and decode
+    /// from a distribution the model was never trained on.
+    block_reps: Vec<Vec<Vec<f32>>>,
     /// Number of positions processed (the causal prefix length).
     partial_count: usize,
-    /// Shared KV: maps source_layer_idx → (K, V) computed during prefill/decode.
+    /// How many times the stored layer stack is applied per token (looped
+    /// depth). Defaults to the loaded checkpoint's visits.
+    visits: usize,
+    /// Shared KV: maps source layer index → (K, V) computed during prefill/decode.
+    /// A looped model keys this per visit so a later visit cannot read an
+    /// earlier visit's K/V.
     shared_kv: HashMap<usize, (Vec<f32>, Vec<f32>)>,
 }
 
 impl CpuTokenGenerator {
     pub fn new(model: CpuBlockAttnResModel, max_kv_len: usize) -> Self {
         let num_layers = model.num_layers;
+        let visits = model.visits.max(1);
         let (num_kv_heads, head_dim) = if let Some(layer) = model.layers.first() {
             (layer.num_kv_heads, layer.head_dim)
         } else {
             (1, model.hidden_dim)
         };
 
-        let kv_cache = CpuModelKVCache::new(num_layers, max_kv_len, num_kv_heads, head_dim);
+        // One slot per (visit, layer): a looped visit has its own attention
+        // history, as in `CpuBlockAttnResModel::forward_prefill`.
+        let kv_cache = CpuModelKVCache::new(num_layers * visits, max_kv_len, num_kv_heads, head_dim);
 
         Self {
             model,
             kv_cache,
             block_reps: Vec::new(),
             partial_count: 0,
+            visits,
             shared_kv: HashMap::new(),
         }
     }
@@ -213,17 +257,39 @@ impl CpuTokenGenerator {
         &self.kv_cache
     }
 
+    /// Looped depth this generator was built with (the checkpoint's visits).
+    pub fn visits(&self) -> usize {
+        self.visits
+    }
+
+    /// Reset the decode state and size the KV cache for `visits`.
+    fn reset_state(&mut self, visits: usize) {
+        let total = self.model.num_layers * visits.max(1);
+        self.kv_cache.ensure_layers(total);
+        self.kv_cache.reset_all();
+        self.block_reps.clear();
+        self.shared_kv.clear();
+        self.partial_count = 0;
+        self.visits = visits.max(1);
+    }
+
     /// Generate tokens from a prompt.
     pub fn generate(&mut self, prompt_tokens: &[u32], config: &CpuGenerateConfig) -> Result<Vec<u32>> {
         if prompt_tokens.is_empty() {
             return Ok(Vec::new());
         }
+        let visits = validate_visits(config.visits)?;
+        if visits != self.model.visits.max(1) {
+            tracing::warn!(
+                event = "cpu_generator_visits_mismatch",
+                checkpoint_visits = self.model.visits,
+                config_visits = visits,
+                "decode visits differ from the checkpoint's trained visits"
+            );
+        }
 
         // Reset state
-        self.kv_cache.reset_all();
-        self.block_reps.clear();
-        self.shared_kv.clear();
-        self.partial_count = 0;
+        self.reset_state(visits);
 
         let mut logit_processor = LogitProcessor::new(config.to_logit_config());
         logit_processor.record_prompt(prompt_tokens);
@@ -253,6 +319,39 @@ impl CpuTokenGenerator {
         Ok(output_tokens)
     }
 
+    /// Prefill the prompt and return the next-token logits for its last
+    /// position, without sampling.
+    ///
+    /// Resets the generator state, exactly as `generate` does. This is the
+    /// entry point a parity test compares against the model's own forward.
+    pub fn prefill_logits(
+        &mut self,
+        prompt_tokens: &[u32],
+        config: &CpuGenerateConfig,
+    ) -> Result<Vec<f32>> {
+        if prompt_tokens.is_empty() {
+            return Err(FerrisResError::Shape(
+                "prefill_logits needs a non-empty prompt".to_string(),
+            ));
+        }
+        let visits = validate_visits(config.visits)?;
+        self.reset_state(visits);
+        let logits = self.prefill_impl(prompt_tokens, visits)?;
+        let vs = self.model.vocab_size;
+        Ok(logits[logits.len() - vs..].to_vec())
+    }
+
+    /// Decode one token against the state left by `prefill_logits`, returning
+    /// its logits without sampling.
+    pub fn decode_logits(
+        &mut self,
+        token_id: u32,
+        config: &CpuGenerateConfig,
+    ) -> Result<Vec<f32>> {
+        let visits = validate_visits(config.visits)?;
+        self.decode_impl(token_id, visits)
+    }
+
     /// Prefill: process all prompt tokens in batch, fill KV cache.
     /// Returns the first sampled token.
     fn prefill(
@@ -260,8 +359,26 @@ impl CpuTokenGenerator {
         token_ids: &[u32],
         logit_processor: &mut LogitProcessor,
     ) -> Result<u32> {
+        let logits = self.prefill_impl(token_ids, self.visits)?;
+        let vs = self.model.vocab_size;
+        let seq = token_ids.len();
+        let mut last = logits[(seq - 1) * vs..seq * vs].to_vec();
+        Ok(logit_processor.process_and_sample(&mut last) as u32)
+    }
+
+    /// Batch forward over the prompt, filling the KV cache. Returns logits for
+    /// every position (`[seq, vocab]`).
+    ///
+    /// Layer order matches training (`src/training/f32_trainer.rs`, the
+    /// `for step in 0..cfg.visits * cfg.num_layers` loop) and the reference
+    /// inference forward (`CpuBlockAttnResModel::forward`): the stored stack
+    /// runs `visits` times in order, block prefix sums accumulate across
+    /// visits, and each visit owns its KV slots.
+    fn prefill_impl(&mut self, token_ids: &[u32], visits: usize) -> Result<Vec<f32>> {
         let seq = token_ids.len();
         let hd = self.model.hidden_dim;
+        self.kv_cache
+            .ensure_layers(self.model.num_layers * visits);
 
         // 1. Embedding with Gemma scaling
         let mut hidden = self.embed_tokens(token_ids);
@@ -285,91 +402,87 @@ impl CpuTokenGenerator {
         let ple_dim = self.model.hidden_size_per_layer_input;
         let ple_precomputed = self.model.precompute_ple(&hidden, token_ids, seq, hd, ple_dim);
 
-        // 4. Per-layer forward with KV caching
+        // 4. Per-layer forward with KV caching, repeated `visits` times.
         let first_shared_layer = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
+        let num_layers = self.model.num_layers;
 
-        for layer_idx in 0..self.model.num_layers {
-            // Get PLE slice for this layer
-            let ple_slice = ple_precomputed.as_ref().map(|pre| {
-                let mut slice = vec![0.0f32; seq * ple_dim];
-                for t in 0..seq {
-                    let src = t * self.model.num_layers * ple_dim + layer_idx * ple_dim;
-                    let dst = t * ple_dim;
-                    for d in 0..ple_dim {
-                        slice[dst + d] = pre[src + d];
+        for visit in 0..visits {
+            for layer_idx in 0..num_layers {
+                let cache_idx = visit * num_layers + layer_idx;
+                // Get PLE slice for this layer (the same per-layer PLE input on
+                // every visit, as in the reference forward).
+                let ple_slice = ple_precomputed.as_ref().map(|pre| {
+                    let mut slice = vec![0.0f32; seq * ple_dim];
+                    for t in 0..seq {
+                        let src = t * self.model.num_layers * ple_dim + layer_idx * ple_dim;
+                        let dst = t * ple_dim;
+                        for d in 0..ple_dim {
+                            slice[dst + d] = pre[src + d];
+                        }
                     }
-                }
-                slice
-            });
+                    slice
+                });
 
-            // Determine KV sharing
-            let layer_kv_shared = self.model.layers[layer_idx].kv_shared;
-            let is_shared = layer_idx >= first_shared_layer && first_shared_layer > 0 && layer_kv_shared;
-
-            if is_shared {
-                // Shared layer: look up K/V from source
-                let source = CpuBlockAttnResModel::kv_shared_source_layer(
-                    layer_idx, first_shared_layer, &self.model.layers,
-                );
-                if let Some((sk, sv)) = self.shared_kv.get(&source) {
-                    // Forward using shared K/V — no new K/V to store
-                    let _kv = (Some(sk.as_slice()), Some(sv.as_slice()));
-                    self.model.layers[layer_idx].forward_full(
-                        &mut hidden,
-                        ple_slice.as_ref().map(|s| s.as_slice()),
-                        Some((sk.as_slice(), sv.as_slice())),
+                // Determine KV sharing. The source is resolved inside the same
+                // visit, so a visit never reads an earlier visit's K/V.
+                let layer_kv_shared = self.model.layers[layer_idx].kv_shared;
+                let is_shared = layer_idx >= first_shared_layer && first_shared_layer > 0 && layer_kv_shared;
+                let shared = if is_shared {
+                    let source = CpuBlockAttnResModel::kv_shared_source_layer(
+                        layer_idx, first_shared_layer, &self.model.layers,
                     );
-                    // Copy shared K/V into this layer's cache
-                    self.kv_cache.layer(layer_idx).append(sk, sv, seq);
-                }
-            } else {
-                // Normal layer: compute and cache K/V
+                    self.shared_kv
+                        .get(&(visit * num_layers + source))
+                        .map(|(sk, sv)| (sk.as_slice(), sv.as_slice()))
+                } else {
+                    None
+                };
+
                 let (k, v) = self.model.layers[layer_idx].forward_full(
                     &mut hidden,
                     ple_slice.as_ref().map(|s| s.as_slice()),
-                    None,
+                    shared,
                 );
 
-                // Cache K/V
-                if !k.is_empty() {
-                    self.kv_cache.layer(layer_idx).append(&k, &v, seq);
-
-                    // Store for KV sharing by later layers
+                // Cache K/V. A shared layer appends its source's K/V so its
+                // own attention reads the same history.
+                if let Some((sk, sv)) = shared {
+                    self.kv_cache.layer(cache_idx).append(sk, sv, seq);
+                } else if !k.is_empty() {
+                    self.kv_cache.layer(cache_idx).append(&k, &v, seq);
                     if first_shared_layer > 0 {
-                        self.shared_kv.insert(layer_idx, (k, v));
+                        self.shared_kv.insert(cache_idx, (k, v));
+                    }
+                }
+
+                // Causal block tracking (same rule as CpuBlockAttnResModel):
+                // the prefix sums are shared by every visit, so a later visit's
+                // boundary sees the earlier visits' block outputs.
+                if has_blocks {
+                    let bi = block_index_of_layer(boundaries, layer_idx);
+                    add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
+                    if self.model.is_block_boundary(layer_idx) {
+                        let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
+                        let inter_out = self.model.inter_block_attention(&hidden, &means, seq);
+                        for i in 0..seq * hd { hidden[i] += inter_out[i]; }
                     }
                 }
             }
 
-            // Causal block tracking (same rule as CpuBlockAttnResModel).
+            // Snapshot the prompt prefix sums as visit `v` leaves them, so
+            // decode can reproduce the same visit-major view per visit.
             if has_blocks {
-                let bi = block_index_of_layer(boundaries, layer_idx);
-                add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
-                if self.model.is_block_boundary(layer_idx) {
-                    let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
-                    let inter_out = self.model.inter_block_attention(&hidden, &means, seq);
-                    for i in 0..seq * hd { hidden[i] += inter_out[i]; }
-                }
+                self.block_reps.push(
+                    prefix_sums
+                        .iter()
+                        .map(|entry| entry[(seq - 1) * hd..].to_vec())
+                        .collect(),
+                );
             }
         }
 
-        // Keep the full-prefix running sums for decode.
-        self.block_reps = if has_blocks {
-            prefix_sums
-                .iter()
-                .map(|entry| entry[(seq - 1) * hd..].to_vec())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         // 5. Final norm + LM head
-        let logits = self.compute_logits(&hidden, seq);
-
-        // Sample first token
-        let mut logits_vec = logits;
-        let idx = logit_processor.process_and_sample(&mut logits_vec);
-        Ok(idx as u32)
+        Ok(self.compute_logits(&hidden, seq))
     }
 
     /// Decode a single token using cached K/V.
@@ -378,31 +491,50 @@ impl CpuTokenGenerator {
         token_id: u32,
         logit_processor: &mut LogitProcessor,
     ) -> Result<u32> {
+        let mut logits = self.decode_impl(token_id, self.visits)?;
+        Ok(logit_processor.process_and_sample(&mut logits) as u32)
+    }
+
+    /// Single-token forward against the cached prefix. Returns `[vocab]`
+    /// logits.
+    fn decode_impl(&mut self, token_id: u32, visits: usize) -> Result<Vec<f32>> {
         let hd = self.model.hidden_dim;
+        let num_layers = self.model.num_layers;
+        self.kv_cache.ensure_layers(num_layers * visits);
         let pos = self.kv_cache.layer_ref(0).len();
 
         // 1. Embed single token
         let mut hidden = self.embed_tokens(&[token_id]);
 
-        // Causal block state: extend the running sums with this position.
+        // Causal block state. `block_reps[v]` is the prompt prefix sum after
+        // visits `0..=v`. For this token, `token_contrib[e]` accumulates the
+        // token's own block contributions visit by visit, and `cur[e]` (inside
+        // the visit loop) is the running sum a boundary in that visit must
+        // see: `block_reps[v][e] + token_contrib[e]`.
         let boundaries = self.model.block_config.boundary_layers.clone();
         let has_blocks = !boundaries.is_empty();
         let lpb = self.model.block_config.layers_per_block.max(1);
+
+        let mut token_contrib: Vec<Vec<f32>> = Vec::new();
         if has_blocks {
-            if self.block_reps.len() < boundaries.len() + 1 {
-                self.block_reps = vec![vec![0.0f32; hd]; boundaries.len() + 1];
+            if self.block_reps.is_empty() {
+                self.block_reps = vec![vec![vec![0.0f32; hd]; boundaries.len() + 1]];
+            }
+            if self.block_reps[0].len() < boundaries.len() + 1 {
+                self.block_reps[0] = vec![vec![0.0f32; hd]; boundaries.len() + 1];
             }
             self.partial_count += 1;
-            for d in 0..hd { self.block_reps[0][d] += hidden[d]; }
+            token_contrib = vec![vec![0.0f32; hd]; boundaries.len() + 1];
+            // Entry 0 is the embedding sum; it is added once, not per visit.
+            for d in 0..hd { token_contrib[0][d] += hidden[d]; }
         }
 
         // 2. PLE for single token
         let ple_dim = self.model.hidden_size_per_layer_input;
         let ple_precomputed = self.model.precompute_ple(&hidden, &[token_id], 1, hd, ple_dim);
 
-        // 3. Per-layer decode — extract layer params to avoid borrow conflicts
+        // 3. Per-layer decode, `visits` times over the stored stack.
         let first_shared_layer = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
-        let num_layers = self.model.num_layers;
 
         // Collect per-layer info needed for decode (avoids borrowing model.layers while mutating self)
         let layer_info: Vec<(bool, bool)> = (0..num_layers)
@@ -414,38 +546,68 @@ impl CpuTokenGenerator {
             })
             .collect();
 
-        for layer_idx in 0..num_layers {
-            let (kv_shared, is_boundary) = layer_info[layer_idx];
+        let mut new_snapshots: Vec<Vec<Vec<f32>>> = Vec::new();
 
-            let ple_slice = ple_precomputed.as_ref().map(|pre| {
-                let mut slice = vec![0.0f32; ple_dim];
-                let src = layer_idx * ple_dim;
-                slice.copy_from_slice(&pre[src..src + ple_dim]);
-                slice
-            });
-
-            hidden = self.decode_layer_forward(
-                layer_idx, &hidden, ple_slice.as_deref(), pos, kv_shared,
-            );
-
-            // Causal block tracking and inter-block attention.
+        for visit in 0..visits {
+            let mut cur: Vec<Vec<f32>> = Vec::new();
             if has_blocks {
-                let bi = block_index_of_layer(&boundaries, layer_idx);
-                let entry = bi + 1;
-                for d in 0..hd { self.block_reps[entry][d] += hidden[d]; }
-                if is_boundary {
-                    let means = running_means(&self.block_reps, entry, self.partial_count, lpb);
-                    let inter_out = self.model.inter_block_attention_single(&hidden, &means);
-                    for d in 0..hd { hidden[d] += inter_out[d]; }
+                let snapshot = self
+                    .block_reps
+                    .get(visit)
+                    .or_else(|| self.block_reps.last())
+                    .expect("block state was initialised above");
+                cur = snapshot
+                    .iter()
+                    .zip(token_contrib.iter())
+                    .map(|(sum, contribution)| {
+                        sum.iter().zip(contribution.iter()).map(|(s, c)| s + c).collect()
+                    })
+                    .collect();
+            }
+
+            for layer_idx in 0..num_layers {
+                let (kv_shared, is_boundary) = layer_info[layer_idx];
+
+                let ple_slice = ple_precomputed.as_ref().map(|pre| {
+                    let mut slice = vec![0.0f32; ple_dim];
+                    let src = layer_idx * ple_dim;
+                    slice.copy_from_slice(&pre[src..src + ple_dim]);
+                    slice
+                });
+
+                hidden = self.decode_layer_forward(
+                    visit, layer_idx, &hidden, ple_slice.as_deref(), pos, kv_shared,
+                );
+
+                // Causal block tracking and inter-block attention, visit by
+                // visit, exactly as the visit-major training forward does.
+                if has_blocks {
+                    let bi = block_index_of_layer(&boundaries, layer_idx);
+                    let entry = bi + 1;
+                    for d in 0..hd {
+                        token_contrib[entry][d] += hidden[d];
+                        cur[entry][d] += hidden[d];
+                    }
+                    if is_boundary {
+                        let means = running_means(&cur, entry, self.partial_count, lpb);
+                        let inter_out = self.model.inter_block_attention_single(&hidden, &means);
+                        for d in 0..hd { hidden[d] += inter_out[d]; }
+                    }
                 }
+            }
+
+            if has_blocks {
+                new_snapshots.push(cur);
             }
         }
 
+        if has_blocks {
+            // Advance the prompt state by this token for every visit.
+            self.block_reps = new_snapshots;
+        }
+
         // 4. Final norm + LM head
-        let logits = self.compute_logits(&hidden, 1);
-        let mut logits_vec = logits;
-        let idx = logit_processor.process_and_sample(&mut logits_vec);
-        Ok(idx as u32)
+        Ok(self.compute_logits(&hidden, 1))
     }
 
     /// Single-layer decode forward: compute attention with cached K/V.
@@ -457,12 +619,15 @@ impl CpuTokenGenerator {
     /// - Apply FFN, PLE, layer scalar
     fn decode_layer_forward(
         &mut self,
+        visit: usize,
         layer_idx: usize,
         hidden: &[f32],     // [1, hd]
         ple_input: Option<&[f32]>,
         pos: usize,
         kv_shared: bool,
     ) -> Vec<f32> {
+        let num_layers = self.model.num_layers;
+        let cache_idx = visit * num_layers + layer_idx;
         let hd = self.model.layers[layer_idx].hidden_dim;
         let nh = self.model.layers[layer_idx].num_heads;
         let nkv = self.model.layers[layer_idx].num_kv_heads;
@@ -486,12 +651,15 @@ impl CpuTokenGenerator {
 
         // K/V: compute new K/V for this token
         let (new_k, new_v) = if kv_shared {
-            // Shared layer: get K/V from shared source cache
+            // Shared layer: get K/V from the same visit's shared source.
             let first_shared = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
             let source = CpuBlockAttnResModel::kv_shared_source_layer(
                 layer_idx, first_shared, &self.model.layers,
             );
-            if let Some((sk, sv)) = self.shared_kv.get(&source) {
+            if let Some((sk, sv)) = self
+                .shared_kv
+                .get(&(visit * num_layers + source))
+            {
                 let k_slice = sk[pos * kv_dim..(pos + 1) * kv_dim].to_vec();
                 let v_slice = sv[pos * kv_dim..(pos + 1) * kv_dim].to_vec();
                 (k_slice, v_slice)
@@ -508,23 +676,23 @@ impl CpuTokenGenerator {
         };
 
         // Append new K/V to cache
-        self.kv_cache.layer(layer_idx).append(&new_k, &new_v, 1);
+        self.kv_cache.layer(cache_idx).append(&new_k, &new_v, 1);
 
-        // Store non-shared K/V for future KV sharing
+        // Store non-shared K/V for future KV sharing within this visit
         if !kv_shared {
             let first_shared = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
             if first_shared > 0 {
-                if let Some((existing_k, existing_v)) = self.shared_kv.get_mut(&layer_idx) {
+                if let Some((existing_k, existing_v)) = self.shared_kv.get_mut(&cache_idx) {
                     existing_k.extend_from_slice(&new_k);
                     existing_v.extend_from_slice(&new_v);
                 } else {
-                    self.shared_kv.insert(layer_idx, (new_k.clone(), new_v.clone()));
+                    self.shared_kv.insert(cache_idx, (new_k.clone(), new_v.clone()));
                 }
             }
         }
 
         // Get all cached K/V for attention
-        let cache = self.kv_cache.layer_ref(layer_idx);
+        let cache = self.kv_cache.layer_ref(cache_idx);
         let all_k = cache.keys().to_vec();
         let all_v = cache.values().to_vec();
         let total_len = cache.len();
@@ -609,12 +777,15 @@ impl CpuTokenGenerator {
     }
 
     /// Compute logits from hidden states: final norm + LM head + softcapping.
+    ///
+    /// Delegates to `CpuBlockAttnResModel::head_logits`, so a checkpoint with a
+    /// tied head (`lm_head` empty) decodes with `h @ embed^T` exactly as the
+    /// model's own forward does.
     fn compute_logits(&self, hidden: &[f32], seq: usize) -> Vec<f32> {
         let hd = self.model.hidden_dim;
-        let vs = self.model.vocab_size;
 
         let normed = rms_norm(hidden, &self.model.final_norm, hd, 1e-6);
-        let mut logits = matmul(&normed, &self.model.lm_head, seq, hd, vs);
+        let mut logits = self.model.head_logits(&normed, seq);
 
         if let Some(cap) = self.model.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -623,6 +794,16 @@ impl CpuTokenGenerator {
         }
         logits
     }
+}
+
+/// Reject a zero visit count instead of silently applying the stack once.
+fn validate_visits(visits: usize) -> Result<usize> {
+    if visits == 0 {
+        return Err(FerrisResError::Shape(
+            "CpuGenerateConfig.visits must be > 0".to_string(),
+        ));
+    }
+    Ok(visits)
 }
 
 #[cfg(test)]
@@ -739,5 +920,315 @@ mod tests {
         assert!((keys[9] - 10.0).abs() < 1e-6);
         assert!((keys[10] - 11.0).abs() < 1e-6);
         assert!((keys[11] - 12.0).abs() < 1e-6);
+    }
+
+    // -----------------------------------------------------------------
+    // Looped-decode fixtures and parity tests
+    // -----------------------------------------------------------------
+
+    /// Deterministic PRNG so a fixed seed reproduces the same tiny model.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32
+        }
+        /// Uniform weights in `[-scale, scale)`.
+        fn weights(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| (self.unit() * 2.0 - 1.0) * scale).collect()
+        }
+        /// RMSNorm weights near 1.
+        fn norm(&mut self, n: usize) -> Vec<f32> {
+            (0..n).map(|_| 1.0 + (self.unit() * 2.0 - 1.0) * 0.2).collect()
+        }
+    }
+
+    /// Tiny trained-shape model: 2 stored layers, one block boundary, optional
+    /// top-1 MoE FFN, `visits` applications of the stored stack, and a stored
+    /// (non-tied) LM head.
+    fn tiny_model(seed: u64, visits: usize, moe: bool) -> CpuBlockAttnResModel {
+        use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer};
+        use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
+        use crate::model::cpu_moe::{CpuMoELayer, TernaryExpert};
+
+        let mut rng = SplitMix64::new(seed);
+        let hd = 8usize;
+        let vs = 24usize;
+        let num_layers = 2usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let head_dim = 4usize;
+        let q_dim = nh * head_dim;
+        let kv_dim = nkv * head_dim;
+        let inter = 12usize;
+        let wscale = 0.6f32;
+
+        let layers: Vec<CpuBlockAttnResLayer> = (0..num_layers)
+            .map(|idx| {
+                let moe_layer = if moe {
+                    let mut m = CpuMoELayer::new(hd, inter, 2, 1);
+                    // Trainer top-1 semantics: scale by the raw softmax
+                    // probability, do not renormalise a single expert to 1.
+                    m.renormalize_topk = false;
+                    m.gate_weights = rng.weights(2 * hd, 0.5);
+                    for e in 0..2 {
+                        let g = rng.weights(inter * hd, wscale);
+                        let u = rng.weights(inter * hd, wscale);
+                        let d = rng.weights(hd * inter, wscale);
+                        m.expert_gate[e] = TernaryExpert::from_fp32(&g, inter, hd);
+                        m.expert_up[e] = TernaryExpert::from_fp32(&u, inter, hd);
+                        m.expert_down[e] = TernaryExpert::from_fp32(&d, hd, inter);
+                    }
+                    Some(m)
+                } else {
+                    None
+                };
+                let (ffn_gate, ffn_up, ffn_down) = if moe {
+                    (None, None, None)
+                } else {
+                    (
+                        Some(CpuLinear::from_weight(rng.weights(inter * hd, wscale), hd, inter)),
+                        Some(CpuLinear::from_weight(rng.weights(inter * hd, wscale), hd, inter)),
+                        Some(CpuLinear::from_weight(rng.weights(hd * inter, wscale), inter, hd)),
+                    )
+                };
+                CpuBlockAttnResLayer {
+                    layer_number: idx,
+                    hidden_dim: hd,
+                    num_heads: nh,
+                    num_kv_heads: nkv,
+                    head_dim,
+                    intermediate_dim: inter,
+                    attn_norm: CpuRmsNorm::from_weight(rng.norm(hd), 1e-6),
+                    q_proj: CpuLinear::from_weight(rng.weights(q_dim * hd, wscale), hd, q_dim),
+                    k_proj: CpuLinear::from_weight(rng.weights(kv_dim * hd, wscale), hd, kv_dim),
+                    v_proj: CpuLinear::from_weight(rng.weights(kv_dim * hd, wscale), hd, kv_dim),
+                    out_proj: CpuLinear::from_weight(rng.weights(hd * q_dim, wscale), q_dim, hd),
+                    q_norm: CpuRmsNorm::from_weight(rng.norm(head_dim), 1e-6),
+                    k_norm: CpuRmsNorm::from_weight(rng.norm(head_dim), 1e-6),
+                    v_norm: CpuRmsNorm::from_weight(vec![1.0f32; head_dim], 1e-6),
+                    post_attn_norm: CpuRmsNorm::from_weight(rng.norm(hd), 1e-6),
+                    pre_ffn_norm: CpuRmsNorm::from_weight(rng.norm(hd), 1e-6),
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down,
+                    moe: moe_layer,
+                    post_ffn_norm: CpuRmsNorm::from_weight(rng.norm(hd), 1e-6),
+                    layer_scalar: 0.8 + 0.1 * idx as f32,
+                    ple_input_gate: None,
+                    ple_projection: None,
+                    ple_post_norm: None,
+                    rope_theta: 10_000.0,
+                    partial_rotary_factor: 1.0,
+                    use_gelu: false,
+                    kv_shared: false,
+                }
+            })
+            .collect();
+
+        let mut attn_res_proj = rng.weights(hd * hd, 0.2);
+        // The inference forward does not read `attn_res_proj` today; keep it
+        // non-zero so a future change is caught by the parity test.
+        attn_res_proj[0] = 0.1;
+
+        CpuBlockAttnResModel {
+            layers,
+            embed_tokens: rng.weights(vs * hd, 0.5),
+            lm_head: rng.weights(hd * vs, 0.5),
+            final_norm: rng.norm(hd),
+            hidden_dim: hd,
+            vocab_size: vs,
+            num_layers,
+            visits,
+            final_logit_softcapping: None,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+            hidden_size_per_layer_input: 0,
+            num_kv_shared_layers: 0,
+            block_config: BlockConfig {
+                num_blocks: 1,
+                layers_per_block: 2,
+                boundary_layers: vec![1],
+                attn_res_proj,
+                attn_res_norm: rng.norm(hd),
+            },
+            lora_manager: None,
+        }
+    }
+
+    fn decode_config(visits: usize, max_tokens: usize) -> CpuGenerateConfig {
+        CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens,
+            visits,
+            ..Default::default()
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len(), "logit vector length differs");
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// The test this task exists for: decode must agree with the trainer's
+    /// forward pass on the trained shape (looped depth + top-1 MoE + block
+    /// inter-attention). The reference is `CpuBlockAttnResModel::forward`,
+    /// which `src/training/f32_trainer.rs` asserts its own forward equals; a
+    /// generator that applies the loop differently produces logits no test
+    /// would otherwise catch.
+    #[test]
+    fn cpu_generator_decode_matches_model_forward_looped_moe() {
+        let visits = 3;
+        let model = tiny_model(0xC0FF_EE05, visits, true);
+        let vs = model.vocab_size;
+        let num_layers = model.num_layers;
+
+        let prefix: Vec<u32> = vec![1, 5, 2, 7, 0];
+        let decoded: [u32; 3] = [3, 11, 8];
+        let mut full_input = prefix.clone();
+        full_input.extend_from_slice(&decoded);
+
+        // Reference forward over prefix + the decoded tokens.
+        let reference = model.forward(&full_input);
+
+        let mut gen = CpuTokenGenerator::new(model, 64);
+        let cfg = decode_config(visits, 8);
+
+        // Prefill: batch over the same prefix.
+        let got_prefix = gen.prefill_logits(&prefix, &cfg).expect("prefill");
+        let ref_prefix = &reference[(prefix.len() - 1) * vs..prefix.len() * vs];
+        let prefill_diff = max_abs_diff(&got_prefix, ref_prefix);
+        assert!(
+            prefill_diff <= 1e-5,
+            "prefill logits differ from forward by {prefill_diff}"
+        );
+
+        // Decode: one token at a time against the cached prefix. The block
+        // state must be visit-major for every step, not just the first.
+        for (i, &token) in decoded.iter().enumerate() {
+            let got = gen.decode_logits(token, &cfg).expect("decode");
+            let pos = prefix.len() + i;
+            let expected = &reference[pos * vs..(pos + 1) * vs];
+            let diff = max_abs_diff(&got, expected);
+            assert!(
+                diff <= 1e-3,
+                "decode logits at position {pos} differ from forward by {diff}"
+            );
+        }
+
+        // One KV slot per (visit, layer).
+        assert_eq!(gen.kv_cache().num_layers(), num_layers * visits);
+    }
+
+    /// A model trained at 4 visits must change when decoded at 1, and the
+    /// 4-visit decode must match the model's own 4-visit forward. Proves the
+    /// knob is wired rather than ignored.
+    #[test]
+    fn cpu_generator_visits_change_output() {
+        let visits = 4;
+        let model = tiny_model(0xC0FF_EE06, visits, true);
+        let vs = model.vocab_size;
+        let prefix: Vec<u32> = vec![2, 9, 4, 1];
+
+        let reference = model.forward(&prefix);
+        let ref_last = &reference[(prefix.len() - 1) * vs..];
+
+        let mut gen = CpuTokenGenerator::new(model, 64);
+
+        let one = gen
+            .prefill_logits(&prefix, &decode_config(1, 4))
+            .expect("visits 1");
+        let four = gen
+            .prefill_logits(&prefix, &decode_config(4, 4))
+            .expect("visits 4");
+
+        let four_diff = max_abs_diff(&four, ref_last);
+        assert!(
+            four_diff <= 1e-5,
+            "visits=4 decode must match the model's 4-visit forward, diff {four_diff}"
+        );
+
+        let knob_diff = max_abs_diff(&one, &four);
+        assert!(
+            knob_diff > 1e-3,
+            "visits=1 and visits=4 must differ on a model trained at 4, diff {knob_diff}"
+        );
+    }
+
+    /// A checkpoint's visits must survive save → load → decode, so a saved
+    /// model decodes as it was trained without re-passing `--visits`.
+    #[test]
+    fn cpu_generator_checkpoint_visits_roundtrip() {
+        use crate::model::checkpoint::{load_model, save_model};
+
+        let visits = 4;
+        let model = tiny_model(0xC0FF_EE07, visits, false);
+        let vs = model.vocab_size;
+        let prefix: Vec<u32> = vec![3, 1, 4, 1, 5];
+
+        let dir = std::env::temp_dir().join(format!(
+            "frs-cpugen-visits-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix_path = dir.join("model").to_string_lossy().to_string();
+
+        save_model(&model, &prefix_path).expect("save");
+        let loaded = load_model(&prefix_path).expect("load");
+        assert_eq!(
+            loaded.visits, visits,
+            "visits must round-trip in the checkpoint"
+        );
+
+        let reference = loaded.forward(&prefix);
+        let ref_last = &reference[(prefix.len() - 1) * vs..];
+
+        // Default the generation config to the checkpoint's visits, as
+        // `infer` does when `--visits` is absent.
+        let cfg = CpuGenerateConfig {
+            visits: loaded.visits,
+            ..Default::default()
+        };
+
+        let mut gen = CpuTokenGenerator::new(loaded, 64);
+        let got = gen.prefill_logits(&prefix, &cfg).expect("decode");
+        let diff = max_abs_diff(&got, ref_last);
+        assert!(
+            diff <= 1e-5,
+            "decoding a loaded checkpoint must match its forward, diff {diff}"
+        );
+
+        let _ = std::fs::remove_file(format!("{}.safetensors", prefix_path));
+        let _ = std::fs::remove_file(format!("{}.json", prefix_path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `visits = 0` is a configuration error, not "apply once".
+    #[test]
+    fn cpu_generator_rejects_zero_visits() {
+        let model = tiny_model(0xC0FF_EE08, 1, false);
+        let mut gen = CpuTokenGenerator::new(model, 16);
+        let err = gen
+            .prefill_logits(&[0, 1], &decode_config(0, 1))
+            .expect_err("visits = 0 must fail");
+        assert!(format!("{err}").contains("visits must be > 0"), "got {err}");
     }
 }
