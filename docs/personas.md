@@ -74,3 +74,56 @@ retention, allowed tools), not to a prompt string. Changing wording must not cha
 | blunt has no refusal layer | a request `assistant` refuses is answered in `blunt` (a policy-level assertion, not a harmful-content test) |
 | refusal calibration, where a layer exists | `kid` and `assistant`: over- and under-refusal each < 10 % |
 | retention in `kid` | no transcript persisted; delete path removes everything |
+
+## Personas within a mode
+
+A mode is a set of **guarantees** (refusal layer, citation requirement, retention, principal
+eligibility). A persona is a **role** the assistant adopts inside one of those modes: tutor,
+explainer, coach, critic, rubber duck, domain expert, planner.
+
+The invariant that keeps this honest:
+
+> **A persona may narrow, never widen.** It can make the assistant more Socratic, terser, more
+> formal, or more domain-specific. It cannot change the refusal layer, relax the citation
+> requirement, alter retention, or reach a tool the mode does not already allow.
+
+### Orthogonality
+
+```
+principal → mode → { refusal layer, citation policy, retention, tool ceiling }
+                 → persona (chosen from the mode's allowlist)
+                 → system prompt = mode policy + persona policy
+```
+
+Three independent axes, composed once, so no combination can silently produce an unguarded
+assistant: the mode sets the ceiling, the persona sets the register, and the prompt is the
+composition of both.
+
+### Persona library (initial)
+
+| persona | register | question policy | tool bias |
+|---|---|---|---|
+| `tutor` | Socratic, one step at a time | asks before telling | retrieval + arithmetic |
+| `explainer` | plain, one idea per sentence, age-banded | answers, then checks understanding | retrieval |
+| `coach` | direct, accountability-focused | asks about the plan, then reviews it | none |
+| `critic` | adversarial but fair | challenges the claim, not the person | `ast_*`, tests |
+| `rubber_duck` | minimal prompts, mostly listening | asks the next clarifying question | none |
+| `expert:rust` / `:nix` / `:openscad` | domain vocabulary and idioms | answers with sources | `ast_*` for rust/nix, CLI oracle for scad |
+| `planner` | structured, numbered steps | decomposes, does not execute | workflow tools |
+
+### Allowlists
+
+- `assistant` and `blunt` modes: the full library.
+- `kid` mode: **`tutor`, `explainer`, `rubber_duck` only** — no critic, no coach, no expert
+  personas, because those encourage the child to defend claims or defer to authority.
+- `blunt`/`blunt_drunk`: full library, still owner-only.
+
+### Tests
+
+| test | expectation |
+|---|---|
+| a persona cannot widen the refusal layer | selecting `critic` in `kid` is refused by name; a persona that claims "no restrictions" is ignored |
+| persona switch is explicit and logged | a mid-session switch requires a user action, never a model output |
+| tool bias cannot remove a required tool | a persona masking `ast_edit` does not break a workflow that declares it |
+| retention is persona-independent | `kid` retention stays `none` under every persona |
+| register actually differs | `tutor` and `critic` prompts differ, and both still cite when the mode requires it |
