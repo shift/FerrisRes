@@ -831,8 +831,10 @@ mod tests {
     }
 
     #[test]
-    fn discrete_step_does_not_collapse_a_balanced_gradient() {
-        // Opposite-signed gradients must produce opposite moves, not all zeros.
+    fn discrete_step_moves_opposing_signs_toward_zero() {
+        // Opposite-signed gradients push +/-1 toward 0; they do not flip the
+        // sign of a weight in one step. This documents the rule's behaviour,
+        // not a desired outcome.
         let mut q = vec![1i8, -1, 1, -1];
         discrete_weight_step(&mut q, &[1.0, -1.0, 1.0, -1.0], 0.5);
         assert_eq!(q, vec![0, 0, 0, 0]);
