@@ -3252,6 +3252,24 @@ fn generate_student(
         model.layers.len(), hd, &kv_dims, layers_per_block, ple_dim,
     );
 
+    // The GPU decode kernels run one visit of the stored stack and read a
+    // stored lm_head. A looped or tied export needs per-visit KV slots and a
+    // head derived from the embedding, both of which the CPU decode path has.
+    // Say so instead of decoding a different function.
+    let gpu = if model.visits > 1 || model.lm_head.is_empty() {
+        if gpu.is_some() {
+            info!(
+                event = "looped_decode_on_cpu",
+                visits = model.visits,
+                tied = model.lm_head.is_empty(),
+                "GPU decode cannot express this exported model; decoding on CPU"
+            );
+        }
+        None
+    } else {
+        gpu
+    };
+
     info!(event = "student_gen_start", prompt_len = prompt_tokens.len(), max_new_tokens, "Starting student model generation (KV-cached)");
 
     // === Prefill phase: process all prompt tokens at once (CPU, populates KV cache) ===
