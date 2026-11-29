@@ -15,8 +15,8 @@
 //! The "Mirror" aspect: the model must understand its own code well enough
 //! to write tests for it. If it can't, the code is likely wrong.
 
-use crate::inference::lsp_tools::{Diagnostic, compiler_error_loss};
-use crate::inference::wasm_sandbox::{WasmRuntime, embedded_syntax_checker_wasm};
+use crate::inference::lsp_tools::{compiler_error_loss, Diagnostic};
+use crate::inference::wasm_sandbox::{embedded_syntax_checker_wasm, WasmRuntime};
 
 // ---------------------------------------------------------------------------
 // Mirror Test result types
@@ -121,7 +121,8 @@ impl MirrorTestRunner {
         // Step 2: Validate test syntax
         let test_diags = self.check_syntax(test_code, language);
         result.test_syntax_valid = test_diags.is_empty();
-        result.loss_breakdown.test_syntax_loss = compiler_error_loss(&test_diags) * self.syntax_weight;
+        result.loss_breakdown.test_syntax_loss =
+            compiler_error_loss(&test_diags) * self.syntax_weight;
 
         // Step 3: Execute the test (if both are syntactically valid)
         if result.syntax_valid && result.test_syntax_valid {
@@ -137,7 +138,9 @@ impl MirrorTestRunner {
             }
         } else {
             // Can't execute — treat as execution failure
-            result.execution_errors.push("Cannot execute: syntax errors present".into());
+            result
+                .execution_errors
+                .push("Cannot execute: syntax errors present".into());
             result.loss_breakdown.execution_loss = self.execution_weight;
         }
 
@@ -185,8 +188,10 @@ impl MirrorTestRunner {
     fn simulate_rust_test(&self, code: &str, test_code: &str, errors: &mut Vec<String>) {
         // Check that test_code contains #[test] or #[cfg(test)]
         let has_test_attr = test_code.contains("#[test]") || test_code.contains("#[cfg(test)]");
-        let has_assert = test_code.contains("assert!") || test_code.contains("assert_eq!")
-            || test_code.contains("assert_ne!") || test_code.contains("panic!");
+        let has_assert = test_code.contains("assert!")
+            || test_code.contains("assert_eq!")
+            || test_code.contains("assert_ne!")
+            || test_code.contains("panic!");
 
         if !has_test_attr && !has_assert {
             errors.push("Test code has no #[test] attribute or assertions".into());
@@ -202,7 +207,10 @@ impl MirrorTestRunner {
                 if line.contains("assert_eq!") && line.contains(',') {
                     // Has at least two args — OK
                 } else if line.contains("assert_eq!") && !line.contains(',') {
-                    errors.push(format!("assert_eq! missing second argument: {}", line.trim()));
+                    errors.push(format!(
+                        "assert_eq! missing second argument: {}",
+                        line.trim()
+                    ));
                 }
             }
         }
@@ -237,15 +245,52 @@ impl MirrorTestRunner {
         // Check that called functions are defined
         for called in &called_fns {
             // Skip common assertions and builtins
-            if matches!(called.as_str(),
-                "assert" | "assert_eq" | "assert_ne" | "println" | "print" |
-                "format" | "vec" | "String" | "Box" | "Rc" | "Arc" |
-                "Ok" | "Err" | "Some" | "None" | "True" | "False" |
-                "len" | "push" | "pop" | "get" | "is_empty" | "contains" |
-                "to_string" | "as_str" | "clone" | "expect" | "unwrap" |
-                "pytest" | "import" | "range" | "str" | "int" | "float" |
-                "list" | "dict" | "set" | "tuple" | "type" | "isinstance" |
-                "main" | "test" | "setup" | "teardown"
+            if matches!(
+                called.as_str(),
+                "assert"
+                    | "assert_eq"
+                    | "assert_ne"
+                    | "println"
+                    | "print"
+                    | "format"
+                    | "vec"
+                    | "String"
+                    | "Box"
+                    | "Rc"
+                    | "Arc"
+                    | "Ok"
+                    | "Err"
+                    | "Some"
+                    | "None"
+                    | "True"
+                    | "False"
+                    | "len"
+                    | "push"
+                    | "pop"
+                    | "get"
+                    | "is_empty"
+                    | "contains"
+                    | "to_string"
+                    | "as_str"
+                    | "clone"
+                    | "expect"
+                    | "unwrap"
+                    | "pytest"
+                    | "import"
+                    | "range"
+                    | "str"
+                    | "int"
+                    | "float"
+                    | "list"
+                    | "dict"
+                    | "set"
+                    | "tuple"
+                    | "type"
+                    | "isinstance"
+                    | "main"
+                    | "test"
+                    | "setup"
+                    | "teardown"
             ) {
                 continue;
             }
@@ -299,7 +344,10 @@ fn extract_function_names(code: &str) -> Vec<String> {
         // C/Go: type name(
         if let Some(pos) = trimmed.find(" (") {
             let before = &trimmed[..pos];
-            if let Some(name) = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next() {
+            if let Some(name) = before
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+            {
                 if !name.is_empty() && name.chars().next().map_or(false, |c| c.is_alphabetic()) {
                     names.push(name.to_string());
                 }
@@ -335,7 +383,8 @@ fn extract_function_calls(code: &str) -> Vec<String> {
                 }
                 if start < macro_end {
                     let name = &line[start..macro_end];
-                    if !name.is_empty() && name.chars().next().map_or(false, |c| c.is_alphabetic()) {
+                    if !name.is_empty() && name.chars().next().map_or(false, |c| c.is_alphabetic())
+                    {
                         calls.push(name.to_string());
                     }
                 }
@@ -352,7 +401,9 @@ fn extract_function_calls(code: &str) -> Vec<String> {
 /// Compute the mirror test loss from a batch of results.
 /// Returns the mean loss across the batch.
 pub fn mirror_batch_loss(results: &[MirrorTestResult]) -> f32 {
-    if results.is_empty() { return 0.0; }
+    if results.is_empty() {
+        return 0.0;
+    }
     let total: f32 = results.iter().map(|r| r.loss).sum();
     total / results.len() as f32
 }
@@ -364,9 +415,7 @@ pub fn importance_weights(results: &[MirrorTestResult]) -> Vec<f32> {
     if total_loss == 0.0 {
         return vec![1.0 / results.len() as f32; results.len()];
     }
-    results.iter()
-        .map(|r| r.loss.abs() / total_loss)
-        .collect()
+    results.iter().map(|r| r.loss.abs() / total_loss).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -385,9 +434,16 @@ mod tests {
         let result = runner.evaluate(code, test, "rust");
 
         assert!(result.syntax_valid, "Code should be syntactically valid");
-        assert!(result.test_syntax_valid, "Test should be syntactically valid");
+        assert!(
+            result.test_syntax_valid,
+            "Test should be syntactically valid"
+        );
         assert!(result.test_passed, "Test should pass");
-        assert!(result.loss <= 0.0, "Loss should be <= 0 (reward) for passing test, got {}", result.loss);
+        assert!(
+            result.loss <= 0.0,
+            "Loss should be <= 0 (reward) for passing test, got {}",
+            result.loss
+        );
     }
 
     #[test]
@@ -398,7 +454,10 @@ mod tests {
         let result = runner.evaluate(code, test, "rust");
 
         assert!(!result.syntax_valid, "Code should have syntax errors");
-        assert!(result.loss_breakdown.syntax_loss > 0.0, "Should have syntax loss");
+        assert!(
+            result.loss_breakdown.syntax_loss > 0.0,
+            "Should have syntax loss"
+        );
     }
 
     #[test]
@@ -409,7 +468,10 @@ mod tests {
         let result = runner.evaluate(code, test, "rust");
 
         assert!(!result.test_passed, "Test without assertions should fail");
-        assert!(result.loss_breakdown.execution_loss > 0.0, "Should have execution loss");
+        assert!(
+            result.loss_breakdown.execution_loss > 0.0,
+            "Should have execution loss"
+        );
     }
 
     #[test]
@@ -427,36 +489,76 @@ mod tests {
     fn test_mirror_batch_loss() {
         let results = vec![
             MirrorTestResult {
-                code: "fn a() {}".into(), test_code: "#[test] fn t() {}".into(),
-                syntax_valid: true, test_syntax_valid: true, test_passed: true,
-                execution_errors: vec![], loss: -0.5,
-                loss_breakdown: LossBreakdown { syntax_loss: 0.0, test_syntax_loss: 0.0, execution_loss: 0.0, pass_bonus: -0.5 },
+                code: "fn a() {}".into(),
+                test_code: "#[test] fn t() {}".into(),
+                syntax_valid: true,
+                test_syntax_valid: true,
+                test_passed: true,
+                execution_errors: vec![],
+                loss: -0.5,
+                loss_breakdown: LossBreakdown {
+                    syntax_loss: 0.0,
+                    test_syntax_loss: 0.0,
+                    execution_loss: 0.0,
+                    pass_bonus: -0.5,
+                },
             },
             MirrorTestResult {
-                code: "fn b() {".into(), test_code: "#[test] fn t() {}".into(),
-                syntax_valid: false, test_syntax_valid: true, test_passed: false,
-                execution_errors: vec!["syntax error".into()], loss: 3.0,
-                loss_breakdown: LossBreakdown { syntax_loss: 1.0, test_syntax_loss: 0.0, execution_loss: 2.0, pass_bonus: 0.0 },
+                code: "fn b() {".into(),
+                test_code: "#[test] fn t() {}".into(),
+                syntax_valid: false,
+                test_syntax_valid: true,
+                test_passed: false,
+                execution_errors: vec!["syntax error".into()],
+                loss: 3.0,
+                loss_breakdown: LossBreakdown {
+                    syntax_loss: 1.0,
+                    test_syntax_loss: 0.0,
+                    execution_loss: 2.0,
+                    pass_bonus: 0.0,
+                },
             },
         ];
         let batch_loss = mirror_batch_loss(&results);
-        assert!((batch_loss - 1.25).abs() < 0.001, "Expected 1.25, got {}", batch_loss);
+        assert!(
+            (batch_loss - 1.25).abs() < 0.001,
+            "Expected 1.25, got {}",
+            batch_loss
+        );
     }
 
     #[test]
     fn test_importance_weights() {
         let results = vec![
             MirrorTestResult {
-                code: "a".into(), test_code: "t".into(),
-                syntax_valid: true, test_syntax_valid: true, test_passed: true,
-                execution_errors: vec![], loss: 0.0,
-                loss_breakdown: LossBreakdown { syntax_loss: 0.0, test_syntax_loss: 0.0, execution_loss: 0.0, pass_bonus: 0.0 },
+                code: "a".into(),
+                test_code: "t".into(),
+                syntax_valid: true,
+                test_syntax_valid: true,
+                test_passed: true,
+                execution_errors: vec![],
+                loss: 0.0,
+                loss_breakdown: LossBreakdown {
+                    syntax_loss: 0.0,
+                    test_syntax_loss: 0.0,
+                    execution_loss: 0.0,
+                    pass_bonus: 0.0,
+                },
             },
             MirrorTestResult {
-                code: "b".into(), test_code: "t".into(),
-                syntax_valid: false, test_syntax_valid: true, test_passed: false,
-                execution_errors: vec![], loss: 3.0,
-                loss_breakdown: LossBreakdown { syntax_loss: 1.0, test_syntax_loss: 0.0, execution_loss: 2.0, pass_bonus: 0.0 },
+                code: "b".into(),
+                test_code: "t".into(),
+                syntax_valid: false,
+                test_syntax_valid: true,
+                test_passed: false,
+                execution_errors: vec![],
+                loss: 3.0,
+                loss_breakdown: LossBreakdown {
+                    syntax_loss: 1.0,
+                    test_syntax_loss: 0.0,
+                    execution_loss: 2.0,
+                    pass_bonus: 0.0,
+                },
             },
         ];
         let weights = importance_weights(&results);

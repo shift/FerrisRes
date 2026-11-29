@@ -280,7 +280,11 @@ impl EpisodicMemory {
         }
 
         // Sort by similarity descending
-        scored.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         scored.truncate(top_k);
 
         scored
@@ -291,9 +295,8 @@ impl EpisodicMemory {
         let top_k = top_k.min(self.config.max_retrieved).max(1);
         let mut results = Vec::new();
 
-        let check = |ep: &Episode| -> bool {
-            ep.tools_used.iter().any(|t| t.tool_name == tool_name)
-        };
+        let check =
+            |ep: &Episode| -> bool { ep.tools_used.iter().any(|t| t.tool_name == tool_name) };
 
         for ep in self.recent.iter().chain(self.persistent.iter()) {
             if check(ep) {
@@ -313,12 +316,19 @@ impl EpisodicMemory {
     /// Retrieve failure episodes for contexts similar to the query.
     ///
     /// Useful for avoiding past mistakes.
-    pub fn retrieve_failures(&self, query_embedding: &[f32], top_k: usize) -> Vec<RetrievedEpisode> {
+    pub fn retrieve_failures(
+        &self,
+        query_embedding: &[f32],
+        top_k: usize,
+    ) -> Vec<RetrievedEpisode> {
         let top_k = top_k.min(self.config.max_retrieved).max(1);
         let mut scored = Vec::new();
 
         let check = |ep: &Episode| {
-            matches!(ep.outcome, EpisodeOutcome::Failure | EpisodeOutcome::PartialSuccess)
+            matches!(
+                ep.outcome,
+                EpisodeOutcome::Failure | EpisodeOutcome::PartialSuccess
+            )
         };
 
         for ep in self.recent.iter().chain(self.persistent.iter()) {
@@ -331,7 +341,11 @@ impl EpisodicMemory {
             }
         }
 
-        scored.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         scored.truncate(top_k);
         scored
     }
@@ -351,7 +365,11 @@ impl EpisodicMemory {
             }
         }
 
-        candidates.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         candidates.truncate(top_k);
         candidates
     }
@@ -368,9 +386,8 @@ impl EpisodicMemory {
         let mut new_episodes = Vec::new();
 
         // Collect all episodes for clustering
-        let all_episodes: Vec<&Episode> = self.recent.iter()
-            .chain(self.persistent.iter())
-            .collect();
+        let all_episodes: Vec<&Episode> =
+            self.recent.iter().chain(self.persistent.iter()).collect();
 
         // Simple greedy clustering: for each episode, find all similar ones
         for i in 0..all_episodes.len() {
@@ -396,20 +413,28 @@ impl EpisodicMemory {
 
             // Merge cluster if it has 3+ members
             if cluster.len() >= 3 {
-                let members: Vec<&Episode> = all_episodes.iter()
+                let members: Vec<&Episode> = all_episodes
+                    .iter()
                     .filter(|e| cluster.contains(&e.id))
                     .copied()
                     .collect();
 
                 // Create generalized episode
                 let centroid = compute_centroid(
-                    members.iter().map(|e| e.context_embedding.as_slice()).collect()
+                    members
+                        .iter()
+                        .map(|e| e.context_embedding.as_slice())
+                        .collect(),
                 );
 
-                let avg_quality: f32 = members.iter().map(|e| e.quality_score).sum::<f32>() / members.len() as f32;
-                let avg_entropy: f32 = members.iter().map(|e| e.logit_entropy).sum::<f32>() / members.len() as f32;
-                let avg_confidence: f32 = members.iter().map(|e| e.confidence).sum::<f32>() / members.len() as f32;
-                let max_importance: f32 = members.iter().map(|e| e.importance).fold(0.0f32, f32::max);
+                let avg_quality: f32 =
+                    members.iter().map(|e| e.quality_score).sum::<f32>() / members.len() as f32;
+                let avg_entropy: f32 =
+                    members.iter().map(|e| e.logit_entropy).sum::<f32>() / members.len() as f32;
+                let avg_confidence: f32 =
+                    members.iter().map(|e| e.confidence).sum::<f32>() / members.len() as f32;
+                let max_importance: f32 =
+                    members.iter().map(|e| e.importance).fold(0.0f32, f32::max);
 
                 let prompts: Vec<&str> = members.iter().map(|e| e.prompt.as_str()).collect();
                 let generalized_prompt = format!(
@@ -482,15 +507,25 @@ impl EpisodicMemory {
 
     /// Get statistics about the episodic memory.
     pub fn stats(&self) -> EpisodicMemoryStats {
-        let success_count = self.recent.iter().chain(self.persistent.iter())
+        let success_count = self
+            .recent
+            .iter()
+            .chain(self.persistent.iter())
             .filter(|e| e.outcome == EpisodeOutcome::Success)
             .count();
-        let failure_count = self.recent.iter().chain(self.persistent.iter())
+        let failure_count = self
+            .recent
+            .iter()
+            .chain(self.persistent.iter())
             .filter(|e| e.outcome == EpisodeOutcome::Failure)
             .count();
-        let avg_quality = self.recent.iter().chain(self.persistent.iter())
+        let avg_quality = self
+            .recent
+            .iter()
+            .chain(self.persistent.iter())
             .map(|e| e.quality_score)
-            .sum::<f32>() / (self.len() as f32).max(1.0);
+            .sum::<f32>()
+            / (self.len() as f32).max(1.0);
 
         EpisodicMemoryStats {
             total_episodes: self.len(),
@@ -555,7 +590,8 @@ impl EpisodicMemory {
     /// Load episodic memory from a JSON file.
     pub fn load(path: &Path) -> Result<Self, String> {
         let json = std::fs::read_to_string(path).map_err(|e| format!("Read: {}", e))?;
-        let data: EpisodicMemoryData = serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
+        let data: EpisodicMemoryData =
+            serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
 
         Ok(Self {
             config: data.config,
@@ -569,12 +605,18 @@ impl EpisodicMemory {
 
     /// Get an episode by ID.
     pub fn get(&self, id: u64) -> Option<&Episode> {
-        self.recent.iter().chain(self.persistent.iter()).find(|e| e.id == id)
+        self.recent
+            .iter()
+            .chain(self.persistent.iter())
+            .find(|e| e.id == id)
     }
 
     /// Get a mutable reference to an episode by ID.
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Episode> {
-        self.recent.iter_mut().chain(self.persistent.iter_mut()).find(|e| e.id == id)
+        self.recent
+            .iter_mut()
+            .chain(self.persistent.iter_mut())
+            .find(|e| e.id == id)
     }
 
     /// Iterate over all episodes.
@@ -694,7 +736,12 @@ mod tests {
         emb
     }
 
-    fn make_episode(id: u64, prompt: &str, embedding_seed: f32, outcome: EpisodeOutcome) -> Episode {
+    fn make_episode(
+        id: u64,
+        prompt: &str,
+        embedding_seed: f32,
+        outcome: EpisodeOutcome,
+    ) -> Episode {
         Episode {
             id,
             context_embedding: make_embedding(64, embedding_seed),
@@ -768,7 +815,12 @@ mod tests {
 
         // surprise = 0.8, uncertainty = 0.8, outcome_weight = 1.0
         let expected = 0.8 * 0.8 * 1.0;
-        assert!((ep.importance - expected).abs() < 0.01, "Expected {}, got {}", expected, ep.importance);
+        assert!(
+            (ep.importance - expected).abs() < 0.01,
+            "Expected {}, got {}",
+            expected,
+            ep.importance
+        );
     }
 
     #[test]
@@ -839,9 +891,16 @@ mod tests {
         assert_eq!(mem.len(), 6);
 
         let compressed = mem.compress();
-        assert!(compressed >= 3, "Should compress at least 3 similar episodes, got {}", compressed);
+        assert!(
+            compressed >= 3,
+            "Should compress at least 3 similar episodes, got {}",
+            compressed
+        );
         // The generalized episode replaces the cluster
-        assert!(mem.len() < 6, "Should have fewer episodes after compression");
+        assert!(
+            mem.len() < 6,
+            "Should have fewer episodes after compression"
+        );
     }
 
     #[test]
@@ -898,9 +957,12 @@ mod tests {
             ..Default::default()
         });
 
-        mem.store(make_episode(0, "s1", 1.0, EpisodeOutcome::Success)).unwrap();
-        mem.store(make_episode(0, "s2", 2.0, EpisodeOutcome::Success)).unwrap();
-        mem.store(make_episode(0, "f1", 3.0, EpisodeOutcome::Failure)).unwrap();
+        mem.store(make_episode(0, "s1", 1.0, EpisodeOutcome::Success))
+            .unwrap();
+        mem.store(make_episode(0, "s2", 2.0, EpisodeOutcome::Success))
+            .unwrap();
+        mem.store(make_episode(0, "f1", 3.0, EpisodeOutcome::Failure))
+            .unwrap();
 
         let stats = mem.stats();
         assert_eq!(stats.total_episodes, 3);
@@ -937,7 +999,8 @@ mod tests {
             ..Default::default()
         });
 
-        mem.store(make_episode(0, "ep", 1.0, EpisodeOutcome::Success)).unwrap();
+        mem.store(make_episode(0, "ep", 1.0, EpisodeOutcome::Success))
+            .unwrap();
         let id = mem.recent.back().unwrap().id;
 
         assert!(!mem.get(id).unwrap().consolidated);
@@ -976,7 +1039,13 @@ mod tests {
         });
 
         for i in 0..9 {
-            mem.store(make_episode(0, &format!("ep {}", i), i as f32, EpisodeOutcome::Success)).unwrap();
+            mem.store(make_episode(
+                0,
+                &format!("ep {}", i),
+                i as f32,
+                EpisodeOutcome::Success,
+            ))
+            .unwrap();
         }
 
         assert!(mem.should_compress()); // 9 > 80% of 10

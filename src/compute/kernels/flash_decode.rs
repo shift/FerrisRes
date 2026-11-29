@@ -1,10 +1,10 @@
-use std::sync::Arc;
-use wgpu::{
-    BufferDescriptor, BufferUsages, BindGroupLayoutEntry, BindingType, BufferBindingType,
-    Device, Queue, ShaderStages,
-};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 const FLASH_DECODE_WGSL: &str = r#"
     struct Params {
@@ -191,7 +191,8 @@ impl FlashDecodeOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Flash Decode Bind Group"),
@@ -235,7 +236,9 @@ impl FlashDecodeOp {
 
         tracing::debug!(
             "FlashDecodeOp dispatched: seq_len={} num_heads={} head_dim={}",
-            seq_len, num_heads, head_dim
+            seq_len,
+            num_heads,
+            head_dim
         );
 
         Ok(())
@@ -255,7 +258,16 @@ pub fn dispatch_flash_decode(
     head_dim: u32,
 ) -> Result<()> {
     let op = FlashDecodeOp::new(device, queue)?;
-    op.dispatch(encoder, query, key_cache, value_cache, output, seq_len, num_heads, head_dim)
+    op.dispatch(
+        encoder,
+        query,
+        key_cache,
+        value_cache,
+        output,
+        seq_len,
+        num_heads,
+        head_dim,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -457,10 +469,10 @@ impl FlashDecodeTiledOp {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Flash Decode Tiled BGL"),
             entries: &[
-                ro_storage(0),  // query
-                ro_storage(1),  // key_cache
-                ro_storage(2),  // value_cache
-                rw_storage(3),  // output
+                ro_storage(0), // query
+                ro_storage(1), // key_cache
+                ro_storage(2), // value_cache
+                rw_storage(3), // output
                 uniform,
             ],
         });
@@ -520,21 +532,37 @@ impl FlashDecodeTiledOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Flash Decode Tiled BG"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: query.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: key_cache.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: value_cache.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: query.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: key_cache.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: value_cache.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
-        let wg_count = num_heads;  // 1 workgroup per head (each has its own shared memory)
+        let wg_count = num_heads; // 1 workgroup per head (each has its own shared memory)
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Flash Decode Tiled Pass"),
             timestamp_writes: None,
@@ -546,7 +574,11 @@ impl FlashDecodeTiledOp {
 
         tracing::debug!(
             "FlashDecodeTiledOp dispatched: seq_len={} num_heads={} head_dim={} tile_kv={} wg={}",
-            seq_len, num_heads, head_dim, tile_kv, num_heads
+            seq_len,
+            num_heads,
+            head_dim,
+            tile_kv,
+            num_heads
         );
 
         Ok(())
@@ -715,4 +747,3 @@ const FLASH_DECODE_SUBGROUP_WGSL: &str = r#"
         }
     }
 "#;
-

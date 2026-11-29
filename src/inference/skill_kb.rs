@@ -177,7 +177,9 @@ impl SkillKB {
             ) {
                 tracing::debug!(
                     "Skill '{}' failed quality gate (attempts={}, rate={:.2})",
-                    skill.name, skill.attempt_count, skill.success_rate
+                    skill.name,
+                    skill.attempt_count,
+                    skill.success_rate
                 );
                 return None;
             }
@@ -216,7 +218,8 @@ impl SkillKB {
     pub fn retrieve(&self, query: &str, max_results: usize) -> Vec<&Skill> {
         let query_emb = simple_embedding(query);
 
-        let mut scored: Vec<(f32, &Skill)> = self.skills
+        let mut scored: Vec<(f32, &Skill)> = self
+            .skills
             .values()
             .map(|skill| {
                 let sim = cosine_sim(&query_emb, &skill.embedding);
@@ -228,7 +231,11 @@ impl SkillKB {
 
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        scored.into_iter().take(max_results).map(|(_, s)| s).collect()
+        scored
+            .into_iter()
+            .take(max_results)
+            .map(|(_, s)| s)
+            .collect()
     }
 
     /// Retrieve a specific skill by ID.
@@ -244,7 +251,9 @@ impl SkillKB {
     /// Get children of a skill.
     pub fn get_children(&self, parent_id: u64) -> Vec<&Skill> {
         if let Some(parent) = self.skills.get(&parent_id) {
-            parent.children.iter()
+            parent
+                .children
+                .iter()
                 .filter_map(|&cid| self.skills.get(&cid))
                 .collect()
         } else {
@@ -310,7 +319,9 @@ fn simple_hash(s: &str) -> u64 {
 /// Cosine similarity between two vectors.
 fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
     let min_len = a.len().min(b.len());
-    if min_len == 0 { return 0.0; }
+    if min_len == 0 {
+        return 0.0;
+    }
     let mut dot = 0.0f32;
     let mut na = 0.0f32;
     let mut nb = 0.0f32;
@@ -320,7 +331,11 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
         nb += b[i] * b[i];
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom > 0.0 { dot / denom } else { 0.0 }
+    if denom > 0.0 {
+        dot / denom
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -345,7 +360,13 @@ mod tests {
     #[test]
     fn test_skill_store_and_get() {
         let mut kb = SkillKB::new(SkillKBConfig::default());
-        let skill = kb.create_skill("test", SkillLevel::Atomic, "a test skill", "do thing", vec![]);
+        let skill = kb.create_skill(
+            "test",
+            SkillLevel::Atomic,
+            "a test skill",
+            "do thing",
+            vec![],
+        );
         let id = kb.store(skill).unwrap();
         assert_eq!(kb.len(), 1);
         assert!(kb.get(id).is_some());
@@ -371,13 +392,31 @@ mod tests {
     fn test_skill_hierarchy() {
         let mut kb = SkillKB::new(SkillKBConfig::default());
 
-        let strategic = kb.create_skill("debug strategy", SkillLevel::Strategic, "debug", "debug steps", vec![]);
+        let strategic = kb.create_skill(
+            "debug strategy",
+            SkillLevel::Strategic,
+            "debug",
+            "debug steps",
+            vec![],
+        );
         let strategic_id = kb.store(strategic).unwrap();
 
-        let func = kb.create_skill("git bisect", SkillLevel::Functional, "git bisect debug", "bisect steps", vec![]);
+        let func = kb.create_skill(
+            "git bisect",
+            SkillLevel::Functional,
+            "git bisect debug",
+            "bisect steps",
+            vec![],
+        );
         let func_id = kb.store(func).unwrap();
 
-        let atomic = kb.create_skill("run bisect", SkillLevel::Atomic, "run git bisect", "git bisect", vec![]);
+        let atomic = kb.create_skill(
+            "run bisect",
+            SkillLevel::Atomic,
+            "run git bisect",
+            "git bisect",
+            vec![],
+        );
         let atomic_id = kb.store(atomic).unwrap();
 
         kb.link(strategic_id, func_id);
@@ -399,17 +438,41 @@ mod tests {
         let mut kb = SkillKB::new(SkillKBConfig::default());
 
         // Record successes so success_rate boosts ranking
-        let s1 = kb.create_skill("git bisect", SkillLevel::Functional, "debug with git bisect", "steps", vec![]);
+        let s1 = kb.create_skill(
+            "git bisect",
+            SkillLevel::Functional,
+            "debug with git bisect",
+            "steps",
+            vec![],
+        );
         let id1 = kb.store(s1).unwrap();
-        for _ in 0..5 { kb.record_outcome(id1, true); }
+        for _ in 0..5 {
+            kb.record_outcome(id1, true);
+        }
 
-        let s2 = kb.create_skill("code review", SkillLevel::Functional, "review code changes", "steps", vec![]);
+        let s2 = kb.create_skill(
+            "code review",
+            SkillLevel::Functional,
+            "review code changes",
+            "steps",
+            vec![],
+        );
         let id2 = kb.store(s2).unwrap();
-        for _ in 0..5 { kb.record_outcome(id2, true); }
+        for _ in 0..5 {
+            kb.record_outcome(id2, true);
+        }
 
-        let s3 = kb.create_skill("git merge", SkillLevel::Atomic, "merge git branches", "steps", vec![]);
+        let s3 = kb.create_skill(
+            "git merge",
+            SkillLevel::Atomic,
+            "merge git branches",
+            "steps",
+            vec![],
+        );
         let id3 = kb.store(s3).unwrap();
-        for _ in 0..5 { kb.record_outcome(id3, true); }
+        for _ in 0..5 {
+            kb.record_outcome(id3, true);
+        }
 
         // Query for "debug git" should rank git bisect first
         let results = kb.retrieve("debug git problem", 3);
@@ -444,18 +507,30 @@ mod tests {
 
         // Good skill: 80% success rate
         let mut s1 = kb.create_skill("good", SkillLevel::Atomic, "good skill", "test", vec![]);
-        s1.attempt_count = 5; s1.success_count = 4; s1.compute_success_rate();
+        s1.attempt_count = 5;
+        s1.success_count = 4;
+        s1.compute_success_rate();
         kb.store(s1);
 
         // Marginal skill: starts OK, then degrades
         // We can't store a bad skill directly (quality gate), so test prune
         // by manually inserting a skill that later gets degraded outcomes
-        let mut s2 = kb.create_skill("marginal", SkillLevel::Atomic, "marginal skill", "test", vec![]);
-        s2.attempt_count = 4; s2.success_count = 3; s2.compute_success_rate(); // 75% - passes gate
+        let mut s2 = kb.create_skill(
+            "marginal",
+            SkillLevel::Atomic,
+            "marginal skill",
+            "test",
+            vec![],
+        );
+        s2.attempt_count = 4;
+        s2.success_count = 3;
+        s2.compute_success_rate(); // 75% - passes gate
         let s2_id = kb.store(s2).unwrap();
 
         // Now degrade it
-        for _ in 0..10 { kb.record_outcome(s2_id, false); }
+        for _ in 0..10 {
+            kb.record_outcome(s2_id, false);
+        }
         // Now: 3/14 ≈ 21% success rate
 
         assert_eq!(kb.len(), 2);

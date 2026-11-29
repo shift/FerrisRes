@@ -33,7 +33,11 @@ fn fixed_tokens() -> Vec<u32> {
 
 fn temp_checkpoint(name: &str) -> PathBuf {
     std::env::temp_dir()
-        .join(format!("ferrisres-train-learns-{}-{}", std::process::id(), name))
+        .join(format!(
+            "ferrisres-train-learns-{}-{}",
+            std::process::id(),
+            name
+        ))
         .join("checkpoint.bin")
 }
 
@@ -64,7 +68,10 @@ fn train_loop_reduces_loss_and_changes_parameters() {
         report.initial_loss, report.final_loss, report.steps_run
     );
 
-    assert!(report.initial_loss.is_finite(), "initial loss is not finite");
+    assert!(
+        report.initial_loss.is_finite(),
+        "initial loss is not finite"
+    );
     assert!(report.final_loss.is_finite(), "final loss is not finite");
     assert!(
         report.final_loss < 0.8 * report.initial_loss,
@@ -74,7 +81,10 @@ fn train_loop_reduces_loss_and_changes_parameters() {
     );
     assert!(report.params_changed, "no parameter changed");
     assert_eq!(report.steps_run, 300);
-    assert!(report.checkpoint.exists(), "final checkpoint was not written");
+    assert!(
+        report.checkpoint.exists(),
+        "final checkpoint was not written"
+    );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }
@@ -96,7 +106,10 @@ fn resume_restores_the_recorded_step() {
         "resumed_from={} total_step={} initial_loss={:.6} final_loss={:.6}",
         resumed.resumed_from, resumed.total_step, resumed.initial_loss, resumed.final_loss
     );
-    assert_eq!(resumed.resumed_from, 5, "resume did not report the saved step");
+    assert_eq!(
+        resumed.resumed_from, 5,
+        "resume did not report the saved step"
+    );
     assert_eq!(resumed.steps_run, 5);
     assert_eq!(resumed.total_step, 10);
     assert!(resumed.initial_loss.is_finite());

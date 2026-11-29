@@ -11,6 +11,7 @@ use std::sync::Arc;
 use wgpu::{Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
+use crate::error::Result;
 use crate::inference::context_extension::ContextExtensionEngine;
 use crate::inference::kv_cache::ModelKVCache;
 use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
@@ -19,7 +20,6 @@ use crate::model::dispatcher::{AnyModel, DetectedArchitecture};
 use crate::model::embedding::TokenEmbedding;
 use crate::model::lm_head::LMHead;
 use crate::model::tokenizer::SimpleTokenizer;
-use crate::error::Result;
 
 /// Generation configuration (mirrors GenerateConfig but for unified generator).
 #[derive(Clone)]
@@ -38,7 +38,9 @@ pub struct UnifiedGenerateConfig {
     pub rag_config: Option<crate::inference::rag::RagConfig>,
     pub tool_registry: Option<std::sync::Arc<crate::inference::tool_search::ToolRegistry>>,
     /// Optional cognitive pipeline: concept memory, self-evaluation, LLM-Computer, KV persistence.
-    pub cognitive_pipeline: Option<std::sync::Arc<std::sync::Mutex<crate::inference::cognitive_pipeline::CognitivePipeline>>>,
+    pub cognitive_pipeline: Option<
+        std::sync::Arc<std::sync::Mutex<crate::inference::cognitive_pipeline::CognitivePipeline>>,
+    >,
 }
 
 impl Default for UnifiedGenerateConfig {
@@ -85,7 +87,9 @@ impl UnifiedGenerateConfig {
     }
 
     pub fn has_context_extension(&self) -> bool {
-        self.context_extension.as_ref().map_or(false, |c| c.is_active())
+        self.context_extension
+            .as_ref()
+            .map_or(false, |c| c.is_active())
     }
 }
 
@@ -123,7 +127,9 @@ fn readback_buffer(device: &Device, queue: &Queue, buffer: &GpuBuffer) -> Vec<f3
 
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
     let _ = device.poll(wgpu::PollType::Poll);
     let _ = rx.recv().unwrap();
 
@@ -190,17 +196,26 @@ impl UnifiedTokenGenerator {
     }
 
     /// Generate tokens from a prompt.
-    pub fn generate(&self, prompt_tokens: &[u32], config: &UnifiedGenerateConfig) -> Result<Vec<u32>> {
+    pub fn generate(
+        &self,
+        prompt_tokens: &[u32],
+        config: &UnifiedGenerateConfig,
+    ) -> Result<Vec<u32>> {
         // --- RAG augmentation ---
         let final_tokens = if config.rag_config.is_some() {
-            tracing::debug!(event = "rag_enabled_for_unified_generator", "RAG enabled for unified generator");
+            tracing::debug!(
+                event = "rag_enabled_for_unified_generator",
+                "RAG enabled for unified generator"
+            );
             prompt_tokens.to_vec()
         } else {
             prompt_tokens.to_vec()
         };
 
         // --- Context extension engine ---
-        let mut ctx_ext = config.context_extension.as_ref()
+        let mut ctx_ext = config
+            .context_extension
+            .as_ref()
             .map(|c| ContextExtensionEngine::new(c.clone()))
             .unwrap_or_else(ContextExtensionEngine::none);
 
@@ -220,38 +235,59 @@ impl UnifiedTokenGenerator {
 
         // --- Prefill phase ---
         let hidden_bytes = seq_len as usize * hidden_dim * f32_size;
-        let hidden_states = GpuBuffer::new(&self.device, hidden_bytes, Some("unified_prefill_hidden"))?;
+        let hidden_states =
+            GpuBuffer::new(&self.device, hidden_bytes, Some("unified_prefill_hidden"))?;
 
         let token_ids_bytes = final_tokens.len() * std::mem::size_of::<u32>();
-        let token_ids_buf = GpuBuffer::new(&self.device, token_ids_bytes, Some("unified_prefill_ids"))?;
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Unified Prefill"),
-        });
+        let token_ids_buf =
+            GpuBuffer::new(&self.device, token_ids_bytes, Some("unified_prefill_ids"))?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Unified Prefill"),
+            });
 
-        self.queue.write_buffer(token_ids_buf.buffer(), 0, bytemuck::cast_slice(&final_tokens));
-        self.embedding.forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)?;
+        self.queue.write_buffer(
+            token_ids_buf.buffer(),
+            0,
+            bytemuck::cast_slice(&final_tokens),
+        );
+        self.embedding
+            .forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)?;
 
         let mut current_hidden = hidden_states;
         for i in 0..self.model.num_layers() {
             current_hidden = self.model.forward_prefill_layer(
-                &mut encoder, &current_hidden, &self.kv_cache, i, seq_len,
+                &mut encoder,
+                &current_hidden,
+                &self.kv_cache,
+                i,
+                seq_len,
             )?;
         }
 
         // Extract last token's hidden state
         let last_hidden_bytes = hidden_dim * f32_size;
-        let last_hidden = GpuBuffer::new(&self.device, last_hidden_bytes, Some("unified_prefill_last"))?;
+        let last_hidden = GpuBuffer::new(
+            &self.device,
+            last_hidden_bytes,
+            Some("unified_prefill_last"),
+        )?;
         let last_offset = ((seq_len - 1) as u64) * (hidden_dim as u64) * (f32_size as u64);
         encoder.copy_buffer_to_buffer(
-            current_hidden.buffer(), last_offset,
-            last_hidden.buffer(), 0,
+            current_hidden.buffer(),
+            last_offset,
+            last_hidden.buffer(),
+            0,
             Some(last_hidden_bytes as u64),
         );
 
         let vocab_size = self.lm_head.vocab_size();
         let logits_bytes = vocab_size * f32_size;
-        let logits_buf = GpuBuffer::new(&self.device, logits_bytes, Some("unified_prefill_logits"))?;
-        self.lm_head.forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
+        let logits_buf =
+            GpuBuffer::new(&self.device, logits_bytes, Some("unified_prefill_logits"))?;
+        self.lm_head
+            .forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
         self.queue.submit(std::iter::once(encoder.finish()));
 
         let logits = readback_buffer(&self.device, &self.queue, &logits_buf);
@@ -280,34 +316,54 @@ impl UnifiedTokenGenerator {
                         let window = max_len / 2;
                         let evict_start = end.saturating_sub(window);
                         indices.extend(evict_start..end);
-                        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("Unified Compaction"),
-                        });
+                        let mut enc =
+                            self.device
+                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("Unified Compaction"),
+                                });
                         self.kv_cache.compact_all(&mut enc, &indices)?;
                         self.queue.submit(std::iter::once(enc.finish()));
                     }
                 }
             }
 
-            let token_buf = GpuBuffer::new(&self.device, std::mem::size_of::<u32>(), Some("unified_decode_id"))?;
-            let embed_buf = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("unified_decode_embed"))?;
+            let token_buf = GpuBuffer::new(
+                &self.device,
+                std::mem::size_of::<u32>(),
+                Some("unified_decode_id"),
+            )?;
+            let embed_buf = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("unified_decode_embed"),
+            )?;
 
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Unified Decode"),
-            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Unified Decode"),
+                });
 
-            self.queue.write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
-            self.embedding.forward(&mut encoder, &token_buf, &embed_buf, 1)?;
+            self.queue
+                .write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
+            self.embedding
+                .forward(&mut encoder, &token_buf, &embed_buf, 1)?;
 
             let mut current = embed_buf;
             for i in 0..self.model.num_layers() {
                 current = self.model.forward_decode_layer(
-                    &mut encoder, &current, &self.kv_cache, i, Some(effective_pos as u32),
+                    &mut encoder,
+                    &current,
+                    &self.kv_cache,
+                    i,
+                    Some(effective_pos as u32),
                 )?;
             }
 
-            let logits_buf = GpuBuffer::new(&self.device, logits_bytes, Some("unified_decode_logits"))?;
-            self.lm_head.forward(&mut encoder, &current, &logits_buf, 1)?;
+            let logits_buf =
+                GpuBuffer::new(&self.device, logits_bytes, Some("unified_decode_logits"))?;
+            self.lm_head
+                .forward(&mut encoder, &current, &logits_buf, 1)?;
             self.queue.submit(std::iter::once(encoder.finish()));
 
             let logits = readback_buffer(&self.device, &self.queue, &logits_buf);
@@ -354,7 +410,9 @@ impl UnifiedTokenGenerator {
             let mut logit_processor = LogitProcessor::new(config.to_logit_config());
             logit_processor.record_prompt(&prompt_tokens);
 
-            let mut ctx_ext = config.context_extension.as_ref()
+            let mut ctx_ext = config
+                .context_extension
+                .as_ref()
                 .map(|c| ContextExtensionEngine::new(c.clone()))
                 .unwrap_or_else(ContextExtensionEngine::none);
 
@@ -369,51 +427,77 @@ impl UnifiedTokenGenerator {
 
             // Prefill
             let hidden_bytes = seq_len as usize * hidden_dim * f32_size;
-            let hidden_states = match GpuBuffer::new(&self.device, hidden_bytes, Some("ustream_prefill")) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
+            let hidden_states =
+                match GpuBuffer::new(&self.device, hidden_bytes, Some("ustream_prefill")) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
             let token_ids_bytes = prompt_tokens.len() * std::mem::size_of::<u32>();
-            let token_ids_buf = match GpuBuffer::new(&self.device, token_ids_bytes, Some("ustream_ids")) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Unified Stream Prefill"),
-            });
+            let token_ids_buf =
+                match GpuBuffer::new(&self.device, token_ids_bytes, Some("ustream_ids")) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Unified Stream Prefill"),
+                });
 
-            self.queue.write_buffer(token_ids_buf.buffer(), 0, bytemuck::cast_slice(&prompt_tokens));
-            if self.embedding.forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len).is_err() {
+            self.queue.write_buffer(
+                token_ids_buf.buffer(),
+                0,
+                bytemuck::cast_slice(&prompt_tokens),
+            );
+            if self
+                .embedding
+                .forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)
+                .is_err()
+            {
                 return;
             }
 
             let mut current_hidden = hidden_states;
             for i in 0..self.model.num_layers() {
-                match self.model.forward_prefill_layer(&mut encoder, &current_hidden, &self.kv_cache, i, seq_len) {
+                match self.model.forward_prefill_layer(
+                    &mut encoder,
+                    &current_hidden,
+                    &self.kv_cache,
+                    i,
+                    seq_len,
+                ) {
                     Ok(h) => current_hidden = h,
                     Err(_) => return,
                 }
             }
 
             let last_hidden_bytes = hidden_dim * f32_size;
-            let last_hidden = match GpuBuffer::new(&self.device, last_hidden_bytes, Some("ustream_last")) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
+            let last_hidden =
+                match GpuBuffer::new(&self.device, last_hidden_bytes, Some("ustream_last")) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
             let last_offset = ((seq_len - 1) as u64) * (hidden_dim as u64) * (f32_size as u64);
             encoder.copy_buffer_to_buffer(
-                current_hidden.buffer(), last_offset,
-                last_hidden.buffer(), 0,
+                current_hidden.buffer(),
+                last_offset,
+                last_hidden.buffer(),
+                0,
                 Some(last_hidden_bytes as u64),
             );
 
             let vocab_size = self.lm_head.vocab_size();
             let logits_bytes = vocab_size * f32_size;
-            let logits_buf = match GpuBuffer::new(&self.device, logits_bytes, Some("ustream_logits")) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            if self.lm_head.forward(&mut encoder, &last_hidden, &logits_buf, 1).is_err() {
+            let logits_buf =
+                match GpuBuffer::new(&self.device, logits_bytes, Some("ustream_logits")) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+            if self
+                .lm_head
+                .forward(&mut encoder, &last_hidden, &logits_buf, 1)
+                .is_err()
+            {
                 return;
             }
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -433,39 +517,64 @@ impl UnifiedTokenGenerator {
                 let global_pos = seq_len as usize + step + 1;
                 let effective_pos = ctx_ext.effective_position(global_pos);
 
-                let token_buf = match GpuBuffer::new(&self.device, std::mem::size_of::<u32>(), Some("ustream_decode_id")) {
+                let token_buf = match GpuBuffer::new(
+                    &self.device,
+                    std::mem::size_of::<u32>(),
+                    Some("ustream_decode_id"),
+                ) {
                     Ok(b) => b,
                     Err(_) => return,
                 };
-                let embed_buf = match GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("ustream_decode_embed")) {
+                let embed_buf = match GpuBuffer::new(
+                    &self.device,
+                    hidden_dim * f32_size,
+                    Some("ustream_decode_embed"),
+                ) {
                     Ok(b) => b,
                     Err(_) => return,
                 };
 
-                let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Unified Stream Decode"),
-                });
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Unified Stream Decode"),
+                        });
 
-                self.queue.write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
-                if self.embedding.forward(&mut encoder, &token_buf, &embed_buf, 1).is_err() {
+                self.queue
+                    .write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
+                if self
+                    .embedding
+                    .forward(&mut encoder, &token_buf, &embed_buf, 1)
+                    .is_err()
+                {
                     return;
                 }
 
                 let mut current = embed_buf;
                 for i in 0..self.model.num_layers() {
                     match self.model.forward_decode_layer(
-                        &mut encoder, &current, &self.kv_cache, i, Some(effective_pos as u32),
+                        &mut encoder,
+                        &current,
+                        &self.kv_cache,
+                        i,
+                        Some(effective_pos as u32),
                     ) {
                         Ok(h) => current = h,
                         Err(_) => return,
                     }
                 }
 
-                let logits_buf = match GpuBuffer::new(&self.device, logits_bytes, Some("ustream_decode_logits")) {
-                    Ok(b) => b,
-                    Err(_) => return,
-                };
-                if self.lm_head.forward(&mut encoder, &current, &logits_buf, 1).is_err() {
+                let logits_buf =
+                    match GpuBuffer::new(&self.device, logits_bytes, Some("ustream_decode_logits"))
+                    {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    };
+                if self
+                    .lm_head
+                    .forward(&mut encoder, &current, &logits_buf, 1)
+                    .is_err()
+                {
                     return;
                 }
                 self.queue.submit(std::iter::once(encoder.finish()));

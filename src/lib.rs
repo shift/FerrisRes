@@ -1,34 +1,43 @@
-pub mod error;
-pub mod device;
-pub mod tensor;
-pub mod compute;
-pub mod multi_gpu;
-pub mod model;
-pub mod inference;
-pub mod training;
 pub mod autodiff;
+pub mod compute;
 pub mod corpus;
+pub mod device;
+pub mod error;
+pub mod inference;
+pub mod model;
+pub mod multi_gpu;
+pub mod tensor;
 pub mod tokenizer;
+pub mod training;
 
+pub use compute::turboquant::{
+    OutlierChannelSplitter, TurboQuantConfig, TurboQuantEngine, TurboQuantError,
+};
+pub use compute::{
+    ComputeDispatcher, FusedPatchEmbedOp, GpuBuffer, MatMulDoubleBufferOp, MemoryBudget,
+    MemoryPool, TiledCompute, WgpuCompute,
+};
+pub use device::{Capability, DeviceProfile};
 pub use error::{FerrisResError, Result};
-pub use device::{DeviceProfile, Capability};
-pub use tensor::{GpuTensor, Tensor};
-pub use compute::{GpuBuffer, WgpuCompute, MemoryBudget, MemoryPool, TiledCompute, ComputeDispatcher, MatMulDoubleBufferOp, FusedPatchEmbedOp};
-pub use model::{ModelShard, ShardManager, QuantizedBuffer, QuantDtype, TokenEmbedding, LMHead, SimpleTokenizer, BlockAttnResConfig, BlockAttnResModel, ImagePreprocessor, VisionConfig, VisionEncoder};
-pub use model::dispatcher::{AnyModel, AnyModelConfig, ArchitectureHint, DetectedArchitecture};
-pub use inference::{TwoPhaseConfig, TwoPhaseInference, KVCache, Sampler, GenerationState, LayerKVCache, ModelKVCache, TokenGenerator, GenerateConfig, PromptTemplateRegistry, TemplateFormat, LogitProcessor, LogitProcessorConfig, ToMeMerger, ToMeConfig, PacaEngine, PacaConfig};
-pub use inference::unified_generator::{UnifiedTokenGenerator, UnifiedGenerateConfig};
 pub use inference::rag::{ElasticRagStore, EmbedProfile};
 pub use inference::sampling::{sample_argmax, sample_temperature, sample_top_k, sample_top_p};
-pub use compute::turboquant::{TurboQuantConfig, TurboQuantEngine, TurboQuantError, OutlierChannelSplitter};
-pub use training::{CrossEntropyLoss, AdamOptimizer, SgdOptimizer};
+pub use inference::unified_generator::{UnifiedGenerateConfig, UnifiedTokenGenerator};
+pub use inference::{
+    GenerateConfig, GenerationState, KVCache, LayerKVCache, LogitProcessor, LogitProcessorConfig,
+    ModelKVCache, PacaConfig, PacaEngine, PromptTemplateRegistry, Sampler, TemplateFormat,
+    ToMeConfig, ToMeMerger, TokenGenerator, TwoPhaseConfig, TwoPhaseInference,
+};
+pub use model::dispatcher::{AnyModel, AnyModelConfig, ArchitectureHint, DetectedArchitecture};
+pub use model::{
+    BlockAttnResConfig, BlockAttnResModel, ImagePreprocessor, LMHead, ModelShard, QuantDtype,
+    QuantizedBuffer, ShardManager, SimpleTokenizer, TokenEmbedding, VisionConfig, VisionEncoder,
+};
+pub use tensor::{GpuTensor, Tensor};
 pub use training::lora::{LoraConfig, LoraLayer, LoraManager};
-pub mod server;
+pub use training::{AdamOptimizer, CrossEntropyLoss, SgdOptimizer};
 pub mod security;
+pub mod server;
 pub use security::{
-    armor::ArmorLayer, 
-    armor::ArmorConfig, 
-    armor::SecurityVerdict,
-    armor::ViolationRecord,
+    armor::ArmorConfig, armor::ArmorLayer, armor::SecurityVerdict, armor::ViolationRecord,
     armor::ViolationSource,
 };

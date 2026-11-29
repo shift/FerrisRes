@@ -101,17 +101,31 @@ impl DispatchPlan {
 
         // Dispatch decisions: send to GPU if the op's weights fit in max_buffer
         let single_weight_fits = |weight_bytes: u64| -> OpTarget {
-            if !gpu_available { return OpTarget::Cpu; }
-            if weight_bytes <= max_buffer_bytes { OpTarget::Gpu } else { OpTarget::Cpu }
+            if !gpu_available {
+                return OpTarget::Cpu;
+            }
+            if weight_bytes <= max_buffer_bytes {
+                OpTarget::Gpu
+            } else {
+                OpTarget::Cpu
+            }
         };
 
         // For large weights that don't fit in a single buffer, try tiled
         let tiled_or_cpu = |weight_bytes: u64| -> OpTarget {
-            if !gpu_available { return OpTarget::Cpu; }
-            if weight_bytes <= max_buffer_bytes { return OpTarget::Gpu; }
+            if !gpu_available {
+                return OpTarget::Cpu;
+            }
+            if weight_bytes <= max_buffer_bytes {
+                return OpTarget::Gpu;
+            }
             // Tiled: can we fit a column chunk? (4096 columns × hidden_dim)
             let chunk_bytes = 4096 * hidden_dim * 4;
-            if chunk_bytes <= max_buffer_bytes { OpTarget::GpuTiled } else { OpTarget::Cpu }
+            if chunk_bytes <= max_buffer_bytes {
+                OpTarget::GpuTiled
+            } else {
+                OpTarget::Cpu
+            }
         };
 
         let embed_dispatch = OpTarget::Cpu; // Embedding is a gather, not a matmul
@@ -163,7 +177,8 @@ impl DispatchPlan {
             batch_size,
             per_sample_bytes,
             gpu_available,
-            resident_mode: gpu_available && model_bytes < (vram_bytes as f64 * 0.7) as u64
+            resident_mode: gpu_available
+                && model_bytes < (vram_bytes as f64 * 0.7) as u64
                 && Self::resident_ram_safe(model_bytes),
         }
     }
@@ -184,9 +199,17 @@ impl DispatchPlan {
         available_ram: u64,
     ) -> Self {
         let mut plan = Self::new(
-            profile, model_bytes, vram_bytes, max_buffer_bytes,
-            hidden_dim, num_heads, head_dim, intermediate_dim,
-            vocab_size, seq_len, num_kv_heads,
+            profile,
+            model_bytes,
+            vram_bytes,
+            max_buffer_bytes,
+            hidden_dim,
+            num_heads,
+            head_dim,
+            intermediate_dim,
+            vocab_size,
+            seq_len,
+            num_kv_heads,
         );
         // Override resident_mode with explicit RAM check (ignore system RAM)
         let gpu_avail = vram_bytes > 0 && max_buffer_bytes > 0;
@@ -222,9 +245,17 @@ impl DispatchPlan {
         let profile = DeviceProfile::Integrated;
         let seq_len = 32; // default
         Self::new(
-            profile, model_bytes, 0, 0,
-            hidden_dim, 8, hidden_dim / 8, hidden_dim * 4,
-            vocab_size, seq_len, 1,
+            profile,
+            model_bytes,
+            0,
+            0,
+            hidden_dim,
+            8,
+            hidden_dim / 8,
+            hidden_dim * 4,
+            vocab_size,
+            seq_len,
+            1,
         )
     }
 
@@ -236,11 +267,19 @@ impl DispatchPlan {
     /// Should we use GPU for a matmul of given weight dimensions?
     pub fn should_gpu_matmul(&self, _m: u64, k: u64, n: u64) -> OpTarget {
         let weight_bytes = k * n * 4;
-        if !self.gpu_available { return OpTarget::Cpu; }
-        if weight_bytes <= self.max_buffer_bytes { OpTarget::Gpu } else {
+        if !self.gpu_available {
+            return OpTarget::Cpu;
+        }
+        if weight_bytes <= self.max_buffer_bytes {
+            OpTarget::Gpu
+        } else {
             // Try tiled
             let chunk_bytes = 4096 * k * 4;
-            if chunk_bytes <= self.max_buffer_bytes { OpTarget::GpuTiled } else { OpTarget::Cpu }
+            if chunk_bytes <= self.max_buffer_bytes {
+                OpTarget::GpuTiled
+            } else {
+                OpTarget::Cpu
+            }
         }
     }
 
@@ -298,7 +337,13 @@ mod tests {
             10_000_000_000, // 10GB model
             24_000_000_000, // 24GB VRAM
             4_000_000_000,  // 4GB max buffer
-            1536, 8, 192, 6144, 262144, 32, 1,
+            1536,
+            8,
+            192,
+            6144,
+            262144,
+            32,
+            1,
         );
         assert!(plan.gpu_available);
         // QKV weights: 1536 × (1536 + 2*192) × 4 ≈ 11.6MB — fits easily
@@ -318,8 +363,14 @@ mod tests {
             DeviceProfile::Integrated,
             10_000_000_000,
             256 * 1024 * 1024, // 256MB VRAM
-            256 * 1024 * 1024,  // 256MB max buffer
-            1536, 8, 192, 6144, 262144, 32, 1,
+            256 * 1024 * 1024, // 256MB max buffer
+            1536,
+            8,
+            192,
+            6144,
+            262144,
+            32,
+            1,
         );
         // QKV weights: 11.6MB — actually fits in 256MB!
         assert_eq!(plan.attn_qkv_dispatch, OpTarget::Gpu);
@@ -337,7 +388,13 @@ mod tests {
             10_000_000_000,
             64 * 1024 * 1024,
             64 * 1024 * 1024,
-            1536, 8, 192, 6144, 262144, 32, 1,
+            1536,
+            8,
+            192,
+            6144,
+            262144,
+            32,
+            1,
         );
         // QKV: 11.6MB — fits in 64MB
         assert_eq!(plan.attn_qkv_dispatch, OpTarget::Gpu);
@@ -354,7 +411,13 @@ mod tests {
             5_000_000_000,
             12_000_000_000,
             2_000_000_000, // 2GB max buffer
-            768, 12, 64, 3072, 32000, 32, 12,
+            768,
+            12,
+            64,
+            3072,
+            32000,
+            32,
+            12,
         );
         // Small matmul (768×768 = 2.4MB) — GPU
         assert_eq!(plan.should_gpu_matmul(32, 768, 768), OpTarget::Gpu);
@@ -370,7 +433,13 @@ mod tests {
             10_000_000_000,
             24_000_000_000,
             4_000_000_000,
-            1536, 8, 192, 6144, 262144, 32, 1,
+            1536,
+            8,
+            192,
+            6144,
+            262144,
+            32,
+            1,
         );
         assert!(plan.batch_size >= 1);
     }
@@ -379,7 +448,10 @@ mod tests {
     fn test_batch_size_no_vram() {
         // No GPU — batch size from profile default
         let plan = DispatchPlan::cpu_only(1_000_000_000, 768, 32000);
-        assert_eq!(plan.batch_size, DeviceProfile::Integrated.recommended_batch_size());
+        assert_eq!(
+            plan.batch_size,
+            DeviceProfile::Integrated.recommended_batch_size()
+        );
     }
 
     #[test]
@@ -405,10 +477,19 @@ mod tests {
             4_600_000_000,  // 4.6GB E2B model
             15_000_000_000, // 15GB T4 VRAM
             4_293_000_000,  // 4.3GB max buffer
-            1536, 8, 256, 6144, 262144, 256, 1,
+            1536,
+            8,
+            256,
+            6144,
+            262144,
+            256,
+            1,
             64_000_000_000, // 64GB RAM
         );
-        assert!(plan.resident_mode, "T4 with E2B should enable resident mode");
+        assert!(
+            plan.resident_mode,
+            "T4 with E2B should enable resident mode"
+        );
     }
 
     #[test]
@@ -419,9 +500,18 @@ mod tests {
             10_000_000_000,
             256 * 1024 * 1024,
             256 * 1024 * 1024,
-            1536, 8, 256, 6144, 262144, 32, 1,
+            1536,
+            8,
+            256,
+            6144,
+            262144,
+            32,
+            1,
         );
-        assert!(!plan.resident_mode, "LowEnd should NOT enable resident mode");
+        assert!(
+            !plan.resident_mode,
+            "LowEnd should NOT enable resident mode"
+        );
     }
 
     #[test]
@@ -429,15 +519,24 @@ mod tests {
         // Colab T4: 15GB VRAM, 10.25GB model, 12.7GB RAM — resident OFF (RAM too tight)
         let plan = DispatchPlan::with_ram(
             DeviceProfile::HighEnd,
-            10_250_000_000,  // 10.25GB model
-            15_000_000_000,  // 15GB T4 VRAM
-            4_293_000_000,   // 4.3GB max buffer
-            1536, 8, 256, 6144, 262144, 256, 1,
-            12_700_000_000,  // 12.7GB RAM
+            10_250_000_000, // 10.25GB model
+            15_000_000_000, // 15GB T4 VRAM
+            4_293_000_000,  // 4.3GB max buffer
+            1536,
+            8,
+            256,
+            6144,
+            262144,
+            256,
+            1,
+            12_700_000_000, // 12.7GB RAM
         );
         // 10.25GB * 3 = 30.75GB > 12.7GB → resident_mode=false (RAM check fails)
         // but VRAM check passes (10.25GB < 10.5GB = 15GB * 0.7)
-        assert!(!plan.resident_mode, "Colab T4 with 12.7GB RAM should NOT enable resident mode");
+        assert!(
+            !plan.resident_mode,
+            "Colab T4 with 12.7GB RAM should NOT enable resident mode"
+        );
     }
 
     #[test]
@@ -447,9 +546,16 @@ mod tests {
         let vram_bytes = 10_000_000_000u64; // 10GB (70% exactly)
         let plan = DispatchPlan::with_ram(
             DeviceProfile::HighEnd,
-            model_bytes, vram_bytes,
+            model_bytes,
+            vram_bytes,
             2_000_000_000,
-            1536, 8, 256, 6144, 262144, 32, 1,
+            1536,
+            8,
+            256,
+            6144,
+            262144,
+            32,
+            1,
             64_000_000_000, // plenty of RAM
         );
         // 7GB == 10GB * 0.7, so NOT less than, should be false
@@ -458,9 +564,16 @@ mod tests {
         // Just under — should be true
         let plan2 = DispatchPlan::with_ram(
             DeviceProfile::HighEnd,
-            6_999_999_999, vram_bytes,
+            6_999_999_999,
+            vram_bytes,
             2_000_000_000,
-            1536, 8, 256, 6144, 262144, 32, 1,
+            1536,
+            8,
+            256,
+            6144,
+            262144,
+            32,
+            1,
             64_000_000_000,
         );
         assert!(plan2.resident_mode);

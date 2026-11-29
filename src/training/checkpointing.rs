@@ -1,9 +1,9 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-use wgpu::Device;
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::turboquant::{TurboQuantConfig, TurboQuantEngine};
 use crate::error::Result;
+use std::collections::HashMap;
+use std::sync::Arc;
+use wgpu::Device;
 
 /// Configuration for TurboQuant compression in checkpointing
 #[derive(Debug, Clone)]
@@ -36,12 +36,12 @@ impl CheckpointCompressionConfig {
             compression_ratio: ratio,
         }
     }
-    
+
     /// Enable 2-bit compression (16x reduction)
     pub fn two_bit() -> Self {
         Self::new(2)
     }
-    
+
     /// Enable 3-bit compression (10.7x reduction)
     pub fn three_bit() -> Self {
         Self::new(3)
@@ -81,7 +81,7 @@ impl CheckpointStore {
             device,
         }
     }
-    
+
     /// Create checkpoint store with TurboQuant compression enabled
     pub fn with_compression(
         device: Arc<Device>,
@@ -92,14 +92,17 @@ impl CheckpointStore {
             let tq_config = TurboQuantConfig::new(bit_width, 512, false);
             match TurboQuantEngine::new(tq_config) {
                 Ok(engine) => Some(engine),
-                Err(e) => return Err(crate::error::FerrisResError::Device(format!(
-                    "Failed to create TurboQuant engine: {}", e
-                ))),
+                Err(e) => {
+                    return Err(crate::error::FerrisResError::Device(format!(
+                        "Failed to create TurboQuant engine: {}",
+                        e
+                    )))
+                }
             }
         } else {
             None
         };
-        
+
         Ok(Self {
             saved: HashMap::new(),
             compressed: HashMap::new(),
@@ -108,7 +111,7 @@ impl CheckpointStore {
             device,
         })
     }
-    
+
     /// Get memory savings from compression
     pub fn compression_ratio(&self) -> f32 {
         self.compression_config.compression_ratio
@@ -124,10 +127,20 @@ impl CheckpointStore {
         label: &'static str,
         src: &GpuBuffer,
     ) -> Result<()> {
-        let dst = GpuBuffer::new(&self.device, src.size(), Some(&format!("ckpt_b{}_{}",block_idx, label)))?;
+        let dst = GpuBuffer::new(
+            &self.device,
+            src.size(),
+            Some(&format!("ckpt_b{}_{}", block_idx, label)),
+        )?;
         encoder.copy_buffer_to_buffer(src.buffer(), 0, dst.buffer(), 0, src.size() as u64);
         self.saved.insert((block_idx, label), dst);
-        tracing::debug!(event = "checkpointstore_saved_block_label_size", "CheckpointStore: saved block={} label={} size={}", block_idx, label, src.size());
+        tracing::debug!(
+            event = "checkpointstore_saved_block_label_size",
+            "CheckpointStore: saved block={} label={} size={}",
+            block_idx,
+            label,
+            src.size()
+        );
         Ok(())
     }
 
@@ -145,7 +158,10 @@ impl CheckpointStore {
     /// Drop all saved checkpoints to free GPU memory.
     pub fn clear(&mut self) {
         self.saved.clear();
-        tracing::debug!(event = "checkpointstore_cleared_all_checkpoints", "CheckpointStore: cleared all checkpoints");
+        tracing::debug!(
+            event = "checkpointstore_cleared_all_checkpoints",
+            "CheckpointStore: cleared all checkpoints"
+        );
     }
 
     /// Recompute block activations by re-running the forward pass from
@@ -167,19 +183,35 @@ impl CheckpointStore {
         F: FnOnce(&mut wgpu::CommandEncoder, &GpuBuffer, usize) -> Result<GpuBuffer>,
     {
         // Retrieve the saved input for this block
-        let input = self.take(block_idx, "hidden_input")
-            .ok_or_else(|| crate::error::FerrisResError::Device(
-                format!("No saved checkpoint for block {} - was save() called during forward?", block_idx)
-            ))?;
+        let input = self.take(block_idx, "hidden_input").ok_or_else(|| {
+            crate::error::FerrisResError::Device(format!(
+                "No saved checkpoint for block {} - was save() called during forward?",
+                block_idx
+            ))
+        })?;
 
-        tracing::debug!(event = "checkpointstore_recomputing_block_from_saved_input", "CheckpointStore: recomputing block {} from saved input", block_idx);
+        tracing::debug!(
+            event = "checkpointstore_recomputing_block_from_saved_input",
+            "CheckpointStore: recomputing block {} from saved input",
+            block_idx
+        );
 
         // Re-run forward pass to regenerate activations
         let output = forward_fn(encoder, &input, block_idx)?;
 
         // Re-save the input so it's available for the next backward layer
-        let input_copy = GpuBuffer::new(&self.device, input.size(), Some(&format!("ckpt_b{}_hidden_input", block_idx)))?;
-        encoder.copy_buffer_to_buffer(input.buffer(), 0, input_copy.buffer(), 0, input.size() as u64);
+        let input_copy = GpuBuffer::new(
+            &self.device,
+            input.size(),
+            Some(&format!("ckpt_b{}_hidden_input", block_idx)),
+        )?;
+        encoder.copy_buffer_to_buffer(
+            input.buffer(),
+            0,
+            input_copy.buffer(),
+            0,
+            input.size() as u64,
+        );
         self.saved.insert((block_idx, "hidden_input"), input_copy);
 
         Ok(output)
@@ -198,19 +230,39 @@ impl CheckpointStore {
         F: FnOnce(&mut wgpu::CommandEncoder, &GpuBuffer, usize, usize) -> Result<GpuBuffer>,
     {
         let label = format!("sublayer_{}_input", sublayer_idx);
-        let input = self.saved.remove(&(block_idx, Box::leak(label.clone().into_boxed_str())))
-            .ok_or_else(|| crate::error::FerrisResError::Device(
-                format!("No saved checkpoint for block {}/{}", block_idx, sublayer_idx)
-            ))?;
+        let input = self
+            .saved
+            .remove(&(block_idx, Box::leak(label.clone().into_boxed_str())))
+            .ok_or_else(|| {
+                crate::error::FerrisResError::Device(format!(
+                    "No saved checkpoint for block {}/{}",
+                    block_idx, sublayer_idx
+                ))
+            })?;
 
-        tracing::debug!(event = "checkpointstore_recomputing_block", "CheckpointStore: recomputing block {}/{}", block_idx, sublayer_idx);
+        tracing::debug!(
+            event = "checkpointstore_recomputing_block",
+            "CheckpointStore: recomputing block {}/{}",
+            block_idx,
+            sublayer_idx
+        );
 
         let output = forward_fn(encoder, &input, block_idx, sublayer_idx)?;
 
         // Re-save input
         let label_ref: &'static str = Box::leak(label.clone().into_boxed_str());
-        let input_copy = GpuBuffer::new(&self.device, input.size(), Some(&format!("ckpt_b{}_sl{}_input", block_idx, sublayer_idx)))?;
-        encoder.copy_buffer_to_buffer(input.buffer(), 0, input_copy.buffer(), 0, input.size() as u64);
+        let input_copy = GpuBuffer::new(
+            &self.device,
+            input.size(),
+            Some(&format!("ckpt_b{}_sl{}_input", block_idx, sublayer_idx)),
+        )?;
+        encoder.copy_buffer_to_buffer(
+            input.buffer(),
+            0,
+            input_copy.buffer(),
+            0,
+            input.size() as u64,
+        );
         self.saved.insert((block_idx, label_ref), input_copy);
 
         Ok(output)

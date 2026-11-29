@@ -7,7 +7,9 @@ use std::sync::Arc;
 async fn test_block_attn_res_forward() {
     let _ = tracing_subscriber::fmt().try_init();
 
-    let compute = WgpuCompute::new().await.expect("Failed to create WgpuCompute");
+    let compute = WgpuCompute::new()
+        .await
+        .expect("Failed to create WgpuCompute");
 
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
@@ -19,13 +21,8 @@ async fn test_block_attn_res_forward() {
     config.num_layers = config.num_blocks * config.block_size;
     config.intermediate_dim = 4 * hidden_dim;
 
-    let model = BlockAttnResModel::new(
-        Arc::clone(&device),
-        Arc::clone(&queue),
-        config,
-        1000,
-    )
-    .expect("Failed to create model");
+    let model = BlockAttnResModel::new(Arc::clone(&device), Arc::clone(&queue), config, 1000)
+        .expect("Failed to create model");
 
     let batch_size: u32 = 1;
     let input_bytes = batch_size as usize * hidden_dim * std::mem::size_of::<f32>();
@@ -99,7 +96,9 @@ async fn test_block_attn_res_forward() {
 async fn test_block_attn_res_forward_is_causal_gpu() {
     use ferrisres::compute::GpuBuffer;
 
-    let compute = WgpuCompute::new().await.expect("Failed to create WgpuCompute");
+    let compute = WgpuCompute::new()
+        .await
+        .expect("Failed to create WgpuCompute");
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
 

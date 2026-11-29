@@ -29,8 +29,10 @@ fn tiny_config() -> F32Config {
 }
 
 fn scratch_dir(tag: &str) -> PathBuf {
-    let nanos =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let dir = std::env::temp_dir().join(format!(
         "ferrisres-export-{}-{}-{}",
         std::process::id(),
@@ -60,7 +62,10 @@ fn train_tiny(dir: &Path) -> PathBuf {
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
-    assert!(report.params_changed, "the training loop must move parameters");
+    assert!(
+        report.params_changed,
+        "the training loop must move parameters"
+    );
     report.checkpoint
 }
 
@@ -143,11 +148,15 @@ fn every_checkpoint_tensor_round_trips_exactly() {
     }
 
     // Every checkpoint tensor except one layer_scalar per layer is in weights.
-    assert_eq!(compared, checkpoint.tensors.len() - checkpoint.config.num_layers);
+    assert_eq!(
+        compared,
+        checkpoint.tensors.len() - checkpoint.config.num_layers
+    );
 
     // The synthetic projection is the identity, and every dtype is F32.
-    let identity =
-        mmap.get_tensor_f32("block_config.attn_res_proj").expect("synthetic attn_res_proj");
+    let identity = mmap
+        .get_tensor_f32("block_config.attn_res_proj")
+        .expect("synthetic attn_res_proj");
     let hidden = checkpoint.config.hidden;
     assert_eq!(identity.len(), hidden * hidden);
     for i in 0..hidden {
@@ -233,8 +242,14 @@ fn config_fields_round_trip_and_loader_accepts_them() {
         assert_eq!(layer.num_kv_heads, expected.num_kv_heads);
         assert_eq!(layer.head_dim, expected.head_dim);
         assert_eq!(layer.q_proj.in_features(), expected.hidden);
-        assert_eq!(layer.q_proj.out_features(), expected.num_heads * expected.head_dim);
-        assert_eq!(layer.ffn_gate.as_ref().unwrap().out_features(), expected.intermediate);
+        assert_eq!(
+            layer.q_proj.out_features(),
+            expected.num_heads * expected.head_dim
+        );
+        assert_eq!(
+            layer.ffn_gate.as_ref().unwrap().out_features(),
+            expected.intermediate
+        );
     }
 
     std::fs::remove_dir_all(&dir).ok();
@@ -255,15 +270,25 @@ fn exported_model_generates_deterministically_on_cpu() {
     for _ in 0..4 {
         let logits = model.forward(&ids);
         assert_eq!(logits.len(), ids.len() * vocab);
-        assert!(logits.iter().all(|v| v.is_finite()), "logits must be finite");
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "logits must be finite"
+        );
         let last = &logits[(ids.len() - 1) * vocab..ids.len() * vocab];
-        let (next, _) =
-            last.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+        let (next, _) = last
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
         assert!((next as usize) < vocab);
         ids.push(next as u32);
     }
 
-    assert_eq!(ids.len(), prompt_len + 4, "must generate at least a few tokens");
+    assert_eq!(
+        ids.len(),
+        prompt_len + 4,
+        "must generate at least a few tokens"
+    );
     assert!(ids[prompt_len..].iter().all(|&id| (id as usize) < vocab));
 
     // Greedy decoding from the same prompt is deterministic.
@@ -272,9 +297,12 @@ fn exported_model_generates_deterministically_on_cpu() {
         for _ in 0..3 {
             let logits = model.forward(&ids);
             let last = &logits[(ids.len() - 1) * vocab..ids.len() * vocab];
-            let next =
-                last.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0
-                    as u32;
+            let next = last
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0 as u32;
             ids.push(next);
         }
         ids

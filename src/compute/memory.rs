@@ -298,9 +298,10 @@ impl MemoryPool {
     }
 
     pub fn get(&self, size: usize) -> Result<GpuBuffer> {
-        let mut pools = self.pools.lock().map_err(|e| {
-            FerrisResError::Device(format!("Memory pool lock poisoned: {}", e))
-        })?;
+        let mut pools = self
+            .pools
+            .lock()
+            .map_err(|e| FerrisResError::Device(format!("Memory pool lock poisoned: {}", e)))?;
 
         if let Some(bucket) = pools.get_mut(&size) {
             if let Some(buffer) = bucket.pop() {
@@ -371,12 +372,7 @@ impl TiledCompute {
         count.min(self.max_tiles as u64) as u32
     }
 
-    pub fn tile_dims(
-        &self,
-        rows: u32,
-        cols: u32,
-        elem_size: u32,
-    ) -> Vec<(u32, u32)> {
+    pub fn tile_dims(&self, rows: u32, cols: u32, elem_size: u32) -> Vec<(u32, u32)> {
         let total_bytes = rows as u64 * cols as u64 * elem_size as u64;
         let tiles = self.tile_count(total_bytes);
         if tiles <= 1 {
@@ -424,10 +420,7 @@ impl ComputeDispatcher {
         }
     }
 
-    pub fn from_profile_with_capability(
-        profile: &DeviceProfile,
-        capability: &Capability,
-    ) -> Self {
+    pub fn from_profile_with_capability(profile: &DeviceProfile, capability: &Capability) -> Self {
         match profile.compute_mode() {
             ComputeMode::FullGpu => ComputeDispatcher::FullGpu,
             ComputeMode::Tiled => ComputeDispatcher::Tiled(TiledCompute::new(capability)),

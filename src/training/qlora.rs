@@ -20,8 +20,8 @@ use crate::training::lora::{LoraConfig, LoraLayer};
 /// NF4 quantization: 4-bit normal float quantiles.
 /// Maps f32 values to 16 quantile levels optimized for normally-distributed weights.
 pub const NF4_LEVELS: [f32; 16] = [
-    -1.0000, -0.6962, -0.5251, -0.3949, -0.2844, -0.1850, -0.0929, 0.0000,
-     0.0593,  0.1463,  0.2629,  0.3839,  0.5046,  0.6589,  0.8399, 1.0000,
+    -1.0000, -0.6962, -0.5251, -0.3949, -0.2844, -0.1850, -0.0929, 0.0000, 0.0593, 0.1463, 0.2629,
+    0.3839, 0.5046, 0.6589, 0.8399, 1.0000,
 ];
 
 /// Quantize an f32 value to NF4 (returns 4-bit index 0..15).
@@ -60,7 +60,9 @@ pub fn quantize_nf4_block(data: &[f32], block_size: usize) -> (Vec<u8>, Vec<f32>
         let mut max_abs = 0.0f32;
         for &v in &data[start..end] {
             let abs = v.abs();
-            if abs > max_abs { max_abs = abs; }
+            if abs > max_abs {
+                max_abs = abs;
+            }
         }
         let scale = if max_abs > 0.0 { max_abs } else { 1.0 };
         scales.push(scale);
@@ -137,13 +139,18 @@ impl DoubleQuantizedScales {
         let mut max_abs = 0.0f32;
         for &s in scales {
             let abs = s.abs();
-            if abs > max_abs { max_abs = abs; }
+            if abs > max_abs {
+                max_abs = abs;
+            }
         }
         let second_scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-        let quantized: Vec<i8> = scales.iter().map(|&s| {
-            let q = (s / second_scale).round() as i32;
-            q.clamp(-128, 127) as i8
-        }).collect();
+        let quantized: Vec<i8> = scales
+            .iter()
+            .map(|&s| {
+                let q = (s / second_scale).round() as i32;
+                q.clamp(-128, 127) as i8
+            })
+            .collect();
 
         Self {
             quantized_scales: quantized,
@@ -154,7 +161,10 @@ impl DoubleQuantizedScales {
 
     /// Dequantize INT8 scales back to f32.
     pub fn dequantize(&self) -> Vec<f32> {
-        self.quantized_scales.iter().map(|&q| q as f32 * self.second_scale).collect()
+        self.quantized_scales
+            .iter()
+            .map(|&q| q as f32 * self.second_scale)
+            .collect()
     }
 }
 
@@ -247,7 +257,9 @@ impl QuantizedLoraLayer {
 
     /// Merge LoRA adapter into dequantized weights (for deployment).
     pub fn merge(&mut self) {
-        if self.merged { return; }
+        if self.merged {
+            return;
+        }
         let mut dequant = self.dequantize_weights();
         self.lora.merge_into(&mut dequant);
         // Re-quantize (note: this loses some precision — for deployment only)
@@ -259,7 +271,9 @@ impl QuantizedLoraLayer {
 
     /// Unmerge LoRA from weights.
     pub fn unmerge(&mut self) {
-        if !self.merged { return; }
+        if !self.merged {
+            return;
+        }
         let mut dequant = self.dequantize_weights();
         self.lora.unmerge_from(&mut dequant);
         let (packed, scales) = quantize_nf4_block(&dequant, self.block_size);
@@ -339,7 +353,13 @@ mod tests {
             let idx = quantize_nf4(v, 1.0, 0.0);
             let recovered = dequantize_nf4(idx, 1.0, 0.0);
             let err = (v - recovered).abs();
-            assert!(err < 0.3, "NF4 error too large: {} → {} (err={})", v, recovered, err);
+            assert!(
+                err < 0.3,
+                "NF4 error too large: {} → {} (err={})",
+                v,
+                recovered,
+                err
+            );
         }
     }
 
@@ -353,7 +373,9 @@ mod tests {
 
     #[test]
     fn test_nf4_block_round_trip() {
-        let data: Vec<f32> = (0..256).map(|i| ((i as f32 - 128.0) / 128.0).sin()).collect();
+        let data: Vec<f32> = (0..256)
+            .map(|i| ((i as f32 - 128.0) / 128.0).sin())
+            .collect();
         let (packed, scales) = quantize_nf4_block(&data, 64);
         let recovered = dequantize_nf4_block(&packed, &scales, 64, 256);
 
@@ -388,7 +410,13 @@ mod tests {
         // INT8 quantization of scales should be fairly accurate
         for (orig, &rec) in scales.iter().zip(recovered.iter()) {
             let err = (orig - rec).abs();
-            assert!(err < 0.05, "Double quant error: {} vs {} (err={})", orig, rec, err);
+            assert!(
+                err < 0.05,
+                "Double quant error: {} vs {} (err={})",
+                orig,
+                rec,
+                err
+            );
         }
     }
 
@@ -410,7 +438,11 @@ mod tests {
         let layer = QuantizedLoraLayer::new(&weights, 1024, 1024, 64, &lora_config);
 
         let savings = layer.memory_savings();
-        assert!(savings > 2.0, "QLoRA should save >2x memory, got {}x", savings);
+        assert!(
+            savings > 2.0,
+            "QLoRA should save >2x memory, got {}x",
+            savings
+        );
     }
 
     #[test]
@@ -421,7 +453,11 @@ mod tests {
 
         let frac = layer.trainable_fraction();
         // rank=8, 64×8×2 = 1024 params out of 4096+1024=5120
-        assert!(frac < 0.3, "Trainable fraction should be <30%, got {}%", frac * 100.0);
+        assert!(
+            frac < 0.3,
+            "Trainable fraction should be <30%, got {}%",
+            frac * 100.0
+        );
         assert!(frac > 0.0);
     }
 
@@ -471,10 +507,12 @@ mod tests {
         let layer = QuantizedLoraLayer::new(&weights, 64, 64, 64, &lora_config);
 
         let fp16_bytes = 4096 * 2; // 8192 bytes
-        let qlora_bytes = layer.packed_size_bytes()
-            + layer.block_scales.len() * 4
-            + layer.trainable_params() * 4;
+        let qlora_bytes =
+            layer.packed_size_bytes() + layer.block_scales.len() * 4 + layer.trainable_params() * 4;
 
-        assert!(qlora_bytes < fp16_bytes, "QLoRA should use less memory than FP16");
+        assert!(
+            qlora_bytes < fp16_bytes,
+            "QLoRA should use less memory than FP16"
+        );
     }
 }

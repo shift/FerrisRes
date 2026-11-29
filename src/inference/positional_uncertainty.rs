@@ -150,18 +150,18 @@ impl PositionalUncertaintyTracker {
 
         let count = observations.len() as u32;
         let mean_entropy = observations.iter().sum::<f32>() / count as f32;
-        let max_entropy = observations.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max_entropy = observations
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
         let min_entropy = observations.iter().copied().fold(f32::INFINITY, f32::min);
 
         // Compute trend: compare last third to first third
         let n = observations.len();
         let third = n / 3;
-        let first_third_mean: f32 = observations[..third]
-            .iter()
-            .sum::<f32>() / third.max(1) as f32;
-        let last_third_mean: f32 = observations[n - third.max(1)..]
-            .iter()
-            .sum::<f32>() / third.max(1) as f32;
+        let first_third_mean: f32 = observations[..third].iter().sum::<f32>() / third.max(1) as f32;
+        let last_third_mean: f32 =
+            observations[n - third.max(1)..].iter().sum::<f32>() / third.max(1) as f32;
         let trend = last_third_mean - first_third_mean;
 
         Some(PositionStats {
@@ -204,10 +204,10 @@ impl PositionalUncertaintyTracker {
                 // Compute trend for this bin
                 let n = observations.len();
                 let third = n / 3;
-                let first_mean: f32 = observations[..third.max(1)]
-                    .iter().sum::<f32>() / third.max(1) as f32;
-                let last_mean: f32 = observations[n - third.max(1)..]
-                    .iter().sum::<f32>() / third.max(1) as f32;
+                let first_mean: f32 =
+                    observations[..third.max(1)].iter().sum::<f32>() / third.max(1) as f32;
+                let last_mean: f32 =
+                    observations[n - third.max(1)..].iter().sum::<f32>() / third.max(1) as f32;
                 let _trend = last_mean - first_mean;
 
                 let priority = if is_degraded {
@@ -231,7 +231,11 @@ impl PositionalUncertaintyTracker {
         }
 
         // Sort by priority (highest first), take top-N
-        candidates.sort_by(|a, b| b.priority.partial_cmp(&a.priority).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         self.goals = candidates.into_iter().take(self.config.max_goals).collect();
 
         &self.goals
@@ -325,7 +329,10 @@ mod tests {
         }
 
         let goals = tracker.generate_goals();
-        assert!(goals.is_empty(), "Should have no goals when entropy is low and stable");
+        assert!(
+            goals.is_empty(),
+            "Should have no goals when entropy is low and stable"
+        );
     }
 
     #[test]

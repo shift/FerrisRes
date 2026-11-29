@@ -7,7 +7,9 @@
 //! Memory: 4 experts × 3 matrices × [1536×12288] = 216MB FP32 → ~13.5MB ternary
 
 use crate::model::cpu_moe::CpuMoELayer;
-use crate::model::ternary::{pack_ternary, quantize_ternary, ternary_matmul, ternary_matmul_decode};
+use crate::model::ternary::{
+    pack_ternary, quantize_ternary, ternary_matmul, ternary_matmul_decode,
+};
 
 /// A single ternary-quantized weight matrix: (packed 2-bit data, absmean scale, unpacked values).
 #[derive(Debug, Clone)]
@@ -171,7 +173,8 @@ impl TernaryMoELayer {
             }
 
             // 3. Top-k selection
-            let mut indexed: Vec<(usize, f32)> = scores.iter().enumerate().map(|(i, &s)| (i, s)).collect();
+            let mut indexed: Vec<(usize, f32)> =
+                scores.iter().enumerate().map(|(i, &s)| (i, s)).collect();
             indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             let top_k = indexed[..self.top_k.min(indexed.len())].to_vec();
 
@@ -183,10 +186,14 @@ impl TernaryMoELayer {
 
             for &(expert_idx, score) in &top_k {
                 let gate_out = self.expert_gate[expert_idx].matmul_decode(
-                    input_row, self.intermediate_dim, self.hidden_dim,
+                    input_row,
+                    self.intermediate_dim,
+                    self.hidden_dim,
                 );
                 let up_out = self.expert_up[expert_idx].matmul_decode(
-                    input_row, self.intermediate_dim, self.hidden_dim,
+                    input_row,
+                    self.intermediate_dim,
+                    self.hidden_dim,
                 );
 
                 // Activation: GeLU or SwiGLU
@@ -208,11 +215,17 @@ impl TernaryMoELayer {
 
                 // Down projection: intermediate → hidden_dim
                 let down_out = self.expert_down[expert_idx].matmul_decode(
-                    &intermediate, self.hidden_dim, self.intermediate_dim,
+                    &intermediate,
+                    self.hidden_dim,
+                    self.intermediate_dim,
                 );
 
                 // Weighted sum into output
-                let weight = if weight_sum > 0.0 { score / weight_sum } else { score };
+                let weight = if weight_sum > 0.0 {
+                    score / weight_sum
+                } else {
+                    score
+                };
                 for j in 0..self.hidden_dim {
                     output_row[j] += weight * down_out[j];
                 }
@@ -225,9 +238,21 @@ impl TernaryMoELayer {
     /// Total memory usage in bytes (all expert weights + router).
     pub fn memory_bytes(&self) -> usize {
         let router = self.gate_weights.len() * 4;
-        let experts: usize = self.expert_gate.iter().map(|w| w.memory_bytes()).sum::<usize>()
-            + self.expert_up.iter().map(|w| w.memory_bytes()).sum::<usize>()
-            + self.expert_down.iter().map(|w| w.memory_bytes()).sum::<usize>();
+        let experts: usize = self
+            .expert_gate
+            .iter()
+            .map(|w| w.memory_bytes())
+            .sum::<usize>()
+            + self
+                .expert_up
+                .iter()
+                .map(|w| w.memory_bytes())
+                .sum::<usize>()
+            + self
+                .expert_down
+                .iter()
+                .map(|w| w.memory_bytes())
+                .sum::<usize>();
         router + experts
     }
 
@@ -242,7 +267,11 @@ impl TernaryMoELayer {
     pub fn compression_ratio(&self) -> f32 {
         let fp32 = self.fp32_equivalent_bytes() as f32;
         let actual = self.memory_bytes() as f32;
-        if actual > 0.0 { fp32 / actual } else { 1.0 }
+        if actual > 0.0 {
+            fp32 / actual
+        } else {
+            1.0
+        }
     }
 
     /// Drop unpacked ternary values from all experts to save memory.
@@ -275,7 +304,9 @@ mod tests {
             .collect();
 
         let make_expert_weights = |base: f32, size: usize| -> Vec<f32> {
-            (0..size).map(|i| ((i as f32 + base) * 0.05).sin()).collect()
+            (0..size)
+                .map(|i| ((i as f32 + base) * 0.05).sin())
+                .collect()
         };
 
         let expert_gate: Vec<TernaryExpert> = (0..num_experts)
@@ -363,7 +394,11 @@ mod tests {
 
         let ratio = ternary.compression_ratio();
         // With packed + unpacked stored, ratio should be > 2x
-        assert!(ratio > 2.0, "compression ratio should be > 2x, got {}", ratio);
+        assert!(
+            ratio > 2.0,
+            "compression ratio should be > 2x, got {}",
+            ratio
+        );
     }
 
     #[test]
@@ -375,10 +410,17 @@ mod tests {
         ternary.drop_all_unpacked();
         let after = ternary.memory_bytes();
 
-        assert!(after < before, "memory should decrease after dropping unpacked");
+        assert!(
+            after < before,
+            "memory should decrease after dropping unpacked"
+        );
 
         let ratio = ternary.compression_ratio();
-        assert!(ratio > 8.0, "packed-only ratio should be > 8x, got {}", ratio);
+        assert!(
+            ratio > 8.0,
+            "packed-only ratio should be > 8x, got {}",
+            ratio
+        );
     }
 
     #[test]
@@ -393,16 +435,40 @@ mod tests {
         };
 
         let expert_gate = vec![
-            TernaryExpert::from_fp32(&make_weights(0.0, intermediate_dim * hidden_dim), intermediate_dim, hidden_dim),
-            TernaryExpert::from_fp32(&make_weights(1.0, intermediate_dim * hidden_dim), intermediate_dim, hidden_dim),
+            TernaryExpert::from_fp32(
+                &make_weights(0.0, intermediate_dim * hidden_dim),
+                intermediate_dim,
+                hidden_dim,
+            ),
+            TernaryExpert::from_fp32(
+                &make_weights(1.0, intermediate_dim * hidden_dim),
+                intermediate_dim,
+                hidden_dim,
+            ),
         ];
         let expert_up = vec![
-            TernaryExpert::from_fp32(&make_weights(0.5, intermediate_dim * hidden_dim), intermediate_dim, hidden_dim),
-            TernaryExpert::from_fp32(&make_weights(1.5, intermediate_dim * hidden_dim), intermediate_dim, hidden_dim),
+            TernaryExpert::from_fp32(
+                &make_weights(0.5, intermediate_dim * hidden_dim),
+                intermediate_dim,
+                hidden_dim,
+            ),
+            TernaryExpert::from_fp32(
+                &make_weights(1.5, intermediate_dim * hidden_dim),
+                intermediate_dim,
+                hidden_dim,
+            ),
         ];
         let expert_down = vec![
-            TernaryExpert::from_fp32(&make_weights(0.0, hidden_dim * intermediate_dim), hidden_dim, intermediate_dim),
-            TernaryExpert::from_fp32(&make_weights(1.0, hidden_dim * intermediate_dim), hidden_dim, intermediate_dim),
+            TernaryExpert::from_fp32(
+                &make_weights(0.0, hidden_dim * intermediate_dim),
+                hidden_dim,
+                intermediate_dim,
+            ),
+            TernaryExpert::from_fp32(
+                &make_weights(1.0, hidden_dim * intermediate_dim),
+                hidden_dim,
+                intermediate_dim,
+            ),
         ];
 
         let moe_gelu = CpuMoELayer {
@@ -437,8 +503,13 @@ mod tests {
         let out_swiglu = ternary_swiglu.forward(&input, 1);
 
         // GeLU and SwiGLU should produce different outputs
-        let any_different = out_gelu.iter().zip(out_swiglu.iter())
+        let any_different = out_gelu
+            .iter()
+            .zip(out_swiglu.iter())
             .any(|(a, b)| (a - b).abs() > 1e-6);
-        assert!(any_different, "GeLU and SwiGLU should produce different outputs");
+        assert!(
+            any_different,
+            "GeLU and SwiGLU should produce different outputs"
+        );
     }
 }

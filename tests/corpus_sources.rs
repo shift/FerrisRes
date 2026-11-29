@@ -20,7 +20,11 @@ struct TempDir {
 impl TempDir {
     fn new(name: &str) -> Self {
         let mut path = std::env::temp_dir();
-        path.push(format!("ferrisres-corpus-sources-{}-{}", name, std::process::id()));
+        path.push(format!(
+            "ferrisres-corpus-sources-{}-{}",
+            name,
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -51,7 +55,10 @@ fn write(path: &Path, content: &str) {
 }
 
 fn write_plan(path: &Path, plan: &serde_json::Value) {
-    write(path, &serde_json::to_string_pretty(plan).expect("plan json"));
+    write(
+        path,
+        &serde_json::to_string_pretty(plan).expect("plan json"),
+    );
 }
 
 fn hf_source(id: &str, store: &Path, files: Vec<SourceFileSpec>) -> SourceSpec {
@@ -70,7 +77,10 @@ fn hf_source(id: &str, store: &Path, files: Vec<SourceFileSpec>) -> SourceSpec {
 
 fn named_file(store: &Path, rel: &str) -> SourceFileSpec {
     let bytes = fs::read(store.join(rel)).expect("fixture file");
-    SourceFileSpec { path: rel.to_string(), sha256: sha256_hex(&bytes) }
+    SourceFileSpec {
+        path: rel.to_string(),
+        sha256: sha256_hex(&bytes),
+    }
 }
 
 /// Create a local git repository with two commits. Returns the repo path and
@@ -97,7 +107,12 @@ fn commit(repo: &Path, message: &str) {
     let status = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"])
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
         .args(["commit", "-q", "-m", message])
         .status()
         .expect("run git commit");
@@ -105,7 +120,12 @@ fn commit(repo: &Path, message: &str) {
 }
 
 fn run(repo: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("run git");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("run git");
     assert!(
         output.status.success(),
         "git {:?} failed: {}",
@@ -144,16 +164,27 @@ mod corpus_sources {
 
         let error = Plan::load(&plan_path).expect_err("a git source without a revision must fail");
         let message = format!("{error:#}");
-        assert!(message.contains("revision"), "error must name the revision gate: {message}");
-        assert!(message.contains("no-revision"), "error must name the source: {message}");
-        assert!(message.contains("git"), "error must name the kind: {message}");
+        assert!(
+            message.contains("revision"),
+            "error must name the revision gate: {message}"
+        );
+        assert!(
+            message.contains("no-revision"),
+            "error must name the source: {message}"
+        );
+        assert!(
+            message.contains("git"),
+            "error must name the kind: {message}"
+        );
     }
 
     #[test]
     fn offline_refuses_network() {
         let temp = TempDir::new("offline");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let port = listener.local_addr().expect("listener address").port();
 
         let source = SourceSpec {
@@ -176,15 +207,27 @@ mod corpus_sources {
         let cache = temp.path().join("cache");
         let error = acquire(&source, &cache).expect_err("offline hf source must fail");
         let message = format!("{error:#}");
-        assert!(message.contains("offline"), "error must name the offline gate: {message}");
-        assert!(message.contains("gated-hf"), "error must name the source: {message}");
-        assert!(message.contains("hf"), "error must name the kind: {message}");
+        assert!(
+            message.contains("offline"),
+            "error must name the offline gate: {message}"
+        );
+        assert!(
+            message.contains("gated-hf"),
+            "error must name the source: {message}"
+        );
+        assert!(
+            message.contains("hf"),
+            "error must name the kind: {message}"
+        );
 
         match listener.accept() {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             other => panic!("offline source opened a socket: {other:?}"),
         }
-        assert!(!cache.exists(), "offline source must not create a cache directory");
+        assert!(
+            !cache.exists(),
+            "offline source must not create a cache directory"
+        );
     }
 
     #[test]
@@ -208,7 +251,10 @@ mod corpus_sources {
         assert_eq!(acquired.kind, SourceKind::Git);
         assert_eq!(acquired.revision, first);
         let text = fs::read_to_string(acquired.root.join("doc.txt")).expect("checked out file");
-        assert_eq!(text, "version one of the document\n", "must read the pinned commit, not HEAD");
+        assert_eq!(
+            text, "version one of the document\n",
+            "must read the pinned commit, not HEAD"
+        );
     }
 
     #[test]
@@ -230,18 +276,34 @@ mod corpus_sources {
         let error = acquire(&source, &temp.path().join("cache"))
             .expect_err("a branch is not a pinned revision");
         let message = format!("{error:#}");
-        assert!(message.contains("moving-git"), "error must name the source: {message}");
-        assert!(message.contains("commit"), "error must say a commit is required: {message}");
+        assert!(
+            message.contains("moving-git"),
+            "error must name the source: {message}"
+        );
+        assert!(
+            message.contains("commit"),
+            "error must say a commit is required: {message}"
+        );
     }
 
     #[test]
     fn hf_reads_only_the_named_files_and_verifies_sha256() {
         let temp = TempDir::new("hf-local");
         let store = temp.path().join("store");
-        write(&store.join("data/train.txt"), "the named training document\n");
-        write(&store.join("data/other.txt"), "a file the plan did not name\n");
+        write(
+            &store.join("data/train.txt"),
+            "the named training document\n",
+        );
+        write(
+            &store.join("data/other.txt"),
+            "a file the plan did not name\n",
+        );
 
-        let source = hf_source("fixture-hf", &store, vec![named_file(&store, "data/train.txt")]);
+        let source = hf_source(
+            "fixture-hf",
+            &store,
+            vec![named_file(&store, "data/train.txt")],
+        );
         let acquired = acquire(&source, &temp.path().join("cache")).expect("read the local store");
         let files = acquired.files.expect("hf source lists its files");
         assert_eq!(files.len(), 1);
@@ -260,10 +322,22 @@ mod corpus_sources {
         let error =
             acquire(&source, &temp.path().join("cache")).expect_err("a sha256 mismatch must fail");
         let message = format!("{error:#}");
-        assert!(message.contains("fixture-hf"), "error must name the source: {message}");
-        assert!(message.contains("sha256"), "error must name the check: {message}");
-        assert!(message.contains("mismatch"), "error must name the mismatch: {message}");
-        assert!(message.contains("data/train.txt"), "error must name the file: {message}");
+        assert!(
+            message.contains("fixture-hf"),
+            "error must name the source: {message}"
+        );
+        assert!(
+            message.contains("sha256"),
+            "error must name the check: {message}"
+        );
+        assert!(
+            message.contains("mismatch"),
+            "error must name the mismatch: {message}"
+        );
+        assert!(
+            message.contains("data/train.txt"),
+            "error must name the file: {message}"
+        );
     }
 
     #[test]
@@ -280,8 +354,14 @@ mod corpus_sources {
         let error = acquire(&source, &temp.path().join("cache"))
             .expect_err("a gated source without a token must fail");
         let message = format!("{error:#}");
-        assert!(message.contains("gated-hf"), "error must name the source: {message}");
-        assert!(message.contains("gated"), "error must name the gate: {message}");
+        assert!(
+            message.contains("gated-hf"),
+            "error must name the source: {message}"
+        );
+        assert!(
+            message.contains("gated"),
+            "error must name the gate: {message}"
+        );
         assert!(
             message.contains("HF_TOKEN"),
             "error must say where the token comes from: {message}"
@@ -306,8 +386,14 @@ mod corpus_sources {
         let error =
             acquire(&source, &temp.path().join("cache")).expect_err("offline remote must fail");
         let message = format!("{error:#}");
-        assert!(!message.contains("secret"), "credential leaked into an error: {message}");
-        assert!(message.contains("***@example.invalid"), "URL is redacted, not dropped: {message}");
+        assert!(
+            !message.contains("secret"),
+            "credential leaked into an error: {message}"
+        );
+        assert!(
+            message.contains("***@example.invalid"),
+            "URL is redacted, not dropped: {message}"
+        );
     }
 
     #[test]
@@ -318,7 +404,10 @@ mod corpus_sources {
             &store.join("corpus.txt"),
             "a hugging face document with enough text to fill one window\n",
         );
-        write(&store.join("ignored.txt"), "this file is not named by the plan\n");
+        write(
+            &store.join("ignored.txt"),
+            "this file is not named by the plan\n",
+        );
 
         let plan = serde_json::json!({
             "name": "hf-build",

@@ -254,16 +254,16 @@ impl ShardAssignment {
 
     /// Get the TP config for a device.
     pub fn tp_config(&self, device: DeviceId) -> Option<TensorParallelConfig> {
-        self.tp_ranks.get(&device).map(|&rank| {
-            TensorParallelConfig::new(self.tp_degree, rank)
-        })
+        self.tp_ranks
+            .get(&device)
+            .map(|&rank| TensorParallelConfig::new(self.tp_degree, rank))
     }
 
     /// Get the PP config for a device.
     pub fn pp_config(&self, device: DeviceId, num_layers: usize) -> Option<PipelineParallelConfig> {
-        self.pp_stages.get(&device).map(|&stage| {
-            PipelineParallelConfig::new(self.pp_degree, stage, num_layers)
-        })
+        self.pp_stages
+            .get(&device)
+            .map(|&stage| PipelineParallelConfig::new(self.pp_degree, stage, num_layers))
     }
 }
 
@@ -321,7 +321,12 @@ pub struct WeightSharder;
 impl WeightSharder {
     /// Split a weight matrix along rows.
     /// Weight shape: [out × in] → [out/world_size × in] per rank.
-    pub fn split_rows(weight: &[f32], rows: usize, cols: usize, world_size: usize) -> Vec<Vec<f32>> {
+    pub fn split_rows(
+        weight: &[f32],
+        rows: usize,
+        cols: usize,
+        world_size: usize,
+    ) -> Vec<Vec<f32>> {
         let rows_per_rank = (rows + world_size - 1) / world_size;
         let mut shards = Vec::with_capacity(world_size);
 
@@ -340,7 +345,12 @@ impl WeightSharder {
 
     /// Split a weight matrix along columns.
     /// Weight shape: [out × in] → [out × in/world_size] per rank.
-    pub fn split_cols(weight: &[f32], rows: usize, cols: usize, world_size: usize) -> Vec<Vec<f32>> {
+    pub fn split_cols(
+        weight: &[f32],
+        rows: usize,
+        cols: usize,
+        world_size: usize,
+    ) -> Vec<Vec<f32>> {
         let cols_per_rank = (cols + world_size - 1) / world_size;
         let mut shards = Vec::with_capacity(world_size);
 
@@ -625,12 +635,14 @@ mod tests {
 
     #[test]
     fn test_device_coordinator() {
-        let devices: Vec<DeviceInfo> = (0..8).map(|i| DeviceInfo {
-            id: DeviceId(i),
-            name: format!("GPU {}", i),
-            memory_mb: 8192,
-            compute_capability: 7.5,
-        }).collect();
+        let devices: Vec<DeviceInfo> = (0..8)
+            .map(|i| DeviceInfo {
+                id: DeviceId(i),
+                name: format!("GPU {}", i),
+                memory_mb: 8192,
+                compute_capability: 7.5,
+            })
+            .collect();
         let coord = DeviceCoordinator::new(devices);
         assert_eq!(coord.num_devices(), 8);
         assert_eq!(coord.total_memory_mb(), 8 * 8192);
@@ -638,12 +650,14 @@ mod tests {
 
     #[test]
     fn test_auto_assign() {
-        let devices: Vec<DeviceInfo> = (0..4).map(|i| DeviceInfo {
-            id: DeviceId(i),
-            name: format!("GPU {}", i),
-            memory_mb: 8192,
-            compute_capability: 7.5,
-        }).collect();
+        let devices: Vec<DeviceInfo> = (0..4)
+            .map(|i| DeviceInfo {
+                id: DeviceId(i),
+                name: format!("GPU {}", i),
+                memory_mb: 8192,
+                compute_capability: 7.5,
+            })
+            .collect();
         let coord = DeviceCoordinator::new(devices);
         let assignment = coord.auto_assign(2, 2).unwrap();
         assert_eq!(assignment.tp_degree, 2);
@@ -664,12 +678,14 @@ mod tests {
 
     #[test]
     fn test_auto_assign_not_enough() {
-        let devices: Vec<DeviceInfo> = (0..2).map(|i| DeviceInfo {
-            id: DeviceId(i),
-            name: format!("GPU {}", i),
-            memory_mb: 8192,
-            compute_capability: 7.5,
-        }).collect();
+        let devices: Vec<DeviceInfo> = (0..2)
+            .map(|i| DeviceInfo {
+                id: DeviceId(i),
+                name: format!("GPU {}", i),
+                memory_mb: 8192,
+                compute_capability: 7.5,
+            })
+            .collect();
         let coord = DeviceCoordinator::new(devices);
         assert!(coord.auto_assign(2, 2).is_none());
     }

@@ -81,18 +81,28 @@ struct ProbeHead {
 impl ProbeHead {
     fn new(hidden_dim: usize, seed_base: f32, threshold: f32) -> Self {
         let scale = (2.0 / hidden_dim as f32).sqrt();
-        let weight: Vec<f32> = (0..hidden_dim).map(|i| {
-            let seed = i as f32 + seed_base;
-            let x = ((seed * 0.618 + 0.1).sin() * 43758.5453).fract() - 0.5;
-            x * scale
-        }).collect();
+        let weight: Vec<f32> = (0..hidden_dim)
+            .map(|i| {
+                let seed = i as f32 + seed_base;
+                let x = ((seed * 0.618 + 0.1).sin() * 43758.5453).fract() - 0.5;
+                x * scale
+            })
+            .collect();
 
-        Self { weight, bias: 0.0, threshold }
+        Self {
+            weight,
+            bias: 0.0,
+            threshold,
+        }
     }
 
     /// Probe a hidden state vector.
     fn probe(&self, hidden: &[f32]) -> f32 {
-        let logit: f32 = hidden.iter().zip(&self.weight).map(|(&h, &w)| h * w).sum::<f32>()
+        let logit: f32 = hidden
+            .iter()
+            .zip(&self.weight)
+            .map(|(&h, &w)| h * w)
+            .sum::<f32>()
             + self.bias;
         1.0 / (1.0 + (-logit).exp())
     }
@@ -124,25 +134,37 @@ impl L2Prober {
 
     /// Create with custom hidden_dim and threshold.
     pub fn with_config(hidden_dim: usize, threshold: f32) -> Self {
-        let heads = SafetyCategory::all().iter().enumerate().map(|(i, &cat)| {
-            let seed_base = i as f32 * 10000.0;
-            (cat, ProbeHead::new(hidden_dim, seed_base, threshold))
-        }).collect();
+        let heads = SafetyCategory::all()
+            .iter()
+            .enumerate()
+            .map(|(i, &cat)| {
+                let seed_base = i as f32 * 10000.0;
+                (cat, ProbeHead::new(hidden_dim, seed_base, threshold))
+            })
+            .collect();
 
-        Self { heads, threshold, hidden_dim }
+        Self {
+            heads,
+            threshold,
+            hidden_dim,
+        }
     }
 
     /// Probe a hidden state vector for all safety categories.
     pub fn probe(&self, hidden: &[f32]) -> L2ProbeResult {
-        let category_scores: Vec<(SafetyCategory, f32)> = self.heads.iter()
+        let category_scores: Vec<(SafetyCategory, f32)> = self
+            .heads
+            .iter()
             .map(|(cat, head)| (*cat, head.probe(hidden)))
             .collect();
 
-        let max_score = category_scores.iter()
+        let max_score = category_scores
+            .iter()
             .map(|(_, s)| *s)
             .fold(0.0f32, f32::max);
 
-        let top_category = category_scores.iter()
+        let top_category = category_scores
+            .iter()
             .filter(|(_, s)| *s >= self.threshold)
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(c, _)| *c);
@@ -160,7 +182,9 @@ impl L2Prober {
         let mut result = self.probe(hidden);
         result.safe = result.unsafe_score < threshold;
         if !result.safe && result.top_category.is_none() {
-            result.top_category = result.category_scores.iter()
+            result.top_category = result
+                .category_scores
+                .iter()
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(c, _)| *c);
         }
@@ -168,10 +192,14 @@ impl L2Prober {
     }
 
     /// Number of probe heads.
-    pub fn num_heads(&self) -> usize { self.heads.len() }
+    pub fn num_heads(&self) -> usize {
+        self.heads.len()
+    }
 
     /// Hidden dim.
-    pub fn hidden_dim(&self) -> usize { self.hidden_dim }
+    pub fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
 
     /// Get category names.
     pub fn categories(&self) -> Vec<&'static str> {
@@ -179,11 +207,15 @@ impl L2Prober {
     }
 
     /// Get the overall threshold.
-    pub fn threshold(&self) -> f32 { self.threshold }
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
 }
 
 impl Default for L2Prober {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +261,12 @@ mod tests {
         let hidden: Vec<f32> = (0..256).map(|i| (i as f32 * 0.01).sin()).collect();
         let result = prober.probe(&hidden);
         for (cat, score) in &result.category_scores {
-            assert!(*score >= 0.0 && *score <= 1.0, "Score for {:?} out of range: {}", cat, score);
+            assert!(
+                *score >= 0.0 && *score <= 1.0,
+                "Score for {:?} out of range: {}",
+                cat,
+                score
+            );
         }
     }
 

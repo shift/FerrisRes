@@ -89,7 +89,11 @@ pub fn quantize_3bit(values: &[f32]) -> (Vec<u8>, f32, f32) {
     let max_val = values.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
 
     let range = max_val - min_val;
-    let scale = if range > 0.0 { (NUM_LEVELS - 1) as f32 / range } else { 0.0 };
+    let scale = if range > 0.0 {
+        (NUM_LEVELS - 1) as f32 / range
+    } else {
+        0.0
+    };
 
     let codes: Vec<u8> = values
         .iter()
@@ -254,10 +258,18 @@ impl TurboQuantKVCache {
 
         // Store scales per group
         self.k_scales[layer].push(
-            k_min.iter().zip(k_max.iter()).map(|(&mn, &mx)| [mn, mx]).collect()
+            k_min
+                .iter()
+                .zip(k_max.iter())
+                .map(|(&mn, &mx)| [mn, mx])
+                .collect(),
         );
         self.v_scales[layer].push(
-            v_min.iter().zip(v_max.iter()).map(|(&mn, &mx)| [mn, mx]).collect()
+            v_min
+                .iter()
+                .zip(v_max.iter())
+                .map(|(&mn, &mx)| [mn, mx])
+                .collect(),
         );
 
         if layer == self.num_layers - 1 {
@@ -280,8 +292,18 @@ impl TurboQuantKVCache {
             let k_codes = unpack_3bit(&self.k_cache[layer][pos], self.kv_dim);
             let v_codes = unpack_3bit(&self.v_cache[layer][pos], self.kv_dim);
 
-            let k_deq = Self::dequantize_vector(&k_codes, &self.k_scales[layer][pos], self.group_size, self.kv_dim);
-            let v_deq = Self::dequantize_vector(&v_codes, &self.v_scales[layer][pos], self.group_size, self.kv_dim);
+            let k_deq = Self::dequantize_vector(
+                &k_codes,
+                &self.k_scales[layer][pos],
+                self.group_size,
+                self.kv_dim,
+            );
+            let v_deq = Self::dequantize_vector(
+                &v_codes,
+                &self.v_scales[layer][pos],
+                self.group_size,
+                self.kv_dim,
+            );
 
             k[i * self.kv_dim..(i + 1) * self.kv_dim].copy_from_slice(&k_deq);
             v[i * self.kv_dim..(i + 1) * self.kv_dim].copy_from_slice(&v_deq);
@@ -298,8 +320,18 @@ impl TurboQuantKVCache {
 
         let k_codes = unpack_3bit(&self.k_cache[layer][pos], self.kv_dim);
         let v_codes = unpack_3bit(&self.v_cache[layer][pos], self.kv_dim);
-        let k = Self::dequantize_vector(&k_codes, &self.k_scales[layer][pos], self.group_size, self.kv_dim);
-        let v = Self::dequantize_vector(&v_codes, &self.v_scales[layer][pos], self.group_size, self.kv_dim);
+        let k = Self::dequantize_vector(
+            &k_codes,
+            &self.k_scales[layer][pos],
+            self.group_size,
+            self.kv_dim,
+        );
+        let v = Self::dequantize_vector(
+            &v_codes,
+            &self.v_scales[layer][pos],
+            self.group_size,
+            self.kv_dim,
+        );
 
         (k, v)
     }
@@ -337,8 +369,13 @@ impl TurboQuantKVCache {
     /// Compression ratio vs FP32 KV cache.
     pub fn compression_ratio(&self) -> f32 {
         let fp32_per_pos = self.kv_dim * 4 * 2; // K + V, f32
-        let actual_per_pos = self.memory_bytes() as f32 / (self.current_len * self.num_layers) as f32;
-        if actual_per_pos > 0.0 { fp32_per_pos as f32 / actual_per_pos } else { 1.0 }
+        let actual_per_pos =
+            self.memory_bytes() as f32 / (self.current_len * self.num_layers) as f32;
+        if actual_per_pos > 0.0 {
+            fp32_per_pos as f32 / actual_per_pos
+        } else {
+            1.0
+        }
     }
 
     /// Current sequence length.
@@ -358,10 +395,18 @@ impl TurboQuantKVCache {
 
     /// Reset the cache to empty.
     pub fn reset(&mut self) {
-        for layer in &mut self.k_cache { layer.clear(); }
-        for layer in &mut self.v_cache { layer.clear(); }
-        for layer in &mut self.k_scales { layer.clear(); }
-        for layer in &mut self.v_scales { layer.clear(); }
+        for layer in &mut self.k_cache {
+            layer.clear();
+        }
+        for layer in &mut self.v_cache {
+            layer.clear();
+        }
+        for layer in &mut self.k_scales {
+            layer.clear();
+        }
+        for layer in &mut self.v_scales {
+            layer.clear();
+        }
         self.current_len = 0;
     }
 
@@ -449,9 +494,12 @@ mod tests {
         let reconstructed = dequantize_3bit(&codes, min_val, max_val);
 
         // Should be a reasonable approximation
-        let mse: f32 = values.iter().zip(reconstructed.iter())
+        let mse: f32 = values
+            .iter()
+            .zip(reconstructed.iter())
             .map(|(o, r)| (o - r) * (o - r))
-            .sum::<f32>() / values.len() as f32;
+            .sum::<f32>()
+            / values.len() as f32;
         assert!(mse < 0.1, "MSE too high: {}", mse);
     }
 
@@ -476,8 +524,10 @@ mod tests {
     #[test]
     fn test_kv_cache_append_get() {
         let mut cache = TurboQuantKVCache::new(2, 16, 128, 8);
-        let k = vec![1.0f32, -0.5, 0.3, -0.1, 2.0, -1.5, 0.7, -0.3,
-                     1.1, -0.4, 0.2, -0.2, 1.8, -1.3, 0.6, -0.4];
+        let k = vec![
+            1.0f32, -0.5, 0.3, -0.1, 2.0, -1.5, 0.7, -0.3, 1.1, -0.4, 0.2, -0.2, 1.8, -1.3, 0.6,
+            -0.4,
+        ];
         let v = vec![0.5f32; 16];
 
         cache.append(0, &k, &v);
@@ -489,9 +539,12 @@ mod tests {
         assert_eq!(v_out.len(), 16);
 
         // K should approximate original
-        let mse: f32 = k.iter().zip(k_out.iter())
+        let mse: f32 = k
+            .iter()
+            .zip(k_out.iter())
             .map(|(o, r)| (o - r) * (o - r))
-            .sum::<f32>() / 16.0;
+            .sum::<f32>()
+            / 16.0;
         assert!(mse < 0.5, "K MSE too high: {}", mse);
     }
 
@@ -531,6 +584,10 @@ mod tests {
         let expected_ratio = fp32_per_pos as f32 / total_per_pos as f32; // ~16x
 
         // With actual cache
-        assert!(expected_ratio > 10.0, "expected > 10x ratio, got {}", expected_ratio);
+        assert!(
+            expected_ratio > 10.0,
+            "expected > 10x ratio, got {}",
+            expected_ratio
+        );
     }
 }

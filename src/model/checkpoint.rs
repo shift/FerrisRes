@@ -32,7 +32,7 @@ use std::path::Path;
 
 use crate::error::{FerrisResError, Result};
 use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
-use crate::model::safetensors::{TensorToWrite, SafeDtype, write_safetensors};
+use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 
 /// Model configuration stored as JSON alongside the safetensors weights.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -281,7 +281,10 @@ pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
     if let Some(ref proj) = model.ple_model_projection {
         tensors.push(TensorToWrite {
             name: "ple_model_projection".into(),
-            shape: vec![model.hidden_dim, model.hidden_size_per_layer_input * model.num_layers],
+            shape: vec![
+                model.hidden_dim,
+                model.hidden_size_per_layer_input * model.num_layers,
+            ],
             dtype: SafeDtype::BF16,
             data_f32: proj.clone(),
         });
@@ -321,17 +324,18 @@ pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
 /// - `{path}.safetensors` — model weights
 /// - `{path}.json` — model configuration
 pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
-    use crate::model::safetensors::MmapedSafetensors;
+    use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer};
     use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
     use crate::model::cpu_moe::CpuMoELayer;
-    use crate::model::cpu_block_attn_res::{CpuBlockAttnResLayer, BlockConfig};
+    use crate::model::safetensors::MmapedSafetensors;
 
     let st_path = format!("{}.safetensors", path);
     let json_path = format!("{}.json", path);
 
     // Read config
-    let config_json = std::fs::read_to_string(&json_path)
-        .map_err(|e| FerrisResError::Shape(format!("Failed to read config {}: {}", json_path, e)))?;
+    let config_json = std::fs::read_to_string(&json_path).map_err(|e| {
+        FerrisResError::Shape(format!("Failed to read config {}: {}", json_path, e))
+    })?;
     let config: BlockMoeResConfig = serde_json::from_str(&config_json)
         .map_err(|e| FerrisResError::Shape(format!("Failed to parse config: {}", e)))?;
 
@@ -346,9 +350,7 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
     };
 
     // Helper: try loading a tensor (returns None if not found)
-    let try_load = |name: &str| -> Option<Vec<f32>> {
-        mmap.get_tensor_f32(name).ok()
-    };
+    let try_load = |name: &str| -> Option<Vec<f32>> { mmap.get_tensor_f32(name).ok() };
 
     // Embedding
     let embed_tokens = load("embed_tokens")?;
@@ -368,20 +370,38 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
     for (i, lc) in config.layer_configs.iter().enumerate() {
         let pfx = format!("layers.{}", i);
 
-        let q_proj = CpuLinear::from_weight(load(&format!("{}.q_proj", pfx))?, config.hidden_dim, config.num_heads * config.head_dim);
-        let k_proj = CpuLinear::from_weight(load(&format!("{}.k_proj", pfx))?, config.hidden_dim, config.num_kv_heads * config.head_dim);
-        let v_proj = CpuLinear::from_weight(load(&format!("{}.v_proj", pfx))?, config.hidden_dim, config.num_kv_heads * config.head_dim);
-        let out_proj = CpuLinear::from_weight(load(&format!("{}.out_proj", pfx))?, config.num_heads * config.head_dim, config.hidden_dim);
+        let q_proj = CpuLinear::from_weight(
+            load(&format!("{}.q_proj", pfx))?,
+            config.hidden_dim,
+            config.num_heads * config.head_dim,
+        );
+        let k_proj = CpuLinear::from_weight(
+            load(&format!("{}.k_proj", pfx))?,
+            config.hidden_dim,
+            config.num_kv_heads * config.head_dim,
+        );
+        let v_proj = CpuLinear::from_weight(
+            load(&format!("{}.v_proj", pfx))?,
+            config.hidden_dim,
+            config.num_kv_heads * config.head_dim,
+        );
+        let out_proj = CpuLinear::from_weight(
+            load(&format!("{}.out_proj", pfx))?,
+            config.num_heads * config.head_dim,
+            config.hidden_dim,
+        );
 
         let attn_norm = CpuRmsNorm::from_weight(load(&format!("{}.attn_norm", pfx))?, 1e-6);
-        let post_attn_norm = CpuRmsNorm::from_weight(load(&format!("{}.post_attn_norm", pfx))?, 1e-6);
+        let post_attn_norm =
+            CpuRmsNorm::from_weight(load(&format!("{}.post_attn_norm", pfx))?, 1e-6);
         let pre_ffn_norm = CpuRmsNorm::from_weight(load(&format!("{}.pre_ffn_norm", pfx))?, 1e-6);
         let post_ffn_norm = CpuRmsNorm::from_weight(load(&format!("{}.post_ffn_norm", pfx))?, 1e-6);
 
         let q_norm = CpuRmsNorm::from_weight(load(&format!("{}.q_norm", pfx))?, 1e-6);
         let k_norm = CpuRmsNorm::from_weight(load(&format!("{}.k_norm", pfx))?, 1e-6);
         // v_norm — may not be stored, create default
-        let v_norm_data = mmap.get_tensor_f32(&format!("{}.v_norm", pfx))
+        let v_norm_data = mmap
+            .get_tensor_f32(&format!("{}.v_norm", pfx))
             .unwrap_or_else(|_| vec![1.0f32; config.num_kv_heads * config.head_dim]);
         let v_norm = CpuRmsNorm::from_weight(v_norm_data, 1e-6);
 
@@ -395,9 +415,21 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
                 let gate_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.gate", pfx, e))?;
                 let up_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.up", pfx, e))?;
                 let down_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.down", pfx, e))?;
-                expert_gate.push(crate::model::cpu_moe::TernaryExpert::from_fp32(&gate_fp32, lc.inter_dim, config.hidden_dim));
-                expert_up.push(crate::model::cpu_moe::TernaryExpert::from_fp32(&up_fp32, lc.inter_dim, config.hidden_dim));
-                expert_down.push(crate::model::cpu_moe::TernaryExpert::from_fp32(&down_fp32, config.hidden_dim, lc.inter_dim));
+                expert_gate.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
+                    &gate_fp32,
+                    lc.inter_dim,
+                    config.hidden_dim,
+                ));
+                expert_up.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
+                    &up_fp32,
+                    lc.inter_dim,
+                    config.hidden_dim,
+                ));
+                expert_down.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
+                    &down_fp32,
+                    config.hidden_dim,
+                    lc.inter_dim,
+                ));
             }
             Some(CpuMoELayer {
                 gate_weights,
@@ -414,14 +446,34 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
             None
         };
 
-        let ffn_gate = if !lc.has_moe { try_load(&format!("{}.ffn_gate", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim)) } else { None };
-        let ffn_up = if !lc.has_moe { try_load(&format!("{}.ffn_up", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim)) } else { None };
-        let ffn_down = if !lc.has_moe { try_load(&format!("{}.ffn_down", pfx)).map(|w| CpuLinear::from_weight(w, lc.inter_dim, config.hidden_dim)) } else { None };
+        let ffn_gate = if !lc.has_moe {
+            try_load(&format!("{}.ffn_gate", pfx))
+                .map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim))
+        } else {
+            None
+        };
+        let ffn_up = if !lc.has_moe {
+            try_load(&format!("{}.ffn_up", pfx))
+                .map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim))
+        } else {
+            None
+        };
+        let ffn_down = if !lc.has_moe {
+            try_load(&format!("{}.ffn_down", pfx))
+                .map(|w| CpuLinear::from_weight(w, lc.inter_dim, config.hidden_dim))
+        } else {
+            None
+        };
 
         // PLE
-        let ple_input_gate = try_load(&format!("{}.ple_gate", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_dim, config.hidden_size_per_layer_input));
-        let ple_projection = try_load(&format!("{}.ple_proj", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_size_per_layer_input, config.hidden_dim));
-        let ple_post_norm = try_load(&format!("{}.ple_norm", pfx)).map(|w| CpuRmsNorm::from_weight(w, 1e-6));
+        let ple_input_gate = try_load(&format!("{}.ple_gate", pfx)).map(|w| {
+            CpuLinear::from_weight(w, config.hidden_dim, config.hidden_size_per_layer_input)
+        });
+        let ple_projection = try_load(&format!("{}.ple_proj", pfx)).map(|w| {
+            CpuLinear::from_weight(w, config.hidden_size_per_layer_input, config.hidden_dim)
+        });
+        let ple_post_norm =
+            try_load(&format!("{}.ple_norm", pfx)).map(|w| CpuRmsNorm::from_weight(w, 1e-6));
 
         layers.push(CpuBlockAttnResLayer {
             layer_number: i,
@@ -430,12 +482,25 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
             intermediate_dim: lc.inter_dim,
-            attn_norm, q_proj, k_proj, v_proj, out_proj,
-            q_norm, k_norm, v_norm,
+            attn_norm,
+            q_proj,
+            k_proj,
+            v_proj,
+            out_proj,
+            q_norm,
+            k_norm,
+            v_norm,
             post_attn_norm,
-            pre_ffn_norm, ffn_gate, ffn_up, ffn_down, moe, post_ffn_norm,
+            pre_ffn_norm,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+            moe,
+            post_ffn_norm,
             layer_scalar: lc.layer_scalar,
-            ple_input_gate, ple_projection, ple_post_norm,
+            ple_input_gate,
+            ple_projection,
+            ple_post_norm,
             rope_theta: lc.rope_theta,
             partial_rotary_factor: lc.partial_rotary_factor,
             use_gelu: lc.use_gelu,
@@ -479,8 +544,10 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
 
 /// Extract serializable config from model.
 fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
-    let layer_configs: Vec<LayerConfig> = model.layers.iter().map(|layer| {
-        LayerConfig {
+    let layer_configs: Vec<LayerConfig> = model
+        .layers
+        .iter()
+        .map(|layer| LayerConfig {
             use_gelu: layer.use_gelu,
             kv_shared: layer.kv_shared,
             is_full_attention: layer.head_dim != model.hidden_dim / layer.num_heads,
@@ -491,11 +558,14 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
             has_moe: layer.moe.is_some(),
             num_experts: layer.moe.as_ref().map(|m| m.num_experts).unwrap_or(0),
             top_k: layer.moe.as_ref().map(|m| m.top_k).unwrap_or(0),
-            inter_dim: layer.moe.as_ref().map(|m| m.intermediate_dim)
+            inter_dim: layer
+                .moe
+                .as_ref()
+                .map(|m| m.intermediate_dim)
                 .or(layer.ffn_gate.as_ref().map(|g| g.out_features()))
                 .unwrap_or(0),
-        }
-    }).collect();
+        })
+        .collect();
 
     BlockMoeResConfig {
         hidden_dim: model.hidden_dim,

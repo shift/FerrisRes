@@ -88,12 +88,17 @@ pub fn read_stm_file(path: &Path) -> std::io::Result<SparseTernaryMatrix> {
     if data.len() < expected_len {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("STM data truncated: expected {} bytes, got {}", expected_len, data.len()),
+            format!(
+                "STM data truncated: expected {} bytes, got {}",
+                expected_len,
+                data.len()
+            ),
         ));
     }
 
     let patterns = data[STM_HEADER_SIZE..STM_HEADER_SIZE + pattern_bytes].to_vec();
-    let signs = data[STM_HEADER_SIZE + pattern_bytes..STM_HEADER_SIZE + pattern_bytes + sign_bytes].to_vec();
+    let signs = data[STM_HEADER_SIZE + pattern_bytes..STM_HEADER_SIZE + pattern_bytes + sign_bytes]
+        .to_vec();
 
     Ok(SparseTernaryMatrix {
         patterns,
@@ -135,12 +140,17 @@ pub fn read_stm_mmap(mmap: &memmap2::Mmap) -> std::io::Result<SparseTernaryMatri
     if mmap.len() < expected_len {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("STM mmap truncated: expected {} bytes, got {}", expected_len, mmap.len()),
+            format!(
+                "STM mmap truncated: expected {} bytes, got {}",
+                expected_len,
+                mmap.len()
+            ),
         ));
     }
 
     let patterns = mmap[STM_HEADER_SIZE..STM_HEADER_SIZE + pattern_bytes].to_vec();
-    let signs = mmap[STM_HEADER_SIZE + pattern_bytes..STM_HEADER_SIZE + pattern_bytes + sign_bytes].to_vec();
+    let signs = mmap[STM_HEADER_SIZE + pattern_bytes..STM_HEADER_SIZE + pattern_bytes + sign_bytes]
+        .to_vec();
 
     Ok(SparseTernaryMatrix {
         patterns,
@@ -278,20 +288,20 @@ impl ExpertLoader {
         }
 
         // Top-k
-        let mut indexed: Vec<(usize, f32)> = scores.iter().enumerate().map(|(i, &s)| (i, s)).collect();
+        let mut indexed: Vec<(usize, f32)> =
+            scores.iter().enumerate().map(|(i, &s)| (i, s)).collect();
         indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        indexed[..self.top_k.min(indexed.len())].iter().map(|&(i, _)| i).collect()
+        indexed[..self.top_k.min(indexed.len())]
+            .iter()
+            .map(|&(i, _)| i)
+            .collect()
     }
 
     /// Ensure experts for given indices are loaded into cache.
     /// Call before `get_expert_ref()`.
     ///
     /// Returns the number of experts successfully loaded.
-    pub fn ensure_loaded_batch(
-        &mut self,
-        layer: usize,
-        indices: &[usize],
-    ) -> usize {
+    pub fn ensure_loaded_batch(&mut self, layer: usize, indices: &[usize]) -> usize {
         let mut loaded_count = 0;
         for &expert_idx in indices {
             if self.ensure_loaded(layer, expert_idx) {
@@ -320,7 +330,9 @@ impl ExpertLoader {
                 if self.cache.contains_key(&buddy_key) {
                     tracing::debug!(
                         event = "buddy_substitution",
-                        layer, expert_idx, buddy_idx,
+                        layer,
+                        expert_idx,
+                        buddy_idx,
                         "Substituted buddy expert for cache miss"
                     );
                     // Still load the real expert, but the buddy is available immediately
@@ -360,7 +372,11 @@ impl ExpertLoader {
     /// Cache hit rate (0.0 to 1.0).
     pub fn cache_hit_rate(&self) -> f64 {
         let total = self.stats.cache_hits + self.stats.cache_misses;
-        if total == 0 { 0.0 } else { self.stats.cache_hits as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            self.stats.cache_hits as f64 / total as f64
+        }
     }
 
     /// Export all experts from a model to .stm files.
@@ -379,17 +395,20 @@ impl ExpertLoader {
                     let gate_fp32 = moe.expert_gate[expert_idx].to_fp32();
                     let gate = crate::model::sparse_ternary::prune_fp32_to_sparse_ternary(
                         &gate_fp32,
-                        moe.intermediate_dim, moe.hidden_dim,
+                        moe.intermediate_dim,
+                        moe.hidden_dim,
                     );
                     let up_fp32 = moe.expert_up[expert_idx].to_fp32();
                     let up = crate::model::sparse_ternary::prune_fp32_to_sparse_ternary(
                         &up_fp32,
-                        moe.intermediate_dim, moe.hidden_dim,
+                        moe.intermediate_dim,
+                        moe.hidden_dim,
                     );
                     let down_fp32 = moe.expert_down[expert_idx].to_fp32();
                     let down = crate::model::sparse_ternary::prune_fp32_to_sparse_ternary(
                         &down_fp32,
-                        moe.hidden_dim, moe.intermediate_dim,
+                        moe.hidden_dim,
+                        moe.intermediate_dim,
                     );
 
                     // Write each as a separate file
@@ -500,7 +519,11 @@ mod tests {
         let result = read_stm_file(&path);
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(err.to_string().contains("magic"), "expected magic error, got: {}", err);
+        assert!(
+            err.to_string().contains("magic"),
+            "expected magic error, got: {}",
+            err
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);

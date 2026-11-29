@@ -24,7 +24,9 @@ pub fn sample_top_k(logits: &mut [f32], k: usize) -> usize {
     }
 
     let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    indexed.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    indexed.select_nth_unstable_by(k - 1, |a, b| {
+        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+    });
     indexed.truncate(k);
     softmax_inplace_values(&mut indexed);
 
@@ -55,7 +57,10 @@ pub fn sample_top_p(logits: &mut [f32], p: f32) -> usize {
     }
     indexed.truncate(cutoff);
 
-    let max_val = indexed.iter().map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
+    let max_val = indexed
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
     let mut sum_exp = 0.0f32;
     for (_, v) in indexed.iter_mut() {
         *v = (*v - max_val).exp();
@@ -95,7 +100,10 @@ fn softmax_inplace_values(indexed: &mut [(usize, f32)]) {
     if indexed.is_empty() {
         return;
     }
-    let max_val = indexed.iter().map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
+    let max_val = indexed
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for (_, v) in indexed.iter_mut() {
         *v = (*v - max_val).exp();

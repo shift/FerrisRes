@@ -163,10 +163,10 @@ const PAGED_ATTENTION_DECODE_WGSL: &str = r#"
 
 /// CPU reference implementation for paged attention decode.
 pub fn paged_attention_decode_cpu(
-    query: &[f32],           // [num_heads, head_dim]
-    k_cache: &[f32],         // [total_physical_blocks, block_size, head_dim]
-    v_cache: &[f32],         // [total_physical_blocks, block_size, head_dim]
-    block_table: &[u32],     // [num_logical_blocks]
+    query: &[f32],       // [num_heads, head_dim]
+    k_cache: &[f32],     // [total_physical_blocks, block_size, head_dim]
+    v_cache: &[f32],     // [total_physical_blocks, block_size, head_dim]
+    block_table: &[u32], // [num_logical_blocks]
     num_heads: u32,
     head_dim: u32,
     seq_len: u32,
@@ -244,32 +244,35 @@ mod tests {
         let query = vec![1.0f32, 0.0, 0.0, 0.0]; // Q looks at dim 0
         let k_cache = vec![
             // Block 0 (physical): positions 0,1
-            1.0, 0.0, 0.0, 0.0,  // pos 0
-            0.5, 0.0, 0.0, 0.0,  // pos 1
+            1.0, 0.0, 0.0, 0.0, // pos 0
+            0.5, 0.0, 0.0, 0.0, // pos 1
             // Block 1 (physical): positions 2,3
-            0.8, 0.0, 0.0, 0.0,  // pos 2
-            0.2, 0.0, 0.0, 0.0,  // pos 3
+            0.8, 0.0, 0.0, 0.0, // pos 2
+            0.2, 0.0, 0.0, 0.0, // pos 3
         ];
         let v_cache = vec![
-            10.0, 0.0, 0.0, 0.0,
-            20.0, 0.0, 0.0, 0.0,
-            30.0, 0.0, 0.0, 0.0,
-            40.0, 0.0, 0.0, 0.0,
+            10.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0,
         ];
         // Logical blocks [0,1] → physical blocks [0,1] (identity)
         let block_table = vec![0u32, 1];
 
-        let output = paged_attention_decode_cpu(
-            &query, &k_cache, &v_cache, &block_table,
-            1, 4, 4, 2, 1.0,
-        );
+        let output =
+            paged_attention_decode_cpu(&query, &k_cache, &v_cache, &block_table, 1, 4, 4, 2, 1.0);
 
         // Should produce weighted sum of V values
         // K·Q scores: [1.0, 0.5, 0.8, 0.2]
         // Softmax: roughly [0.35, 0.21, 0.29, 0.15] (after exp/sum)
-        assert!(output[0] > 0.0, "Output should be positive, got {}", output[0]);
+        assert!(
+            output[0] > 0.0,
+            "Output should be positive, got {}",
+            output[0]
+        );
         // Should be close to weighted average of [10, 20, 30, 40]
-        assert!(output[0] > 15.0 && output[0] < 30.0, "Output should be in reasonable range, got {}", output[0]);
+        assert!(
+            output[0] > 15.0 && output[0] < 30.0,
+            "Output should be in reasonable range, got {}",
+            output[0]
+        );
     }
 
     #[test]
@@ -278,25 +281,18 @@ mod tests {
         let query = vec![1.0f32, 0.0, 0.0, 0.0];
         let k_cache = vec![
             // Physical block 0: positions (remapped)
-            0.8, 0.0, 0.0, 0.0,
-            0.2, 0.0, 0.0, 0.0,
+            0.8, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0,
             // Physical block 1: positions (remapped)
-            1.0, 0.0, 0.0, 0.0,
-            0.5, 0.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0,
         ];
         let v_cache = vec![
-            30.0, 0.0, 0.0, 0.0,
-            40.0, 0.0, 0.0, 0.0,
-            10.0, 0.0, 0.0, 0.0,
-            20.0, 0.0, 0.0, 0.0,
+            30.0, 0.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0,
         ];
         // Logical block 0 → physical 1, logical block 1 → physical 0
         let block_table = vec![1u32, 0];
 
-        let output = paged_attention_decode_cpu(
-            &query, &k_cache, &v_cache, &block_table,
-            1, 4, 4, 2, 1.0,
-        );
+        let output =
+            paged_attention_decode_cpu(&query, &k_cache, &v_cache, &block_table, 1, 4, 4, 2, 1.0);
 
         // Same computation as identity mapping because we remapped both K and V consistently
         assert!(output[0] > 0.0);
@@ -306,28 +302,21 @@ mod tests {
     fn test_paged_attention_multi_head() {
         // 2 heads, dim 2, seq_len 2, block_size 2
         let query = vec![
-            1.0, 0.0,  // head 0
-            0.0, 1.0,  // head 1
+            1.0, 0.0, // head 0
+            0.0, 1.0, // head 1
         ];
         let k_cache = vec![
             // Block 0: both heads
-            1.0, 0.0,  // head 0, pos 0
-            0.0, 1.0,  // head 1, pos 0
-            0.5, 0.0,  // head 0, pos 1
-            0.0, 0.5,  // head 1, pos 1
+            1.0, 0.0, // head 0, pos 0
+            0.0, 1.0, // head 1, pos 0
+            0.5, 0.0, // head 0, pos 1
+            0.0, 0.5, // head 1, pos 1
         ];
-        let v_cache = vec![
-            5.0, 0.0,
-            0.0, 5.0,
-            10.0, 0.0,
-            0.0, 10.0,
-        ];
+        let v_cache = vec![5.0, 0.0, 0.0, 5.0, 10.0, 0.0, 0.0, 10.0];
         let block_table = vec![0u32];
 
-        let output = paged_attention_decode_cpu(
-            &query, &k_cache, &v_cache, &block_table,
-            2, 2, 2, 2, 1.0,
-        );
+        let output =
+            paged_attention_decode_cpu(&query, &k_cache, &v_cache, &block_table, 2, 2, 2, 2, 1.0);
 
         // Head 0 should weight V[0] and V[2] by K[0]·Q[0] and K[2]·Q[0]
         assert!(output[0] > 0.0, "Head 0 output should be positive");
@@ -342,13 +331,15 @@ mod tests {
         let v_cache = vec![42.0, 0.0];
         let block_table = vec![0u32];
 
-        let output = paged_attention_decode_cpu(
-            &query, &k_cache, &v_cache, &block_table,
-            1, 2, 1, 2, 1.0,
-        );
+        let output =
+            paged_attention_decode_cpu(&query, &k_cache, &v_cache, &block_table, 1, 2, 1, 2, 1.0);
 
         // Single position: attention weight = 1.0, output = V[0]
-        assert!((output[0] - 42.0).abs() < 1e-4, "Single position should return V directly, got {}", output[0]);
+        assert!(
+            (output[0] - 42.0).abs() < 1e-4,
+            "Single position should return V directly, got {}",
+            output[0]
+        );
     }
 
     #[test]
@@ -358,21 +349,17 @@ mod tests {
         let query = vec![1.0f32, 0.0];
         let k_cache = vec![
             // Physical 0: positions 0-3
-            1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0,
-            // Physical 1: positions 4-7
+            1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0, // Physical 1: positions 4-7
             5.0, 0.0, 6.0, 0.0, 7.0, 0.0, 8.0, 0.0,
         ];
         let v_cache = vec![
-            10.0, 0.0, 20.0, 0.0, 30.0, 0.0, 40.0, 0.0,
-            50.0, 0.0, 60.0, 0.0, 70.0, 0.0, 80.0, 0.0,
+            10.0, 0.0, 20.0, 0.0, 30.0, 0.0, 40.0, 0.0, 50.0, 0.0, 60.0, 0.0, 70.0, 0.0, 80.0, 0.0,
         ];
         // Only use first 4 positions (block 0)
         let block_table = vec![0u32];
 
-        let output = paged_attention_decode_cpu(
-            &query, &k_cache, &v_cache, &block_table,
-            1, 2, 4, 4, 1.0,
-        );
+        let output =
+            paged_attention_decode_cpu(&query, &k_cache, &v_cache, &block_table, 1, 2, 4, 4, 1.0);
 
         assert!(output[0] > 0.0);
     }

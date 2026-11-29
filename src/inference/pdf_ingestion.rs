@@ -109,8 +109,7 @@ impl PdfIngestEngine {
             return Err(format!("PDF file not found: {:?}", path));
         }
 
-        let file_data = std::fs::read(path)
-            .map_err(|e| format!("Failed to read PDF: {}", e))?;
+        let file_data = std::fs::read(path).map_err(|e| format!("Failed to read PDF: {}", e))?;
 
         // Check PDF magic bytes
         if file_data.len() < 5 || &file_data[0..5] != b"%PDF-" {
@@ -173,7 +172,8 @@ impl PdfIngestEngine {
         let mut pages = Vec::new();
 
         // Find page content streams
-        let _page_texts: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        let _page_texts: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
         let mut current_page = 0;
 
         // Simple page counting via /Type /Page patterns
@@ -207,7 +207,9 @@ impl PdfIngestEngine {
 
         if !text.trim().is_empty() {
             // Split into approximate pages (rough heuristic)
-            if current_page == 0 { current_page = 1; }
+            if current_page == 0 {
+                current_page = 1;
+            }
             let words: Vec<&str> = text.split_whitespace().collect();
             let words_per_page = (words.len() / current_page).max(1);
             for chunk in words.chunks(words_per_page) {
@@ -272,18 +274,26 @@ fn extract_text_from_line(line: &str) -> Option<String> {
             end = i;
             continue;
         }
-        if chars[i] == '(' { depth += 1; }
-        if chars[i] == ')' { depth -= 1; }
+        if chars[i] == '(' {
+            depth += 1;
+        }
+        if chars[i] == ')' {
+            depth -= 1;
+        }
         if depth > 0 {
             end = i + 1;
         }
         i += 1;
     }
 
-    if depth != 0 { return None; }
+    if depth != 0 {
+        return None;
+    }
 
     let text = &rest[..end];
-    if text.trim().is_empty() { return None; }
+    if text.trim().is_empty() {
+        return None;
+    }
 
     // Unescape PDF strings
     let unescaped = text
@@ -292,7 +302,9 @@ fn extract_text_from_line(line: &str) -> Option<String> {
         .replace("\\t", "\t")
         .replace("\\(", "(")
         .replace("\\)", ")");
-    if unescaped.trim().is_empty() { return None; }
+    if unescaped.trim().is_empty() {
+        return None;
+    }
     Some(unescaped)
 }
 
@@ -337,8 +349,7 @@ mod tests {
 
     #[test]
     fn test_text_to_embedding() {
-        let engine = PdfIngestEngine::new(PdfIngestConfig::default())
-            .with_embedding_dim(64);
+        let engine = PdfIngestEngine::new(PdfIngestConfig::default()).with_embedding_dim(64);
         let emb = engine.text_to_embedding("hello world");
         assert_eq!(emb.len(), 64);
         let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -347,8 +358,7 @@ mod tests {
 
     #[test]
     fn test_text_to_embedding_deterministic() {
-        let engine = PdfIngestEngine::new(PdfIngestConfig::default())
-            .with_embedding_dim(64);
+        let engine = PdfIngestEngine::new(PdfIngestConfig::default()).with_embedding_dim(64);
         let a = engine.text_to_embedding("test");
         let b = engine.text_to_embedding("test");
         assert_eq!(a, b);
@@ -362,7 +372,10 @@ mod tests {
 
     #[test]
     fn test_extract_text_from_line() {
-        assert_eq!(extract_text_from_line("(Hello World) Tj"), Some("Hello World".into()));
+        assert_eq!(
+            extract_text_from_line("(Hello World) Tj"),
+            Some("Hello World".into())
+        );
         assert_eq!(extract_text_from_line("(no end Tj"), None);
         assert_eq!(extract_text_from_line("() Tj"), None); // empty
         assert_eq!(extract_text_from_line("no parens here"), None);
@@ -370,7 +383,10 @@ mod tests {
 
     #[test]
     fn test_extract_text_escaping() {
-        assert_eq!(extract_text_from_line("(hello\\nworld) Tj"), Some("hello\nworld".into()));
+        assert_eq!(
+            extract_text_from_line("(hello\\nworld) Tj"),
+            Some("hello\nworld".into())
+        );
         assert_eq!(extract_text_from_line("(a\\(b\\)) Tj"), Some("a(b)".into()));
     }
 

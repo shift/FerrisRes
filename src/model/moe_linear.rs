@@ -1,9 +1,9 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue};
-use crate::compute::kernels::moe::{MoEGatingOp, MoEExpertOp};
+use crate::compute::kernels::moe::{MoEExpertOp, MoEGatingOp};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
 use crate::model::Linear;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 pub struct MoELinear {
     gate_proj: Linear,
@@ -43,8 +43,10 @@ impl MoELinear {
 
         let up_bytes = num_experts * intermediate_dim * hidden_dim * std::mem::size_of::<f32>();
         let down_bytes = num_experts * hidden_dim * intermediate_dim * std::mem::size_of::<f32>();
-        let expert_up_weights = GpuBuffer::zeros(device, queue, up_bytes, Some("MoE Expert Up Weights"))?;
-        let expert_down_weights = GpuBuffer::zeros(device, queue, down_bytes, Some("MoE Expert Down Weights"))?;
+        let expert_up_weights =
+            GpuBuffer::zeros(device, queue, up_bytes, Some("MoE Expert Up Weights"))?;
+        let expert_down_weights =
+            GpuBuffer::zeros(device, queue, down_bytes, Some("MoE Expert Down Weights"))?;
 
         let moe_gating_op = MoEGatingOp::new(device)?;
         let moe_expert_op = MoEExpertOp::new(device)?;
@@ -84,20 +86,65 @@ impl MoELinear {
         let output_bytes = batch_size * self.top_k * self.hidden_dim * f32_size;
         let scratch_bytes = batch_size * self.top_k * self.intermediate_dim * f32_size;
 
-        if self.gate_logits_buf.as_ref().map_or(true, |b| b.size() < gate_logits_bytes) {
-            self.gate_logits_buf = Some(GpuBuffer::zeros(&self.device, &self.queue, gate_logits_bytes, Some("MoE Gate Logits"))?);
+        if self
+            .gate_logits_buf
+            .as_ref()
+            .map_or(true, |b| b.size() < gate_logits_bytes)
+        {
+            self.gate_logits_buf = Some(GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                gate_logits_bytes,
+                Some("MoE Gate Logits"),
+            )?);
         }
-        if self.selected_experts_buf.as_ref().map_or(true, |b| b.size() < selected_experts_bytes) {
-            self.selected_experts_buf = Some(GpuBuffer::zeros(&self.device, &self.queue, selected_experts_bytes, Some("MoE Selected Experts"))?);
+        if self
+            .selected_experts_buf
+            .as_ref()
+            .map_or(true, |b| b.size() < selected_experts_bytes)
+        {
+            self.selected_experts_buf = Some(GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                selected_experts_bytes,
+                Some("MoE Selected Experts"),
+            )?);
         }
-        if self.expert_weights_buf.as_ref().map_or(true, |b| b.size() < expert_weights_bytes) {
-            self.expert_weights_buf = Some(GpuBuffer::zeros(&self.device, &self.queue, expert_weights_bytes, Some("MoE Expert Weights"))?);
+        if self
+            .expert_weights_buf
+            .as_ref()
+            .map_or(true, |b| b.size() < expert_weights_bytes)
+        {
+            self.expert_weights_buf = Some(GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                expert_weights_bytes,
+                Some("MoE Expert Weights"),
+            )?);
         }
-        if self.output_buf.as_ref().map_or(true, |b| b.size() < output_bytes) {
-            self.output_buf = Some(GpuBuffer::zeros(&self.device, &self.queue, output_bytes, Some("MoE Output"))?);
+        if self
+            .output_buf
+            .as_ref()
+            .map_or(true, |b| b.size() < output_bytes)
+        {
+            self.output_buf = Some(GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                output_bytes,
+                Some("MoE Output"),
+            )?);
         }
-        if self.scratch_buf.as_ref().map_or(true, |b| b.size() < scratch_bytes) {
-            self.scratch_buf = Some(GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("MoE Scratch"))?);
+        if self
+            .scratch_buf
+            .as_ref()
+            .map_or(true, |b| b.size() < scratch_bytes)
+        {
+            self.scratch_buf = Some(GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                scratch_bytes,
+                Some("MoE Scratch"),
+            )?);
         }
 
         let gate_logits = self.gate_logits_buf.as_ref().unwrap();
@@ -119,7 +166,10 @@ impl MoELinear {
             gate_logits,
             selected_experts,
             expert_weights,
-            bs, ne, tk, hd,
+            bs,
+            ne,
+            tk,
+            hd,
         )?;
 
         self.moe_expert_op.gather_expert_outputs(
@@ -131,7 +181,11 @@ impl MoELinear {
             &self.expert_down_weights,
             output,
             scratch,
-            bs, ne, tk, hd, id,
+            bs,
+            ne,
+            tk,
+            hd,
+            id,
         )?;
 
         Ok(output)
@@ -170,14 +224,25 @@ impl MoELinear {
     ///
     /// `new_weights` must be `[gate_proj | up_proj | down_proj]` flattened,
     /// each of size `intermediate_dim * hidden_dim`.
-    pub fn swap_expert(&mut self, expert_idx: usize, new_weights: &[f32]) -> std::result::Result<(), String> {
+    pub fn swap_expert(
+        &mut self,
+        expert_idx: usize,
+        new_weights: &[f32],
+    ) -> std::result::Result<(), String> {
         if expert_idx >= self.num_experts {
-            return Err(format!("Expert index {} out of range (max: {})", expert_idx, self.num_experts));
+            return Err(format!(
+                "Expert index {} out of range (max: {})",
+                expert_idx, self.num_experts
+            ));
         }
 
         let expected = self.intermediate_dim * self.hidden_dim * 3;
         if new_weights.len() != expected {
-            return Err(format!("Weight size mismatch: got {} expected {}", new_weights.len(), expected));
+            return Err(format!(
+                "Weight size mismatch: got {} expected {}",
+                new_weights.len(),
+                expected
+            ));
         }
 
         // Upload to GPU buffers
@@ -187,7 +252,7 @@ impl MoELinear {
 
         // Write up weights for this expert
         let up_offset = expert_idx * weight_size * std::mem::size_of::<f32>();
-        let up_slice = &new_weights[weight_size..2*weight_size];
+        let up_slice = &new_weights[weight_size..2 * weight_size];
         self.queue.write_buffer(
             self.expert_up_weights.buffer(),
             up_offset as u64,
@@ -195,7 +260,7 @@ impl MoELinear {
         );
 
         // Write down weights for this expert
-        let down_slice = &new_weights[2*weight_size..3*weight_size];
+        let down_slice = &new_weights[2 * weight_size..3 * weight_size];
         self.queue.write_buffer(
             self.expert_down_weights.buffer(),
             up_offset as u64,

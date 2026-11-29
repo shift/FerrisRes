@@ -29,7 +29,14 @@ use tokenizers::{AddedToken, TokenizerImpl};
 use super::{sha256_hex, SPECIAL_TOKENS};
 
 /// Directories that are never part of a source corpus.
-const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".direnv", "result", "vendor"];
+const SKIP_DIRS: [&str; 6] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".direnv",
+    "result",
+    "vendor",
+];
 
 /// One input file, as recorded in the sample manifest.
 #[derive(Debug, Clone)]
@@ -111,7 +118,10 @@ pub fn train(config: &TrainConfig) -> Result<TrainReport> {
 
     let files = collect_corpus_files(&config.corpus)?;
     if files.is_empty() {
-        anyhow::bail!("corpus {} contains no readable files", config.corpus.display());
+        anyhow::bail!(
+            "corpus {} contains no readable files",
+            config.corpus.display()
+        );
     }
 
     let mut texts: Vec<String> = Vec::with_capacity(files.len());
@@ -136,8 +146,10 @@ pub fn train(config: &TrainConfig) -> Result<TrainReport> {
         );
     }
 
-    let specials: Vec<AddedToken> =
-        SPECIAL_TOKENS.iter().map(|token| AddedToken::from(*token, true)).collect();
+    let specials: Vec<AddedToken> = SPECIAL_TOKENS
+        .iter()
+        .map(|token| AddedToken::from(*token, true))
+        .collect();
     let mut trainer = BpeTrainerBuilder::new()
         .show_progress(false)
         .min_frequency(2)
@@ -199,8 +211,12 @@ pub fn train(config: &TrainConfig) -> Result<TrainReport> {
     let mut manifest = String::new();
     for file in &used {
         let licence = config.licence_for(&file.relative);
-        let line =
-            ManifestLine { path: &file.relative, sha256: &file.sha256, bytes: file.bytes, licence };
+        let line = ManifestLine {
+            path: &file.relative,
+            sha256: &file.sha256,
+            bytes: file.bytes,
+            licence,
+        };
         manifest.push_str(&serde_json::to_string(&line)?);
         manifest.push('\n');
     }
@@ -211,7 +227,11 @@ pub fn train(config: &TrainConfig) -> Result<TrainReport> {
     let tokenizer_sha256 = sha256_hex(&tokenizer_bytes);
 
     let mut sums = String::new();
-    for name in ["sample-manifest.jsonl", "special_tokens.json", "tokenizer.json"] {
+    for name in [
+        "sample-manifest.jsonl",
+        "special_tokens.json",
+        "tokenizer.json",
+    ] {
         let bytes = std::fs::read(config.out_dir.join(name))?;
         sums.push_str(&format!("{}  {}\n", sha256_hex(&bytes), name));
     }

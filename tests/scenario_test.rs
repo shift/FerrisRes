@@ -15,7 +15,6 @@
 ///     2. Pre-loaded weight tensors (model checkpoint on disk).
 ///   Until those are available in CI, the full GPU path is covered by the existing
 ///   `test_block_attn_res_forward` test plus these CPU-mock scenario tests.
-
 use ferrisres::inference::sampling;
 use ferrisres::model::{BlockAttnResConfig, SimpleTokenizer};
 
@@ -145,7 +144,10 @@ fn scenario_sample_argmax_single_element() {
 fn scenario_sample_temperature_preserves_argmax_on_clear_winner() {
     let mut logits = vec![0.1f32, 0.2, 0.1, 10.0, 0.3];
     let token = sampling::sample_temperature(&mut logits, 2.0);
-    assert_eq!(token, 3, "temperature scaling should not change clear winner");
+    assert_eq!(
+        token, 3,
+        "temperature scaling should not change clear winner"
+    );
 }
 
 /// Temperature of 1.0 is a no-op – result equals plain argmax.
@@ -154,7 +156,10 @@ fn scenario_sample_temperature_unity_is_noop() {
     let logits_orig = vec![0.1f32, 5.0, 0.2, 0.3, 0.1];
     let mut logits = logits_orig.clone();
     let token = sampling::sample_temperature(&mut logits, 1.0);
-    assert_eq!(token, 1, "temperature=1.0 should give same result as argmax");
+    assert_eq!(
+        token, 1,
+        "temperature=1.0 should give same result as argmax"
+    );
 }
 
 /// Top-k sampling with k=1 must deterministically select the best token.
@@ -163,7 +168,10 @@ fn scenario_sample_top_k_k1_is_deterministic() {
     for _ in 0..10 {
         let mut logits = vec![0.1f32, 0.2, 8.0, 0.3, 0.1];
         let token = sampling::sample_top_k(&mut logits, 1);
-        assert_eq!(token, 2, "top_k=1 must always select the highest logit index");
+        assert_eq!(
+            token, 2,
+            "top_k=1 must always select the highest logit index"
+        );
     }
 }
 
@@ -232,7 +240,10 @@ fn scenario_cpu_mock_pipeline_end_to_end() {
     // Step 1 – Tokenize
     let prompt = "Hello";
     let prompt_ids = tokenizer.encode(prompt);
-    assert!(!prompt_ids.is_empty(), "Prompt should produce at least one token");
+    assert!(
+        !prompt_ids.is_empty(),
+        "Prompt should produce at least one token"
+    );
 
     // Verify all prompt IDs are in range
     for &id in &prompt_ids {
@@ -259,7 +270,10 @@ fn scenario_cpu_mock_pipeline_end_to_end() {
 
     // Step 3b – Temperature sampling (with a clear winner, still picks the same)
     let sampled_temp = sampling::sample_temperature(&mut mock_logits.clone(), 1.5);
-    assert_eq!(sampled_temp, target_id, "Temperature sampling should pick mock winner");
+    assert_eq!(
+        sampled_temp, target_id,
+        "Temperature sampling should pick mock winner"
+    );
 
     // Step 3c – Top-k sampling with k=1 (deterministic)
     let sampled_topk = sampling::sample_top_k(&mut mock_logits.clone(), 1);
@@ -267,7 +281,10 @@ fn scenario_cpu_mock_pipeline_end_to_end() {
 
     // Step 3d – Top-p sampling (p=0.001 collapses to top token)
     let sampled_topp = sampling::sample_top_p(&mut mock_logits.clone(), 0.001);
-    assert_eq!(sampled_topp, target_id, "top_p(tiny) should pick mock winner");
+    assert_eq!(
+        sampled_topp, target_id,
+        "top_p(tiny) should pick mock winner"
+    );
 
     // Step 4 – Decode
     let mut output_ids = prompt_ids.clone();

@@ -312,7 +312,8 @@ impl PrefixSharingManager {
 
     /// Register a prefix and its allocated blocks.
     pub fn register_prefix(&mut self, prefix_tokens: &[u32], layer_blocks: Vec<Vec<u32>>) {
-        self.prefix_blocks.insert(prefix_tokens.to_vec(), layer_blocks);
+        self.prefix_blocks
+            .insert(prefix_tokens.to_vec(), layer_blocks);
     }
 
     /// Look up a prefix and return shared block IDs (incrementing ref counts).
@@ -370,12 +371,7 @@ pub struct PagedAttentionManager {
 }
 
 impl PagedAttentionManager {
-    pub fn new(
-        num_layers: usize,
-        num_blocks: usize,
-        block_size: usize,
-        hidden_dim: usize,
-    ) -> Self {
+    pub fn new(num_layers: usize, num_blocks: usize, block_size: usize, hidden_dim: usize) -> Self {
         let allocator = BlockAllocator::new(num_blocks, block_size, hidden_dim);
         let allocator = Arc::new(std::sync::Mutex::new(allocator));
 
@@ -715,7 +711,7 @@ mod tests {
 
         let r1 = mgr.create_request_with_layers(16, 2); // 2 blocks
         let r2 = mgr.create_request_with_layers(32, 2); // 4 blocks
-        let r3 = mgr.create_request_with_layers(8, 2);  // 2 blocks
+        let r3 = mgr.create_request_with_layers(8, 2); // 2 blocks
 
         assert_eq!(mgr.num_requests(), 3);
         assert_eq!(mgr.num_free_blocks(), 12); // 20 - 8

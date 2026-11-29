@@ -1,10 +1,10 @@
+use crate::autodiff::graph::NodeId;
+use crate::compute::buffer::GpuBuffer;
+use crate::compute::kernels::elementwise::ElementWiseOp;
+use crate::error::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::{Device, Queue};
-use crate::compute::buffer::GpuBuffer;
-use crate::compute::kernels::elementwise::ElementWiseOp;
-use crate::autodiff::graph::NodeId;
-use crate::error::Result;
 
 pub struct GradientAccumulator {
     accumulators: HashMap<NodeId, GpuBuffer>,
@@ -20,7 +20,10 @@ pub struct GradientAccumulator {
 
 impl GradientAccumulator {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
-        tracing::info!(event = "creating_gradientaccumulator", "Creating GradientAccumulator");
+        tracing::info!(
+            event = "creating_gradientaccumulator",
+            "Creating GradientAccumulator"
+        );
         let elementwise = ElementWiseOp::new(&device, &queue);
         Self {
             accumulators: HashMap::new(),
@@ -34,9 +37,17 @@ impl GradientAccumulator {
     }
 
     /// Create a GradientAccumulator with a specific number of accumulation steps.
-    pub fn with_accumulation_steps(device: Arc<Device>, queue: Arc<Queue>, accumulation_steps: u32) -> Self {
+    pub fn with_accumulation_steps(
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        accumulation_steps: u32,
+    ) -> Self {
         assert!(accumulation_steps >= 1, "accumulation_steps must be >= 1");
-        tracing::info!(event = "creating_gradientaccumulator_with_accumulation_steps", "Creating GradientAccumulator with {} accumulation steps", accumulation_steps);
+        tracing::info!(
+            event = "creating_gradientaccumulator_with_accumulation_steps",
+            "Creating GradientAccumulator with {} accumulation steps",
+            accumulation_steps
+        );
         let elementwise = ElementWiseOp::new(&device, &queue);
         Self {
             accumulators: HashMap::new(),
@@ -58,30 +69,40 @@ impl GradientAccumulator {
 
     /// Divides all accumulated gradient buffers by `accumulation_steps` in-place using GPU dispatch.
     /// Must be called before the optimizer step to correctly average gradients across micro-batches.
-    pub fn normalize(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<()> {
+    pub fn normalize(&mut self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
         if self.accumulation_steps <= 1 {
             return Ok(());
         }
         let scale = 1.0 / self.accumulation_steps as f32;
         for (id, accum) in &self.accumulators {
             let numel = accum.size() as u32 / std::mem::size_of::<f32>() as u32;
-            self.elementwise.dispatch_scale(encoder, accum, accum, scale, numel)?;
+            self.elementwise
+                .dispatch_scale(encoder, accum, accum, scale, numel)?;
             tracing::debug!(
                 "GradientAccumulator::normalize: scaled {:?} by {:.6} (accumulation_steps={})",
-                id, scale, self.accumulation_steps
+                id,
+                scale,
+                self.accumulation_steps
             );
         }
         Ok(())
     }
 
     pub fn register(&mut self, id: NodeId, size: usize) -> Result<()> {
-        let buf = GpuBuffer::zeros(&self.device, &self.queue, size, Some(&format!("grad_accum_{:?}", id)))?;
+        let buf = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            size,
+            Some(&format!("grad_accum_{:?}", id)),
+        )?;
         self.accumulators.insert(id, buf);
         self.counts.insert(id, 0);
-        tracing::debug!(event = "gradientaccumulator_registered_size", "GradientAccumulator: registered {:?} size={}", id, size);
+        tracing::debug!(
+            event = "gradientaccumulator_registered_size",
+            "GradientAccumulator: registered {:?} size={}",
+            id,
+            size
+        );
         Ok(())
     }
 
@@ -92,16 +113,25 @@ impl GradientAccumulator {
         grad: &GpuBuffer,
     ) -> Result<()> {
         let accum = self.accumulators.get(&id).ok_or_else(|| {
-            crate::error::FerrisResError::Device(format!("gradient accumulator not registered for {:?}", id))
+            crate::error::FerrisResError::Device(format!(
+                "gradient accumulator not registered for {:?}",
+                id
+            ))
         })?;
 
         let numel = grad.size() as u32 / std::mem::size_of::<f32>() as u32;
-        self.elementwise.dispatch_add(encoder, accum, grad, accum, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, accum, grad, accum, numel)?;
 
         let count = self.counts.entry(id).or_insert(0);
         *count += 1;
 
-        tracing::debug!(event = "gradientaccumulator_accumulated_count", "GradientAccumulator: accumulated {:?} count={}", id, count);
+        tracing::debug!(
+            event = "gradientaccumulator_accumulated_count",
+            "GradientAccumulator: accumulated {:?} count={}",
+            id,
+            count
+        );
         Ok(())
     }
 
@@ -125,12 +155,21 @@ impl GradientAccumulator {
     pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
         for (id, accum) in &self.accumulators {
             let numel = accum.size() as u32 / std::mem::size_of::<f32>() as u32;
-            let zero = GpuBuffer::zeros(&self.device, &self.queue, accum.size(), Some("grad_accum_zero"))?;
-            self.elementwise.dispatch_copy(encoder, &zero, accum, numel)?;
+            let zero = GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                accum.size(),
+                Some("grad_accum_zero"),
+            )?;
+            self.elementwise
+                .dispatch_copy(encoder, &zero, accum, numel)?;
             self.counts.insert(*id, 0);
         }
         self.micro_batch_count = 0;
-        tracing::debug!(event = "gradientaccumulator_reset_all_accumulators", "GradientAccumulator: reset all accumulators");
+        tracing::debug!(
+            event = "gradientaccumulator_reset_all_accumulators",
+            "GradientAccumulator: reset all accumulators"
+        );
         Ok(())
     }
 

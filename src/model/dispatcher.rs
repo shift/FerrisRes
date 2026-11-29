@@ -42,7 +42,8 @@ impl ArchitectureHint {
             "block-attn-res" | "block_attn_res" | "bar" => Ok(Self::BlockAttnRes),
             "standard" | "std" => Ok(Self::Standard),
             other => Err(FerrisResError::Shape(format!(
-                "Unknown architecture hint '{}'. Use: auto, block-attn-res, standard", other
+                "Unknown architecture hint '{}'. Use: auto, block-attn-res, standard",
+                other
             ))),
         }
     }
@@ -57,7 +58,10 @@ pub struct ArchitectureDetector;
 
 impl ArchitectureDetector {
     /// Detect architecture from safetensors weights.
-    pub fn detect_from_safetensors(weights: &LoadedWeights, hint: &ArchitectureHint) -> DetectedArchitecture {
+    pub fn detect_from_safetensors(
+        weights: &LoadedWeights,
+        hint: &ArchitectureHint,
+    ) -> DetectedArchitecture {
         match hint {
             ArchitectureHint::BlockAttnRes => {
                 return DetectedArchitecture::BlockAttnRes;
@@ -115,8 +119,10 @@ impl ArchitectureDetector {
 
         // Standard patterns: q_proj/k_proj/v_proj or attn_q/attn_k/attn_v
         let has_standard = names.iter().any(|n| {
-            n.contains("q_proj") || n.contains("attn_q") ||
-            n.contains("self_attn.q_proj") || n.contains("model.layers")
+            n.contains("q_proj")
+                || n.contains("attn_q")
+                || n.contains("self_attn.q_proj")
+                || n.contains("model.layers")
         });
         if has_standard {
             return DetectedArchitecture::Standard;
@@ -235,9 +241,7 @@ impl AnyModel {
         queue: Arc<Queue>,
         hint: &ArchitectureHint,
     ) -> Result<Self> {
-        let ext = path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
         match ext {
             "safetensors" => Self::from_safetensors(path, device, queue, hint),
@@ -401,7 +405,11 @@ impl AnyModel {
 
 fn infer_num_heads(weights: &LoadedWeights, hidden_dim: usize) -> usize {
     // Try to find num_heads from weight shape
-    for name in &["q_proj.weight", "layers.0.q_proj.weight", "model.layers.0.self_attn.q_proj.weight"] {
+    for name in &[
+        "q_proj.weight",
+        "layers.0.q_proj.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+    ] {
         if let Some(t) = weights.get(name) {
             if t.shape.len() == 2 {
                 let out_dim = t.shape[0];
@@ -447,11 +455,26 @@ mod tests {
 
     #[test]
     fn test_architecture_hint_from_str() {
-        assert_eq!(ArchitectureHint::from_str("auto").unwrap(), ArchitectureHint::Auto);
-        assert_eq!(ArchitectureHint::from_str("block-attn-res").unwrap(), ArchitectureHint::BlockAttnRes);
-        assert_eq!(ArchitectureHint::from_str("block_attn_res").unwrap(), ArchitectureHint::BlockAttnRes);
-        assert_eq!(ArchitectureHint::from_str("standard").unwrap(), ArchitectureHint::Standard);
-        assert_eq!(ArchitectureHint::from_str("std").unwrap(), ArchitectureHint::Standard);
+        assert_eq!(
+            ArchitectureHint::from_str("auto").unwrap(),
+            ArchitectureHint::Auto
+        );
+        assert_eq!(
+            ArchitectureHint::from_str("block-attn-res").unwrap(),
+            ArchitectureHint::BlockAttnRes
+        );
+        assert_eq!(
+            ArchitectureHint::from_str("block_attn_res").unwrap(),
+            ArchitectureHint::BlockAttnRes
+        );
+        assert_eq!(
+            ArchitectureHint::from_str("standard").unwrap(),
+            ArchitectureHint::Standard
+        );
+        assert_eq!(
+            ArchitectureHint::from_str("std").unwrap(),
+            ArchitectureHint::Standard
+        );
         assert!(ArchitectureHint::from_str("unknown").is_err());
     }
 
@@ -523,12 +546,15 @@ mod tests {
         let weights = LoadedWeights {
             tensors: {
                 let mut m = std::collections::HashMap::new();
-                m.insert("blk.0.attn_q.weight".into(), LoadedTensor {
-                    name: "blk.0.attn_q.weight".into(),
-                    shape: vec![512, 512],
-                    dtype: "F32".into(),
-                    data: vec![0.0f32; 512 * 512],
-                });
+                m.insert(
+                    "blk.0.attn_q.weight".into(),
+                    LoadedTensor {
+                        name: "blk.0.attn_q.weight".into(),
+                        shape: vec![512, 512],
+                        dtype: "F32".into(),
+                        data: vec![0.0f32; 512 * 512],
+                    },
+                );
                 m
             },
             source_files: vec![],
@@ -540,7 +566,10 @@ mod tests {
         );
         // Override to BlockAttnRes
         assert_eq!(
-            ArchitectureDetector::detect_from_safetensors(&weights, &ArchitectureHint::BlockAttnRes),
+            ArchitectureDetector::detect_from_safetensors(
+                &weights,
+                &ArchitectureHint::BlockAttnRes
+            ),
             DetectedArchitecture::BlockAttnRes
         );
         // Override to Standard

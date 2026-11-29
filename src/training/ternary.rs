@@ -243,9 +243,7 @@ fn group_scale(group: &[f32], rule: ScaleRule) -> f32 {
         return 1.0;
     }
     let scale = match rule {
-        ScaleRule::AbsMean => {
-            group.iter().map(|v| v.abs()).sum::<f32>() / group.len() as f32
-        }
+        ScaleRule::AbsMean => group.iter().map(|v| v.abs()).sum::<f32>() / group.len() as f32,
         ScaleRule::MaxAbs => group.iter().fold(0.0f32, |acc, v| acc.max(v.abs())),
     };
     if scale.is_finite() && scale > 0.0 {
@@ -498,18 +496,39 @@ mod tests {
         assert!(!should_quantise_tensor("layer0.layer_scalar"));
 
         let values = vec![0.3f32; 8];
-        assert!(forward_weight("embed", &values, Precision::Ternary, TernaryConfig::default())
-            .is_none());
-        assert!(forward_weight("lm_head", &values, Precision::Ternary, TernaryConfig::default())
-            .is_none());
-        assert!(forward_weight("layer0.q", &values, Precision::Ternary, TernaryConfig::default())
-            .is_some());
+        assert!(forward_weight(
+            "embed",
+            &values,
+            Precision::Ternary,
+            TernaryConfig::default()
+        )
+        .is_none());
+        assert!(forward_weight(
+            "lm_head",
+            &values,
+            Precision::Ternary,
+            TernaryConfig::default()
+        )
+        .is_none());
+        assert!(forward_weight(
+            "layer0.q",
+            &values,
+            Precision::Ternary,
+            TernaryConfig::default()
+        )
+        .is_some());
         // f32 never transforms, even for a linear weight.
-        assert!(forward_weight("layer0.q", &values, Precision::F32, TernaryConfig::default())
-            .is_none());
+        assert!(forward_weight(
+            "layer0.q",
+            &values,
+            Precision::F32,
+            TernaryConfig::default()
+        )
+        .is_none());
         // bf16 transforms every tensor, including embedding and head.
-        assert!(forward_weight("embed", &values, Precision::Bf16, TernaryConfig::default())
-            .is_some());
+        assert!(
+            forward_weight("embed", &values, Precision::Bf16, TernaryConfig::default()).is_some()
+        );
     }
 
     #[test]

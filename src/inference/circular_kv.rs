@@ -56,10 +56,10 @@ impl CircularBufferConfig {
             ));
         }
         if self.num_sink_tokens >= self.capacity {
-            return Err(crate::error::FerrisResError::Shape(
-                format!("num_sink_tokens ({}) must be < capacity ({})", 
-                    self.num_sink_tokens, self.capacity),
-            ));
+            return Err(crate::error::FerrisResError::Shape(format!(
+                "num_sink_tokens ({}) must be < capacity ({})",
+                self.num_sink_tokens, self.capacity
+            )));
         }
         Ok(())
     }
@@ -286,7 +286,11 @@ impl CircularKVBuffer {
         config.validate()?;
         let write_head = CircularWriteHead::new(config.capacity);
         let valid_mask = ValidSegmentMask::new(config.capacity, config.num_sink_tokens);
-        Ok(Self { config, write_head, valid_mask })
+        Ok(Self {
+            config,
+            write_head,
+            valid_mask,
+        })
     }
 
     /// Write `n` tokens and return the physical start position.
@@ -296,7 +300,8 @@ impl CircularKVBuffer {
 
     /// Get the physical index for a logical position.
     pub fn physical_index(&self, logical_idx: u32) -> u32 {
-        self.write_head.physical_index(logical_idx, self.write_head.start_offset())
+        self.write_head
+            .physical_index(logical_idx, self.write_head.start_offset())
     }
 
     /// Update the valid segments for the current state.

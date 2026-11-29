@@ -210,7 +210,8 @@ impl AbstractionEngine {
                     if visited[j] {
                         continue;
                     }
-                    let sim = cosine_similarity(&concepts[current].embedding, &concepts[j].embedding);
+                    let sim =
+                        cosine_similarity(&concepts[current].embedding, &concepts[j].embedding);
                     if sim >= self.config.cluster_threshold {
                         visited[j] = true;
                         component.push(j);
@@ -234,9 +235,10 @@ impl AbstractionEngine {
                 let chunks = cluster.member_ids.chunks(self.config.max_cluster_size);
                 for chunk in chunks {
                     if chunk.len() >= self.config.min_cluster_size {
-                        let indices: Vec<usize> = chunk.iter().filter_map(|id| {
-                            concepts.iter().position(|c| c.id == *id)
-                        }).collect();
+                        let indices: Vec<usize> = chunk
+                            .iter()
+                            .filter_map(|id| concepts.iter().position(|c| c.id == *id))
+                            .collect();
                         result.push(self.build_cluster(&indices, concepts));
                     }
                 }
@@ -246,19 +248,28 @@ impl AbstractionEngine {
         }
 
         // Sort by avg_distance ascending (tightest clusters first)
-        result.sort_by(|a, b| a.avg_distance.partial_cmp(&b.avg_distance).unwrap_or(std::cmp::Ordering::Equal));
+        result.sort_by(|a, b| {
+            a.avg_distance
+                .partial_cmp(&b.avg_distance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         result
     }
 
     /// Abstract a cluster into a meta-concept.
-    pub fn abstract_cluster(&mut self, cluster: &ConceptCluster, concepts: &[ConceptSummary]) -> AbstractionResult {
+    pub fn abstract_cluster(
+        &mut self,
+        cluster: &ConceptCluster,
+        concepts: &[ConceptSummary],
+    ) -> AbstractionResult {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
         // Determine level
-        let max_member_level = concepts.iter()
+        let max_member_level = concepts
+            .iter()
             .filter(|c| cluster.member_ids.contains(&c.id))
             .map(|_| ConceptLevel::Instance.depth()) // simplified
             .max()
@@ -285,7 +296,8 @@ impl AbstractionEngine {
         }
 
         // Compute centroid description
-        let descriptions: Vec<&str> = concepts.iter()
+        let descriptions: Vec<&str> = concepts
+            .iter()
             .filter(|c| cluster.member_ids.contains(&c.id))
             .map(|c| c.description.as_str())
             .collect();
@@ -360,7 +372,11 @@ impl AbstractionEngine {
                 pairs += 1;
             }
         }
-        let avg_dist = if pairs > 0 { total_dist / pairs as f32 } else { 0.0 };
+        let avg_dist = if pairs > 0 {
+            total_dist / pairs as f32
+        } else {
+            0.0
+        };
 
         // Common tags: intersection
         let mut common_tags = members[0].tags.clone();
@@ -373,7 +389,8 @@ impl AbstractionEngine {
         for m in &members {
             *cat_counts.entry(m.category.clone()).or_insert(0) += 1;
         }
-        let category = cat_counts.into_iter()
+        let category = cat_counts
+            .into_iter()
             .max_by_key(|(_, c)| *c)
             .map(|(c, _)| c)
             .unwrap_or_else(|| "general".to_string());
@@ -398,7 +415,8 @@ impl AbstractionEngine {
         }
 
         // Find common words
-        let word_sets: Vec<Vec<String>> = descriptions.iter()
+        let word_sets: Vec<Vec<String>> = descriptions
+            .iter()
             .map(|d| {
                 d.to_lowercase()
                     .split(|c: char| !c.is_alphanumeric())
@@ -408,7 +426,8 @@ impl AbstractionEngine {
             })
             .collect();
 
-        let mut common_words: Vec<String> = word_sets[0].iter()
+        let mut common_words: Vec<String> = word_sets[0]
+            .iter()
             .filter(|w| word_sets[1..].iter().all(|ws| ws.contains(w)))
             .cloned()
             .collect();
@@ -443,7 +462,11 @@ impl AbstractionEngine {
             total_concepts_compressed: total_compressed,
             avg_quality,
             avg_compression_ratio: if total > 0 {
-                self.history.iter().map(|r| r.compression_ratio).sum::<f32>() / total as f32
+                self.history
+                    .iter()
+                    .map(|r| r.compression_ratio)
+                    .sum::<f32>()
+                    / total as f32
             } else {
                 0.0
             },
@@ -477,7 +500,11 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         nb += b[i] * b[i];
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 { 0.0 } else { dot / denom }
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +572,10 @@ mod tests {
         let result = engine.abstract_cluster(&clusters[0], &concepts);
         assert!(result.concepts_compressed >= 3);
         assert!(result.compression_ratio >= 2.0);
-        assert!(result.source_cluster.common_tags.contains(&"math".to_string()));
+        assert!(result
+            .source_cluster
+            .common_tags
+            .contains(&"math".to_string()));
         assert_eq!(result.level, ConceptLevel::Pattern);
     }
 
@@ -570,7 +600,11 @@ mod tests {
 
     #[test]
     fn test_generalize_descriptions() {
-        let desc = vec!["sort array ascending", "sort array descending", "sort array random"];
+        let desc = vec![
+            "sort array ascending",
+            "sort array descending",
+            "sort array random",
+        ];
         let gen = AbstractionEngine::generalize_descriptions(&desc);
         assert!(gen.contains("sort"));
         assert!(gen.contains("array"));

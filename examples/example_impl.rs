@@ -66,11 +66,11 @@ pub struct BlockAttnResLayer {
     /// Projection for the learned pseudo-query $w_l$ before attention
     attn_res_proj: Linear,
     attn_res_norm: RMSNorm,
-    
+
     /// Projection for the learned pseudo-query $w_l$ before the MLP
     mlp_res_proj: Linear,
     mlp_res_norm: RMSNorm,
-    
+
     /// $S = L/N$
     block_size: usize,
     layer_number: usize,
@@ -89,19 +89,19 @@ impl BlockAttnResLayer {
         // V shape: [N+1, B, T, D] - Consists of completed block representations + current partial sum
         let mut v_tensors = blocks.to_vec();
         v_tensors.push(Arc::new(partial_block.clone()));
-        
-        let v = VulkanTensor::stack(&v_tensors); 
-        
+
+        let v = VulkanTensor::stack(&v_tensors);
+
         // Apply RMSNorm to keys to prevent large-magnitude blocks from dominating softmax
         let k = norm.forward(&v);
-        
+
         // Pseudo-query projection: dot product of query and keys
         // equation: 'd, n b t d -> n b t'
         let logits = VulkanTensor::einsum("d, nbtd -> nbt", &proj.weight().squeeze(), &k);
-        
+
         // Softmax attention weighting over the blocks (dim 0 represents the block depth N)
         let attention_weights = logits.softmax(0);
-        
+
         // Output representation: weighted sum of values
         // equation: 'n b t, n b t d -> b t d'
         VulkanTensor::einsum("nbt, nbtd -> btd", &attention_weights, &v)
@@ -120,38 +120,38 @@ impl BlockAttnResLayer {
         // 1. Apply Block AttnRes before Self-Attention
         // 'blocks' already includes the token embedding (b_0)
         let h_attn = self.block_attn_res(
-            blocks, 
-            &partial_block, 
-            &self.attn_res_proj, 
-            &self.attn_res_norm
+            blocks,
+            &partial_block,
+            &self.attn_res_proj,
+            &self.attn_res_norm,
         );
 
-        // Block boundary management 
-        // `block_size` counts both ATTN and MLP sub-layers. 
+        // Block boundary management
+        // `block_size` counts both ATTN and MLP sub-layers.
         if self.layer_number % (self.block_size / 2) == 0 {
             // Push the completed block representation to inter-block history
             blocks.push(Arc::new(partial_block.clone()));
             // Reset partial block for the new boundary
-            partial_block = VulkanTensor::zeros_like(&partial_block); 
+            partial_block = VulkanTensor::zeros_like(&partial_block);
         }
 
         // 2. Execute Self-Attention Layer
         let attn_out = attn_module(&h_attn);
-        
+
         // Update partial sum ($b_n^i = b_n^{i-1} + f_l(h_l)$)
         partial_block = &partial_block + &attn_out;
 
         // 3. Apply Block AttnRes before MLP
         let h_mlp = self.block_attn_res(
-            blocks, 
-            &partial_block, 
-            &self.mlp_res_proj, 
-            &self.mlp_res_norm
+            blocks,
+            &partial_block,
+            &self.mlp_res_proj,
+            &self.mlp_res_norm,
         );
 
         // 4. Execute MLP Layer
         let mlp_out = mlp_module(&h_mlp);
-        
+
         // Update partial sum again
         partial_block = &partial_block + &mlp_out;
 

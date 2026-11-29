@@ -1,5 +1,5 @@
-use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, util::DeviceExt};
 use crate::error::Result;
+use wgpu::{util::DeviceExt, Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor};
 
 pub struct GpuBuffer {
     buffer: Buffer,
@@ -18,15 +18,10 @@ impl Clone for GpuBuffer {
     }
 }
 
-
 impl GpuBuffer {
     /// Create a GPU buffer with STORAGE + COPY_SRC + COPY_DST.
     /// Note: may end up in host-visible memory on some drivers.
-    pub fn new(
-        device: &wgpu::Device,
-        size: usize,
-        label: Option<&str>,
-    ) -> Result<Self> {
+    pub fn new(device: &wgpu::Device, size: usize, label: Option<&str>) -> Result<Self> {
         let buffer = device.create_buffer(&BufferDescriptor {
             label,
             size: size as u64,
@@ -105,7 +100,12 @@ impl GpuBuffer {
 
     /// Read buffer contents from GPU to CPU.
     /// Uses a staging buffer approach.
-    pub fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue, output: &mut [u8]) -> Result<()> {
+    pub fn read(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output: &mut [u8],
+    ) -> Result<()> {
         // Create staging buffer (host-visible, can be read after map)
         let staging = device.create_buffer(&BufferDescriptor {
             label: Some("read_staging"),
@@ -124,9 +124,13 @@ impl GpuBuffer {
         // Map and read
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).ok(); });
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).ok();
+        });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let _ = rx.recv().map_err(|_| crate::error::FerrisResError::Device("read failed".into()))?;
+        let _ = rx
+            .recv()
+            .map_err(|_| crate::error::FerrisResError::Device("read failed".into()))?;
 
         let data = slice.get_mapped_range();
         output.copy_from_slice(&data);

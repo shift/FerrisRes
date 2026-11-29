@@ -11,8 +11,8 @@
 //!   - Total leaf tool calls capped at 50 per request
 //!   - 30-second timeout per decomposition attempt
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -402,12 +402,20 @@ impl SubgoalGenerator {
         executor: &mut dyn FnMut(&str, &str) -> bool,
     ) -> bool {
         match node {
-            SubgoalNode::Leaf { label, tool_name, args } => {
+            SubgoalNode::Leaf {
+                label,
+                tool_name,
+                args,
+            } => {
                 let ok = executor(tool_name, args);
                 outcomes.push((label.clone(), ok));
                 ok
             }
-            SubgoalNode::Decomposed { label, kind, children } => {
+            SubgoalNode::Decomposed {
+                label,
+                kind,
+                children,
+            } => {
                 let results: Vec<bool> = children
                     .iter()
                     .map(|c| self.execute_node(c, outcomes, executor))
@@ -509,9 +517,7 @@ impl SubgoalGenerator {
     pub fn leaf_count(node: &SubgoalNode) -> usize {
         match node {
             SubgoalNode::Leaf { .. } => 1,
-            SubgoalNode::Decomposed { children, .. } => {
-                children.iter().map(Self::leaf_count).sum()
-            }
+            SubgoalNode::Decomposed { children, .. } => children.iter().map(Self::leaf_count).sum(),
         }
     }
 
@@ -992,6 +998,9 @@ AND:
         let mut gen = SubgoalGenerator::with_tools(test_tools());
         let result = gen.decompose("[subgoals]\nAND:\n  1. unknown_tool(x)\n[/subgoals]");
         assert!(!result.valid);
-        assert!(result.validation_errors.iter().any(|e| e.contains("Unknown tool")));
+        assert!(result
+            .validation_errors
+            .iter()
+            .any(|e| e.contains("Unknown tool")));
     }
 }

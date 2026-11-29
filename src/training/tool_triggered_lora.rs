@@ -71,7 +71,10 @@ impl FisherDiagonal {
     ///
     /// penalty = λ/2 * Σ fisher_i * (θ_i - θ*_i)²
     pub fn penalty(&self, current_params: &[f32]) -> f32 {
-        let len = current_params.len().min(self.fisher.len()).min(self.optimal_params.len());
+        let len = current_params
+            .len()
+            .min(self.fisher.len())
+            .min(self.optimal_params.len());
         let mut penalty = 0.0f32;
         for i in 0..len {
             let diff = current_params[i] - self.optimal_params[i];
@@ -576,12 +579,17 @@ impl ToolTriggeredLora {
             avg_quality: if self.adapters.is_empty() {
                 0.0
             } else {
-                self.adapters.iter().map(|a| a.current_quality).sum::<f32>() / self.adapters.len() as f32
+                self.adapters.iter().map(|a| a.current_quality).sum::<f32>()
+                    / self.adapters.len() as f32
             },
             quality_gate_pass_rate: if self.history.is_empty() {
                 1.0
             } else {
-                self.history.iter().filter(|e| e.quality_gate_passed).count() as f32 / self.history.len() as f32
+                self.history
+                    .iter()
+                    .filter(|e| e.quality_gate_passed)
+                    .count() as f32
+                    / self.history.len() as f32
             },
         }
     }
@@ -655,7 +663,8 @@ impl ToolTriggeredLora {
     pub fn load(dir: &Path, config: ToolTriggeredLoraConfig) -> Result<Self, String> {
         let meta_path = dir.join("metadata.json");
         let json = std::fs::read_to_string(&meta_path).map_err(|e| format!("Read: {}", e))?;
-        let metadata: ToolTriggeredLoraMetadata = serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
+        let metadata: ToolTriggeredLoraMetadata =
+            serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
 
         let mut lora = Self::new(config);
         lora.next_adapter_id = metadata.next_adapter_id;
@@ -673,8 +682,10 @@ impl ToolTriggeredLora {
 
                 // Load weights
                 let weights_path = adapter_dir.join("weights.json");
-                let json = std::fs::read_to_string(&weights_path).map_err(|e| format!("Read: {}", e))?;
-                let weights: AdapterWeights = serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
+                let json =
+                    std::fs::read_to_string(&weights_path).map_err(|e| format!("Read: {}", e))?;
+                let weights: AdapterWeights =
+                    serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
 
                 // Reconstruct LoRA layer
                 let lora_config = LoraConfig {
@@ -682,12 +693,15 @@ impl ToolTriggeredLora {
                     alpha: weights.scaling * weights.rank as f32,
                     ..Default::default()
                 };
-                let lora_layer = LoraLayer::new(weights.in_features, weights.out_features, &lora_config);
+                let lora_layer =
+                    LoraLayer::new(weights.in_features, weights.out_features, &lora_config);
 
                 // Load adapter metadata
                 let meta_path = adapter_dir.join("meta.json");
-                let json = std::fs::read_to_string(&meta_path).map_err(|e| format!("Read: {}", e))?;
-                let meta: AdapterMetadata = serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
+                let json =
+                    std::fs::read_to_string(&meta_path).map_err(|e| format!("Read: {}", e))?;
+                let meta: AdapterMetadata =
+                    serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
 
                 let adapter = StackedAdapter {
                     id: meta.id,
@@ -889,16 +903,28 @@ mod tests {
 
         // Same as optimal → no penalty
         let penalty_same = fisher.penalty(&[1.0, 2.0, 3.0, 4.0]);
-        assert!(penalty_same < 0.01, "Same params should have zero penalty, got {}", penalty_same);
+        assert!(
+            penalty_same < 0.01,
+            "Same params should have zero penalty, got {}",
+            penalty_same
+        );
 
         // Different at important positions → high penalty
         let penalty_diff = fisher.penalty(&[5.0, 2.0, 7.0, 4.0]);
         // penalty = 0.5 * (1.0*(5-1)² + 1.0*(7-3)²) = 0.5 * (16 + 16) = 16
-        assert!(penalty_diff > 10.0, "Changed important params should have high penalty, got {}", penalty_diff);
+        assert!(
+            penalty_diff > 10.0,
+            "Changed important params should have high penalty, got {}",
+            penalty_diff
+        );
 
         // Different at unimportant positions → low penalty
         let penalty_unimportant = fisher.penalty(&[1.0, 99.0, 3.0, 99.0]);
-        assert!(penalty_unimportant < 1.0, "Changed unimportant params should have low penalty, got {}", penalty_unimportant);
+        assert!(
+            penalty_unimportant < 1.0,
+            "Changed unimportant params should have low penalty, got {}",
+            penalty_unimportant
+        );
     }
 
     #[test]
@@ -951,8 +977,10 @@ mod tests {
 
         {
             let mut lora = ToolTriggeredLora::new(config.clone());
-            lora.create_adapter(16, 8, 0.8, "test adapter".into()).unwrap();
-            lora.create_adapter(16, 8, 0.7, "second adapter".into()).unwrap();
+            lora.create_adapter(16, 8, 0.8, "test adapter".into())
+                .unwrap();
+            lora.create_adapter(16, 8, 0.7, "second adapter".into())
+                .unwrap();
             lora.save(&dir).unwrap();
         }
 

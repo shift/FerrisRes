@@ -26,8 +26,8 @@ impl Default for LogitProcessorConfig {
     fn default() -> Self {
         Self {
             temperature: 1.0,
-            top_k: 0,        // 0 = disabled
-            top_p: 1.0,      // 1.0 = disabled
+            top_k: 0,                // 0 = disabled
+            top_p: 1.0,              // 1.0 = disabled
             repetition_penalty: 1.0, // 1.0 = disabled
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -116,7 +116,10 @@ impl TokenHistory {
             } else {
                 0
             };
-            self.tokens[start..].iter().filter(|&&t| t == token_id).count()
+            self.tokens[start..]
+                .iter()
+                .filter(|&&t| t == token_id)
+                .count()
         } else {
             0
         }
@@ -264,7 +267,9 @@ impl LogitProcessor {
         }
 
         // Sort indices by probability descending
-        let mut indexed: Vec<(usize, f32)> = exps.iter().enumerate()
+        let mut indexed: Vec<(usize, f32)> = exps
+            .iter()
+            .enumerate()
             .map(|(i, &e)| (i, e / sum))
             .collect();
         indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -318,7 +323,8 @@ impl LogitProcessor {
                 return i;
             }
         }
-        exps.iter().enumerate()
+        exps.iter()
+            .enumerate()
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(i, _)| i)
             .unwrap_or(0)

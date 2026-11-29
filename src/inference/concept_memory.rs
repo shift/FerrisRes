@@ -53,15 +53,32 @@ pub enum ConceptContent {
     /// A code snippet in some language.
     Code { language: String, code: String },
     /// A bytecode program for the CALM VM.
-    Bytecode { instructions: Vec<u8>, description: String },
+    Bytecode {
+        instructions: Vec<u8>,
+        description: String,
+    },
     /// A natural language algorithm description.
-    Algorithm { steps: Vec<String>, complexity: String },
+    Algorithm {
+        steps: Vec<String>,
+        complexity: String,
+    },
     /// A mathematical formula or pattern.
-    Formula { latex: String, variables: Vec<String> },
+    Formula {
+        latex: String,
+        variables: Vec<String>,
+    },
     /// A retrieved web result (for RAG concepts).
-    WebResult { url: String, summary: String, content_hash: String },
+    WebResult {
+        url: String,
+        summary: String,
+        content_hash: String,
+    },
     /// A test pattern (for mirror test reuse).
-    TestPattern { language: String, template: String, applies_to: Vec<String> },
+    TestPattern {
+        language: String,
+        template: String,
+        applies_to: Vec<String>,
+    },
 }
 
 /// Source of a concept.
@@ -169,7 +186,9 @@ impl ConceptMap {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let mut scored: Vec<(ConceptId, f32, f32)> = self.concepts.iter()
+        let mut scored: Vec<(ConceptId, f32, f32)> = self
+            .concepts
+            .iter()
             .filter(|(_, c)| c.quality >= self.quality_threshold)
             .map(|(id, c)| {
                 let sim = cosine_similarity(query, &c.embedding);
@@ -182,7 +201,8 @@ impl ConceptMap {
         scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(top_k);
 
-        scored.into_iter()
+        scored
+            .into_iter()
             .filter_map(|(id, similarity, score)| {
                 let entry = self.concepts.get_mut(&id)?;
                 entry.usage_count += 1;
@@ -244,7 +264,8 @@ impl ConceptMap {
 
     /// Search concepts by tag.
     pub fn search_by_tag(&self, tag: &str) -> Vec<&ConceptEntry> {
-        self.concepts.values()
+        self.concepts
+            .values()
             .filter(|c| c.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
             .collect()
     }
@@ -252,16 +273,22 @@ impl ConceptMap {
     /// Get concepts sorted by quality (best first).
     pub fn top_by_quality(&self, n: usize) -> Vec<&ConceptEntry> {
         let mut entries: Vec<_> = self.concepts.values().collect();
-        entries.sort_by(|a, b| b.quality.partial_cmp(&a.quality).unwrap_or(std::cmp::Ordering::Equal));
+        entries.sort_by(|a, b| {
+            b.quality
+                .partial_cmp(&a.quality)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         entries.truncate(n);
         entries
     }
 
     /// Evict the lowest-quality concept.
     fn evict_lowest_quality(&mut self) {
-        if let Some((&id, _)) = self.concepts.iter()
-            .min_by(|a, b| a.1.quality.partial_cmp(&b.1.quality).unwrap_or(std::cmp::Ordering::Equal))
-        {
+        if let Some((&id, _)) = self.concepts.iter().min_by(|a, b| {
+            a.1.quality
+                .partial_cmp(&b.1.quality)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
             self.concepts.remove(&id);
         }
     }
@@ -272,18 +299,14 @@ impl ConceptMap {
 
     /// Save the concept map to a file.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_string(self)
-            .map_err(|e| format!("Serialize error: {}", e))?;
-        std::fs::write(path, json)
-            .map_err(|e| format!("Write error: {}", e))
+        let json = serde_json::to_string(self).map_err(|e| format!("Serialize error: {}", e))?;
+        std::fs::write(path, json).map_err(|e| format!("Write error: {}", e))
     }
 
     /// Load a concept map from a file.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| format!("Read error: {}", e))?;
-        serde_json::from_str(&json)
-            .map_err(|e| format!("Deserialize error: {}", e))
+        let json = std::fs::read_to_string(path).map_err(|e| format!("Read error: {}", e))?;
+        serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {}", e))
     }
 }
 
@@ -317,7 +340,11 @@ impl ConceptHullBridge {
     }
 
     /// Retrieve relevant concepts for a given reasoning context.
-    pub fn retrieve_for_context(&mut self, context_embedding: &[f32], max_results: usize) -> Vec<RetrievedConcept> {
+    pub fn retrieve_for_context(
+        &mut self,
+        context_embedding: &[f32],
+        max_results: usize,
+    ) -> Vec<RetrievedConcept> {
         self.concept_map.retrieve(context_embedding, max_results)
     }
 
@@ -330,7 +357,8 @@ impl ConceptHullBridge {
         tags: Vec<String>,
         source: ConceptSource,
     ) -> ConceptId {
-        self.concept_map.store(name, embedding, content, tags, source)
+        self.concept_map
+            .store(name, embedding, content, tags, source)
     }
 
     /// Get the underlying concept map.
@@ -349,11 +377,15 @@ impl ConceptHullBridge {
 // ---------------------------------------------------------------------------
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() { return 0.0; }
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
     let dot: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
     let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na < 1e-8 || nb < 1e-8 { return 0.0; }
+    if na < 1e-8 || nb < 1e-8 {
+        return 0.0;
+    }
     dot / (na * nb)
 }
 
@@ -384,7 +416,10 @@ mod tests {
                 code: "fn binary_search(...)".into(),
             },
             vec!["algorithm".into(), "search".into()],
-            ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.5 },
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.5,
+            },
         );
         assert_eq!(id, 1);
         assert_eq!(map.len(), 1);
@@ -405,9 +440,15 @@ mod tests {
         let _ = map.store(
             "bad_concept".into(),
             make_embedding(64, 1.0),
-            ConceptContent::Algorithm { steps: vec![], complexity: "O(1)".into() },
+            ConceptContent::Algorithm {
+                steps: vec![],
+                complexity: "O(1)".into(),
+            },
             vec![],
-            ConceptSource::ModelGenerated { step: 0, loss_at_creation: 1.0 },
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 1.0,
+            },
         );
 
         // Initial quality is 0.5, below threshold
@@ -421,17 +462,29 @@ mod tests {
         let id = map.store(
             "test_concept".into(),
             make_embedding(64, 1.0),
-            ConceptContent::Formula { latex: "E=mc^2".into(), variables: vec!["E".into(), "m".into(), "c".into()] },
+            ConceptContent::Formula {
+                latex: "E=mc^2".into(),
+                variables: vec!["E".into(), "m".into(), "c".into()],
+            },
             vec!["physics".into()],
-            ConceptSource::UserProvided { user_id: "test".into() },
+            ConceptSource::UserProvided {
+                user_id: "test".into(),
+            },
         );
 
         // Simulate usage: 8 successes, 2 failures
-        for _ in 0..8 { map.update_quality(id, true); }
-        for _ in 0..2 { map.update_quality(id, false); }
+        for _ in 0..8 {
+            map.update_quality(id, true);
+        }
+        for _ in 0..2 {
+            map.update_quality(id, false);
+        }
 
         let concept = map.get(id).unwrap();
-        assert!(concept.quality > 0.5, "Quality should increase with mostly successful uses");
+        assert!(
+            concept.quality > 0.5,
+            "Quality should increase with mostly successful uses"
+        );
         assert_eq!(concept.usage_count, 10);
         assert_eq!(concept.success_count, 8);
     }
@@ -439,18 +492,45 @@ mod tests {
     #[test]
     fn test_concept_tag_search() {
         let mut map = ConceptMap::new(64);
-        map.store("c1".into(), make_embedding(64, 1.0),
-            ConceptContent::Code { language: "rust".into(), code: "".into() },
+        map.store(
+            "c1".into(),
+            make_embedding(64, 1.0),
+            ConceptContent::Code {
+                language: "rust".into(),
+                code: "".into(),
+            },
             vec!["algorithm".into(), "sort".into()],
-            ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.0 });
-        map.store("c2".into(), make_embedding(64, 0.5),
-            ConceptContent::Code { language: "python".into(), code: "".into() },
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.0,
+            },
+        );
+        map.store(
+            "c2".into(),
+            make_embedding(64, 0.5),
+            ConceptContent::Code {
+                language: "python".into(),
+                code: "".into(),
+            },
             vec!["algorithm".into(), "search".into()],
-            ConceptSource::ModelGenerated { step: 1, loss_at_creation: 0.0 });
-        map.store("c3".into(), make_embedding(64, 0.3),
-            ConceptContent::Code { language: "rust".into(), code: "".into() },
+            ConceptSource::ModelGenerated {
+                step: 1,
+                loss_at_creation: 0.0,
+            },
+        );
+        map.store(
+            "c3".into(),
+            make_embedding(64, 0.3),
+            ConceptContent::Code {
+                language: "rust".into(),
+                code: "".into(),
+            },
             vec!["math".into()],
-            ConceptSource::ModelGenerated { step: 2, loss_at_creation: 0.0 });
+            ConceptSource::ModelGenerated {
+                step: 2,
+                loss_at_creation: 0.0,
+            },
+        );
 
         let algo = map.search_by_tag("algorithm");
         assert_eq!(algo.len(), 2);
@@ -466,18 +546,36 @@ mod tests {
 
         // Store 3 concepts
         for i in 0..3 {
-            map.store(format!("c{}", i), make_embedding(64, i as f32 / 3.0),
-                ConceptContent::Algorithm { steps: vec![], complexity: "O(1)".into() },
+            map.store(
+                format!("c{}", i),
+                make_embedding(64, i as f32 / 3.0),
+                ConceptContent::Algorithm {
+                    steps: vec![],
+                    complexity: "O(1)".into(),
+                },
                 vec![],
-                ConceptSource::ModelGenerated { step: i, loss_at_creation: 0.0 });
+                ConceptSource::ModelGenerated {
+                    step: i,
+                    loss_at_creation: 0.0,
+                },
+            );
         }
         assert_eq!(map.len(), 3);
 
         // Store one more — should evict lowest quality
-        map.store("c3".into(), make_embedding(64, 1.0),
-            ConceptContent::Algorithm { steps: vec![], complexity: "O(n)".into() },
+        map.store(
+            "c3".into(),
+            make_embedding(64, 1.0),
+            ConceptContent::Algorithm {
+                steps: vec![],
+                complexity: "O(n)".into(),
+            },
             vec![],
-            ConceptSource::ModelGenerated { step: 3, loss_at_creation: 0.0 });
+            ConceptSource::ModelGenerated {
+                step: 3,
+                loss_at_creation: 0.0,
+            },
+        );
         assert_eq!(map.len(), 3);
     }
 
@@ -488,10 +586,19 @@ mod tests {
         let path = dir.join("test_concepts.json");
 
         let mut map = ConceptMap::new(64);
-        map.store("test".into(), make_embedding(64, 1.0),
-            ConceptContent::Code { language: "rust".into(), code: "fn main() {}".into() },
+        map.store(
+            "test".into(),
+            make_embedding(64, 1.0),
+            ConceptContent::Code {
+                language: "rust".into(),
+                code: "fn main() {}".into(),
+            },
             vec!["test".into()],
-            ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.0 });
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.0,
+            },
+        );
 
         map.save(&path).expect("save should work");
         let loaded = ConceptMap::load(&path).expect("load should work");
@@ -509,9 +616,15 @@ mod tests {
         let bridge_id = bridge.store_concept(
             "sort_merge".into(),
             make_embedding(64, 1.0),
-            ConceptContent::Code { language: "rust".into(), code: "fn merge_sort()".into() },
+            ConceptContent::Code {
+                language: "rust".into(),
+                code: "fn merge_sort()".into(),
+            },
             vec!["sort".into()],
-            ConceptSource::ModelGenerated { step: 100, loss_at_creation: 0.2 },
+            ConceptSource::ModelGenerated {
+                step: 100,
+                loss_at_creation: 0.2,
+            },
         );
 
         let results = bridge.retrieve_for_context(&make_embedding(64, 0.95), 5);
@@ -522,17 +635,32 @@ mod tests {
     #[test]
     fn test_concept_top_by_quality() {
         let mut map = ConceptMap::new(64);
-        let ids: Vec<_> = (0..5).map(|i| {
-            map.store(format!("c{}", i), make_embedding(64, i as f32),
-                ConceptContent::Algorithm { steps: vec![], complexity: "O(1)".into() },
-                vec![],
-                ConceptSource::ModelGenerated { step: i, loss_at_creation: 0.0 })
-        }).collect();
+        let ids: Vec<_> = (0..5)
+            .map(|i| {
+                map.store(
+                    format!("c{}", i),
+                    make_embedding(64, i as f32),
+                    ConceptContent::Algorithm {
+                        steps: vec![],
+                        complexity: "O(1)".into(),
+                    },
+                    vec![],
+                    ConceptSource::ModelGenerated {
+                        step: i,
+                        loss_at_creation: 0.0,
+                    },
+                )
+            })
+            .collect();
 
         // Boost quality of id 2
-        for _ in 0..10 { map.update_quality(ids[2], true); }
+        for _ in 0..10 {
+            map.update_quality(ids[2], true);
+        }
         // Lower quality of id 3
-        for _ in 0..5 { map.update_quality(ids[3], false); }
+        for _ in 0..5 {
+            map.update_quality(ids[3], false);
+        }
 
         let top = map.top_by_quality(2);
         assert_eq!(top.len(), 2);
@@ -543,29 +671,89 @@ mod tests {
     fn test_concept_content_types() {
         let mut map = ConceptMap::new(32);
 
-        map.store("code".into(), make_embedding(32, 0.1),
-            ConceptContent::Code { language: "rust".into(), code: "fn foo()".into() },
-            vec![], ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.0 });
+        map.store(
+            "code".into(),
+            make_embedding(32, 0.1),
+            ConceptContent::Code {
+                language: "rust".into(),
+                code: "fn foo()".into(),
+            },
+            vec![],
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.0,
+            },
+        );
 
-        map.store("bytecode".into(), make_embedding(32, 0.2),
-            ConceptContent::Bytecode { instructions: vec![1, 2, 3], description: "add".into() },
-            vec![], ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.0 });
+        map.store(
+            "bytecode".into(),
+            make_embedding(32, 0.2),
+            ConceptContent::Bytecode {
+                instructions: vec![1, 2, 3],
+                description: "add".into(),
+            },
+            vec![],
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.0,
+            },
+        );
 
-        map.store("algo".into(), make_embedding(32, 0.3),
-            ConceptContent::Algorithm { steps: vec!["step1".into()], complexity: "O(n log n)".into() },
-            vec![], ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.0 });
+        map.store(
+            "algo".into(),
+            make_embedding(32, 0.3),
+            ConceptContent::Algorithm {
+                steps: vec!["step1".into()],
+                complexity: "O(n log n)".into(),
+            },
+            vec![],
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.0,
+            },
+        );
 
-        map.store("formula".into(), make_embedding(32, 0.4),
-            ConceptContent::Formula { latex: "x^2".into(), variables: vec!["x".into()] },
-            vec![], ConceptSource::ModelGenerated { step: 0, loss_at_creation: 0.0 });
+        map.store(
+            "formula".into(),
+            make_embedding(32, 0.4),
+            ConceptContent::Formula {
+                latex: "x^2".into(),
+                variables: vec!["x".into()],
+            },
+            vec![],
+            ConceptSource::ModelGenerated {
+                step: 0,
+                loss_at_creation: 0.0,
+            },
+        );
 
-        map.store("web".into(), make_embedding(32, 0.5),
-            ConceptContent::WebResult { url: "https://example.com".into(), summary: "example".into(), content_hash: "abc".into() },
-            vec![], ConceptSource::External { url: "https://example.com".into() });
+        map.store(
+            "web".into(),
+            make_embedding(32, 0.5),
+            ConceptContent::WebResult {
+                url: "https://example.com".into(),
+                summary: "example".into(),
+                content_hash: "abc".into(),
+            },
+            vec![],
+            ConceptSource::External {
+                url: "https://example.com".into(),
+            },
+        );
 
-        map.store("test".into(), make_embedding(32, 0.6),
-            ConceptContent::TestPattern { language: "rust".into(), template: "#[test]".into(), applies_to: vec!["functions".into()] },
-            vec![], ConceptSource::SelfVerified { test_result: "passed".into() });
+        map.store(
+            "test".into(),
+            make_embedding(32, 0.6),
+            ConceptContent::TestPattern {
+                language: "rust".into(),
+                template: "#[test]".into(),
+                applies_to: vec!["functions".into()],
+            },
+            vec![],
+            ConceptSource::SelfVerified {
+                test_result: "passed".into(),
+            },
+        );
 
         assert_eq!(map.len(), 6);
     }

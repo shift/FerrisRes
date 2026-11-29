@@ -7,9 +7,9 @@
 //! On integrated GPUs with shared DRAM (800 MHz bus), this hides CPU-side
 //! encoder creation latency behind GPU execution.
 
+use crate::error::Result;
 use std::sync::Arc;
 use wgpu::{Device, Queue};
-use crate::error::Result;
 
 /// Double-buffered async compute pipeline.
 ///
@@ -100,7 +100,8 @@ impl AsyncComputePipeline {
 
         tracing::debug!(
             "AsyncComputePipeline '{}': flushed ({} submissions)",
-            self.label, self.submit_count,
+            self.label,
+            self.submit_count,
         );
         Ok(())
     }
@@ -131,7 +132,11 @@ impl Drop for AsyncComputePipeline {
         // Auto-flush on drop to avoid losing work
         if self.pending.is_some() || self.current.is_some() {
             if let Err(e) = self.flush() {
-                tracing::warn!(event = "asynccomputepipeline_drop_flush_failed", "AsyncComputePipeline drop flush failed: {}", e);
+                tracing::warn!(
+                    event = "asynccomputepipeline_drop_flush_failed",
+                    "AsyncComputePipeline drop flush failed: {}",
+                    e
+                );
             }
         }
     }

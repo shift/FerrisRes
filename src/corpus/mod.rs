@@ -110,7 +110,12 @@ pub fn run(command: CorpusCommand) -> Result<()> {
             }
             Ok(())
         }
-        CorpusCommand::Sample { dir, n, split, decode } => {
+        CorpusCommand::Sample {
+            dir,
+            n,
+            split,
+            decode,
+        } => {
             let split = match split.as_deref() {
                 Some(value) => Some(Split::parse(value)?),
                 None => None,

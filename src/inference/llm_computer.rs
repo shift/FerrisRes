@@ -20,10 +20,7 @@ pub enum CalmInstruction {
         output_reg: u32,
     },
     /// Write a value to append-only memory: mem[addr] = value
-    Append {
-        addr_reg: u32,
-        value_reg: u32,
-    },
+    Append { addr_reg: u32, value_reg: u32 },
     /// Arithmetic: output = a op b
     Compute {
         op: CalmOp,
@@ -32,20 +29,11 @@ pub enum CalmInstruction {
         output_reg: u32,
     },
     /// Conditional: if condition != 0, jump to target
-    BranchIf {
-        condition_reg: u32,
-        target: u32,
-    },
+    BranchIf { condition_reg: u32, target: u32 },
     /// Move: output = input
-    Move {
-        input_reg: u32,
-        output_reg: u32,
-    },
+    Move { input_reg: u32, output_reg: u32 },
     /// Load immediate constant into register
-    LoadConst {
-        value: i32,
-        output_reg: u32,
-    },
+    LoadConst { value: i32, output_reg: u32 },
     /// Halt execution
     Halt,
 }
@@ -76,26 +64,73 @@ impl CalmOp {
             CalmOp::Add => a.wrapping_add(b),
             CalmOp::Sub => a.wrapping_sub(b),
             CalmOp::Mul => a.wrapping_mul(b),
-            CalmOp::Div => if b != 0 { a / b } else { 0 },
-            CalmOp::Mod => if b != 0 { a % b } else { 0 },
+            CalmOp::Div => {
+                if b != 0 {
+                    a / b
+                } else {
+                    0
+                }
+            }
+            CalmOp::Mod => {
+                if b != 0 {
+                    a % b
+                } else {
+                    0
+                }
+            }
             CalmOp::And => a & b,
             CalmOp::Or => a | b,
             CalmOp::Xor => a ^ b,
             CalmOp::Shl => a.wrapping_shl(b as u32),
             CalmOp::Shr => a.wrapping_shr(b as u32),
-            CalmOp::Eq => if a == b { 1 } else { 0 },
-            CalmOp::Ne => if a != b { 1 } else { 0 },
-            CalmOp::Lt => if a < b { 1 } else { 0 },
-            CalmOp::Gt => if a > b { 1 } else { 0 },
+            CalmOp::Eq => {
+                if a == b {
+                    1
+                } else {
+                    0
+                }
+            }
+            CalmOp::Ne => {
+                if a != b {
+                    1
+                } else {
+                    0
+                }
+            }
+            CalmOp::Lt => {
+                if a < b {
+                    1
+                } else {
+                    0
+                }
+            }
+            CalmOp::Gt => {
+                if a > b {
+                    1
+                } else {
+                    0
+                }
+            }
         }
     }
 
     /// Get all operations.
     pub fn all() -> &'static [CalmOp] {
         &[
-            CalmOp::Add, CalmOp::Sub, CalmOp::Mul, CalmOp::Div, CalmOp::Mod,
-            CalmOp::And, CalmOp::Or, CalmOp::Xor, CalmOp::Shl, CalmOp::Shr,
-            CalmOp::Eq, CalmOp::Ne, CalmOp::Lt, CalmOp::Gt,
+            CalmOp::Add,
+            CalmOp::Sub,
+            CalmOp::Mul,
+            CalmOp::Div,
+            CalmOp::Mod,
+            CalmOp::And,
+            CalmOp::Or,
+            CalmOp::Xor,
+            CalmOp::Shl,
+            CalmOp::Shr,
+            CalmOp::Eq,
+            CalmOp::Ne,
+            CalmOp::Lt,
+            CalmOp::Gt,
         ]
     }
 }
@@ -179,7 +214,8 @@ impl VmState {
 
     /// Read a range of memory.
     pub fn read_mem_range(&self, start: usize, len: usize) -> Vec<i32> {
-        self.memory[start..start.min(self.memory.len())].iter()
+        self.memory[start..start.min(self.memory.len())]
+            .iter()
             .take(len)
             .copied()
             .collect()
@@ -244,8 +280,12 @@ impl LlmComputer {
 
     /// Load a CALM program.
     pub fn load_program(&mut self, program: Vec<CalmInstruction>) {
-        assert!(program.len() <= self.config.max_program_length,
-            "Program too long: {} > {}", program.len(), self.config.max_program_length);
+        assert!(
+            program.len() <= self.config.max_program_length,
+            "Program too long: {} > {}",
+            program.len(),
+            self.config.max_program_length
+        );
         self.program = program;
     }
 
@@ -274,29 +314,47 @@ impl LlmComputer {
         state.steps += 1;
 
         match instruction {
-            CalmInstruction::LookUp { table_id, key_reg, output_reg } => {
+            CalmInstruction::LookUp {
+                table_id,
+                key_reg,
+                output_reg,
+            } => {
                 let key = state.read_reg(key_reg);
                 let value = state.table_lookup(table_id, key);
                 state.write_reg(output_reg, value);
             }
-            CalmInstruction::Append { addr_reg, value_reg } => {
+            CalmInstruction::Append {
+                addr_reg,
+                value_reg,
+            } => {
                 let addr = state.read_reg(addr_reg) as usize;
                 let value = state.read_reg(value_reg);
                 state.write_mem(addr, value);
             }
-            CalmInstruction::Compute { op, a_reg, b_reg, output_reg } => {
+            CalmInstruction::Compute {
+                op,
+                a_reg,
+                b_reg,
+                output_reg,
+            } => {
                 let a = state.read_reg(a_reg);
                 let b = state.read_reg(b_reg);
                 let result = op.execute(a, b);
                 state.write_reg(output_reg, result);
             }
-            CalmInstruction::BranchIf { condition_reg, target } => {
+            CalmInstruction::BranchIf {
+                condition_reg,
+                target,
+            } => {
                 let cond = state.read_reg(condition_reg);
                 if cond != 0 {
                     state.pc = target as usize;
                 }
             }
-            CalmInstruction::Move { input_reg, output_reg } => {
+            CalmInstruction::Move {
+                input_reg,
+                output_reg,
+            } => {
                 let value = state.read_reg(input_reg);
                 state.write_reg(output_reg, value);
             }
@@ -313,8 +371,14 @@ impl LlmComputer {
     /// This is a minimal compiler for common patterns.
     pub fn compile_add_program(a: i32, b: i32, result_reg: u32) -> Vec<CalmInstruction> {
         vec![
-            CalmInstruction::LoadConst { value: a, output_reg: 0 },
-            CalmInstruction::LoadConst { value: b, output_reg: 1 },
+            CalmInstruction::LoadConst {
+                value: a,
+                output_reg: 0,
+            },
+            CalmInstruction::LoadConst {
+                value: b,
+                output_reg: 1,
+            },
             CalmInstruction::Compute {
                 op: CalmOp::Add,
                 a_reg: 0,
@@ -332,7 +396,10 @@ impl LlmComputer {
         output_reg: u32,
     ) -> Vec<CalmInstruction> {
         vec![
-            CalmInstruction::LoadConst { value: key, output_reg: 0 },
+            CalmInstruction::LoadConst {
+                value: key,
+                output_reg: 0,
+            },
             CalmInstruction::LookUp {
                 table_id,
                 key_reg: 0,
@@ -347,18 +414,54 @@ impl LlmComputer {
         // reg0 = counter, reg1 = accumulator
         // reg10 = constant 0, reg11 = constant 1
         vec![
-            CalmInstruction::LoadConst { value: n, output_reg: 0 },          // counter = n
-            CalmInstruction::LoadConst { value: 0, output_reg: 1 },          // acc = 0
-            CalmInstruction::LoadConst { value: 0, output_reg: 10 },         // zero constant
-            CalmInstruction::LoadConst { value: 1, output_reg: 11 },         // one constant
+            CalmInstruction::LoadConst {
+                value: n,
+                output_reg: 0,
+            }, // counter = n
+            CalmInstruction::LoadConst {
+                value: 0,
+                output_reg: 1,
+            }, // acc = 0
+            CalmInstruction::LoadConst {
+                value: 0,
+                output_reg: 10,
+            }, // zero constant
+            CalmInstruction::LoadConst {
+                value: 1,
+                output_reg: 11,
+            }, // one constant
             // Loop start (PC=4):
-            CalmInstruction::Compute { op: CalmOp::Eq, a_reg: 0, b_reg: 10, output_reg: 3 }, // reg3 = (counter == 0)
-            CalmInstruction::BranchIf { condition_reg: 3, target: 9 },       // if counter==0, goto Move
-            CalmInstruction::Compute { op: CalmOp::Add, a_reg: 1, b_reg: 0, output_reg: 1 }, // acc += counter
-            CalmInstruction::Compute { op: CalmOp::Sub, a_reg: 0, b_reg: 11, output_reg: 0 }, // counter -= 1
-            CalmInstruction::BranchIf { condition_reg: 11, target: 4 },       // unconditional jump (reg11=1)
+            CalmInstruction::Compute {
+                op: CalmOp::Eq,
+                a_reg: 0,
+                b_reg: 10,
+                output_reg: 3,
+            }, // reg3 = (counter == 0)
+            CalmInstruction::BranchIf {
+                condition_reg: 3,
+                target: 9,
+            }, // if counter==0, goto Move
+            CalmInstruction::Compute {
+                op: CalmOp::Add,
+                a_reg: 1,
+                b_reg: 0,
+                output_reg: 1,
+            }, // acc += counter
+            CalmInstruction::Compute {
+                op: CalmOp::Sub,
+                a_reg: 0,
+                b_reg: 11,
+                output_reg: 0,
+            }, // counter -= 1
+            CalmInstruction::BranchIf {
+                condition_reg: 11,
+                target: 4,
+            }, // unconditional jump (reg11=1)
             // End (PC=9):
-            CalmInstruction::Move { input_reg: 1, output_reg: result_reg },
+            CalmInstruction::Move {
+                input_reg: 1,
+                output_reg: result_reg,
+            },
             CalmInstruction::Halt,
         ]
     }
@@ -381,14 +484,24 @@ impl VmState {
     ///         [pc u64] [halted u8] [steps u64]
     pub fn save_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-        let write_u32 = |buf: &mut Vec<u8>, v: u32| { buf.extend_from_slice(&v.to_le_bytes()); };
-        let write_i32 = |buf: &mut Vec<u8>, v: i32| { buf.extend_from_slice(&v.to_le_bytes()); };
-        let write_u64 = |buf: &mut Vec<u8>, v: u64| { buf.extend_from_slice(&v.to_le_bytes()); };
+        let write_u32 = |buf: &mut Vec<u8>, v: u32| {
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let write_i32 = |buf: &mut Vec<u8>, v: i32| {
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut Vec<u8>, v: u64| {
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
 
         write_u32(&mut buf, self.registers.len() as u32);
-        for &r in &self.registers { write_i32(&mut buf, r); }
+        for &r in &self.registers {
+            write_i32(&mut buf, r);
+        }
         write_u32(&mut buf, self.memory.len() as u32);
-        for &m in &self.memory { write_i32(&mut buf, m); }
+        for &m in &self.memory {
+            write_i32(&mut buf, m);
+        }
         write_u32(&mut buf, self.tables.len() as u32);
         for table in &self.tables {
             write_u32(&mut buf, table.len() as u32);
@@ -407,28 +520,43 @@ impl VmState {
     pub fn load_bytes(data: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let read_u32 = |data: &[u8], pos: &mut usize| -> Option<u32> {
-            if *pos + 4 > data.len() { return None; }
-            let v = u32::from_le_bytes([data[*pos], data[*pos+1], data[*pos+2], data[*pos+3]]);
-            *pos += 4; Some(v)
+            if *pos + 4 > data.len() {
+                return None;
+            }
+            let v =
+                u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+            *pos += 4;
+            Some(v)
         };
         let read_i32 = |data: &[u8], pos: &mut usize| -> Option<i32> {
-            if *pos + 4 > data.len() { return None; }
-            let v = i32::from_le_bytes([data[*pos], data[*pos+1], data[*pos+2], data[*pos+3]]);
-            *pos += 4; Some(v)
+            if *pos + 4 > data.len() {
+                return None;
+            }
+            let v =
+                i32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+            *pos += 4;
+            Some(v)
         };
         let read_u64 = |data: &[u8], pos: &mut usize| -> Option<u64> {
-            if *pos + 8 > data.len() { return None; }
-            let v = u64::from_le_bytes(data[*pos..*pos+8].try_into().ok()?);
-            *pos += 8; Some(v)
+            if *pos + 8 > data.len() {
+                return None;
+            }
+            let v = u64::from_le_bytes(data[*pos..*pos + 8].try_into().ok()?);
+            *pos += 8;
+            Some(v)
         };
 
         let num_regs = read_u32(data, &mut pos)? as usize;
         let mut registers = Vec::with_capacity(num_regs);
-        for _ in 0..num_regs { registers.push(read_i32(data, &mut pos)?); }
+        for _ in 0..num_regs {
+            registers.push(read_i32(data, &mut pos)?);
+        }
 
         let mem_size = read_u32(data, &mut pos)? as usize;
         let mut memory = Vec::with_capacity(mem_size);
-        for _ in 0..mem_size { memory.push(read_i32(data, &mut pos)?); }
+        for _ in 0..mem_size {
+            memory.push(read_i32(data, &mut pos)?);
+        }
 
         let num_tables = read_u32(data, &mut pos)? as usize;
         let mut tables = Vec::with_capacity(num_tables);
@@ -448,7 +576,15 @@ impl VmState {
         pos += 1;
         let steps = read_u64(data, &mut pos)? as usize;
 
-        Some(Self { registers, memory, tables, pc, halted, steps, max_steps: steps * 10 + 1000 })
+        Some(Self {
+            registers,
+            memory,
+            tables,
+            pc,
+            halted,
+            steps,
+            max_steps: steps * 10 + 1000,
+        })
     }
 
     /// Save VM state to file.
@@ -459,8 +595,9 @@ impl VmState {
     /// Load VM state from file.
     pub fn load_from_file(path: &std::path::Path) -> std::io::Result<Self> {
         let data = std::fs::read(path)?;
-        Self::load_bytes(&data).ok_or_else(|| std::io::Error::new(
-            std::io::ErrorKind::InvalidData, "Failed to parse VM state"))
+        Self::load_bytes(&data).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "Failed to parse VM state")
+        })
     }
 }
 
@@ -481,23 +618,142 @@ impl CalmDecoder {
         let base = base_vocab_size;
 
         // Core instructions (fixed opcodes)
-        vocab.insert(base,      CalmInstruction::Halt);
-        vocab.insert(base + 1,  CalmInstruction::LoadConst { value: 0, output_reg: 0 }); // Template
-        vocab.insert(base + 2,  CalmInstruction::Move { input_reg: 0, output_reg: 0 });
-        vocab.insert(base + 3,  CalmInstruction::Compute { op: CalmOp::Add, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 4,  CalmInstruction::Compute { op: CalmOp::Sub, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 5,  CalmInstruction::Compute { op: CalmOp::Mul, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 6,  CalmInstruction::Compute { op: CalmOp::Div, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 7,  CalmInstruction::Compute { op: CalmOp::Eq, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 8,  CalmInstruction::Compute { op: CalmOp::Lt, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 9,  CalmInstruction::Compute { op: CalmOp::Gt, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 10, CalmInstruction::Compute { op: CalmOp::And, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 11, CalmInstruction::Compute { op: CalmOp::Or, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 12, CalmInstruction::Compute { op: CalmOp::Xor, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 13, CalmInstruction::Compute { op: CalmOp::Ne, a_reg: 0, b_reg: 0, output_reg: 0 });
-        vocab.insert(base + 14, CalmInstruction::LookUp { table_id: 0, key_reg: 0, output_reg: 0 });
-        vocab.insert(base + 15, CalmInstruction::Append { addr_reg: 0, value_reg: 0 });
-        vocab.insert(base + 16, CalmInstruction::BranchIf { condition_reg: 0, target: 0 });
+        vocab.insert(base, CalmInstruction::Halt);
+        vocab.insert(
+            base + 1,
+            CalmInstruction::LoadConst {
+                value: 0,
+                output_reg: 0,
+            },
+        ); // Template
+        vocab.insert(
+            base + 2,
+            CalmInstruction::Move {
+                input_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 3,
+            CalmInstruction::Compute {
+                op: CalmOp::Add,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 4,
+            CalmInstruction::Compute {
+                op: CalmOp::Sub,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 5,
+            CalmInstruction::Compute {
+                op: CalmOp::Mul,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 6,
+            CalmInstruction::Compute {
+                op: CalmOp::Div,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 7,
+            CalmInstruction::Compute {
+                op: CalmOp::Eq,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 8,
+            CalmInstruction::Compute {
+                op: CalmOp::Lt,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 9,
+            CalmInstruction::Compute {
+                op: CalmOp::Gt,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 10,
+            CalmInstruction::Compute {
+                op: CalmOp::And,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 11,
+            CalmInstruction::Compute {
+                op: CalmOp::Or,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 12,
+            CalmInstruction::Compute {
+                op: CalmOp::Xor,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 13,
+            CalmInstruction::Compute {
+                op: CalmOp::Ne,
+                a_reg: 0,
+                b_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 14,
+            CalmInstruction::LookUp {
+                table_id: 0,
+                key_reg: 0,
+                output_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 15,
+            CalmInstruction::Append {
+                addr_reg: 0,
+                value_reg: 0,
+            },
+        );
+        vocab.insert(
+            base + 16,
+            CalmInstruction::BranchIf {
+                condition_reg: 0,
+                target: 0,
+            },
+        );
 
         Self { vocab }
     }
@@ -505,7 +761,8 @@ impl CalmDecoder {
     /// Decode a sequence of token IDs into CALM instructions.
     /// Non-CALM tokens are skipped.
     pub fn decode(&self, token_ids: &[u32]) -> Vec<CalmInstruction> {
-        token_ids.iter()
+        token_ids
+            .iter()
             .filter_map(|&id| self.vocab.get(&id).cloned())
             .collect()
     }
@@ -549,7 +806,9 @@ impl OnlineDistillationTrigger {
     /// `confidence` is max softmax probability of the model's output.
     /// Returns true if distillation should be triggered.
     pub fn record_prediction(&mut self, confidence: f32) -> bool {
-        if self.distilling { return false; }
+        if self.distilling {
+            return false;
+        }
         if confidence < self.confidence_threshold {
             self.low_confidence_events += 1;
             if self.low_confidence_events >= self.trigger_count {
@@ -597,12 +856,33 @@ pub struct VmSnapshot {
 /// Serializable representation of CALM instructions.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum CalmInstructionSer {
-    LookUp { table_id: u32, key_reg: u32, output_reg: u32 },
-    Append { addr_reg: u32, value_reg: u32 },
-    Compute { op: String, a_reg: u32, b_reg: u32, output_reg: u32 },
-    BranchIf { condition_reg: u32, target: u32 },
-    Move { input_reg: u32, output_reg: u32 },
-    LoadConst { value: i32, output_reg: u32 },
+    LookUp {
+        table_id: u32,
+        key_reg: u32,
+        output_reg: u32,
+    },
+    Append {
+        addr_reg: u32,
+        value_reg: u32,
+    },
+    Compute {
+        op: String,
+        a_reg: u32,
+        b_reg: u32,
+        output_reg: u32,
+    },
+    BranchIf {
+        condition_reg: u32,
+        target: u32,
+    },
+    Move {
+        input_reg: u32,
+        output_reg: u32,
+    },
+    LoadConst {
+        value: i32,
+        output_reg: u32,
+    },
     Halt,
 }
 
@@ -658,21 +938,51 @@ impl VmSnapshot {
 impl CalmInstructionSer {
     fn from_instr(instr: &CalmInstruction) -> Self {
         match instr {
-            CalmInstruction::LookUp { table_id, key_reg, output_reg } =>
-                Self::LookUp { table_id: *table_id, key_reg: *key_reg, output_reg: *output_reg },
-            CalmInstruction::Append { addr_reg, value_reg } =>
-                Self::Append { addr_reg: *addr_reg, value_reg: *value_reg },
-            CalmInstruction::Compute { op, a_reg, b_reg, output_reg } =>
-                Self::Compute {
-                    op: format!("{:?}", op).to_lowercase(),
-                    a_reg: *a_reg, b_reg: *b_reg, output_reg: *output_reg,
-                },
-            CalmInstruction::BranchIf { condition_reg, target } =>
-                Self::BranchIf { condition_reg: *condition_reg, target: *target },
-            CalmInstruction::Move { input_reg, output_reg } =>
-                Self::Move { input_reg: *input_reg, output_reg: *output_reg },
-            CalmInstruction::LoadConst { value, output_reg } =>
-                Self::LoadConst { value: *value, output_reg: *output_reg },
+            CalmInstruction::LookUp {
+                table_id,
+                key_reg,
+                output_reg,
+            } => Self::LookUp {
+                table_id: *table_id,
+                key_reg: *key_reg,
+                output_reg: *output_reg,
+            },
+            CalmInstruction::Append {
+                addr_reg,
+                value_reg,
+            } => Self::Append {
+                addr_reg: *addr_reg,
+                value_reg: *value_reg,
+            },
+            CalmInstruction::Compute {
+                op,
+                a_reg,
+                b_reg,
+                output_reg,
+            } => Self::Compute {
+                op: format!("{:?}", op).to_lowercase(),
+                a_reg: *a_reg,
+                b_reg: *b_reg,
+                output_reg: *output_reg,
+            },
+            CalmInstruction::BranchIf {
+                condition_reg,
+                target,
+            } => Self::BranchIf {
+                condition_reg: *condition_reg,
+                target: *target,
+            },
+            CalmInstruction::Move {
+                input_reg,
+                output_reg,
+            } => Self::Move {
+                input_reg: *input_reg,
+                output_reg: *output_reg,
+            },
+            CalmInstruction::LoadConst { value, output_reg } => Self::LoadConst {
+                value: *value,
+                output_reg: *output_reg,
+            },
             CalmInstruction::Halt => Self::Halt,
         }
     }
@@ -680,27 +990,70 @@ impl CalmInstructionSer {
     /// Deserialize back to a CalmInstruction.
     pub fn to_instr(&self) -> Option<CalmInstruction> {
         match self {
-            Self::LookUp { table_id, key_reg, output_reg } =>
-                Some(CalmInstruction::LookUp { table_id: *table_id, key_reg: *key_reg, output_reg: *output_reg }),
-            Self::Append { addr_reg, value_reg } =>
-                Some(CalmInstruction::Append { addr_reg: *addr_reg, value_reg: *value_reg }),
-            Self::Compute { op, a_reg, b_reg, output_reg } => {
+            Self::LookUp {
+                table_id,
+                key_reg,
+                output_reg,
+            } => Some(CalmInstruction::LookUp {
+                table_id: *table_id,
+                key_reg: *key_reg,
+                output_reg: *output_reg,
+            }),
+            Self::Append {
+                addr_reg,
+                value_reg,
+            } => Some(CalmInstruction::Append {
+                addr_reg: *addr_reg,
+                value_reg: *value_reg,
+            }),
+            Self::Compute {
+                op,
+                a_reg,
+                b_reg,
+                output_reg,
+            } => {
                 let calm_op = match op.as_str() {
-                    "add" => CalmOp::Add, "sub" => CalmOp::Sub, "mul" => CalmOp::Mul,
-                    "div" => CalmOp::Div, "mod" => CalmOp::Mod,
-                    "and" => CalmOp::And, "or" => CalmOp::Or, "xor" => CalmOp::Xor,
-                    "shl" => CalmOp::Shl, "shr" => CalmOp::Shr,
-                    "eq" => CalmOp::Eq, "ne" => CalmOp::Ne, "lt" => CalmOp::Lt, "gt" => CalmOp::Gt,
+                    "add" => CalmOp::Add,
+                    "sub" => CalmOp::Sub,
+                    "mul" => CalmOp::Mul,
+                    "div" => CalmOp::Div,
+                    "mod" => CalmOp::Mod,
+                    "and" => CalmOp::And,
+                    "or" => CalmOp::Or,
+                    "xor" => CalmOp::Xor,
+                    "shl" => CalmOp::Shl,
+                    "shr" => CalmOp::Shr,
+                    "eq" => CalmOp::Eq,
+                    "ne" => CalmOp::Ne,
+                    "lt" => CalmOp::Lt,
+                    "gt" => CalmOp::Gt,
                     _ => return None,
                 };
-                Some(CalmInstruction::Compute { op: calm_op, a_reg: *a_reg, b_reg: *b_reg, output_reg: *output_reg })
+                Some(CalmInstruction::Compute {
+                    op: calm_op,
+                    a_reg: *a_reg,
+                    b_reg: *b_reg,
+                    output_reg: *output_reg,
+                })
             }
-            Self::BranchIf { condition_reg, target } =>
-                Some(CalmInstruction::BranchIf { condition_reg: *condition_reg, target: *target }),
-            Self::Move { input_reg, output_reg } =>
-                Some(CalmInstruction::Move { input_reg: *input_reg, output_reg: *output_reg }),
-            Self::LoadConst { value, output_reg } =>
-                Some(CalmInstruction::LoadConst { value: *value, output_reg: *output_reg }),
+            Self::BranchIf {
+                condition_reg,
+                target,
+            } => Some(CalmInstruction::BranchIf {
+                condition_reg: *condition_reg,
+                target: *target,
+            }),
+            Self::Move {
+                input_reg,
+                output_reg,
+            } => Some(CalmInstruction::Move {
+                input_reg: *input_reg,
+                output_reg: *output_reg,
+            }),
+            Self::LoadConst { value, output_reg } => Some(CalmInstruction::LoadConst {
+                value: *value,
+                output_reg: *output_reg,
+            }),
             Self::Halt => Some(CalmInstruction::Halt),
         }
     }
@@ -727,7 +1080,10 @@ pub struct SelfAuthoredProgram {
 #[derive(Debug, Clone)]
 pub enum AuthoringResult {
     Success(SelfAuthoredProgram),
-    CompileError { message: String, token_position: usize },
+    CompileError {
+        message: String,
+        token_position: usize,
+    },
 }
 
 /// CALM self-authoring engine.
@@ -759,15 +1115,19 @@ impl CalmAuthoringEngine {
 
         if program.len() > self.max_program_length {
             return AuthoringResult::CompileError {
-                message: format!("Program too long: {} > {}", program.len(), self.max_program_length),
+                message: format!(
+                    "Program too long: {} > {}",
+                    program.len(),
+                    self.max_program_length
+                ),
                 token_position: tokens.len().saturating_sub(1),
             };
         }
 
         // Validate: program must end with Halt
-        let has_halt = program.last().map_or(false, |i|
-            matches!(i, CalmInstruction::Halt)
-        );
+        let has_halt = program
+            .last()
+            .map_or(false, |i| matches!(i, CalmInstruction::Halt));
 
         let mut instructions = program;
         if !has_halt {
@@ -785,7 +1145,7 @@ impl CalmAuthoringEngine {
         }
 
         AuthoringResult::Success(SelfAuthoredProgram {
-            confidence: 0.5, // Will be updated after execution
+            confidence: 0.5,            // Will be updated after execution
             description: String::new(), // Filled by model
             source_tokens: tokens.to_vec(),
             instructions,
@@ -796,17 +1156,29 @@ impl CalmAuthoringEngine {
     fn validate_instruction(&self, instr: &CalmInstruction) -> Result<(), String> {
         const MAX_REG: u32 = 15; // 16 registers
         match instr {
-            CalmInstruction::LookUp { key_reg, output_reg, .. } => {
+            CalmInstruction::LookUp {
+                key_reg,
+                output_reg,
+                ..
+            } => {
                 if *key_reg > MAX_REG || *output_reg > MAX_REG {
                     return Err(format!("Register out of bounds"));
                 }
             }
-            CalmInstruction::Compute { a_reg, b_reg, output_reg, .. } => {
+            CalmInstruction::Compute {
+                a_reg,
+                b_reg,
+                output_reg,
+                ..
+            } => {
                 if *a_reg > MAX_REG || *b_reg > MAX_REG || *output_reg > MAX_REG {
                     return Err(format!("Register out of bounds"));
                 }
             }
-            CalmInstruction::BranchIf { condition_reg, target } => {
+            CalmInstruction::BranchIf {
+                condition_reg,
+                target,
+            } => {
                 if *condition_reg > MAX_REG {
                     return Err(format!("Register out of bounds"));
                 }
@@ -913,7 +1285,9 @@ impl VmSelfCorrection {
 
                 (loss, vm_result, correct)
             }
-            AuthoringResult::CompileError { message: _message, .. } => {
+            AuthoringResult::CompileError {
+                message: _message, ..
+            } => {
                 // Compilation failure → high loss
                 let loss = 100.0; // Penalty for non-compiling code
                 self.corrections.push(CorrectionRecord {
@@ -929,13 +1303,17 @@ impl VmSelfCorrection {
 
     /// Compute batch correction loss.
     pub fn batch_correction_loss(&self) -> f32 {
-        if self.corrections.is_empty() { return 0.0; }
+        if self.corrections.is_empty() {
+            return 0.0;
+        }
         self.corrections.iter().map(|c| c.loss).sum::<f32>() / self.corrections.len() as f32
     }
 
     /// Get accuracy over all corrections.
     pub fn accuracy(&self) -> f32 {
-        if self.corrections.is_empty() { return 0.0; }
+        if self.corrections.is_empty() {
+            return 0.0;
+        }
         self.corrections.iter().filter(|c| c.correct).count() as f32 / self.corrections.len() as f32
     }
 
@@ -1030,9 +1408,18 @@ mod tests {
         let config = LlmComputerConfig::default();
         let mut vm = LlmComputer::new(config);
         vm.load_program(vec![
-            CalmInstruction::LoadConst { value: 5, output_reg: 0 },  // addr
-            CalmInstruction::LoadConst { value: 42, output_reg: 1 }, // value
-            CalmInstruction::Append { addr_reg: 0, value_reg: 1 },
+            CalmInstruction::LoadConst {
+                value: 5,
+                output_reg: 0,
+            }, // addr
+            CalmInstruction::LoadConst {
+                value: 42,
+                output_reg: 1,
+            }, // value
+            CalmInstruction::Append {
+                addr_reg: 0,
+                value_reg: 1,
+            },
             CalmInstruction::Halt,
         ]);
 
@@ -1045,13 +1432,31 @@ mod tests {
         let config = LlmComputerConfig::default();
         let mut vm = LlmComputer::new(config);
         vm.load_program(vec![
-            CalmInstruction::LoadConst { value: 1, output_reg: 0 },
-            CalmInstruction::LoadConst { value: 10, output_reg: 1 },
-            CalmInstruction::LoadConst { value: 20, output_reg: 2 },
+            CalmInstruction::LoadConst {
+                value: 1,
+                output_reg: 0,
+            },
+            CalmInstruction::LoadConst {
+                value: 10,
+                output_reg: 1,
+            },
+            CalmInstruction::LoadConst {
+                value: 20,
+                output_reg: 2,
+            },
             // if reg0 != 0 (true), skip to PC=5 (load 100)
-            CalmInstruction::BranchIf { condition_reg: 0, target: 5 },
-            CalmInstruction::LoadConst { value: 0, output_reg: 3 },  // skipped
-            CalmInstruction::LoadConst { value: 100, output_reg: 3 },
+            CalmInstruction::BranchIf {
+                condition_reg: 0,
+                target: 5,
+            },
+            CalmInstruction::LoadConst {
+                value: 0,
+                output_reg: 3,
+            }, // skipped
+            CalmInstruction::LoadConst {
+                value: 100,
+                output_reg: 3,
+            },
             CalmInstruction::Halt,
         ]);
 
@@ -1081,9 +1486,20 @@ mod tests {
         let config = LlmComputerConfig::default();
         let mut vm = LlmComputer::new(config);
         vm.load_program(vec![
-            CalmInstruction::LoadConst { value: 10, output_reg: 0 },
-            CalmInstruction::LoadConst { value: 20, output_reg: 1 },
-            CalmInstruction::Compute { op: CalmOp::Add, a_reg: 0, b_reg: 1, output_reg: 2 },
+            CalmInstruction::LoadConst {
+                value: 10,
+                output_reg: 0,
+            },
+            CalmInstruction::LoadConst {
+                value: 20,
+                output_reg: 1,
+            },
+            CalmInstruction::Compute {
+                op: CalmOp::Add,
+                a_reg: 0,
+                b_reg: 1,
+                output_reg: 2,
+            },
             CalmInstruction::Halt,
         ]);
 

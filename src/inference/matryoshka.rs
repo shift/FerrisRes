@@ -51,20 +51,38 @@ impl ElasticRagStore {
             DeviceProfile::Integrated => 64,
             DeviceProfile::LowEnd => 128,
             DeviceProfile::MidRange => 256,
-            DeviceProfile::HighEnd => self.matryoshka_dims.last().copied().unwrap_or(self.full_dim),
+            DeviceProfile::HighEnd => self
+                .matryoshka_dims
+                .last()
+                .copied()
+                .unwrap_or(self.full_dim),
         };
-        tracing::info!(event = "matryoshka_set_query_dim_for_profile", "Matryoshka: set query_dim={} for profile {:?}", self.query_dim, profile);
+        tracing::info!(
+            event = "matryoshka_set_query_dim_for_profile",
+            "Matryoshka: set query_dim={} for profile {:?}",
+            self.query_dim,
+            profile
+        );
     }
 
     /// Set query dimension explicitly.
     pub fn set_query_dim(&mut self, dim: usize) {
-        assert!(dim <= self.full_dim, "query_dim {} exceeds full_dim {}", dim, self.full_dim);
+        assert!(
+            dim <= self.full_dim,
+            "query_dim {} exceeds full_dim {}",
+            dim,
+            self.full_dim
+        );
         self.query_dim = dim;
     }
 
     /// Add a document embedding (full dimension).
     pub fn add(&mut self, doc_id: impl Into<String>, embedding: Vec<f32>) {
-        assert_eq!(embedding.len(), self.full_dim, "embedding dimension mismatch");
+        assert_eq!(
+            embedding.len(),
+            self.full_dim,
+            "embedding dimension mismatch"
+        );
         self.embeddings.push(embedding);
         self.doc_ids.push(doc_id.into());
     }
@@ -77,17 +95,23 @@ impl ElasticRagStore {
         // Compute query norm
         let q_norm: f32 = q.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
 
-        let mut scores: Vec<(usize, f32)> = self.embeddings.iter().enumerate().map(|(i, emb)| {
-            let e = &emb[..q_dim];
-            let e_norm: f32 = e.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
-            let dot: f32 = q.iter().zip(e.iter()).map(|(a, b)| a * b).sum();
-            (i, dot / (q_norm * e_norm))
-        }).collect();
+        let mut scores: Vec<(usize, f32)> = self
+            .embeddings
+            .iter()
+            .enumerate()
+            .map(|(i, emb)| {
+                let e = &emb[..q_dim];
+                let e_norm: f32 = e.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+                let dot: f32 = q.iter().zip(e.iter()).map(|(a, b)| a * b).sum();
+                (i, dot / (q_norm * e_norm))
+            })
+            .collect();
 
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scores.truncate(top_k);
 
-        scores.into_iter()
+        scores
+            .into_iter()
             .map(|(i, score)| (self.doc_ids[i].clone(), score))
             .collect()
     }

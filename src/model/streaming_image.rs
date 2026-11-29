@@ -26,7 +26,12 @@ pub struct ImageRegion {
 
 impl ImageRegion {
     pub fn new(x: usize, y: usize, width: usize, height: usize) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Full image region.
@@ -65,8 +70,20 @@ pub struct ImagePatch {
 }
 
 impl ImagePatch {
-    pub fn new(pixels: Vec<f32>, width: usize, height: usize, channels: usize, region: ImageRegion) -> Self {
-        Self { pixels, width, height, channels, region }
+    pub fn new(
+        pixels: Vec<f32>,
+        width: usize,
+        height: usize,
+        channels: usize,
+        region: ImageRegion,
+    ) -> Self {
+        Self {
+            pixels,
+            width,
+            height,
+            channels,
+            region,
+        }
     }
 
     /// Number of values (width × height × channels).
@@ -133,7 +150,11 @@ impl Default for StreamingImageConfig {
 
 impl StreamingImageConfig {
     pub fn new(patch_size: usize) -> Self {
-        Self { patch_size, stride: patch_size, ..Default::default() }
+        Self {
+            patch_size,
+            stride: patch_size,
+            ..Default::default()
+        }
     }
 
     /// Number of patches that fit in an image of given dimensions.
@@ -167,7 +188,12 @@ pub struct StreamingImageReader {
 
 impl StreamingImageReader {
     /// Create a new streaming reader from raw RGB pixels.
-    pub fn from_rgb(pixels: Vec<u8>, width: usize, height: usize, config: StreamingImageConfig) -> Self {
+    pub fn from_rgb(
+        pixels: Vec<u8>,
+        width: usize,
+        height: usize,
+        config: StreamingImageConfig,
+    ) -> Self {
         let total_patches = config.num_patches(width, height);
         Self {
             config,
@@ -181,20 +207,33 @@ impl StreamingImageReader {
 
     /// Create from a file path (simple: loads raw bytes, expects RGB u8).
     /// In production, this would use image decoding libraries.
-    pub fn from_file(path: &Path, width: usize, height: usize, config: StreamingImageConfig) -> Result<Self> {
+    pub fn from_file(
+        path: &Path,
+        width: usize,
+        height: usize,
+        config: StreamingImageConfig,
+    ) -> Result<Self> {
         let data = std::fs::read(path)?;
         let expected = width * height * 3;
         if data.len() < expected {
             return Err(FerrisResError::Shape(format!(
                 "Image file too small: {} bytes, expected {} for {}x{} RGB",
-                data.len(), expected, width, height
+                data.len(),
+                expected,
+                width,
+                height
             )));
         }
         Ok(Self::from_rgb(data, width, height, config))
     }
 
     /// Create from a single-channel (grayscale) image.
-    pub fn from_grayscale(pixels: Vec<u8>, width: usize, height: usize, config: StreamingImageConfig) -> Self {
+    pub fn from_grayscale(
+        pixels: Vec<u8>,
+        width: usize,
+        height: usize,
+        config: StreamingImageConfig,
+    ) -> Self {
         // Convert to RGB by triplicating
         let rgb: Vec<u8> = pixels.iter().flat_map(|&p| [p, p, p]).collect();
         Self::from_rgb(rgb, width, height, config)
@@ -340,7 +379,12 @@ pub struct TiledImageReader {
 
 impl TiledImageReader {
     /// Create a tiled reader.
-    pub fn new(width: usize, height: usize, tile_size: usize, config: StreamingImageConfig) -> Self {
+    pub fn new(
+        width: usize,
+        height: usize,
+        tile_size: usize,
+        config: StreamingImageConfig,
+    ) -> Self {
         let tiles_x = (width + tile_size - 1) / tile_size;
         let tiles_y = (height + tile_size - 1) / tile_size;
         Self {
@@ -377,7 +421,11 @@ impl TiledImageReader {
     }
 
     /// Extract patches from a tile's pixel data.
-    pub fn extract_tile_patches(&self, tile_pixels: &[u8], tile_region: &ImageRegion) -> Vec<ImagePatch> {
+    pub fn extract_tile_patches(
+        &self,
+        tile_pixels: &[u8],
+        tile_region: &ImageRegion,
+    ) -> Vec<ImagePatch> {
         let ps = self.config.patch_size;
         let stride = self.config.stride;
         let channels = self.config.channels;
@@ -421,12 +469,7 @@ impl TiledImageReader {
                     ps,
                     ps,
                     channels,
-                    ImageRegion::new(
-                        tile_region.x + x,
-                        tile_region.y + y,
-                        ps,
-                        ps,
-                    ),
+                    ImageRegion::new(tile_region.x + x, tile_region.y + y, ps, ps),
                 ));
             }
         }

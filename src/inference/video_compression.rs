@@ -26,7 +26,12 @@ pub struct FrameTokens {
 
 impl FrameTokens {
     pub fn new(tokens: Vec<f32>, num_tokens: usize, dim: usize, frame_idx: usize) -> Self {
-        Self { tokens, num_tokens, dim, frame_idx }
+        Self {
+            tokens,
+            num_tokens,
+            dim,
+            frame_idx,
+        }
     }
 
     /// Create synthetic frame tokens for testing.
@@ -90,23 +95,32 @@ pub struct TemporalRedundancyDetector {
 
 impl TemporalRedundancyDetector {
     pub fn new(config: TemporalRedundancyConfig) -> Self {
-        Self { config, prev_frame: None }
+        Self {
+            config,
+            prev_frame: None,
+        }
     }
 
     /// Compute MSE between two token embeddings.
     pub fn token_mse(a: &[f32], b: &[f32]) -> f32 {
-        if a.len() != b.len() || a.is_empty() { return f32::MAX; }
+        if a.len() != b.len() || a.is_empty() {
+            return f32::MAX;
+        }
         let sum_sq: f32 = a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum();
         sum_sq / a.len() as f32
     }
 
     /// Compute cosine similarity between two token embeddings.
     pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-        if a.len() != b.len() || a.is_empty() { return 0.0; }
+        if a.len() != b.len() || a.is_empty() {
+            return 0.0;
+        }
         let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
         let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
         let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm_a < 1e-8 || norm_b < 1e-8 { return 0.0; }
+        if norm_a < 1e-8 || norm_b < 1e-8 {
+            return 0.0;
+        }
         dot / (norm_a * norm_b)
     }
 
@@ -146,7 +160,9 @@ impl TemporalRedundancyDetector {
     /// Compute the redundancy ratio for the last comparison.
     pub fn last_redundancy(&self, _total_tokens: usize) -> f32 {
         if let Some(ref prev) = self.prev_frame {
-            if prev.num_tokens == 0 { return 0.0; }
+            if prev.num_tokens == 0 {
+                return 0.0;
+            }
             // Redundancy = fraction of tokens that were similar to previous frame
             // This is approximate since process_frame returns changed tokens
         }
@@ -188,12 +204,18 @@ pub struct MotionCompensatedResidual {
 
 impl MotionCompensatedResidual {
     pub fn new(block_size: usize, search_range: i32) -> Self {
-        Self { block_size, search_range, has_reference: false }
+        Self {
+            block_size,
+            search_range,
+            has_reference: false,
+        }
     }
 
     /// Compute block mean of a set of tokens.
     pub fn block_mean(tokens: &FrameTokens, block_indices: &[usize]) -> Vec<f32> {
-        if block_indices.is_empty() { return vec![0.0; tokens.dim]; }
+        if block_indices.is_empty() {
+            return vec![0.0; tokens.dim];
+        }
         let mut sum = vec![0.0f32; tokens.dim];
         for &idx in block_indices {
             let tok = tokens.get_token(idx);
@@ -207,7 +229,11 @@ impl MotionCompensatedResidual {
 
     /// Compute L2 distance between two vectors.
     pub fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            .sqrt()
     }
 
     /// Simple motion estimation: for each block, find the best match.
@@ -240,11 +266,17 @@ impl MotionCompensatedResidual {
                     let ref_row = block_row as i32 + dy;
                     let ref_col = block_col as i32 + dx;
 
-                    if ref_row < 0 || ref_col < 0 { continue; }
-                    let ref_block_idx = (ref_row as usize) * (frame_width_tokens / bs) + ref_col as usize;
-                    if ref_block_idx * bs + bs > reference.num_tokens { continue; }
+                    if ref_row < 0 || ref_col < 0 {
+                        continue;
+                    }
+                    let ref_block_idx =
+                        (ref_row as usize) * (frame_width_tokens / bs) + ref_col as usize;
+                    if ref_block_idx * bs + bs > reference.num_tokens {
+                        continue;
+                    }
 
-                    let ref_indices: Vec<usize> = (ref_block_idx * bs..(ref_block_idx + 1) * bs).collect();
+                    let ref_indices: Vec<usize> =
+                        (ref_block_idx * bs..(ref_block_idx + 1) * bs).collect();
                     let ref_mean = Self::block_mean(reference, &ref_indices);
                     let cost = Self::l2_distance(&cur_mean, &ref_mean);
 
@@ -367,7 +399,10 @@ pub struct TemporalTokenMerger {
 
 impl TemporalTokenMerger {
     pub fn new(config: TemporalMergeConfig) -> Self {
-        Self { config, frame_buffer: Vec::new() }
+        Self {
+            config,
+            frame_buffer: Vec::new(),
+        }
     }
 
     /// Merge tokens within a single frame.
@@ -391,9 +426,13 @@ impl TemporalTokenMerger {
             let mut best_sim = f32::MAX;
 
             for i in 0..n {
-                if merged[i] { continue; }
+                if merged[i] {
+                    continue;
+                }
                 for j in (i + 1)..n {
-                    if merged[j] { continue; }
+                    if merged[j] {
+                        continue;
+                    }
                     let dist = TemporalRedundancyDetector::token_mse(
                         frame.get_token(i),
                         frame.get_token(j),
@@ -406,7 +445,9 @@ impl TemporalTokenMerger {
                 }
             }
 
-            if best_sim == f32::MAX { break; }
+            if best_sim == f32::MAX {
+                break;
+            }
 
             // Merge the pair: average
             let mut avg = vec![0.0; dim];
@@ -479,7 +520,9 @@ impl TemporalTokenMerger {
                                 break;
                             }
                         }
-                        if !keep[i] { break; }
+                        if !keep[i] {
+                            break;
+                        }
                     }
                 }
 
@@ -503,7 +546,9 @@ impl TemporalTokenMerger {
 
     /// Compression ratio achieved.
     pub fn compression_ratio(&self, original_tokens: usize, compressed_tokens: usize) -> f32 {
-        if compressed_tokens == 0 { return 1.0; }
+        if compressed_tokens == 0 {
+            return 1.0;
+        }
         original_tokens as f32 / compressed_tokens as f32
     }
 
@@ -569,10 +614,8 @@ pub struct VideoTokenCompressor {
 impl VideoTokenCompressor {
     pub fn new(config: VideoCompressConfig) -> Self {
         let redundancy_detector = TemporalRedundancyDetector::new(config.temporal_config.clone());
-        let motion_compensator = MotionCompensatedResidual::new(
-            config.motion_block_size,
-            config.motion_search_range,
-        );
+        let motion_compensator =
+            MotionCompensatedResidual::new(config.motion_block_size, config.motion_search_range);
         let token_merger = TemporalTokenMerger::new(config.merge_config.clone());
 
         Self {
@@ -630,7 +673,9 @@ impl VideoTokenCompressor {
 
     /// Overall compression ratio.
     pub fn compression_ratio(&self) -> f32 {
-        if self.total_compressed == 0 { return 1.0; }
+        if self.total_compressed == 0 {
+            return 1.0;
+        }
         self.total_original as f32 / self.total_compressed as f32
     }
 
@@ -743,20 +788,30 @@ impl GpuVideoCompressOp {
         Self { block_size }
     }
 
-    pub fn block_size(&self) -> usize { self.block_size }
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
 
     /// CPU fallback: compute MSE between two token vectors.
     pub fn mse_cpu(&self, a: &[f32], b: &[f32]) -> f32 {
         let n = a.len().min(b.len());
-        if n == 0 { return 0.0; }
-        let sum: f32 = a[..n].iter().zip(&b[..n]).map(|(x, y)| (x - y) * (x - y)).sum();
+        if n == 0 {
+            return 0.0;
+        }
+        let sum: f32 = a[..n]
+            .iter()
+            .zip(&b[..n])
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum();
         sum / n as f32
     }
 
     /// CPU fallback: compute cosine similarity.
     pub fn cosine_cpu(&self, a: &[f32], b: &[f32]) -> f32 {
         let n = a.len().min(b.len());
-        if n == 0 { return 0.0; }
+        if n == 0 {
+            return 0.0;
+        }
         let dot: f32 = a[..n].iter().zip(&b[..n]).map(|(x, y)| x * y).sum();
         let norm_a: f32 = a[..n].iter().map(|x| x * x).sum();
         let norm_b: f32 = b[..n].iter().map(|x| x * x).sum();
@@ -765,13 +820,19 @@ impl GpuVideoCompressOp {
     }
 
     /// Get MSE shader source.
-    pub fn mse_shader(&self) -> &str { MSE_WGSL }
+    pub fn mse_shader(&self) -> &str {
+        MSE_WGSL
+    }
 
     /// Get cosine shader source.
-    pub fn cosine_shader(&self) -> &str { COSINE_WGSL }
+    pub fn cosine_shader(&self) -> &str {
+        COSINE_WGSL
+    }
 
     /// Get block mean shader source.
-    pub fn block_mean_shader(&self) -> &str { BLOCK_MEAN_WGSL }
+    pub fn block_mean_shader(&self) -> &str {
+        BLOCK_MEAN_WGSL
+    }
 
     /// MSE workgroup count.
     pub fn mse_workgroup(&self, num_pairs: u32) -> (u32, u32, u32) {
@@ -881,14 +942,21 @@ mod tests {
         // With zero motion, residual = current - reference = 1.0 - 0.0 = 1.0
         // Reconstructed = reference + residual = 0.0 + 1.0 = 1.0
         for i in 0..reconstructed.total_values() {
-            assert!((reconstructed.tokens[i] - 1.0).abs() < 1e-4,
-                "Mismatch at {}: got {} expected 1.0", i, reconstructed.tokens[i]);
+            assert!(
+                (reconstructed.tokens[i] - 1.0).abs() < 1e-4,
+                "Mismatch at {}: got {} expected 1.0",
+                i,
+                reconstructed.tokens[i]
+            );
         }
     }
 
     #[test]
     fn test_temporal_merger_single_frame() {
-        let config = TemporalMergeConfig { merge_ratio: 0.5, ..Default::default() };
+        let config = TemporalMergeConfig {
+            merge_ratio: 0.5,
+            ..Default::default()
+        };
         let merger = TemporalTokenMerger::new(config);
         let frame = FrameTokens::synthetic(0, 4, 8, 1.0);
         let merged = merger.merge_frame(&frame);
@@ -898,7 +966,10 @@ mod tests {
 
     #[test]
     fn test_temporal_merger_no_merge() {
-        let config = TemporalMergeConfig { merge_ratio: 0.0, ..Default::default() };
+        let config = TemporalMergeConfig {
+            merge_ratio: 0.0,
+            ..Default::default()
+        };
         let merger = TemporalTokenMerger::new(config);
         let frame = FrameTokens::synthetic(0, 4, 8, 1.0);
         let merged = merger.merge_frame(&frame);

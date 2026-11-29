@@ -6,8 +6,8 @@
 //! - **L3** (`armor_l3`): Parallel PII redaction output sanitizer
 //! - **Orchestrator** (`armor`): ArmorLayer tying L0-L3 + self-learning feedback
 
+pub mod armor;
 pub mod armor_l0;
 pub mod armor_l1;
 pub mod armor_l2;
 pub mod armor_l3;
-pub mod armor;

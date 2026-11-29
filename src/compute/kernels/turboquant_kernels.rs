@@ -216,7 +216,7 @@ impl std::error::Error for TurboQuantKernelError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     fn test_wgsl_source_exists() {
         // Verify the WGSL source is present
@@ -226,25 +226,21 @@ mod tests {
         assert!(TURBOQUANT_WGSL.contains("kernel_dequantize"));
         assert!(TURBOQUANT_WGSL.contains("kernel_qjl_project"));
     }
-    
+
     #[test]
     fn test_kernel_names() {
         // Verify all expected kernels are defined
         let expected = [
             "kernel_rotation",
-            "kernel_quantize", 
+            "kernel_quantize",
             "kernel_dequantize",
             "kernel_qjl_project",
             "kernel_qjl_reconstruct",
             "kernel_inverse_rotation",
         ];
-        
+
         for name in expected {
-            assert!(
-                TURBOQUANT_WGSL.contains(name),
-                "Missing kernel: {}",
-                name
-            );
+            assert!(TURBOQUANT_WGSL.contains(name), "Missing kernel: {}", name);
         }
     }
 }

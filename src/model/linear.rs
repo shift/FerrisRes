@@ -1,9 +1,9 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue};
-use crate::compute::kernels::matmul::MatMulOp;
 use crate::compute::kernels::elementwise::ElementWiseOp;
+use crate::compute::kernels::matmul::MatMulOp;
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 pub struct Linear {
     weight: GpuBuffer,
@@ -24,7 +24,9 @@ impl Linear {
     ) -> Result<Self> {
         tracing::info!(
             "Creating Linear layer: in_features={} out_features={} use_bias={}",
-            in_features, out_features, use_bias
+            in_features,
+            out_features,
+            use_bias
         );
 
         let weight_bytes = out_features * in_features * std::mem::size_of::<f32>();
@@ -32,7 +34,12 @@ impl Linear {
 
         let bias = if use_bias {
             let bias_bytes = out_features * std::mem::size_of::<f32>();
-            Some(GpuBuffer::zeros(&device, &queue, bias_bytes, Some("Linear Bias"))?)
+            Some(GpuBuffer::zeros(
+                &device,
+                &queue,
+                bias_bytes,
+                Some("Linear Bias"),
+            )?)
         } else {
             None
         };
@@ -63,21 +70,18 @@ impl Linear {
 
         tracing::debug!(
             "Linear::forward batch_size={} in_features={} out_features={}",
-            m, k, n
+            m,
+            k,
+            n
         );
 
-        self.matmul_op.dispatch(encoder, input, &self.weight, output, m, k, n)?;
+        self.matmul_op
+            .dispatch(encoder, input, &self.weight, output, m, k, n)?;
 
         if let Some(ref bias) = self.bias {
             let numel = m * n;
-            self.elementwise_op.dispatch_add_with_stride(
-                encoder,
-                output,
-                bias,
-                output,
-                numel,
-                n,
-            )?;
+            self.elementwise_op
+                .dispatch_add_with_stride(encoder, output, bias, output, numel, n)?;
         }
 
         Ok(())
@@ -111,7 +115,9 @@ impl Linear {
             target_buffer,
             byte_offset,
             row_bytes,
-            m, k, n,
+            m,
+            k,
+            n,
         )?;
 
         // Note: bias not applied in offset path — Q/K/V typically have no bias
@@ -125,7 +131,13 @@ impl Linear {
     /// Upload weights from a CPU slice to the GPU buffer.
     pub fn set_weight(&self, queue: &Queue, data: &[f32]) {
         let expected = self.out_features * self.in_features;
-        assert_eq!(data.len(), expected, "set_weight: expected {} floats, got {}", expected, data.len());
+        assert_eq!(
+            data.len(),
+            expected,
+            "set_weight: expected {} floats, got {}",
+            expected,
+            data.len()
+        );
         let bytes = bytemuck::cast_slice(data);
         queue.write_buffer(self.weight.buffer(), 0, bytes);
     }

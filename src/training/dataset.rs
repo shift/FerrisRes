@@ -152,11 +152,17 @@ impl DataFormat {
     /// else (including `.txt` and extension-less paths) is raw text so that
     /// existing `--data corpus.txt` invocations keep working.
     pub fn resolve(self, path: &Path) -> Result<DataFormat, DatasetError> {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
         // Compressed input is refused regardless of the requested format.
         if ext == "zst" || ext == "zstd" {
-            return Err(DatasetError::CompressedInput { path: path.to_path_buf() });
+            return Err(DatasetError::CompressedInput {
+                path: path.to_path_buf(),
+            });
         }
 
         match self {
@@ -186,9 +192,10 @@ impl FromStr for DataFormat {
             "auto" => Ok(DataFormat::Auto),
             "text" | "txt" | "raw" => Ok(DataFormat::Text),
             "jsonl" => Ok(DataFormat::Jsonl),
-            other => {
-                Err(format!("unknown data format `{}`; expected one of: auto, text, jsonl", other))
-            }
+            other => Err(format!(
+                "unknown data format `{}`; expected one of: auto, text, jsonl",
+                other
+            )),
         }
     }
 }
@@ -285,7 +292,12 @@ impl Message {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrainingExample {
     /// Raw text; rendered unchanged by every template.
-    Text { text: String, source: Option<String>, licence: Option<String>, redacted: Option<bool> },
+    Text {
+        text: String,
+        source: Option<String>,
+        licence: Option<String>,
+        redacted: Option<bool>,
+    },
     /// A chat conversation, optional tool definitions and optional reasoning.
     Chat {
         messages: Vec<Message>,
@@ -300,7 +312,12 @@ pub enum TrainingExample {
 impl TrainingExample {
     /// Raw-text example with no provenance.
     pub fn text(text: impl Into<String>) -> Self {
-        TrainingExample::Text { text: text.into(), source: None, licence: None, redacted: None }
+        TrainingExample::Text {
+            text: text.into(),
+            source: None,
+            licence: None,
+            redacted: None,
+        }
     }
 
     /// Chat example with no tools, reasoning or provenance.
@@ -319,8 +336,18 @@ impl TrainingExample {
     /// `redacted`.
     pub fn missing_provenance(&self) -> Vec<&'static str> {
         let (source, licence, redacted) = match self {
-            TrainingExample::Text { source, licence, redacted, .. } => (source, licence, redacted),
-            TrainingExample::Chat { source, licence, redacted, .. } => (source, licence, redacted),
+            TrainingExample::Text {
+                source,
+                licence,
+                redacted,
+                ..
+            } => (source, licence, redacted),
+            TrainingExample::Chat {
+                source,
+                licence,
+                redacted,
+                ..
+            } => (source, licence, redacted),
         };
 
         let mut missing = Vec::new();
@@ -342,9 +369,12 @@ impl TrainingExample {
     pub fn render(&self, template: ChatTemplate) -> String {
         match self {
             TrainingExample::Text { text, .. } => text.clone(),
-            TrainingExample::Chat { messages, tools, reasoning, .. } => {
-                render_chat(template, messages, tools.as_ref(), reasoning.as_deref())
-            }
+            TrainingExample::Chat {
+                messages,
+                tools,
+                reasoning,
+                ..
+            } => render_chat(template, messages, tools.as_ref(), reasoning.as_deref()),
         }
     }
 }
@@ -404,11 +434,18 @@ impl DatasetStats {
 #[derive(Debug)]
 pub enum DatasetError {
     /// The file could not be opened or read.
-    Io { path: PathBuf, line: Option<u64>, source: std::io::Error },
+    Io {
+        path: PathBuf,
+        line: Option<u64>,
+        source: std::io::Error,
+    },
     /// zstd input is not supported.
     CompressedInput { path: PathBuf },
     /// A JSONL line is not valid JSON.
-    InvalidJson { line: u64, source: serde_json::Error },
+    InvalidJson {
+        line: u64,
+        source: serde_json::Error,
+    },
     /// A JSONL line is valid JSON but not a usable example.
     InvalidExample { line: u64, message: String },
     /// `--require-provenance` was set and a field is absent.
@@ -420,7 +457,13 @@ impl fmt::Display for DatasetError {
         match self {
             DatasetError::Io { path, line, source } => match line {
                 Some(line) => {
-                    write!(f, "line {}: failed to read {}: {}", line, path.display(), source)
+                    write!(
+                        f,
+                        "line {}: failed to read {}: {}",
+                        line,
+                        path.display(),
+                        source
+                    )
                 }
                 None => write!(f, "failed to read {}: {}", path.display(), source),
             },
@@ -496,29 +539,37 @@ pub fn load_dataset_with(
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                return Err(DatasetError::Io { path: path.to_path_buf(), line: None, source: e })
+                return Err(DatasetError::Io {
+                    path: path.to_path_buf(),
+                    line: None,
+                    source: e,
+                })
             }
         }
     }
     if filled == magic.len() && magic == ZSTD_MAGIC {
-        return Err(DatasetError::CompressedInput { path: path.to_path_buf() });
+        return Err(DatasetError::CompressedInput {
+            path: path.to_path_buf(),
+        });
     }
 
-    file.seek(SeekFrom::Start(0)).map_err(|e| DatasetError::Io {
-        path: path.to_path_buf(),
-        line: None,
-        source: e,
-    })?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| DatasetError::Io {
+            path: path.to_path_buf(),
+            line: None,
+            source: e,
+        })?;
 
     let inner = match format {
         DataFormat::Auto => unreachable!("resolve() never returns Auto"),
         DataFormat::Text => {
             let mut text = String::new();
-            file.read_to_string(&mut text).map_err(|e| DatasetError::Io {
-                path: path.to_path_buf(),
-                line: None,
-                source: e,
-            })?;
+            file.read_to_string(&mut text)
+                .map_err(|e| DatasetError::Io {
+                    path: path.to_path_buf(),
+                    line: None,
+                    source: e,
+                })?;
             let bytes = text.len() as u64;
             Inner::Text {
                 example: Some(TrainingExample::Text {
@@ -539,8 +590,12 @@ pub fn load_dataset_with(
         }),
     };
 
-    let mut iter =
-        DatasetIter { inner, options: *options, stats: DatasetStats::default(), finished: false };
+    let mut iter = DatasetIter {
+        inner,
+        options: *options,
+        stats: DatasetStats::default(),
+        finished: false,
+    };
     if let Inner::Text { bytes, .. } = &iter.inner {
         iter.stats.bytes_read = *bytes;
     }
@@ -549,7 +604,10 @@ pub fn load_dataset_with(
 
 #[derive(Debug)]
 enum Inner {
-    Text { example: Option<TrainingExample>, bytes: u64 },
+    Text {
+        example: Option<TrainingExample>,
+        bytes: u64,
+    },
     Jsonl(JsonlReader),
 }
 
@@ -637,7 +695,10 @@ impl DatasetIter {
             return Ok(());
         }
         if self.options.require_provenance {
-            return Err(DatasetError::MissingProvenance { line, field: missing[0] });
+            return Err(DatasetError::MissingProvenance {
+                line,
+                field: missing[0],
+            });
         }
         for field in missing {
             match field {
@@ -764,8 +825,11 @@ impl RawExample {
 }
 
 fn parse_jsonl_line(line_no: u64, line: &str) -> Result<TrainingExample, DatasetError> {
-    let raw: RawExample = serde_json::from_str(line)
-        .map_err(|source| DatasetError::InvalidJson { line: line_no, source })?;
+    let raw: RawExample =
+        serde_json::from_str(line).map_err(|source| DatasetError::InvalidJson {
+            line: line_no,
+            source,
+        })?;
     raw.into_example(line_no)
 }
 
@@ -803,9 +867,13 @@ fn render_chat(
     match template {
         ChatTemplate::Gemma => render_gemma(messages, tools, reasoning),
         ChatTemplate::Qwen => render_chatml(None, messages, tools, reasoning, ToolsStyle::Qwen),
-        ChatTemplate::Lfm => {
-            render_chatml(Some("<|startoftext|>"), messages, tools, reasoning, ToolsStyle::Lfm)
-        }
+        ChatTemplate::Lfm => render_chatml(
+            Some("<|startoftext|>"),
+            messages,
+            tools,
+            reasoning,
+            ToolsStyle::Lfm,
+        ),
         ChatTemplate::Plain => render_plain(messages, tools, reasoning),
     }
 }
@@ -924,7 +992,11 @@ fn render_gemma(
     // Gemma has no system role: fold a leading system message and the tool
     // definitions into the first user turn.
     let mut preamble: Option<String> = None;
-    let rest = if messages.first().map(|m| m.role == "system").unwrap_or(false) {
+    let rest = if messages
+        .first()
+        .map(|m| m.role == "system")
+        .unwrap_or(false)
+    {
         preamble = Some(messages[0].content.clone());
         &messages[1..]
     } else {
@@ -932,7 +1004,10 @@ fn render_gemma(
     };
 
     if let Some(tools) = tools {
-        let block = format!("Available tools (JSON):\n<tools>\n{}\n</tools>", pretty_json(tools));
+        let block = format!(
+            "Available tools (JSON):\n<tools>\n{}\n</tools>",
+            pretty_json(tools)
+        );
         preamble = Some(match preamble {
             Some(system) => format!("{}\n\n{}", system, block),
             None => block,
@@ -1144,7 +1219,10 @@ mod tests {
                 { "id": 2, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
             ]
         });
-        let path = dir.file("tokenizer.json", &serde_json::to_string_pretty(&json).unwrap());
+        let path = dir.file(
+            "tokenizer.json",
+            &serde_json::to_string_pretty(&json).unwrap(),
+        );
         HfTokenizer::from_tokenizer_json(&path).expect("tiny tokenizer loads")
     }
 
@@ -1164,13 +1242,19 @@ mod tests {
 
         let mut iter = load_dataset(&path, DataFormat::Auto).unwrap();
         let example = iter.next().unwrap().unwrap();
-        assert!(iter.next().is_none(), "a .txt file must yield exactly one example");
+        assert!(
+            iter.next().is_none(),
+            "a .txt file must yield exactly one example"
+        );
         assert!(matches!(example, TrainingExample::Text { .. }));
         assert_eq!(iter.stats().examples, 1);
 
-        for template in
-            [ChatTemplate::Gemma, ChatTemplate::Qwen, ChatTemplate::Lfm, ChatTemplate::Plain]
-        {
+        for template in [
+            ChatTemplate::Gemma,
+            ChatTemplate::Qwen,
+            ChatTemplate::Lfm,
+            ChatTemplate::Plain,
+        ] {
             let rendered = example.render(template);
             assert_eq!(rendered, text, "text must be identity under {:?}", template);
             assert_eq!(
@@ -1232,10 +1316,19 @@ mod tests {
         assert!(gemma.contains("<start_of_turn>user"), "gemma: {gemma}");
         assert!(gemma.contains("<start_of_turn>model"), "gemma: {gemma}");
         assert!(gemma.contains("<end_of_turn>"), "gemma: {gemma}");
-        assert!(gemma.contains("Be terse."), "system must be folded into the user turn");
-        assert!(gemma.contains("<tools>"), "tool definitions must be rendered");
+        assert!(
+            gemma.contains("Be terse."),
+            "system must be folded into the user turn"
+        );
+        assert!(
+            gemma.contains("<tools>"),
+            "tool definitions must be rendered"
+        );
         assert!(gemma.contains("<tool_call>"), "tool calls must be rendered");
-        assert!(gemma.contains("Tool response:"), "tool results must be rendered");
+        assert!(
+            gemma.contains("Tool response:"),
+            "tool results must be rendered"
+        );
         assert!(
             !gemma.contains("I should add the two numbers."),
             "gemma has no reasoning channel, so reasoning is dropped"
@@ -1249,7 +1342,10 @@ mod tests {
         assert!(qwen.contains("<tools>"), "qwen: {qwen}");
         assert!(qwen.contains("<tool_call>"), "qwen: {qwen}");
         assert!(qwen.contains(" thinking"), "qwen carries reasoning: {qwen}");
-        assert!(qwen.contains("I should add the two numbers."), "qwen: {qwen}");
+        assert!(
+            qwen.contains("I should add the two numbers."),
+            "qwen: {qwen}"
+        );
 
         let lfm = example.render(ChatTemplate::Lfm);
         assert!(lfm.starts_with("<|startoftext|>"), "lfm: {lfm}");
@@ -1263,7 +1359,10 @@ mod tests {
         let plain = example.render(ChatTemplate::Plain);
         assert!(plain.contains("system: Be terse."), "plain: {plain}");
         assert!(plain.contains("user: What is 2 + 2?"), "plain: {plain}");
-        assert!(plain.contains("assistant: The answer is 4."), "plain: {plain}");
+        assert!(
+            plain.contains("assistant: The answer is 4."),
+            "plain: {plain}"
+        );
         assert!(plain.contains("tool_calls: "), "plain: {plain}");
         assert!(plain.contains("reasoning: "), "plain: {plain}");
     }
@@ -1288,17 +1387,25 @@ mod tests {
         assert_eq!(examples.len(), 1);
         assert!(matches!(examples[0], TrainingExample::Chat { .. }));
 
-        assert!(examples[0].render(ChatTemplate::Gemma).contains("<start_of_turn>user"));
-        assert!(examples[0].render(ChatTemplate::Qwen).contains("<|im_start|>assistant"));
-        assert!(examples[0].render(ChatTemplate::Lfm).contains("<|startoftext|>"));
+        assert!(examples[0]
+            .render(ChatTemplate::Gemma)
+            .contains("<start_of_turn>user"));
+        assert!(examples[0]
+            .render(ChatTemplate::Qwen)
+            .contains("<|im_start|>assistant"));
+        assert!(examples[0]
+            .render(ChatTemplate::Lfm)
+            .contains("<|startoftext|>"));
         assert!(examples[0].render(ChatTemplate::Plain).contains("user: Hi"));
     }
 
     #[test]
     fn malformed_line_is_refused_with_its_line_number() {
         let dir = TempDir::new("malformed");
-        let path =
-            dir.file("bad.jsonl", "{\"text\":\"ok\"}\n{\"text\":\n{\"text\":\"never reached\"}\n");
+        let path = dir.file(
+            "bad.jsonl",
+            "{\"text\":\"ok\"}\n{\"text\":\n{\"text\":\"never reached\"}\n",
+        );
 
         let mut iter = load_dataset(&path, DataFormat::Auto).unwrap();
         assert!(iter.next().unwrap().is_ok());
@@ -1306,7 +1413,10 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("line 2"), "got: {message}");
         assert!(message.contains("invalid JSON"), "got: {message}");
-        assert!(iter.next().is_none(), "the iterator stops at the first error");
+        assert!(
+            iter.next().is_none(),
+            "the iterator stops at the first error"
+        );
     }
 
     #[test]
@@ -1317,8 +1427,12 @@ mod tests {
             "{\"text\":\"a\",\"messages\":[{\"role\":\"user\",\"content\":\"b\"}]}\n",
         );
 
-        let err =
-            load_dataset(&path, DataFormat::Auto).unwrap().next().unwrap().unwrap_err().to_string();
+        let err = load_dataset(&path, DataFormat::Auto)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("line 1"), "got: {err}");
         assert!(err.contains("both `text` and `messages`"), "got: {err}");
     }
@@ -1331,10 +1445,17 @@ mod tests {
             "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}\n",
         );
 
-        let err =
-            load_dataset(&path, DataFormat::Auto).unwrap().next().unwrap().unwrap_err().to_string();
+        let err = load_dataset(&path, DataFormat::Auto)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("line 1"), "got: {err}");
-        assert!(err.contains("multimodal content arrays are not supported"), "got: {err}");
+        assert!(
+            err.contains("multimodal content arrays are not supported"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1346,7 +1467,9 @@ mod tests {
         assert!(err.contains("corpus.jsonl.zst"), "got: {err}");
 
         // The loader refuses it too, even when the format is explicit.
-        let err = load_dataset(&path, DataFormat::Jsonl).unwrap_err().to_string();
+        let err = load_dataset(&path, DataFormat::Jsonl)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("zstd -dc"), "got: {err}");
     }
 
@@ -1359,7 +1482,9 @@ mod tests {
         file.write_all(b"rest of a zstd frame").unwrap();
         drop(file);
 
-        let err = load_dataset(&path, DataFormat::Text).unwrap_err().to_string();
+        let err = load_dataset(&path, DataFormat::Text)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("zstd -dc"), "got: {err}");
     }
 
@@ -1374,7 +1499,9 @@ mod tests {
             ),
         );
 
-        let options = DatasetOptions { require_provenance: true };
+        let options = DatasetOptions {
+            require_provenance: true,
+        };
         let mut iter = load_dataset_with(&path, DataFormat::Auto, &options).unwrap();
         assert!(iter.next().unwrap().is_ok());
 
@@ -1389,14 +1516,19 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("line 2"), "got: {message}");
         assert!(message.contains("licence"), "got: {message}");
-        assert!(iter.next().is_none(), "the loader refuses at the first bad example");
+        assert!(
+            iter.next().is_none(),
+            "the loader refuses at the first bad example"
+        );
     }
 
     #[test]
     fn require_provenance_refuses_a_txt_file_at_line_one() {
         let dir = TempDir::new("provenance_text");
         let path = dir.file("corpus.txt", "hello\n");
-        let options = DatasetOptions { require_provenance: true };
+        let options = DatasetOptions {
+            require_provenance: true,
+        };
 
         let err = load_dataset_with(&path, DataFormat::Auto, &options)
             .unwrap()
@@ -1447,7 +1579,11 @@ mod tests {
             writer.flush().unwrap();
         }
         let file_len = std::fs::metadata(&path).unwrap().len();
-        assert!(file_len > 500_000, "fixture should be large: {} bytes", file_len);
+        assert!(
+            file_len > 500_000,
+            "fixture should be large: {} bytes",
+            file_len
+        );
 
         let mut iter = load_dataset(&path, DataFormat::Auto).unwrap();
 
@@ -1476,10 +1612,22 @@ mod tests {
 
     #[test]
     fn auto_format_uses_extensions() {
-        assert_eq!(DataFormat::Auto.resolve(Path::new("a.txt")).unwrap(), DataFormat::Text);
-        assert_eq!(DataFormat::Auto.resolve(Path::new("a.jsonl")).unwrap(), DataFormat::Jsonl);
-        assert_eq!(DataFormat::Auto.resolve(Path::new("a.json")).unwrap(), DataFormat::Jsonl);
-        assert_eq!(DataFormat::Auto.resolve(Path::new("no_extension")).unwrap(), DataFormat::Text);
+        assert_eq!(
+            DataFormat::Auto.resolve(Path::new("a.txt")).unwrap(),
+            DataFormat::Text
+        );
+        assert_eq!(
+            DataFormat::Auto.resolve(Path::new("a.jsonl")).unwrap(),
+            DataFormat::Jsonl
+        );
+        assert_eq!(
+            DataFormat::Auto.resolve(Path::new("a.json")).unwrap(),
+            DataFormat::Jsonl
+        );
+        assert_eq!(
+            DataFormat::Auto.resolve(Path::new("no_extension")).unwrap(),
+            DataFormat::Text
+        );
     }
 
     #[test]
@@ -1488,7 +1636,10 @@ mod tests {
         assert_eq!("jsonl".parse::<DataFormat>().unwrap(), DataFormat::Jsonl);
         assert!("parquet".parse::<DataFormat>().is_err());
 
-        assert_eq!("gemma".parse::<ChatTemplate>().unwrap(), ChatTemplate::Gemma);
+        assert_eq!(
+            "gemma".parse::<ChatTemplate>().unwrap(),
+            ChatTemplate::Gemma
+        );
         assert_eq!("lfm".parse::<ChatTemplate>().unwrap(), ChatTemplate::Lfm);
         assert!("llama".parse::<ChatTemplate>().is_err());
     }
@@ -1506,7 +1657,10 @@ mod tests {
             compact_json(&normalized[0]),
             "{\"arguments\":{\"a\":1,\"b\":2},\"name\":\"add\"}"
         );
-        assert_eq!(compact_json(&normalized[1]), "{\"arguments\":{},\"name\":\"now\"}");
+        assert_eq!(
+            compact_json(&normalized[1]),
+            "{\"arguments\":{},\"name\":\"now\"}"
+        );
     }
 
     #[test]

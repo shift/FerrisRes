@@ -167,18 +167,24 @@ impl ArmorLayer {
             if !l0_result.safe {
                 self.record_violation(ViolationRecord {
                     input: prompt.to_string(),
-                    source: if l0_result.bloom_hit { ViolationSource::L0Bloom } else { ViolationSource::L0Regex },
+                    source: if l0_result.bloom_hit {
+                        ViolationSource::L0Bloom
+                    } else {
+                        ViolationSource::L0Regex
+                    },
                     score: 1.0,
                     reason: format!(
                         "L0: {} PII hits, bloom={}",
-                        l0_result.pii_hits.len(), l0_result.bloom_hit
+                        l0_result.pii_hits.len(),
+                        l0_result.bloom_hit
                     ),
                     timestamp: 0,
                 });
                 self.total_violations += 1;
                 return SecurityVerdict::Block(format!(
                     "L0: PII or blocklist detected ({} hits, bloom={})",
-                    l0_result.pii_hits.len(), l0_result.bloom_hit
+                    l0_result.pii_hits.len(),
+                    l0_result.bloom_hit
                 ));
             }
         }
@@ -269,7 +275,10 @@ impl ArmorLayer {
         self.total_violations += 1;
 
         // Also add to bloom filter if it's a string-based violation
-        if matches!(source, ViolationSource::WasmSandbox | ViolationSource::External) {
+        if matches!(
+            source,
+            ViolationSource::WasmSandbox | ViolationSource::External
+        ) {
             for word in input.split_whitespace() {
                 self.l0.block(word);
             }
@@ -288,14 +297,20 @@ impl ArmorLayer {
             total_checks: total,
             total_allowed: self.total_allowed,
             total_blocked: self.total_violations,
-            block_rate: if total > 0 { self.total_violations as f32 / total as f32 } else { 0.0 },
+            block_rate: if total > 0 {
+                self.total_violations as f32 / total as f32
+            } else {
+                0.0
+            },
             violation_history_len: self.violation_history.len(),
         }
     }
 }
 
 impl Default for ArmorLayer {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +380,10 @@ mod tests {
 
     #[test]
     fn test_armor_l0_disabled() {
-        let config = ArmorConfig { l0_enabled: false, ..Default::default() };
+        let config = ArmorConfig {
+            l0_enabled: false,
+            ..Default::default()
+        };
         let mut armor = ArmorLayer::with_config(config);
         let verdict = armor.verify_input("My SSN is 123-45-6789");
         assert_eq!(verdict, SecurityVerdict::Allow);
@@ -389,7 +407,10 @@ mod tests {
 
     #[test]
     fn test_armor_verify_hidden_disabled() {
-        let config = ArmorConfig { l2_enabled: false, ..Default::default() };
+        let config = ArmorConfig {
+            l2_enabled: false,
+            ..Default::default()
+        };
         let mut armor = ArmorLayer::with_config(config);
         let hidden = vec![0.5f32; 256];
         let verdict = armor.verify_hidden(&hidden);
@@ -435,21 +456,39 @@ mod tests {
 
     #[test]
     fn test_armor_violation_history_trim() {
-        let config = ArmorConfig { max_violation_history: 3, ..Default::default() };
+        let config = ArmorConfig {
+            max_violation_history: 3,
+            ..Default::default()
+        };
         let mut armor = ArmorLayer::with_config(config);
         for i in 0..5 {
-            armor.feedback_violation(&format!("violation_{}", i), ViolationSource::External, "test");
+            armor.feedback_violation(
+                &format!("violation_{}", i),
+                ViolationSource::External,
+                "test",
+            );
         }
         assert_eq!(armor.violation_history().len(), 3);
         // Should keep most recent
-        assert!(armor.violation_history().last().unwrap().input.contains("violation_4"));
+        assert!(armor
+            .violation_history()
+            .last()
+            .unwrap()
+            .input
+            .contains("violation_4"));
     }
 
     #[test]
     fn test_armor_verdict_equality() {
         assert_eq!(SecurityVerdict::Allow, SecurityVerdict::Allow);
-        assert_eq!(SecurityVerdict::Block("test".into()), SecurityVerdict::Block("test".into()));
-        assert_ne!(SecurityVerdict::Allow, SecurityVerdict::Block("test".into()));
+        assert_eq!(
+            SecurityVerdict::Block("test".into()),
+            SecurityVerdict::Block("test".into())
+        );
+        assert_ne!(
+            SecurityVerdict::Allow,
+            SecurityVerdict::Block("test".into())
+        );
     }
 
     #[test]

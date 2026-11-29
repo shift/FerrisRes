@@ -59,7 +59,11 @@ impl GradientTileConfig {
     /// Actual tile size for the last tile (may be smaller).
     pub fn last_tile_size(&self) -> usize {
         let remainder = self.total_batch_size % self.tile_size;
-        if remainder == 0 { self.tile_size } else { remainder }
+        if remainder == 0 {
+            self.tile_size
+        } else {
+            remainder
+        }
     }
 
     /// Tile size for a given tile index.
@@ -120,7 +124,15 @@ impl GradientAccumulator {
     /// Zero the accumulated gradients.
     pub fn zero(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let numel = self.config.total_batch_size * self.config.hidden_dim;
-        self.elementwise.dispatch_scale(encoder, &self.accumulated, &self.accumulated, 0.0, numel as u32).ok();
+        self.elementwise
+            .dispatch_scale(
+                encoder,
+                &self.accumulated,
+                &self.accumulated,
+                0.0,
+                numel as u32,
+            )
+            .ok();
         self.tiles_accumulated = 0;
     }
 
@@ -137,27 +149,37 @@ impl GradientAccumulator {
         let tile_size = self.config.tile_size_for(tile_idx);
         let hidden_dim = self.config.hidden_dim;
         let numel = (tile_size * hidden_dim) as u32;
-        let offset_bytes = tile_idx * self.config.tile_size * hidden_dim * std::mem::size_of::<f32>();
+        let offset_bytes =
+            tile_idx * self.config.tile_size * hidden_dim * std::mem::size_of::<f32>();
 
         if tile_idx == 0 && self.config.zero_before_accumulate {
             self.zero(encoder);
         }
 
         // Copy the relevant region from accumulated to a temp buffer
-        let tmp = GpuBuffer::new(&self.device, (numel as usize) * std::mem::size_of::<f32>(), Some("accum_tmp"))?;
+        let tmp = GpuBuffer::new(
+            &self.device,
+            (numel as usize) * std::mem::size_of::<f32>(),
+            Some("accum_tmp"),
+        )?;
         encoder.copy_buffer_to_buffer(
-            self.accumulated.buffer(), offset_bytes as u64,
-            tmp.buffer(), 0,
+            self.accumulated.buffer(),
+            offset_bytes as u64,
+            tmp.buffer(),
+            0,
             (numel as usize * std::mem::size_of::<f32>()) as u64,
         );
 
         // Add tile gradient: tmp = tmp + tile_gradient
-        self.elementwise.dispatch_add(encoder, &tmp, tile_gradient, &tmp, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, &tmp, tile_gradient, &tmp, numel)?;
 
         // Copy result back to accumulated at the correct offset
         encoder.copy_buffer_to_buffer(
-            tmp.buffer(), 0,
-            self.accumulated.buffer(), offset_bytes as u64,
+            tmp.buffer(),
+            0,
+            self.accumulated.buffer(),
+            offset_bytes as u64,
             (numel as usize * std::mem::size_of::<f32>()) as u64,
         );
 

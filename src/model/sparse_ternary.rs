@@ -77,7 +77,11 @@ impl SparseTernaryMatrix {
     /// Signs are preserved. Scale is inherited from the original quantization.
     pub fn from_ternary(ternary: &[i8], scale: f32, rows: usize, cols: usize) -> Self {
         assert_eq!(ternary.len(), rows * cols);
-        assert!(cols % 4 == 0, "cols must be a multiple of 4 for 2:4 sparsity, got {}", cols);
+        assert!(
+            cols % 4 == 0,
+            "cols must be a multiple of 4 for 2:4 sparsity, got {}",
+            cols
+        );
 
         let num_groups = rows * cols / 4;
         let pattern_bytes = (num_groups + 1) / 2;
@@ -110,7 +114,11 @@ impl SparseTernaryMatrix {
             };
 
             // Ensure consistent ordering (pos0 < pos1)
-            let (p0, p1) = if pos0 < pos1 { (pos0, pos1) } else { (pos1, pos0) };
+            let (p0, p1) = if pos0 < pos1 {
+                (pos0, pos1)
+            } else {
+                (pos1, pos0)
+            };
 
             // Encode pattern
             let pattern = find_pattern(p0, p1).expect("valid pattern");
@@ -152,7 +160,11 @@ impl SparseTernaryMatrix {
     pub fn bits_per_weight(&self) -> f32 {
         let total_bits = self.patterns.len() as f32 * 8.0 + self.signs.len() as f32 * 8.0;
         let num_weights = self.rows * self.cols;
-        if num_weights > 0 { total_bits / num_weights as f32 } else { 0.0 }
+        if num_weights > 0 {
+            total_bits / num_weights as f32
+        } else {
+            0.0
+        }
     }
 
     /// Decompress to full ternary matrix.
@@ -200,11 +212,7 @@ impl SparseTernaryMatrix {
 /// - Skip the 2 zero positions entirely
 ///
 /// This is branchless: the pattern directly indexes into the input array.
-pub fn sparse_ternary_matmul(
-    mat: &SparseTernaryMatrix,
-    input: &[f32],
-    seq: usize,
-) -> Vec<f32> {
+pub fn sparse_ternary_matmul(mat: &SparseTernaryMatrix, input: &[f32], seq: usize) -> Vec<f32> {
     assert_eq!(input.len(), seq * mat.cols);
 
     let mut output = vec![0.0f32; seq * mat.rows];
@@ -252,10 +260,7 @@ pub fn sparse_ternary_matmul(
 }
 
 /// Optimized sparse ternary matmul for decode (seq=1).
-pub fn sparse_ternary_matmul_decode(
-    mat: &SparseTernaryMatrix,
-    input: &[f32],
-) -> Vec<f32> {
+pub fn sparse_ternary_matmul_decode(mat: &SparseTernaryMatrix, input: &[f32]) -> Vec<f32> {
     assert_eq!(input.len(), mat.cols);
 
     let mut output = vec![0.0f32; mat.rows];
@@ -338,9 +343,9 @@ mod tests {
     fn test_sparse_from_ternary_basic() {
         // 4×4 matrix with known pattern
         let ternary: Vec<i8> = vec![
-            1, -1, 0, 1,  // group 0: 3 non-zero, keep top-2 by position
+            1, -1, 0, 1, // group 0: 3 non-zero, keep top-2 by position
             -1, 0, 0, -1, // group 1: 2 non-zero, keep both
-            0, 0, 1, 0,   // group 2: 1 non-zero
+            0, 0, 1, 0, // group 2: 1 non-zero
             1, -1, 1, -1, // group 3: 4 non-zero, keep top-2
         ];
         let mat = SparseTernaryMatrix::from_ternary(&ternary, 1.0, 4, 4);
@@ -356,7 +361,10 @@ mod tests {
         for group in 0..4 {
             let base = group * 4;
             let nonzeros: Vec<i8> = decompressed[base..base + 4]
-                .iter().filter(|&&v| v != 0).cloned().collect();
+                .iter()
+                .filter(|&&v| v != 0)
+                .cloned()
+                .collect();
             assert!(
                 nonzeros.len() <= 2,
                 "group {} has {} non-zeros: {:?}",
@@ -370,9 +378,9 @@ mod tests {
     #[test]
     fn test_sparse_preserves_signs() {
         let ternary: Vec<i8> = vec![
-            1, 1, 0, 0,   // positions 0,1 active, both positive
-            -1, -1, 0, 0,  // positions 0,1 active, both negative
-            1, -1, 0, 0,  // positions 0,1 active, mixed
+            1, 1, 0, 0, // positions 0,1 active, both positive
+            -1, -1, 0, 0, // positions 0,1 active, both negative
+            1, -1, 0, 0, // positions 0,1 active, mixed
         ];
         let mat = SparseTernaryMatrix::from_ternary(&ternary, 1.0, 3, 4);
         let decompressed = mat.to_ternary();
@@ -397,12 +405,7 @@ mod tests {
         // 4×4 identity: only diagonal is +1
         // Each group of 4 on diagonal row: position 0 = +1, rest = 0
         // But identity has non-zero at different positions per row
-        let ternary: Vec<i8> = vec![
-            1, 0, 0, 0,
-            0, 1, 0, 0,
-            0, 0, 1, 0,
-            0, 0, 0, 1,
-        ];
+        let ternary: Vec<i8> = vec![1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
         let mat = SparseTernaryMatrix::from_ternary(&ternary, 1.0, 4, 4);
         let input = vec![1.0f32, 2.0, 3.0, 4.0];
         let output = sparse_ternary_matmul(&mat, &input, 1);
@@ -418,10 +421,7 @@ mod tests {
     #[test]
     fn test_sparse_matmul_known_output() {
         // All +1 on positions 0,1 → output = input[0] + input[1] for all rows
-        let ternary: Vec<i8> = vec![
-            1, 1, 0, 0,
-            1, 1, 0, 0,
-        ];
+        let ternary: Vec<i8> = vec![1, 1, 0, 0, 1, 1, 0, 0];
         let mat = SparseTernaryMatrix::from_ternary(&ternary, 2.0, 2, 4);
         let input = vec![3.0f32, 5.0, 7.0, 11.0];
         let output = sparse_ternary_matmul(&mat, &input, 1);
@@ -489,7 +489,11 @@ mod tests {
         let fp32_kb = (rows * cols * 4) as f32 / 1024.0;
         let ratio = fp32_kb / storage_kb;
         // Should be ~20x compression vs FP32
-        assert!(ratio > 15.0, "compression ratio should be > 15x, got {}", ratio);
+        assert!(
+            ratio > 15.0,
+            "compression ratio should be > 15x, got {}",
+            ratio
+        );
     }
 
     #[test]
@@ -504,9 +508,7 @@ mod tests {
         let input: Vec<f32> = (0..16).map(|i| i as f32 * 0.1).collect();
 
         // Dense ternary output
-        let dense_output = crate::model::ternary::ternary_matmul(
-            &ternary, scale, &input, 4, 16, 1,
-        );
+        let dense_output = crate::model::ternary::ternary_matmul(&ternary, scale, &input, 4, 16, 1);
 
         // Sparse ternary output
         let sparse_output = sparse_ternary_matmul(&sparse, &input, 1);
@@ -523,7 +525,7 @@ mod tests {
     #[test]
     fn test_prune_fp32_to_sparse() {
         let weights: Vec<f32> = vec![
-            1.0, -0.5, 0.1, 3.0,  // keep 1.0 (pos0) and 3.0 (pos3)
+            1.0, -0.5, 0.1, 3.0, // keep 1.0 (pos0) and 3.0 (pos3)
             -2.0, 0.0, 0.5, -1.0, // keep -2.0 (pos0) and -1.0 (pos3)
         ];
         let sparse = prune_fp32_to_sparse_ternary(&weights, 2, 4);
@@ -538,16 +540,14 @@ mod tests {
 
         // Group 1: keep positions 0 and 3 (-2.0 and -1.0)
         assert_eq!(decompressed[4], -1); // pos 0 kept, negative
-        assert_eq!(decompressed[5], 0);  // pos 1 zeroed
-        assert_eq!(decompressed[6], 0);  // pos 2 zeroed
+        assert_eq!(decompressed[5], 0); // pos 1 zeroed
+        assert_eq!(decompressed[6], 0); // pos 2 zeroed
         assert_eq!(decompressed[7], -1); // pos 3 kept, negative
     }
 
     #[test]
     fn test_prune_fp32_matmul_reasonable() {
-        let weights: Vec<f32> = (0..4 * 8)
-            .map(|i| (i as f32 * 1.618).sin() * 0.5)
-            .collect();
+        let weights: Vec<f32> = (0..4 * 8).map(|i| (i as f32 * 1.618).sin() * 0.5).collect();
         let input: Vec<f32> = (0..8).map(|i| i as f32 * 0.1).collect();
 
         // FP32 reference
@@ -567,7 +567,11 @@ mod tests {
         let sparse_norm: f32 = sparse_output.iter().map(|x| x * x).sum::<f32>().sqrt();
         // Both should have non-trivial magnitude
         assert!(fp32_norm > 0.01, "fp32 output too small: {}", fp32_norm);
-        assert!(sparse_norm > 0.01, "sparse output too small: {}", sparse_norm);
+        assert!(
+            sparse_norm > 0.01,
+            "sparse output too small: {}",
+            sparse_norm
+        );
     }
 
     #[test]
@@ -578,7 +582,10 @@ mod tests {
 
         let decomp_prune = sparse_prune.to_ternary();
         let decomp_from = sparse_from.to_ternary();
-        assert_eq!(decomp_prune, decomp_from, "prune_ternary_to_sparse should match from_ternary");
+        assert_eq!(
+            decomp_prune, decomp_from,
+            "prune_ternary_to_sparse should match from_ternary"
+        );
     }
 }
 
@@ -601,7 +608,11 @@ pub fn prune_fp32_to_sparse_ternary(
     cols: usize,
 ) -> SparseTernaryMatrix {
     assert_eq!(weights.len(), rows * cols);
-    assert!(cols % 4 == 0, "cols must be multiple of 4 for 2:4, got {}", cols);
+    assert!(
+        cols % 4 == 0,
+        "cols must be multiple of 4 for 2:4, got {}",
+        cols
+    );
 
     let num_groups = rows * cols / 4;
     let pattern_bytes = (num_groups + 1) / 2;
@@ -619,13 +630,21 @@ pub fn prune_fp32_to_sparse_ternary(
         for (i, &v) in vals.iter().enumerate() {
             indexed[i] = (i, v);
         }
-        indexed.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        indexed.sort_by(|a, b| {
+            b.1.abs()
+                .partial_cmp(&a.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         let (pos0, val0) = indexed[0];
         let (pos1, val1) = indexed[1];
 
         // Sort positions for consistent encoding
-        let (p0, p1) = if pos0 < pos1 { (pos0 as u8, pos1 as u8) } else { (pos1 as u8, pos0 as u8) };
+        let (p0, p1) = if pos0 < pos1 {
+            (pos0 as u8, pos1 as u8)
+        } else {
+            (pos1 as u8, pos0 as u8)
+        };
 
         let pattern = find_pattern(p0, p1).expect("valid pattern");
 

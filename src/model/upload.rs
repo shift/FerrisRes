@@ -4,11 +4,11 @@
 //! the trained weights to GPU Buffers for fast inference via
 //! BlockAttnResModel.
 
-use wgpu::Queue;
 use crate::compute::GpuBuffer;
-use crate::model::cpu_block_attn_res::{CpuBlockAttnResModel, CpuBlockAttnResLayer};
-use crate::model::cpu_linear::CpuLinear;
 use crate::model::block_attn_res::BlockAttnResLayer;
+use crate::model::cpu_block_attn_res::{CpuBlockAttnResLayer, CpuBlockAttnResModel};
+use crate::model::cpu_linear::CpuLinear;
+use wgpu::Queue;
 
 /// Upload a CPU-trained model's linear layer weights to a GPU linear layer.
 fn upload_linear(gpu_linear: &crate::model::linear::Linear, cpu_linear: &CpuLinear, queue: &Queue) {
@@ -72,14 +72,16 @@ pub fn upload_layer(
     }
 
     // PLE weights
-    if let (Some(ref cpu_gate), Some(ref gpu_gate)) =
-        (&cpu_layer.ple_input_gate, gpu_layer.ple_input_gate_accessor())
-    {
+    if let (Some(ref cpu_gate), Some(ref gpu_gate)) = (
+        &cpu_layer.ple_input_gate,
+        gpu_layer.ple_input_gate_accessor(),
+    ) {
         upload_linear(gpu_gate, cpu_gate, queue);
     }
-    if let (Some(ref cpu_proj), Some(ref gpu_proj)) =
-        (&cpu_layer.ple_projection, gpu_layer.ple_projection_accessor())
-    {
+    if let (Some(ref cpu_proj), Some(ref gpu_proj)) = (
+        &cpu_layer.ple_projection,
+        gpu_layer.ple_projection_accessor(),
+    ) {
         upload_linear(gpu_proj, cpu_proj, queue);
     }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use wgpu::{Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
-use crate::compute::turboquant::{TurboQuantConfig, TurboQuantEngine, OutlierChannelSplitter};
+use crate::compute::turboquant::{OutlierChannelSplitter, TurboQuantConfig, TurboQuantEngine};
 use crate::error::Result;
 
 pub struct LayerKVCache {
@@ -28,7 +28,8 @@ impl LayerKVCache {
         let elem_count = max_seq_len as usize * num_heads as usize * head_dim as usize;
         let byte_size = elem_count * std::mem::size_of::<f32>();
         let key_cache = GpuBuffer::zeros(&device, &queue, byte_size, Some("KVCache Layer Keys"))?;
-        let value_cache = GpuBuffer::zeros(&device, &queue, byte_size, Some("KVCache Layer Values"))?;
+        let value_cache =
+            GpuBuffer::zeros(&device, &queue, byte_size, Some("KVCache Layer Values"))?;
 
         Ok(Self {
             key_cache,
@@ -114,7 +115,8 @@ impl LayerKVCache {
             )));
         }
 
-        let per_pos_size = self.num_heads as u64 * self.head_dim as u64 * std::mem::size_of::<f32>() as u64;
+        let per_pos_size =
+            self.num_heads as u64 * self.head_dim as u64 * std::mem::size_of::<f32>() as u64;
         let dst_offset = pos as u64 * per_pos_size;
         let copy_size = num_tokens as u64 * per_pos_size;
 
@@ -155,19 +157,14 @@ impl LayerKVCache {
     /// # Arguments
     /// * `encoder` — Command encoder to record copy commands into
     /// * `indices` — Sorted list of cache positions to keep (sinks + recent)
-    pub fn compact(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        indices: &[usize],
-    ) -> Result<()> {
+    pub fn compact(&self, encoder: &mut wgpu::CommandEncoder, indices: &[usize]) -> Result<()> {
         if indices.is_empty() {
             self.current_len.store(0, Ordering::Relaxed);
             return Ok(());
         }
 
-        let per_pos_bytes = self.num_heads as u64
-            * self.head_dim as u64
-            * std::mem::size_of::<f32>() as u64;
+        let per_pos_bytes =
+            self.num_heads as u64 * self.head_dim as u64 * std::mem::size_of::<f32>() as u64;
 
         // Allocate staging buffers to hold the compacted entries
         let compact_bytes = indices.len() as u64 * per_pos_bytes;
@@ -206,23 +203,12 @@ impl LayerKVCache {
         }
 
         // Copy staging back into the cache at offset 0
-        encoder.copy_buffer_to_buffer(
-            &staging_key,
-            0,
-            self.key_cache.buffer(),
-            0,
-            compact_bytes,
-        );
-        encoder.copy_buffer_to_buffer(
-            &staging_val,
-            0,
-            self.value_cache.buffer(),
-            0,
-            compact_bytes,
-        );
+        encoder.copy_buffer_to_buffer(&staging_key, 0, self.key_cache.buffer(), 0, compact_bytes);
+        encoder.copy_buffer_to_buffer(&staging_val, 0, self.value_cache.buffer(), 0, compact_bytes);
 
         // Update length to compacted size
-        self.current_len.store(indices.len() as u32, Ordering::Relaxed);
+        self.current_len
+            .store(indices.len() as u32, Ordering::Relaxed);
 
         tracing::debug!(
             "KV cache compacted: kept {} of {} entries",
@@ -265,15 +251,21 @@ impl ModelKVCache {
     ) -> Result<Self> {
         let mut layers = Vec::with_capacity(num_layers as usize);
         for i in 0..num_layers {
-            layers.push(LayerKVCache::new(
-                Arc::clone(&device),
-                Arc::clone(&queue),
-                max_seq_len,
-                num_heads,
-                head_dim,
-            ).map_err(|e| crate::error::FerrisResError::Device(format!(
-                    "Failed to allocate KV cache for layer {}: {}", i, e
-                )))?);
+            layers.push(
+                LayerKVCache::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    max_seq_len,
+                    num_heads,
+                    head_dim,
+                )
+                .map_err(|e| {
+                    crate::error::FerrisResError::Device(format!(
+                        "Failed to allocate KV cache for layer {}: {}",
+                        i, e
+                    ))
+                })?,
+            );
         }
 
         Ok(Self { layers })
@@ -291,11 +283,7 @@ impl ModelKVCache {
 
     /// Compact all layers using the same set of indices.
     /// See [`LayerKVCache::compact`] for details.
-    pub fn compact_all(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        indices: &[usize],
-    ) -> Result<()> {
+    pub fn compact_all(&self, encoder: &mut wgpu::CommandEncoder, indices: &[usize]) -> Result<()> {
         for layer in &self.layers {
             layer.compact(encoder, indices)?;
         }
@@ -331,24 +319,24 @@ impl CompressedKVCacheConfig {
             enabled: true,
         }
     }
-    
+
     /// Create config for 2-bit compression (16x reduction)
     pub fn two_bit(hidden_dim: u32) -> Self {
         Self::new(hidden_dim, 2, true)
     }
-    
+
     /// Create config for 2.5-bit compression (12.8x reduction)
     pub fn two_and_half_bit(hidden_dim: u32) -> Self {
         let mut config = Self::new(hidden_dim, 2, true);
         config.splitter = Some(OutlierChannelSplitter::two_and_half_bit(hidden_dim));
         config
     }
-    
+
     /// Create config for 3-bit compression (10.7x reduction)
     pub fn three_bit(hidden_dim: u32) -> Self {
         Self::new(hidden_dim, 3, true)
     }
-    
+
     /// Calculate memory savings ratio vs f32
     pub fn compression_ratio(&self) -> f32 {
         if let Some(ref splitter) = self.splitter {
@@ -399,20 +387,28 @@ impl CompressedLayerKVCache {
         let _hidden_dim = config.turboquant.hidden_dim;
         let elem_count = max_seq_len as usize * num_heads as usize * head_dim as usize;
         let byte_size = elem_count * std::mem::size_of::<f32>();
-        
+
         // Create TurboQuant engine
-        let engine = TurboQuantEngine::new(config.turboquant.clone())
-            .map_err(|e| crate::error::FerrisResError::Device(format!(
-                "Failed to create TurboQuant engine: {}", e
-            )))?;
+        let engine = TurboQuantEngine::new(config.turboquant.clone()).map_err(|e| {
+            crate::error::FerrisResError::Device(format!(
+                "Failed to create TurboQuant engine: {}",
+                e
+            ))
+        })?;
 
         // Create GPU pipelines for quantize/dequantize
         let pipelines = TurboQuantEngine::create_pipelines(&device).ok();
-        
+
         // If using full precision storage (for now, until GPU kernels are ready)
-        let key_cache = GpuBuffer::zeros(&device, &queue, byte_size, Some("Compressed KVCache Keys"))?;
-        let value_cache = GpuBuffer::zeros(&device, &queue, byte_size, Some("Compressed KVCache Values"))?;
-        
+        let key_cache =
+            GpuBuffer::zeros(&device, &queue, byte_size, Some("Compressed KVCache Keys"))?;
+        let value_cache = GpuBuffer::zeros(
+            &device,
+            &queue,
+            byte_size,
+            Some("Compressed KVCache Values"),
+        )?;
+
         Ok(Self {
             key_cache: Some(key_cache),
             value_cache: Some(value_cache),
@@ -428,7 +424,7 @@ impl CompressedLayerKVCache {
             queue,
         })
     }
-    
+
     /// Update cache with new keys and values
     pub fn update(
         &self,
@@ -439,58 +435,75 @@ impl CompressedLayerKVCache {
         let pos = self.current_len.load(Ordering::Relaxed);
         if pos >= self.max_seq_len {
             return Err(crate::error::FerrisResError::Shape(format!(
-                "Compressed KVCache overflow: {} >= {}", pos, self.max_seq_len
+                "Compressed KVCache overflow: {} >= {}",
+                pos, self.max_seq_len
             )));
         }
-        
+
         let per_head_dim = self.head_dim as usize * std::mem::size_of::<f32>();
         let per_pos_size = self.num_heads as usize * per_head_dim;
         let dst_offset = pos as u64 * per_pos_size as u64;
         let copy_size = (new_k.size() as u64).min(per_pos_size as u64);
-        
+
         // Copy to cache then dispatch quantize kernel
         if let Some(ref cache) = self.key_cache {
-            encoder.copy_buffer_to_buffer(new_k.buffer(), 0, cache.buffer(), dst_offset, Some(copy_size));
+            encoder.copy_buffer_to_buffer(
+                new_k.buffer(),
+                0,
+                cache.buffer(),
+                dst_offset,
+                Some(copy_size),
+            );
         }
         if let Some(ref cache) = self.value_cache {
-            encoder.copy_buffer_to_buffer(new_v.buffer(), 0, cache.buffer(), dst_offset, Some(copy_size));
+            encoder.copy_buffer_to_buffer(
+                new_v.buffer(),
+                0,
+                cache.buffer(),
+                dst_offset,
+                Some(copy_size),
+            );
         }
 
         // Dispatch TurboQuant quantize kernel on the newly written row
         if let Some(ref pipelines) = self.pipelines {
             if let Some(ref key_cache) = self.key_cache {
                 let _ = Self::dispatch_quantize(
-                    &self.device, &self.queue, pipelines,
-                    key_cache.buffer(), dst_offset, copy_size,
+                    &self.device,
+                    &self.queue,
+                    pipelines,
+                    key_cache.buffer(),
+                    dst_offset,
+                    copy_size,
                     encoder,
                 );
             }
         }
-        
+
         self.current_len.fetch_add(1, Ordering::Relaxed);
         Ok(self.current_len.load(Ordering::Relaxed))
     }
-    
+
     /// Get current length
     pub fn current_len(&self) -> u32 {
         self.current_len.load(Ordering::Relaxed)
     }
-    
+
     /// Reset cache
     pub fn reset(&self) {
         self.current_len.store(0, Ordering::Relaxed);
     }
-    
+
     /// Get key buffer (for attention computation)
     pub fn key_buffer(&self) -> Option<&GpuBuffer> {
         self.key_cache.as_ref()
     }
-    
+
     /// Get value buffer (for attention computation)
     pub fn value_buffer(&self) -> Option<&GpuBuffer> {
         self.value_cache.as_ref()
     }
-    
+
     /// Get compression configuration
     pub fn compression_ratio(&self) -> f32 {
         self.engine.compression_ratio()
@@ -510,16 +523,17 @@ impl CompressedLayerKVCache {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tq_quantize_bg"),
             layout: &pipelines.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer,
-                        offset,
-                        size: Some(std::num::NonZeroU64::new(size).unwrap_or(std::num::NonZeroU64::new(1).unwrap())),
-                    }),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset,
+                    size: Some(
+                        std::num::NonZeroU64::new(size)
+                            .unwrap_or(std::num::NonZeroU64::new(1).unwrap()),
+                    ),
+                }),
+            }],
         });
 
         let workgroups = (size as u32 + 255) / 256;
@@ -550,26 +564,32 @@ impl CompressedLayerKVCache {
             None => return Ok(None),
         };
 
-        let per_pos_bytes = self.num_heads as u64 * self.head_dim as u64 * std::mem::size_of::<f32>() as u64;
+        let per_pos_bytes =
+            self.num_heads as u64 * self.head_dim as u64 * std::mem::size_of::<f32>() as u64;
         let total_bytes = len as u64 * per_pos_bytes;
 
         // Allocate output buffer
-        let output = GpuBuffer::new(&self.device, total_bytes as usize, Some("tq_dequantized_keys"))?;
+        let output = GpuBuffer::new(
+            &self.device,
+            total_bytes as usize,
+            Some("tq_dequantized_keys"),
+        )?;
 
         // Dispatch dequantize
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tq_dequantize_bg"),
             layout: &pipelines.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: key_cache.buffer(),
-                        offset: 0,
-                        size: Some(std::num::NonZeroU64::new(total_bytes).unwrap_or(std::num::NonZeroU64::new(1).unwrap())),
-                    }),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: key_cache.buffer(),
+                    offset: 0,
+                    size: Some(
+                        std::num::NonZeroU64::new(total_bytes)
+                            .unwrap_or(std::num::NonZeroU64::new(1).unwrap()),
+                    ),
+                }),
+            }],
         });
 
         let workgroups = (total_bytes as u32 + 255) / 256;
@@ -603,34 +623,40 @@ impl CompressedModelKVCache {
     ) -> Result<Self> {
         let mut layers = Vec::with_capacity(num_layers as usize);
         for i in 0..num_layers {
-            layers.push(CompressedLayerKVCache::new(
-                Arc::clone(&device),
-                Arc::clone(&queue),
-                config,
-                max_seq_len,
-                num_heads,
-                head_dim,
-            ).map_err(|e| crate::error::FerrisResError::Device(format!(
-                "Failed to create compressed KV cache for layer {}: {}", i, e
-            )))?);
+            layers.push(
+                CompressedLayerKVCache::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    config,
+                    max_seq_len,
+                    num_heads,
+                    head_dim,
+                )
+                .map_err(|e| {
+                    crate::error::FerrisResError::Device(format!(
+                        "Failed to create compressed KV cache for layer {}: {}",
+                        i, e
+                    ))
+                })?,
+            );
         }
         Ok(Self { layers })
     }
-    
+
     pub fn layer(&self, idx: usize) -> &CompressedLayerKVCache {
         &self.layers[idx]
     }
-    
+
     pub fn reset_all(&self) {
         for layer in &self.layers {
             layer.reset();
         }
     }
-    
+
     pub fn num_layers(&self) -> usize {
         self.layers.len()
     }
-    
+
     /// Calculate total memory savings
     pub fn total_compression_ratio(&self) -> f32 {
         if self.layers.is_empty() {

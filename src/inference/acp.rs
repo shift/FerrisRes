@@ -160,7 +160,8 @@ impl AcpRouter {
 
     /// Find agents with a specific capability.
     pub fn find_by_capability(&self, capability: &str) -> Vec<&AgentProfile> {
-        self.agents.values()
+        self.agents
+            .values()
             .filter(|a| a.capabilities.iter().any(|c| c.name == capability))
             .collect()
     }

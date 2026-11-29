@@ -18,13 +18,22 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: Role::System, content: content.into() }
+        Self {
+            role: Role::System,
+            content: content.into(),
+        }
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: Role::User, content: content.into() }
+        Self {
+            role: Role::User,
+            content: content.into(),
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: content.into() }
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+        }
     }
 }
 
@@ -162,10 +171,7 @@ impl PromptTemplateRegistry {
 
     /// Apply template with a system message and user message (convenience).
     pub fn apply_with_system(&self, system: &str, user: &str) -> String {
-        let messages = vec![
-            ChatMessage::system(system),
-            ChatMessage::user(user),
-        ];
+        let messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
         self.apply(&messages)
     }
 
@@ -173,7 +179,8 @@ impl PromptTemplateRegistry {
         if let Some(ref sys) = self.system_prompt {
             sys.clone()
         } else {
-            messages.iter()
+            messages
+                .iter()
                 .find(|m| m.role == Role::System)
                 .map(|m| m.content.clone())
                 .unwrap_or_default()
@@ -197,7 +204,11 @@ impl PromptTemplateRegistry {
             if msg.role == Role::System && self.system_prompt.is_some() {
                 continue;
             }
-            out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role.as_str(), msg.content));
+            out.push_str(&format!(
+                "<|im_start|>{}\n{}<|im_end|>\n",
+                msg.role.as_str(),
+                msg.content
+            ));
         }
 
         if self.add_generation_prompt {
@@ -380,10 +391,7 @@ mod tests {
     #[test]
     fn test_mistral_format() {
         let registry = PromptTemplateRegistry::mistral();
-        let messages = vec![
-            ChatMessage::user("Hello!"),
-            ChatMessage::assistant("Hi!"),
-        ];
+        let messages = vec![ChatMessage::user("Hello!"), ChatMessage::assistant("Hi!")];
         let result = registry.apply(&messages);
 
         assert!(result.starts_with("<s>"));
@@ -394,9 +402,7 @@ mod tests {
     #[test]
     fn test_alpaca_format() {
         let registry = PromptTemplateRegistry::new(TemplateFormat::Alpaca);
-        let messages = vec![
-            ChatMessage::user("What is Rust?"),
-        ];
+        let messages = vec![ChatMessage::user("What is Rust?")];
         let result = registry.apply(&messages);
 
         assert!(result.contains("### Instruction:"));
@@ -407,10 +413,7 @@ mod tests {
     #[test]
     fn test_raw_format() {
         let registry = PromptTemplateRegistry::new(TemplateFormat::Raw);
-        let messages = vec![
-            ChatMessage::user("Hello!"),
-            ChatMessage::assistant("Hi!"),
-        ];
+        let messages = vec![ChatMessage::user("Hello!"), ChatMessage::assistant("Hi!")];
         let result = registry.apply(&messages);
         assert!(result.contains("Hello!"));
         assert!(result.contains("Hi!"));
@@ -419,8 +422,7 @@ mod tests {
 
     #[test]
     fn test_system_prompt_override() {
-        let registry = PromptTemplateRegistry::chatml()
-            .with_system_prompt("Custom system prompt");
+        let registry = PromptTemplateRegistry::chatml().with_system_prompt("Custom system prompt");
         let messages = vec![
             ChatMessage::system("Original system"),
             ChatMessage::user("Hello!"),
@@ -431,10 +433,22 @@ mod tests {
 
     #[test]
     fn test_format_from_name() {
-        assert_eq!(TemplateFormat::from_name("chatml"), Some(TemplateFormat::ChatML));
-        assert_eq!(TemplateFormat::from_name("llama2"), Some(TemplateFormat::Llama2));
-        assert_eq!(TemplateFormat::from_name("mistral"), Some(TemplateFormat::Mistral));
-        assert_eq!(TemplateFormat::from_name("alpaca"), Some(TemplateFormat::Alpaca));
+        assert_eq!(
+            TemplateFormat::from_name("chatml"),
+            Some(TemplateFormat::ChatML)
+        );
+        assert_eq!(
+            TemplateFormat::from_name("llama2"),
+            Some(TemplateFormat::Llama2)
+        );
+        assert_eq!(
+            TemplateFormat::from_name("mistral"),
+            Some(TemplateFormat::Mistral)
+        );
+        assert_eq!(
+            TemplateFormat::from_name("alpaca"),
+            Some(TemplateFormat::Alpaca)
+        );
         assert_eq!(TemplateFormat::from_name("unknown"), None);
     }
 

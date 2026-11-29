@@ -78,7 +78,11 @@ pub fn fft(input: &[Complex]) -> Vec<Complex> {
     if n == 1 {
         return input.to_vec();
     }
-    assert!(n.is_power_of_two(), "FFT input length must be a power of 2, got {}", n);
+    assert!(
+        n.is_power_of_two(),
+        "FFT input length must be a power of 2, got {}",
+        n
+    );
 
     // Bit-reversal permutation
     let mut output = bit_reverse_copy(input);
@@ -115,9 +119,7 @@ pub fn ifft(input: &[Complex]) -> Vec<Complex> {
     }
 
     // Conjugate input
-    let conjugated: Vec<Complex> = input.iter()
-        .map(|c| Complex::new(c.re, -c.im))
-        .collect();
+    let conjugated: Vec<Complex> = input.iter().map(|c| Complex::new(c.re, -c.im)).collect();
 
     // Forward FFT
     let mut result = fft(&conjugated);
@@ -165,7 +167,10 @@ fn reverse_bits(mut n: usize, bits: usize) -> usize {
 pub fn power_spectrum(fft_output: &[Complex]) -> Vec<f32> {
     // Only need first N/2+1 bins (real-valued symmetry)
     let n = fft_output.len() / 2 + 1;
-    fft_output[..n].iter().map(|c| c.re * c.re + c.im * c.im).collect()
+    fft_output[..n]
+        .iter()
+        .map(|c| c.re * c.re + c.im * c.im)
+        .collect()
 }
 
 /// Compute magnitude spectrum.
@@ -213,7 +218,8 @@ impl MelFilterbank {
         let hz_points: Vec<f32> = mel_points.iter().map(|m| mel_to_hz(*m)).collect();
 
         // Convert to FFT bin indices
-        let bin_points: Vec<usize> = hz_points.iter()
+        let bin_points: Vec<usize> = hz_points
+            .iter()
             .map(|&hz| ((fft_size as f32 * hz) / sample_rate as f32).floor() as usize)
             .collect();
 
@@ -237,7 +243,12 @@ impl MelFilterbank {
             }
         }
 
-        Self { num_mel_bins, fft_size, sample_rate, weights }
+        Self {
+            num_mel_bins,
+            fft_size,
+            sample_rate,
+            weights,
+        }
     }
 
     /// Apply the mel filterbank to a power spectrum.
@@ -258,7 +269,8 @@ impl MelFilterbank {
 
     /// Apply log-mel (with floor to avoid log(0)).
     pub fn apply_log_mel(&self, power_spectrum: &[f32], floor: f32) -> Vec<f32> {
-        self.apply(power_spectrum).iter()
+        self.apply(power_spectrum)
+            .iter()
             .map(|&v| (v.max(floor)).ln())
             .collect()
     }
@@ -293,10 +305,17 @@ impl SpectralFeatureExtractor {
 
         // Hann window
         let window: Vec<f32> = (0..fft_size)
-            .map(|n| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / (fft_size - 1) as f32).cos()))
+            .map(|n| {
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / (fft_size - 1) as f32).cos())
+            })
             .collect();
 
-        Self { fft_size, hop_size, mel_filterbank, window }
+        Self {
+            fft_size,
+            hop_size,
+            mel_filterbank,
+            window,
+        }
     }
 
     /// Default extractor for 24kHz audio.
@@ -470,7 +489,7 @@ impl FftGpuOp {
     pub fn new(size: usize) -> crate::error::Result<Self> {
         if !size.is_power_of_two() || size < 2 {
             return Err(crate::error::FerrisResError::Unsupported(
-                "FFT size must be a power of 2".to_string()
+                "FFT size must be a power of 2".to_string(),
             ));
         }
         let log2_n = (size.next_power_of_two().trailing_zeros()) as u32;
@@ -479,13 +498,19 @@ impl FftGpuOp {
     }
 
     /// Get the transform size.
-    pub fn size(&self) -> usize { self.size }
+    pub fn size(&self) -> usize {
+        self.size
+    }
 
     /// Get the WGSL shader source.
-    pub fn shader_source(&self) -> &str { FFT_WGSL }
+    pub fn shader_source(&self) -> &str {
+        FFT_WGSL
+    }
 
     /// Get the entry point name.
-    pub fn entry_point(&self) -> &str { "fft_radix2" }
+    pub fn entry_point(&self) -> &str {
+        "fft_radix2"
+    }
 
     /// Calculate the workgroup count for dispatch.
     pub fn workgroup_count(&self) -> (u32, u32, u32) {
@@ -749,7 +774,9 @@ mod tests {
     #[test]
     fn test_fft_gpu_op_cpu_fallback() {
         let op = FftGpuOp::new(64).unwrap();
-        let input: Vec<Complex> = (0..64).map(|i| Complex::new((i as f32).sin(), 0.0)).collect();
+        let input: Vec<Complex> = (0..64)
+            .map(|i| Complex::new((i as f32).sin(), 0.0))
+            .collect();
         let output = op.forward_cpu(&input);
         assert_eq!(output.len(), 64);
     }

@@ -130,7 +130,11 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
     if tensor_count != layout.len() {
         return Err(export_error(
             "checkpoint_tensor_count",
-            format!("checkpoint has {} tensors, config implies {}", tensor_count, layout.len()),
+            format!(
+                "checkpoint has {} tensors, config implies {}",
+                tensor_count,
+                layout.len()
+            ),
         ));
     }
 
@@ -151,7 +155,10 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         if len != expected_len {
             return Err(export_error(
                 "checkpoint_tensor_length",
-                format!("`{}` has {} elements, config implies {}", name, len, expected_len),
+                format!(
+                    "`{}` has {} elements, config implies {}",
+                    name, len, expected_len
+                ),
             ));
         }
         let mut values = vec![0.0f32; len];
@@ -161,7 +168,12 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         tensors.push((name, values));
     }
 
-    Ok(TrainedCheckpoint { step, config, block_config, tensors })
+    Ok(TrainedCheckpoint {
+        step,
+        config,
+        block_config,
+        tensors,
+    })
 }
 
 /// Convert an `FRTRAIN1` checkpoint into `<output>.safetensors` + `<output>.json`.
@@ -187,7 +199,10 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
 
     let take = |name: &str| -> Result<&[f32]> {
         by_name.get(name).copied().ok_or_else(|| {
-            export_error("checkpoint_missing_tensor", format!("`{}` is missing", name))
+            export_error(
+                "checkpoint_missing_tensor",
+                format!("`{}` is missing", name),
+            )
         })
     };
 
@@ -208,26 +223,47 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
                 ),
             ));
         }
-        tensors.push(TensorToWrite { name, shape, dtype: SafeDtype::F32, data_f32: data.to_vec() });
+        tensors.push(TensorToWrite {
+            name,
+            shape,
+            dtype: SafeDtype::F32,
+            data_f32: data.to_vec(),
+        });
         Ok(())
     };
 
     // Embedding, LM head and final norm.
     consumed.insert("embed".to_string());
-    push("embed_tokens".into(), vec![cfg.vocab, cfg.hidden], take("embed")?)?;
+    push(
+        "embed_tokens".into(),
+        vec![cfg.vocab, cfg.hidden],
+        take("embed")?,
+    )?;
     consumed.insert("lm_head".to_string());
-    push("lm_head".into(), vec![cfg.hidden, cfg.vocab], take("lm_head")?)?;
+    push(
+        "lm_head".into(),
+        vec![cfg.hidden, cfg.vocab],
+        take("lm_head")?,
+    )?;
     consumed.insert("final_norm".to_string());
     push("final_norm".into(), vec![cfg.hidden], take("final_norm")?)?;
 
     // Inter-block attention norm; the projection is not trained and not read.
     consumed.insert("attn_res_norm".to_string());
-    push("block_config.attn_res_norm".into(), vec![cfg.hidden], take("attn_res_norm")?)?;
+    push(
+        "block_config.attn_res_norm".into(),
+        vec![cfg.hidden],
+        take("attn_res_norm")?,
+    )?;
     let mut identity = vec![0.0f32; cfg.hidden * cfg.hidden];
     for i in 0..cfg.hidden {
         identity[i * cfg.hidden + i] = 1.0;
     }
-    push("block_config.attn_res_proj".into(), vec![cfg.hidden, cfg.hidden], &identity)?;
+    push(
+        "block_config.attn_res_proj".into(),
+        vec![cfg.hidden, cfg.hidden],
+        &identity,
+    )?;
 
     // Per-layer weights. Every linear weight is `[in_features, out_features]`
     // in the trainer and in `CpuLinear::from_weight`.
@@ -264,7 +300,11 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
         if scalar.len() != 1 {
             return Err(export_error(
                 "layer_scalar_length",
-                format!("`{}` must have one element, got {}", scalar_name, scalar.len()),
+                format!(
+                    "`{}` must have one element, got {}",
+                    scalar_name,
+                    scalar.len()
+                ),
             ));
         }
     }
@@ -272,8 +312,11 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
     // Every tensor that was read must be represented somewhere. `layer_scalar`
     // is represented by the config, which is checked above.
     if consumed.len() != by_name.len() {
-        let missing: Vec<&str> =
-            by_name.keys().copied().filter(|name| !consumed.contains(*name)).collect();
+        let missing: Vec<&str> = by_name
+            .keys()
+            .copied()
+            .filter(|name| !consumed.contains(*name))
+            .collect();
         return Err(export_error(
             "checkpoint_tensor_unmapped",
             format!("no export mapping for {:?}", missing),
@@ -379,7 +422,10 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
     for layer in 0..cfg.num_layers {
         let name = format!("layer{}.layer_scalar", layer);
         let values = by_name.get(name.as_str()).ok_or_else(|| {
-            export_error("checkpoint_missing_tensor", format!("`{}` is missing", name))
+            export_error(
+                "checkpoint_missing_tensor",
+                format!("`{}` is missing", name),
+            )
         })?;
         if values.len() != 1 {
             return Err(export_error(

@@ -102,13 +102,7 @@ impl AsyncGradientOffload {
             label: Some("async_offload_copy"),
         });
         let copy_size = self.grad_size.min(grad_buf.size());
-        encoder.copy_buffer_to_buffer(
-            grad_buf.buffer(),
-            0,
-            &current_staging,
-            0,
-            copy_size as u64,
-        );
+        encoder.copy_buffer_to_buffer(grad_buf.buffer(), 0, &current_staging, 0, copy_size as u64);
         queue.submit(std::iter::once(encoder.finish()));
 
         // Push the now-filled staging buffer to the back of the deque so the
@@ -123,15 +117,12 @@ impl AsyncGradientOffload {
         // ready).
         let read_buf = self.staging_pool.front().expect("staging pool empty");
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<
-            std::result::Result<(), wgpu::BufferAsyncError>,
-        >();
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<(), wgpu::BufferAsyncError>>();
 
-        read_buf
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
+        read_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
 
         // Poll until the mapping is ready.
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -160,10 +151,7 @@ impl AsyncGradientOffload {
 
     /// Drain all pending staging buffers and return the last batch of
     /// gradient values.  Call at end of training to flush the pipeline.
-    pub async fn flush(
-        &mut self,
-        device: &wgpu::Device,
-    ) -> Option<Vec<f32>> {
+    pub async fn flush(&mut self, device: &wgpu::Device) -> Option<Vec<f32>> {
         if self.grad_size == 0 {
             return None;
         }
@@ -171,9 +159,8 @@ impl AsyncGradientOffload {
         // Map every buffer in the pool and return the first non-empty result.
         for _ in 0..self.buffering_depth {
             let buf = self.staging_pool.pop_front()?;
-            let (tx, rx) = tokio::sync::oneshot::channel::<
-                std::result::Result<(), wgpu::BufferAsyncError>,
-            >();
+            let (tx, rx) =
+                tokio::sync::oneshot::channel::<std::result::Result<(), wgpu::BufferAsyncError>>();
             buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
@@ -366,7 +353,9 @@ mod tests {
     #[tokio::test]
     async fn test_flush_returns_none_for_zero_grad_size() {
         let Some((device, _queue)) = try_make_device().await else {
-            eprintln!("test_flush_returns_none_for_zero_grad_size: no GPU adapter available, skipping");
+            eprintln!(
+                "test_flush_returns_none_for_zero_grad_size: no GPU adapter available, skipping"
+            );
             return;
         };
         // Create with grad_size=4 (minimum non-zero multiple of 4 bytes) then
@@ -389,7 +378,11 @@ mod tests {
             "flush on fresh depth-1 offloader should return Some with zeroed data"
         );
         let data = result.unwrap();
-        assert_eq!(data.len(), 4, "expected 4 f32 values from a 4-f32 staging buffer");
+        assert_eq!(
+            data.len(),
+            4,
+            "expected 4 f32 values from a 4-f32 staging buffer"
+        );
         for v in &data {
             assert_eq!(*v, 0.0_f32, "fresh staging buffer must be zeroed");
         }
@@ -408,8 +401,7 @@ mod tests {
         //
         // This is a compile-time / documentation test; its value is in
         // ensuring the struct defaults are not accidentally changed.
-        let depth =
-            AsyncGradientOffload::buffering_depth_for_profile(DeviceProfile::MidRange, 0.5);
+        let depth = AsyncGradientOffload::buffering_depth_for_profile(DeviceProfile::MidRange, 0.5);
         assert_eq!(depth, 2, "sanity: MidRange depth is 2");
     }
 }

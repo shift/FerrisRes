@@ -48,7 +48,10 @@ fn tokens(vocab: usize, seq: usize, seed: u32) -> Vec<u32> {
 }
 
 fn max_abs(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
 }
 
 /// Relative L2 error. Per-element relative error is meaningless for gradient
@@ -86,8 +89,8 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
     let (dev, queue) = device();
 
     let cpu = F32Model::new_random(cfg, seed);
-    let mut gpu = GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu)
-        .expect("upload model");
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
 
     // ---- forward ----
     let (cpu_logits, cpu_cache) = cpu.forward(&toks);
@@ -135,7 +138,10 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
     let hf = gpu.node_id("h_final").expect("h_final");
     eprintln!(
         "TRACE h_final max_abs={:.3e}",
-        max_abs(&gpu.read_logits(hf, cfg.max_seq * h).unwrap(), &cpu_cache.h_final)
+        max_abs(
+            &gpu.read_logits(hf, cfg.max_seq * h).unwrap(),
+            &cpu_cache.h_final
+        )
     );
 
     let logit_err = max_abs(&gpu_logits, &cpu_logits);
@@ -166,7 +172,10 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
         ("lm_head", &cpu_grads.lm_head),
         ("layer0.q", &cpu_grads.layers[0].q),
         ("layer1.gate", &cpu_grads.layers[1].gate),
-        ("layer0.layer_scalar", std::slice::from_ref(&cpu_grads.layers[0].layer_scalar)),
+        (
+            "layer0.layer_scalar",
+            std::slice::from_ref(&cpu_grads.layers[0].layer_scalar),
+        ),
     ];
     for (name, want) in cases {
         let got = gpu.read_grad(name).expect("read grad");
@@ -198,9 +207,7 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
         let (index, _) = analytic_slice
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                a.abs().partial_cmp(&b.abs()).unwrap()
-            })
+            .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap())
             .unwrap();
         let original = cpu.get_tensor_elem(tensor_index, index);
         let mut plus = cpu.clone();
@@ -216,7 +223,10 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
             "PARITY fd {tensor_name}[{index}] fd={fd:.6e} cpu={analytic:.6e} gpu={gpu_value:.6e} \
              cpu_vs_fd={fd_vs_analytic:.3e} gpu_vs_fd={gpu_vs_fd:.3e}"
         );
-        assert!(fd_vs_analytic < 1e-2, "CPU analytic vs FD: {fd_vs_analytic}");
+        assert!(
+            fd_vs_analytic < 1e-2,
+            "CPU analytic vs FD: {fd_vs_analytic}"
+        );
         assert!(gpu_vs_fd < 1e-2, "GPU analytic vs FD: {gpu_vs_fd}");
     }
 

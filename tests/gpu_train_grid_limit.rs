@@ -106,8 +106,8 @@ fn the_loss_gradient_at_a_real_sequence_fits_the_dispatch_limit() {
         rope_theta: 10_000.0,
         eps: 1e-6,
     };
-    let mut model = GpuModel::new(Arc::clone(&device), Arc::clone(&queue), config, 7)
-        .expect("upload model");
+    let mut model =
+        GpuModel::new(Arc::clone(&device), Arc::clone(&queue), config, 7).expect("upload model");
     let tokens: Vec<u32> = (0..513).map(|i| 100 + (i as u32 % 1_000)).collect();
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

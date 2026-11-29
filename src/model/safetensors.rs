@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages};
+use wgpu::{BufferDescriptor, BufferUsages, Device, Queue};
 
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
@@ -80,7 +80,8 @@ fn dtype_size(dtype: &str) -> Result<usize> {
         "U8" => Ok(1),
         "BOOL" => Ok(1),
         other => Err(FerrisResError::Unsupported(format!(
-            "Unsupported safetensors dtype: {}", other
+            "Unsupported safetensors dtype: {}",
+            other
         ))),
     }
 }
@@ -91,7 +92,8 @@ fn bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>> {
         "F32" => {
             if raw.len() % 4 != 0 {
                 return Err(FerrisResError::Shape(format!(
-                    "F32 data length {} not aligned to 4 bytes", raw.len()
+                    "F32 data length {} not aligned to 4 bytes",
+                    raw.len()
                 )));
             }
             Ok(bytemuck::cast_slice(raw).to_vec())
@@ -99,12 +101,14 @@ fn bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>> {
         "F16" => {
             if raw.len() % 2 != 0 {
                 return Err(FerrisResError::Shape(format!(
-                    "F16 data length {} not aligned to 2 bytes", raw.len()
+                    "F16 data length {} not aligned to 2 bytes",
+                    raw.len()
                 )));
             }
             // Convert f16 to f32: use half crate if available, otherwise
             // manual conversion
-            let halfs: Vec<u16> = raw.chunks_exact(2)
+            let halfs: Vec<u16> = raw
+                .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             Ok(halfs.iter().map(|&h| f16_to_f32(h)).collect())
@@ -112,16 +116,19 @@ fn bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>> {
         "BF16" => {
             if raw.len() % 2 != 0 {
                 return Err(FerrisResError::Shape(format!(
-                    "BF16 data length {} not aligned to 2 bytes", raw.len()
+                    "BF16 data length {} not aligned to 2 bytes",
+                    raw.len()
                 )));
             }
-            let halfs: Vec<u16> = raw.chunks_exact(2)
+            let halfs: Vec<u16> = raw
+                .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             Ok(halfs.iter().map(|&h| bf16_to_f32(h)).collect())
         }
         other => Err(FerrisResError::Unsupported(format!(
-            "Cannot convert dtype {} to f32 yet", other
+            "Cannot convert dtype {} to f32 yet",
+            other
         ))),
     }
 }
@@ -144,14 +151,22 @@ fn f16_to_f32(h: u16) -> f32 {
 
     if exp == 31 {
         if mant == 0 {
-            return if sign == 1 { f32::NEG_INFINITY } else { f32::INFINITY };
+            return if sign == 1 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            };
         }
         return f32::NAN;
     }
 
     // Normalized: (-1)^sign × 2^(exp-15) × (1 + mant/1024)
     let val = (1.0 + (mant as f32) / 1024.0) * 2f32.powi(exp as i32 - 15);
-    if sign == 1 { -val } else { val }
+    if sign == 1 {
+        -val
+    } else {
+        val
+    }
 }
 
 /// Convert BF16 (bfloat16) to f32.
@@ -188,10 +203,9 @@ fn parse_header(reader: &mut impl Read) -> Result<(SafetensorsHeader, usize)> {
         if key == "__metadata__" {
             continue;
         }
-        let meta: TensorMeta = serde_json::from_value(value)
-            .map_err(|e| FerrisResError::Shape(format!(
-                "Invalid tensor metadata for '{}': {}", key, e
-            )))?;
+        let meta: TensorMeta = serde_json::from_value(value).map_err(|e| {
+            FerrisResError::Shape(format!("Invalid tensor metadata for '{}': {}", key, e))
+        })?;
         tensors.insert(key, meta);
     }
 
@@ -216,7 +230,12 @@ fn load_file(path: &Path) -> Result<Vec<LoadedTensor>> {
         if byte_len != expected_bytes {
             return Err(FerrisResError::Shape(format!(
                 "Tensor '{}': expected {} bytes ({} elements × {} bytes/{}), got {}",
-                name, expected_bytes, element_count, meta.dtype, dtype_size(&meta.dtype)?, byte_len
+                name,
+                expected_bytes,
+                element_count,
+                meta.dtype,
+                dtype_size(&meta.dtype)?,
+                byte_len
             )));
         }
 
@@ -282,7 +301,8 @@ pub fn load_safetensors(path: &Path) -> Result<LoadedWeights> {
                 shard_paths.push(single);
             } else {
                 return Err(FerrisResError::Shape(format!(
-                    "No safetensors files found in {}", path.display()
+                    "No safetensors files found in {}",
+                    path.display()
                 )));
             }
         }
@@ -333,10 +353,9 @@ impl LoadedWeights {
         device: &Arc<Device>,
         queue: &Arc<Queue>,
     ) -> Result<GpuBuffer> {
-        let tensor = self.tensors.get(name)
-            .ok_or_else(|| FerrisResError::Shape(format!(
-                "Tensor '{}' not found in loaded weights", name
-            )))?;
+        let tensor = self.tensors.get(name).ok_or_else(|| {
+            FerrisResError::Shape(format!("Tensor '{}' not found in loaded weights", name))
+        })?;
 
         let byte_size = tensor.data.len() * std::mem::size_of::<f32>();
         let buffer = device.create_buffer(&BufferDescriptor {
@@ -380,14 +399,23 @@ impl LoadedWeights {
         let names = self.tensor_names();
 
         // Check for BlockAttnRes-specific names
-        if names.iter().any(|n| n.contains("q_proj") && n.contains("block_attn")) {
+        if names
+            .iter()
+            .any(|n| n.contains("q_proj") && n.contains("block_attn"))
+        {
             return ModelArchitecture::BlockAttnRes;
         }
 
         // Check for standard transformer names (LLaMA, Mistral, etc.)
-        let has_attn_q = names.iter().any(|n| n.contains("q_proj") || n.contains("query"));
-        let has_attn_k = names.iter().any(|n| n.contains("k_proj") || n.contains("key"));
-        let has_attn_v = names.iter().any(|n| n.contains("v_proj") || n.contains("value"));
+        let has_attn_q = names
+            .iter()
+            .any(|n| n.contains("q_proj") || n.contains("query"));
+        let has_attn_k = names
+            .iter()
+            .any(|n| n.contains("k_proj") || n.contains("key"));
+        let has_attn_v = names
+            .iter()
+            .any(|n| n.contains("v_proj") || n.contains("value"));
 
         if has_attn_q && has_attn_k && has_attn_v {
             // Detect specific family
@@ -436,7 +464,11 @@ impl LoadedWeights {
     /// Infer hidden dimension from an embedding tensor.
     pub fn infer_hidden_dim(&self) -> Option<usize> {
         // Look for embedding tensors
-        for name in &["model.embed_tokens.weight", "transformer.wte.weight", "embedding.weight"] {
+        for name in &[
+            "model.embed_tokens.weight",
+            "transformer.wte.weight",
+            "embedding.weight",
+        ] {
             if let Some(t) = self.get(name) {
                 if t.shape.len() == 2 {
                     return Some(t.shape[1]);
@@ -448,7 +480,11 @@ impl LoadedWeights {
 
     /// Infer vocabulary size from an embedding tensor.
     pub fn infer_vocab_size(&self) -> Option<usize> {
-        for name in &["model.embed_tokens.weight", "transformer.wte.weight", "embedding.weight"] {
+        for name in &[
+            "model.embed_tokens.weight",
+            "transformer.wte.weight",
+            "embedding.weight",
+        ] {
             if let Some(t) = self.get(name) {
                 if t.shape.len() == 2 {
                     return Some(t.shape[0]);
@@ -486,13 +522,22 @@ impl std::fmt::Display for ModelArchitecture {
 /// Detect architecture from a list of tensor names (shared logic).
 pub fn detect_architecture_from_names(names: &[&str]) -> ModelArchitecture {
     // Check for BlockAttnRes-specific names
-    if names.iter().any(|n| n.contains("q_proj") && n.contains("block_attn")) {
+    if names
+        .iter()
+        .any(|n| n.contains("q_proj") && n.contains("block_attn"))
+    {
         return ModelArchitecture::BlockAttnRes;
     }
 
-    let has_attn_q = names.iter().any(|n| n.contains("q_proj") || n.contains("query"));
-    let has_attn_k = names.iter().any(|n| n.contains("k_proj") || n.contains("key"));
-    let has_attn_v = names.iter().any(|n| n.contains("v_proj") || n.contains("value"));
+    let has_attn_q = names
+        .iter()
+        .any(|n| n.contains("q_proj") || n.contains("query"));
+    let has_attn_k = names
+        .iter()
+        .any(|n| n.contains("k_proj") || n.contains("key"));
+    let has_attn_v = names
+        .iter()
+        .any(|n| n.contains("v_proj") || n.contains("value"));
 
     if has_attn_q && has_attn_k && has_attn_v {
         if names.iter().any(|n| n.starts_with("model.layers.")) {
@@ -578,21 +623,41 @@ impl SafeDtype {
 fn f32_to_bytes(data: &[f32], dtype: SafeDtype) -> Vec<u8> {
     match dtype {
         SafeDtype::F32 => data.iter().flat_map(|f| f.to_le_bytes()).collect(),
-        SafeDtype::F16 => data.iter().map(|&f| f32_to_f16_bits(f)).flat_map(|h| h.to_le_bytes()).collect(),
-        SafeDtype::BF16 => data.iter().map(|&f| f32_to_bf16_bits(f)).flat_map(|h| h.to_le_bytes()).collect(),
+        SafeDtype::F16 => data
+            .iter()
+            .map(|&f| f32_to_f16_bits(f))
+            .flat_map(|h| h.to_le_bytes())
+            .collect(),
+        SafeDtype::BF16 => data
+            .iter()
+            .map(|&f| f32_to_bf16_bits(f))
+            .flat_map(|h| h.to_le_bytes())
+            .collect(),
     }
 }
 
 /// Convert f32 to f16 bits (IEEE 754 half precision).
 fn f32_to_f16_bits(val: f32) -> u16 {
     if val == 0.0 {
-        return if val.is_sign_negative() { 0x8000 } else { 0x0000 };
+        return if val.is_sign_negative() {
+            0x8000
+        } else {
+            0x0000
+        };
     }
     if val.is_nan() {
-        return if val.is_sign_negative() { 0xFFFF } else { 0x7FFF };
+        return if val.is_sign_negative() {
+            0xFFFF
+        } else {
+            0x7FFF
+        };
     }
     if val.is_infinite() {
-        return if val.is_sign_negative() { 0xFC00 } else { 0x7C00 };
+        return if val.is_sign_negative() {
+            0xFC00
+        } else {
+            0x7C00
+        };
     }
     let bits = val.to_bits();
     let sign = (bits >> 31) & 1;
@@ -626,9 +691,8 @@ fn f32_to_bf16_bits(val: f32) -> u16 {
 ///   [header_length bytes: JSON metadata]
 ///   [remaining bytes: raw tensor data]
 pub fn write_safetensors(path: &Path, tensors: &[TensorToWrite]) -> Result<()> {
-    let num = |v: u64| -> serde_json::Value {
-        serde_json::Value::Number(serde_json::Number::from(v))
-    };
+    let num =
+        |v: u64| -> serde_json::Value { serde_json::Value::Number(serde_json::Number::from(v)) };
 
     let mut header_json = serde_json::Map::new();
     let mut data_blob = Vec::new();
@@ -641,7 +705,10 @@ pub fn write_safetensors(path: &Path, tensors: &[TensorToWrite]) -> Result<()> {
         let end = data_blob.len();
 
         let mut meta = serde_json::Map::new();
-        meta.insert("dtype".to_string(), serde_json::Value::String(tensor.dtype.as_str().to_string()));
+        meta.insert(
+            "dtype".to_string(),
+            serde_json::Value::String(tensor.dtype.as_str().to_string()),
+        );
         meta.insert(
             "shape".to_string(),
             serde_json::Value::Array(tensor.shape.iter().map(|&d| num(d as u64)).collect()),
@@ -653,8 +720,9 @@ pub fn write_safetensors(path: &Path, tensors: &[TensorToWrite]) -> Result<()> {
         header_json.insert(tensor.name.clone(), serde_json::Value::Object(meta));
     }
 
-    let header_str = serde_json::to_string(&header_json)
-        .map_err(|e| FerrisResError::Shape(format!("Failed to serialize safetensors header: {}", e)))?;
+    let header_str = serde_json::to_string(&header_json).map_err(|e| {
+        FerrisResError::Shape(format!("Failed to serialize safetensors header: {}", e))
+    })?;
     // The safetensors spec requires the JSON header to be padded with spaces
     // to an 8-byte boundary, so the tensor data starts aligned. Without this,
     // `bytemuck::cast_slice` on an F32 tensor can panic on an unaligned mmap
@@ -798,7 +866,9 @@ mod tests {
                 name: "layer1.weight".to_string(),
                 shape: vec![3, 4],
                 dtype: SafeDtype::F32,
-                data_f32: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+                data_f32: vec![
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+                ],
             },
             TensorToWrite {
                 name: "layer1.bias".to_string(),
@@ -833,21 +903,25 @@ mod tests {
         let path = dir.join("test_f16.safetensors");
 
         let original = vec![0.0, 1.0, -1.0, 0.5, 2.0];
-        let tensors = vec![
-            TensorToWrite {
-                name: "test".to_string(),
-                shape: vec![5],
-                dtype: SafeDtype::F16,
-                data_f32: original.clone(),
-            },
-        ];
+        let tensors = vec![TensorToWrite {
+            name: "test".to_string(),
+            shape: vec![5],
+            dtype: SafeDtype::F16,
+            data_f32: original.clone(),
+        }];
 
         write_safetensors(&path, &tensors).unwrap();
         let loaded = load_safetensors(&path).unwrap();
         let t = loaded.get("test").unwrap();
         // F16 has limited precision (~3 decimal digits)
         for (i, (orig, got)) in original.iter().zip(t.data.iter()).enumerate() {
-            assert!((orig - got).abs() < 0.01, "Mismatch at {}: {} vs {}", i, orig, got);
+            assert!(
+                (orig - got).abs() < 0.01,
+                "Mismatch at {}: {} vs {}",
+                i,
+                orig,
+                got
+            );
         }
 
         let _ = std::fs::remove_file(&path);
@@ -860,21 +934,25 @@ mod tests {
         let path = dir.join("test_bf16.safetensors");
 
         let original = vec![0.0, 1.0, -1.0, 0.5, 100.0];
-        let tensors = vec![
-            TensorToWrite {
-                name: "test".to_string(),
-                shape: vec![5],
-                dtype: SafeDtype::BF16,
-                data_f32: original.clone(),
-            },
-        ];
+        let tensors = vec![TensorToWrite {
+            name: "test".to_string(),
+            shape: vec![5],
+            dtype: SafeDtype::BF16,
+            data_f32: original.clone(),
+        }];
 
         write_safetensors(&path, &tensors).unwrap();
         let loaded = load_safetensors(&path).unwrap();
         let t = loaded.get("test").unwrap();
         // BF16 has even less mantissa precision
         for (i, (orig, got)) in original.iter().zip(t.data.iter()).enumerate() {
-            assert!((orig - got).abs() < 0.1, "Mismatch at {}: {} vs {}", i, orig, got);
+            assert!(
+                (orig - got).abs() < 0.1,
+                "Mismatch at {}: {} vs {}",
+                i,
+                orig,
+                got
+            );
         }
 
         let _ = std::fs::remove_file(&path);
@@ -886,7 +964,13 @@ mod tests {
         for v in &values {
             let bits = f32_to_f16_bits(*v);
             let recovered = f16_to_f32(bits);
-            assert!((v - recovered).abs() < 0.01, "F16 round trip failed: {} -> {} -> {}", v, bits, recovered);
+            assert!(
+                (v - recovered).abs() < 0.01,
+                "F16 round trip failed: {} -> {} -> {}",
+                v,
+                bits,
+                recovered
+            );
         }
     }
 
@@ -896,7 +980,13 @@ mod tests {
         for v in &values {
             let bits = f32_to_bf16_bits(*v);
             let recovered = bf16_to_f32(bits);
-            assert!((v - recovered).abs() < 0.1, "BF16 round trip failed: {} -> {} -> {}", v, bits, recovered);
+            assert!(
+                (v - recovered).abs() < 0.1,
+                "BF16 round trip failed: {} -> {} -> {}",
+                v,
+                bits,
+                recovered
+            );
         }
     }
 }
@@ -925,50 +1015,65 @@ impl MmapedSafetensors {
             .map_err(|e| FerrisResError::Shape(format!("Cannot open {}: {}", path.display(), e)))?;
 
         let mmap = unsafe {
-            memmap2::Mmap::map(&file)
-                .map_err(|e| FerrisResError::Shape(format!("Cannot mmap {}: {}", path.display(), e)))?
+            memmap2::Mmap::map(&file).map_err(|e| {
+                FerrisResError::Shape(format!("Cannot mmap {}: {}", path.display(), e))
+            })?
         };
 
         // Parse header
         if mmap.len() < 8 {
-            return Err(FerrisResError::Shape("File too small for safetensors header".into()));
+            return Err(FerrisResError::Shape(
+                "File too small for safetensors header".into(),
+            ));
         }
 
-        let header_len = u64::from_le_bytes(
-            mmap[0..8].try_into().unwrap()
-        ) as usize;
+        let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
 
         if 8 + header_len > mmap.len() {
             return Err(FerrisResError::Shape("Header extends beyond file".into()));
         }
 
-        let header_json: HashMap<String, serde_json::Value> = serde_json::from_slice(
-            &mmap[8..8 + header_len]
-        ).map_err(|e| FerrisResError::Shape(format!("Invalid safetensors JSON: {}", e)))?;
+        let header_json: HashMap<String, serde_json::Value> =
+            serde_json::from_slice(&mmap[8..8 + header_len])
+                .map_err(|e| FerrisResError::Shape(format!("Invalid safetensors JSON: {}", e)))?;
 
         let data_offset = 8 + header_len;
         let mut tensor_meta = HashMap::new();
 
         for (name, value) in &header_json {
             // Skip __metadata__ entry
-            if name == "__metadata__" { continue; }
+            if name == "__metadata__" {
+                continue;
+            }
 
-            let obj = value.as_object()
+            let obj = value
+                .as_object()
                 .ok_or_else(|| FerrisResError::Shape(format!("Invalid tensor entry: {}", name)))?;
 
-            let dtype = obj.get("dtype")
+            let dtype = obj
+                .get("dtype")
                 .and_then(|v| v.as_str())
                 .unwrap_or("F32")
                 .to_string();
 
-            let shape: Vec<usize> = obj.get("shape")
+            let shape: Vec<usize> = obj
+                .get("shape")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as usize))
+                        .collect()
+                })
                 .unwrap_or_default();
 
-            let offsets = obj.get("data_offsets")
+            let offsets = obj
+                .get("data_offsets")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect::<Vec<_>>())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as usize))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
 
             if offsets.len() >= 2 {
@@ -978,16 +1083,25 @@ impl MmapedSafetensors {
 
         tracing::info!(
             "Mmap'd {} tensors from {} ({} bytes, data_offset={})",
-            tensor_meta.len(), path.display(), mmap.len(), data_offset
+            tensor_meta.len(),
+            path.display(),
+            mmap.len(),
+            data_offset
         );
 
-        Ok(Self { mmap, tensor_meta, data_offset })
+        Ok(Self {
+            mmap,
+            tensor_meta,
+            data_offset,
+        })
     }
 
     /// Get a tensor as Vec<f32>, converting from the stored dtype.
     /// Memory is only allocated for this one tensor.
     pub fn get_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
-        let (dtype, _shape, start, end) = self.tensor_meta.get(name)
+        let (dtype, _shape, start, end) = self
+            .tensor_meta
+            .get(name)
             .ok_or_else(|| FerrisResError::Shape(format!("Tensor '{}' not found", name)))?;
 
         let abs_start = self.data_offset + start;
@@ -995,7 +1109,11 @@ impl MmapedSafetensors {
 
         if abs_end > self.mmap.len() {
             return Err(FerrisResError::Shape(format!(
-                "Tensor '{}' data [{}, {}) exceeds mmap size {}", name, abs_start, abs_end, self.mmap.len()
+                "Tensor '{}' data [{}, {}) exceeds mmap size {}",
+                name,
+                abs_start,
+                abs_end,
+                self.mmap.len()
             )));
         }
 
@@ -1005,7 +1123,9 @@ impl MmapedSafetensors {
 
     /// Get tensor shape.
     pub fn get_shape(&self, name: &str) -> Option<Vec<usize>> {
-        self.tensor_meta.get(name).map(|(_, shape, _, _)| shape.clone())
+        self.tensor_meta
+            .get(name)
+            .map(|(_, shape, _, _)| shape.clone())
     }
 
     /// List all tensor names.
@@ -1033,7 +1153,9 @@ impl MmapedSafetensors {
     /// Infer hidden dimension from embed_tokens weight shape.
     pub fn infer_hidden_dim(&self) -> Option<usize> {
         if let Some((_, shape, _, _)) = self.tensor_meta.get("model.embed_tokens.weight") {
-            if shape.len() >= 2 { return Some(shape[1]); }
+            if shape.len() >= 2 {
+                return Some(shape[1]);
+            }
         }
         None
     }
@@ -1041,7 +1163,9 @@ impl MmapedSafetensors {
     /// Infer vocab size from embed_tokens weight shape.
     pub fn infer_vocab_size(&self) -> Option<usize> {
         if let Some((_, shape, _, _)) = self.tensor_meta.get("model.embed_tokens.weight") {
-            if shape.len() >= 1 { return Some(shape[0]); }
+            if shape.len() >= 1 {
+                return Some(shape[0]);
+            }
         }
         None
     }
@@ -1052,12 +1176,15 @@ impl MmapedSafetensors {
         for name in self.tensor_names() {
             let (dtype, shape, _, _) = self.tensor_meta.get(name).cloned().unwrap();
             let data = self.get_tensor_f32(name)?;
-            tensors.insert(name.to_string(), LoadedTensor {
-                name: name.to_string(),
-                shape,
-                dtype: dtype,
-                data,
-            });
+            tensors.insert(
+                name.to_string(),
+                LoadedTensor {
+                    name: name.to_string(),
+                    shape,
+                    dtype: dtype,
+                    data,
+                },
+            );
         }
         Ok(LoadedWeights {
             tensors,
@@ -1092,24 +1219,42 @@ impl FileSafetensors {
         file.read_exact(&mut header_buf)
             .map_err(|e| FerrisResError::Shape(format!("Failed to read header: {}", e)))?;
 
-        let header_json: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_buf)
-            .map_err(|e| FerrisResError::Shape(format!("Invalid safetensors JSON: {}", e)))?;
+        let header_json: HashMap<String, serde_json::Value> =
+            serde_json::from_slice(&header_buf)
+                .map_err(|e| FerrisResError::Shape(format!("Invalid safetensors JSON: {}", e)))?;
 
         let data_offset = 8 + header_len;
         let mut tensor_meta = HashMap::new();
 
         for (name, value) in &header_json {
-            if name == "__metadata__" { continue; }
-            let obj = value.as_object()
+            if name == "__metadata__" {
+                continue;
+            }
+            let obj = value
+                .as_object()
                 .ok_or_else(|| FerrisResError::Shape(format!("Invalid tensor entry: {}", name)))?;
-            let dtype = obj.get("dtype").and_then(|v| v.as_str()).unwrap_or("F32").to_string();
-            let shape: Vec<usize> = obj.get("shape")
+            let dtype = obj
+                .get("dtype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("F32")
+                .to_string();
+            let shape: Vec<usize> = obj
+                .get("shape")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as usize))
+                        .collect()
+                })
                 .unwrap_or_default();
-            let offsets = obj.get("data_offsets")
+            let offsets = obj
+                .get("data_offsets")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect::<Vec<_>>())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as usize))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default();
             if offsets.len() >= 2 {
                 tensor_meta.insert(name.clone(), (dtype, shape, offsets[0], offsets[1]));
@@ -1118,24 +1263,34 @@ impl FileSafetensors {
 
         tracing::info!(
             "Opened file-backed safetensors: {} tensors from {} (data_offset={})",
-            tensor_meta.len(), path.display(), data_offset
+            tensor_meta.len(),
+            path.display(),
+            data_offset
         );
 
-        Ok(Self { file, tensor_meta, data_offset })
+        Ok(Self {
+            file,
+            tensor_meta,
+            data_offset,
+        })
     }
 
     /// Read a single tensor as Vec<f32> via seek+read. No mmap.
     pub fn get_tensor_f32(&mut self, name: &str) -> Result<Vec<f32>> {
-        let (dtype, _shape, start, end) = self.tensor_meta.get(name)
+        let (dtype, _shape, start, end) = self
+            .tensor_meta
+            .get(name)
             .ok_or_else(|| FerrisResError::Shape(format!("Tensor '{}' not found", name)))?;
         let abs_start = self.data_offset + start;
         let byte_len = end - start;
         use std::io::{Seek, SeekFrom};
-        self.file.seek(SeekFrom::Start(abs_start as u64))
+        self.file
+            .seek(SeekFrom::Start(abs_start as u64))
             .map_err(|e| FerrisResError::Shape(format!("Seek failed for '{}': {}", name, e)))?;
         let mut buf = vec![0u8; byte_len];
         use std::io::Read;
-        self.file.read_exact(&mut buf)
+        self.file
+            .read_exact(&mut buf)
             .map_err(|e| FerrisResError::Shape(format!("Read failed for '{}': {}", name, e)))?;
         bytes_to_f32(&buf, dtype)
     }

@@ -147,8 +147,16 @@ impl ReasoningChain {
             total_tokens: total,
             productive_tokens: productive,
             redundant_tokens: redundant,
-            efficiency: if total > 0 { productive as f32 / total as f32 } else { 1.0 },
-            avg_reward: if total > 0 { self.rewards.iter().sum::<f32>() / total as f32 } else { 0.0 },
+            efficiency: if total > 0 {
+                productive as f32 / total as f32
+            } else {
+                1.0
+            },
+            avg_reward: if total > 0 {
+                self.rewards.iter().sum::<f32>() / total as f32
+            } else {
+                0.0
+            },
             final_avg_reward: self.cumulative_avg,
             stop_reason: self.stop_reason,
         }
@@ -219,8 +227,8 @@ impl DecsOptimizer {
 
         // Update running average with exponential smoothing
         let _n = chain.tokens.len() as f32;
-        chain.cumulative_avg = self.config.smoothing * chain.cumulative_avg
-            + (1.0 - self.config.smoothing) * reward;
+        chain.cumulative_avg =
+            self.config.smoothing * chain.cumulative_avg + (1.0 - self.config.smoothing) * reward;
 
         // Check for max tokens
         if chain.tokens.len() >= self.config.max_reasoning_tokens {
@@ -232,15 +240,13 @@ impl DecsOptimizer {
         // Check for plateau
         if chain.tokens.len() >= self.config.plateau_window {
             let recent_avg = self.recent_average(chain, self.config.plateau_window);
-            let older_avg = self.recent_average(
-                chain,
-                self.config.plateau_window * 2,
-            );
+            let older_avg = self.recent_average(chain, self.config.plateau_window * 2);
 
             let improvement = recent_avg - older_avg;
             if improvement < self.config.min_improvement {
                 chain.plateau_count += 1;
-                if chain.plateau_count >= self.config.plateau_patience && self.config.early_stopping {
+                if chain.plateau_count >= self.config.plateau_patience && self.config.early_stopping
+                {
                     chain.stopped = true;
                     chain.stop_reason = Some(StopReason::PlateauDetected);
                     return false;
@@ -289,7 +295,8 @@ impl DecsOptimizer {
         let mut running_avg = 0.0f32;
 
         for (i, &reward) in chain.rewards.iter().enumerate() {
-            running_avg = self.config.smoothing * running_avg + (1.0 - self.config.smoothing) * reward;
+            running_avg =
+                self.config.smoothing * running_avg + (1.0 - self.config.smoothing) * reward;
             rewards.push(TokenReward {
                 position: i,
                 reward,
@@ -305,7 +312,8 @@ impl DecsOptimizer {
     /// Returns a pruned list of token IDs with estimated redundancy removed.
     pub fn prune_redundant(&self, chain: &ReasoningChain) -> Vec<u32> {
         let analysis = self.analyze_chain(chain);
-        analysis.iter()
+        analysis
+            .iter()
             .zip(chain.tokens.iter())
             .filter(|(reward, _)| !reward.is_redundant)
             .map(|(_, &token)| token)

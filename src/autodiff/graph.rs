@@ -1,8 +1,8 @@
+use crate::compute::GpuBuffer;
+use crate::error::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::{Device, Queue};
-use crate::compute::GpuBuffer;
-use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
@@ -176,7 +176,10 @@ pub struct ComputationGraph {
 
 impl ComputationGraph {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
-        tracing::info!(event = "creating_computationgraph", "Creating ComputationGraph");
+        tracing::info!(
+            event = "creating_computationgraph",
+            "Creating ComputationGraph"
+        );
         Self {
             nodes: HashMap::new(),
             tape: Vec::new(),
@@ -195,23 +198,37 @@ impl ComputationGraph {
     pub fn add_parameter(&mut self, name: &str, buf: GpuBuffer) -> Result<NodeId> {
         let numel = buf.size() / std::mem::size_of::<f32>();
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some(&format!("grad_param_{}", name)))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            buf.size(),
+            Some(&format!("grad_param_{}", name)),
+        )?;
 
         let kind = NodeKind::Parameter {
             name: name.to_string(),
             numel,
         };
 
-        tracing::debug!(event = "graph_added_parameter_id_numel", "Graph: added parameter '{}' id={:?} numel={}", name, id, numel);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_added_parameter_id_numel",
+            "Graph: added parameter '{}' id={:?} numel={}",
+            name,
             id,
-            kind,
-            buf,
-            grad,
-            is_leaf: true,
-            requires_grad: true,
-        });
+            numel
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind,
+                buf,
+                grad,
+                is_leaf: true,
+                requires_grad: true,
+            },
+        );
 
         Ok(id)
     }
@@ -219,23 +236,37 @@ impl ComputationGraph {
     pub fn add_input(&mut self, name: &str, buf: GpuBuffer) -> Result<NodeId> {
         let numel = buf.size() / std::mem::size_of::<f32>();
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some(&format!("grad_input_{}", name)))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            buf.size(),
+            Some(&format!("grad_input_{}", name)),
+        )?;
 
         let kind = NodeKind::Input {
             name: name.to_string(),
             numel,
         };
 
-        tracing::debug!(event = "graph_added_input_id_numel", "Graph: added input '{}' id={:?} numel={}", name, id, numel);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_added_input_id_numel",
+            "Graph: added input '{}' id={:?} numel={}",
+            name,
             id,
-            kind,
-            buf,
-            grad,
-            is_leaf: true,
-            requires_grad: false,
-        });
+            numel
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind,
+                buf,
+                grad,
+                is_leaf: true,
+                requires_grad: false,
+            },
+        );
 
         Ok(id)
     }
@@ -250,19 +281,34 @@ impl ComputationGraph {
         n: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_matmul"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_matmul"),
+        )?;
 
         let op = NodeKind::MatMul { m, k, n };
-        tracing::debug!(event = "graph_record_matmul_id_m_k", "Graph: record matmul id={:?} M={} K={} N={}", id, m, k, n);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_record_matmul_id_m_k",
+            "Graph: record matmul id={:?} M={} K={} N={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            m,
+            k,
+            n
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -281,19 +327,32 @@ impl ComputationGraph {
         numel: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_add"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_add"),
+        )?;
 
         let op = NodeKind::Add { numel };
-        tracing::debug!(event = "graph_record_add_id_numel", "Graph: record add id={:?} numel={}", id, numel);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_record_add_id_numel",
+            "Graph: record add id={:?} numel={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            numel
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -312,19 +371,33 @@ impl ComputationGraph {
         numel: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_scale"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_scale"),
+        )?;
 
         let op = NodeKind::Scale { scale, numel };
-        tracing::debug!(event = "graph_record_scale_id_scale_numel", "Graph: record scale id={:?} scale={} numel={}", id, scale, numel);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_record_scale_id_scale_numel",
+            "Graph: record scale id={:?} scale={} numel={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            scale,
+            numel
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -342,19 +415,32 @@ impl ComputationGraph {
         numel: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_relu"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_relu"),
+        )?;
 
         let op = NodeKind::ReLU { numel };
-        tracing::debug!(event = "graph_record_relu_id_numel", "Graph: record relu id={:?} numel={}", id, numel);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_record_relu_id_numel",
+            "Graph: record relu id={:?} numel={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            numel
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -373,19 +459,33 @@ impl ComputationGraph {
         eps: f32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_rmsnorm"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_rmsnorm"),
+        )?;
 
         let op = NodeKind::RmsNorm { hidden_dim, eps };
-        tracing::debug!(event = "graph_record_rmsnorm_id_hidden_dim", "Graph: record rmsnorm id={:?} hidden_dim={} eps={}", id, hidden_dim, eps);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_record_rmsnorm_id_hidden_dim",
+            "Graph: record rmsnorm id={:?} hidden_dim={} eps={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            hidden_dim,
+            eps
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -404,19 +504,33 @@ impl ComputationGraph {
         cols: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_softmax"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_softmax"),
+        )?;
 
         let op = NodeKind::Softmax { rows, cols };
-        tracing::debug!(event = "graph_record_softmax_id_rows_cols", "Graph: record softmax id={:?} rows={} cols={}", id, rows, cols);
-
-        self.nodes.insert(id, Node {
+        tracing::debug!(
+            event = "graph_record_softmax_id_rows_cols",
+            "Graph: record softmax id={:?} rows={} cols={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            rows,
+            cols
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -437,7 +551,12 @@ impl ComputationGraph {
         out_features: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_linear"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_linear"),
+        )?;
 
         let mut inputs = vec![input_id, weight_id];
         if let Some(bid) = bias_id {
@@ -445,17 +564,31 @@ impl ComputationGraph {
         }
 
         let has_bias = bias_id.is_some();
-        let op = NodeKind::Linear { in_features, out_features, has_bias };
-        tracing::debug!(event = "graph_record_linear_id_in_out", "Graph: record linear id={:?} in={} out={} has_bias={}", id, in_features, out_features, has_bias);
-
-        self.nodes.insert(id, Node {
+        let op = NodeKind::Linear {
+            in_features,
+            out_features,
+            has_bias,
+        };
+        tracing::debug!(
+            event = "graph_record_linear_id_in_out",
+            "Graph: record linear id={:?} in={} out={} has_bias={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            in_features,
+            out_features,
+            has_bias
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -474,19 +607,36 @@ impl ComputationGraph {
         hidden_dim: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_embedding"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_embedding"),
+        )?;
 
-        let op = NodeKind::Embedding { vocab_size, hidden_dim };
-        tracing::debug!(event = "graph_record_embedding_id_vocab_dim", "Graph: record embedding id={:?} vocab={} dim={}", id, vocab_size, hidden_dim);
-
-        self.nodes.insert(id, Node {
+        let op = NodeKind::Embedding {
+            vocab_size,
+            hidden_dim,
+        };
+        tracing::debug!(
+            event = "graph_record_embedding_id_vocab_dim",
+            "Graph: record embedding id={:?} vocab={} dim={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            vocab_size,
+            hidden_dim
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -506,19 +656,36 @@ impl ComputationGraph {
         vocab_size: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_loss"))?;
+        let grad = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            output_buf.size(),
+            Some("grad_loss"),
+        )?;
 
-        let op = NodeKind::Loss { batch_size, vocab_size };
-        tracing::debug!(event = "graph_record_loss_id_batch_vocab", "Graph: record loss id={:?} batch={} vocab={}", id, batch_size, vocab_size);
-
-        self.nodes.insert(id, Node {
+        let op = NodeKind::Loss {
+            batch_size,
+            vocab_size,
+        };
+        tracing::debug!(
+            event = "graph_record_loss_id_batch_vocab",
+            "Graph: record loss id={:?} batch={} vocab={}",
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            batch_size,
+            vocab_size
+        );
+
+        self.nodes.insert(
+            id,
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
 
         self.tape.push(TapeEntry {
             op,
@@ -548,7 +715,8 @@ impl ComputationGraph {
     ) -> Result<NodeId> {
         let numel = num_queries as usize * hidden_dim as usize;
         let buf = GpuBuffer::zeros(
-            &self.device, &self.queue,
+            &self.device,
+            &self.queue,
             numel * std::mem::size_of::<f32>(),
             Some("block_summary_output"),
         )?;
@@ -556,18 +724,29 @@ impl ComputationGraph {
         let id = NodeId(self.next_id);
         self.next_id += 1;
 
-        let kind = NodeKind::BlockSummaryCrossAttn { num_queries, hidden_dim, block_size };
-        self.nodes.insert(id, Node {
+        let kind = NodeKind::BlockSummaryCrossAttn {
+            num_queries,
+            hidden_dim,
+            block_size,
+        };
+        self.nodes.insert(
             id,
-            kind,
-            buf,
-            grad: GpuBuffer::zeros(&self.device, &self.queue, 0, Some("empty_grad"))?,
-            is_leaf: false,
-            requires_grad: false,
-        });
+            Node {
+                id,
+                kind,
+                buf,
+                grad: GpuBuffer::zeros(&self.device, &self.queue, 0, Some("empty_grad"))?,
+                is_leaf: false,
+                requires_grad: false,
+            },
+        );
 
         self.tape.push(TapeEntry {
-            op: NodeKind::BlockSummaryCrossAttn { num_queries, hidden_dim, block_size },
+            op: NodeKind::BlockSummaryCrossAttn {
+                num_queries,
+                hidden_dim,
+                block_size,
+            },
             inputs: vec![block_tokens_id, queries_id],
             output_id: id,
         });
@@ -590,14 +769,17 @@ impl ComputationGraph {
             output_buf.size(),
             Some("grad_op"),
         )?;
-        self.nodes.insert(id, Node {
+        self.nodes.insert(
             id,
-            kind: op.clone(),
-            buf: output_buf,
-            grad,
-            is_leaf: false,
-            requires_grad: true,
-        });
+            Node {
+                id,
+                kind: op.clone(),
+                buf: output_buf,
+                grad,
+                is_leaf: false,
+                requires_grad: true,
+            },
+        );
         self.tape.push(TapeEntry {
             op,
             inputs,
@@ -643,7 +825,11 @@ impl ComputationGraph {
         output_buf: GpuBuffer,
         numel: u32,
     ) -> Result<NodeId> {
-        self.record_op(NodeKind::SiluMul { numel }, vec![gate_id, up_id], output_buf)
+        self.record_op(
+            NodeKind::SiluMul { numel },
+            vec![gate_id, up_id],
+            output_buf,
+        )
     }
 
     pub fn record_rope(
@@ -763,7 +949,10 @@ impl ComputationGraph {
     }
 
     pub fn clear(&mut self) {
-        tracing::debug!(event = "graph_clearing_tape_and_nodes", "Graph: clearing tape and nodes");
+        tracing::debug!(
+            event = "graph_clearing_tape_and_nodes",
+            "Graph: clearing tape and nodes"
+        );
         self.tape.clear();
         self.nodes.clear();
         self.next_id = 0;
@@ -774,7 +963,8 @@ impl ComputationGraph {
     /// new forward pass, so weights (and Adam state keyed by node id) survive.
     pub fn clear_activations(&mut self) {
         self.tape.clear();
-        self.nodes.retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
+        self.nodes
+            .retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
     }
 
     pub fn zero_all_grads(&self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {

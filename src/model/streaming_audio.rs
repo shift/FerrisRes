@@ -30,15 +30,27 @@ pub struct AudioFormat {
 
 impl AudioFormat {
     pub fn mono_16k() -> Self {
-        Self { sample_rate: 16000, channels: 1, sample_format: AudioSampleFormat::F32 }
+        Self {
+            sample_rate: 16000,
+            channels: 1,
+            sample_format: AudioSampleFormat::F32,
+        }
     }
 
     pub fn stereo_44k() -> Self {
-        Self { sample_rate: 44100, channels: 2, sample_format: AudioSampleFormat::F32 }
+        Self {
+            sample_rate: 44100,
+            channels: 2,
+            sample_format: AudioSampleFormat::F32,
+        }
     }
 
     pub fn mono_24k() -> Self {
-        Self { sample_rate: 24000, channels: 1, sample_format: AudioSampleFormat::F32 }
+        Self {
+            sample_rate: 24000,
+            channels: 1,
+            sample_format: AudioSampleFormat::F32,
+        }
     }
 
     /// Bytes per sample.
@@ -84,7 +96,11 @@ pub struct AudioWindow {
 
 impl AudioWindow {
     pub fn new(samples: Vec<f32>, format: AudioFormat, start_sample: usize) -> Self {
-        Self { samples, format, start_sample }
+        Self {
+            samples,
+            format,
+            start_sample,
+        }
     }
 
     /// Number of frames (samples per channel).
@@ -104,7 +120,9 @@ impl AudioWindow {
 
     /// RMS energy of the window.
     pub fn rms(&self) -> f32 {
-        if self.samples.is_empty() { return 0.0; }
+        if self.samples.is_empty() {
+            return 0.0;
+        }
         let sum_sq: f32 = self.samples.iter().map(|&s| s * s).sum();
         (sum_sq / self.samples.len() as f32).sqrt()
     }
@@ -276,7 +294,9 @@ impl AudioChunker {
         let needed = self.config.window_samples * channels;
         let buffered = self.buffer.len().saturating_sub(self.position * channels);
 
-        if buffered < needed { return 0; }
+        if buffered < needed {
+            return 0;
+        }
         (buffered - needed) / (self.config.hop_samples * channels) + 1
     }
 
@@ -321,7 +341,9 @@ impl AudioRingBuffer {
     pub fn write(&mut self, samples: &[f32]) -> usize {
         let mut written = 0;
         for &s in samples {
-            if self.full { break; }
+            if self.full {
+                break;
+            }
             self.buffer[self.write_pos] = s;
             self.write_pos = (self.write_pos + 1) % self.capacity;
             if self.write_pos == self.read_pos {
@@ -336,7 +358,9 @@ impl AudioRingBuffer {
     pub fn read(&mut self, out: &mut [f32]) -> usize {
         let mut read = 0;
         for o in out.iter_mut() {
-            if self.read_pos == self.write_pos && !self.full { break; }
+            if self.read_pos == self.write_pos && !self.full {
+                break;
+            }
             *o = self.buffer[self.read_pos];
             self.read_pos = (self.read_pos + 1) % self.capacity;
             self.full = false;
@@ -416,7 +440,8 @@ impl StreamingAudioEncoder {
 
         for frame_idx in 0..n_frames {
             let mut cb_tokens = Vec::with_capacity(self.num_codebooks);
-            let sample_offset = (frame_idx as f32 / self.frame_rate * window.format.sample_rate as f32) as usize;
+            let sample_offset =
+                (frame_idx as f32 / self.frame_rate * window.format.sample_rate as f32) as usize;
             let sample = mono.get(sample_offset).copied().unwrap_or(0.0);
 
             for cb in 0..self.num_codebooks {
@@ -533,7 +558,11 @@ mod tests {
 
     #[test]
     fn test_audio_window_to_mono() {
-        let fmt = AudioFormat { sample_rate: 16000, channels: 2, sample_format: AudioSampleFormat::F32 };
+        let fmt = AudioFormat {
+            sample_rate: 16000,
+            channels: 2,
+            sample_format: AudioSampleFormat::F32,
+        };
         // Stereo: [L0, R0, L1, R1]
         let window = AudioWindow::new(vec![2.0, 4.0, 6.0, 8.0], fmt, 0);
         let mono = window.to_mono();

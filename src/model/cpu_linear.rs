@@ -1,4 +1,4 @@
-use crate::model::ternary::{quantize_ternary, pack_ternary, ternary_matmul};
+use crate::model::ternary::{pack_ternary, quantize_ternary, ternary_matmul};
 
 /// Linear layer with ternary base weights {-1, 0, +1}.
 ///
@@ -33,7 +33,11 @@ impl CpuLinear {
             ternary,
             packed,
             scale: 1.0,
-            bias: if use_bias { Some(vec![0.0f32; out_features]) } else { None },
+            bias: if use_bias {
+                Some(vec![0.0f32; out_features])
+            } else {
+                None
+            },
             in_features,
             out_features,
         }
@@ -43,9 +47,14 @@ impl CpuLinear {
     /// This is the primary constructor. FP32 weights are consumed and quantized.
     /// Weight layout: [in_features × out_features] for direct matmul.
     pub fn from_weight(weight: Vec<f32>, in_features: usize, out_features: usize) -> Self {
-        assert_eq!(weight.len(), in_features * out_features,
+        assert_eq!(
+            weight.len(),
+            in_features * out_features,
             "CpuLinear weight len {} != in_features({}) * out_features({})",
-            weight.len(), in_features, out_features);
+            weight.len(),
+            in_features,
+            out_features
+        );
         let (ternary, scale) = quantize_ternary(&weight);
         let packed = pack_ternary(&ternary);
         Self {
@@ -59,30 +68,63 @@ impl CpuLinear {
     }
 
     /// Create from weight + bias.
-    pub fn from_weight_bias(weight: Vec<f32>, bias: Option<Vec<f32>>, in_features: usize, out_features: usize) -> Self {
-        assert_eq!(weight.len(), in_features * out_features,
+    pub fn from_weight_bias(
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        in_features: usize,
+        out_features: usize,
+    ) -> Self {
+        assert_eq!(
+            weight.len(),
+            in_features * out_features,
             "CpuLinear weight len {} != in_features({}) * out_features({})",
-            weight.len(), in_features, out_features);
+            weight.len(),
+            in_features,
+            out_features
+        );
         if let Some(ref b) = bias {
             assert_eq!(b.len(), out_features);
         }
         let (ternary, scale) = quantize_ternary(&weight);
         let packed = pack_ternary(&ternary);
-        Self { ternary, packed, scale, bias, in_features, out_features }
+        Self {
+            ternary,
+            packed,
+            scale,
+            bias,
+            in_features,
+            out_features,
+        }
     }
 
     /// Create from already-quantized ternary values.
-    pub fn from_ternary(ternary: Vec<i8>, scale: f32, in_features: usize, out_features: usize) -> Self {
+    pub fn from_ternary(
+        ternary: Vec<i8>,
+        scale: f32,
+        in_features: usize,
+        out_features: usize,
+    ) -> Self {
         let packed = pack_ternary(&ternary);
-        Self { ternary, packed, scale, bias: None, in_features, out_features }
+        Self {
+            ternary,
+            packed,
+            scale,
+            bias: None,
+            in_features,
+            out_features,
+        }
     }
 
     /// Forward pass: input [seq × in_features] → output [seq × out_features].
     /// Uses ternary matmul (add/subtract only — no multiplications on weights).
     pub fn forward(&self, input: &[f32], seq: usize) -> Vec<f32> {
         let mut output = ternary_matmul(
-            &self.ternary, self.scale, input,
-            self.out_features, self.in_features, seq,
+            &self.ternary,
+            self.scale,
+            input,
+            self.out_features,
+            self.in_features,
+            seq,
         );
         if let Some(ref bias) = self.bias {
             for t in 0..seq {
@@ -98,8 +140,12 @@ impl CpuLinear {
     /// Use for large matrices during prefill or batch processing.
     pub fn forward_parallel(&self, input: &[f32], seq: usize) -> Vec<f32> {
         let mut output = crate::model::ternary::ternary_matmul_parallel(
-            &self.ternary, self.scale, input,
-            self.out_features, self.in_features, seq,
+            &self.ternary,
+            self.scale,
+            input,
+            self.out_features,
+            self.in_features,
+            seq,
         );
         if let Some(ref bias) = self.bias {
             for t in 0..seq {
@@ -130,8 +176,12 @@ impl CpuLinear {
     /// Fastest path for decode (seq=1) on memory-bound systems.
     pub fn forward_packed_parallel(&self, input: &[f32], seq: usize) -> Vec<f32> {
         let mut output = crate::model::ternary::ternary_matmul_packed_parallel(
-            &self.packed, self.scale, input,
-            self.out_features, self.in_features, seq,
+            &self.packed,
+            self.scale,
+            input,
+            self.out_features,
+            self.in_features,
+            seq,
         );
         if let Some(ref bias) = self.bias {
             for j in 0..self.out_features {
@@ -143,19 +193,34 @@ impl CpuLinear {
 
     /// Dequantize all weights to FP32 (for export, checkpoint saving, etc).
     pub fn weight(&self) -> Vec<f32> {
-        self.ternary.iter().map(|&v| v as f32 * self.scale).collect()
+        self.ternary
+            .iter()
+            .map(|&v| v as f32 * self.scale)
+            .collect()
     }
 
     /// Access ternary values directly.
-    pub fn ternary_values(&self) -> &[i8] { &self.ternary }
-    pub fn scale(&self) -> f32 { self.scale }
-    pub fn packed(&self) -> &[u8] { &self.packed }
+    pub fn ternary_values(&self) -> &[i8] {
+        &self.ternary
+    }
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+    pub fn packed(&self) -> &[u8] {
+        &self.packed
+    }
 
     /// Access bias if present.
-    pub fn bias(&self) -> Option<&[f32]> { self.bias.as_deref() }
+    pub fn bias(&self) -> Option<&[f32]> {
+        self.bias.as_deref()
+    }
 
-    pub fn in_features(&self) -> usize { self.in_features }
-    pub fn out_features(&self) -> usize { self.out_features }
+    pub fn in_features(&self) -> usize {
+        self.in_features
+    }
+    pub fn out_features(&self) -> usize {
+        self.out_features
+    }
 
     /// Memory usage in bytes (ternary + packed + scale).
     pub fn memory_bytes(&self) -> usize {
@@ -194,12 +259,20 @@ pub struct CpuRmsNorm {
 
 impl CpuRmsNorm {
     pub fn new(hidden_dim: usize, eps: f32) -> Self {
-        Self { weight: vec![1.0f32; hidden_dim], eps, hidden_dim }
+        Self {
+            weight: vec![1.0f32; hidden_dim],
+            eps,
+            hidden_dim,
+        }
     }
 
     pub fn from_weight(weight: Vec<f32>, eps: f32) -> Self {
         let hidden_dim = weight.len();
-        Self { weight, eps, hidden_dim }
+        Self {
+            weight,
+            eps,
+            hidden_dim,
+        }
     }
 
     pub fn forward(&self, input: &[f32]) -> Vec<f32> {
@@ -211,14 +284,22 @@ impl CpuRmsNorm {
         let dim = self.hidden_dim;
         let mean_sq: f32 = input[..dim].iter().map(|x| x * x).sum::<f32>() / dim as f32;
         let inv_rms = 1.0 / (mean_sq + self.eps).sqrt();
-        input[..dim].iter().enumerate().map(|(d, &x)| {
-            x * inv_rms * self.weight.get(d).copied().unwrap_or(1.0)
-        }).collect()
+        input[..dim]
+            .iter()
+            .enumerate()
+            .map(|(d, &x)| x * inv_rms * self.weight.get(d).copied().unwrap_or(1.0))
+            .collect()
     }
 
-    pub fn weight(&self) -> &[f32] { &self.weight }
-    pub fn weight_mut(&mut self) -> &mut Vec<f32> { &mut self.weight }
-    pub fn hidden_dim(&self) -> usize { self.hidden_dim }
+    pub fn weight(&self) -> &[f32] {
+        &self.weight
+    }
+    pub fn weight_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.weight
+    }
+    pub fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
 }
 
 #[cfg(test)]
@@ -234,16 +315,23 @@ mod tests {
         assert_eq!(output.len(), 4);
         // Ternary of [1,0,0,1,0,0] with scale ≈ mean/0.798
         // Should produce finite output
-        for &v in &output { assert!(v.is_finite()); }
+        for &v in &output {
+            assert!(v.is_finite());
+        }
     }
 
     #[test]
     fn test_memory_reduction() {
-        let weight: Vec<f32> = (0..1536*1536).map(|i| (i as f32 * 0.001).sin()).collect();
+        let weight: Vec<f32> = (0..1536 * 1536).map(|i| (i as f32 * 0.001).sin()).collect();
         let linear = CpuLinear::from_weight(weight, 1536, 1536);
         let fp32 = linear.fp32_equivalent_bytes();
         let actual = linear.memory_bytes();
-        assert!(actual < fp32 / 3, "ternary {} should be < fp32 {}/3", actual, fp32);
+        assert!(
+            actual < fp32 / 3,
+            "ternary {} should be < fp32 {}/3",
+            actual,
+            fp32
+        );
     }
 
     #[test]
@@ -275,7 +363,10 @@ mod tests {
                     .all(|(x, y)| (x - y).abs() <= 1e-5 * (1.0 + y.abs()))
         };
         let one = linear.forward(&input[..12], 1);
-        assert!(close(&linear.forward_batch(&input[..12], 1), &one), "one-row batch differs from serial");
+        assert!(
+            close(&linear.forward_batch(&input[..12], 1), &one),
+            "one-row batch differs from serial"
+        );
 
         let batched = linear.forward_batch(&input, 5);
         for row in 0..5 {

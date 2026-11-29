@@ -44,7 +44,11 @@ pub enum RiskLevel {
 
 impl RiskLevel {
     pub fn max(self, other: Self) -> Self {
-        if self as u32 >= other as u32 { self } else { other }
+        if self as u32 >= other as u32 {
+            self
+        } else {
+            other
+        }
     }
 }
 
@@ -315,7 +319,8 @@ impl SelfModificationGuard {
                 true
             }
             AutonomyLevel::SemiAutonomous => {
-                if risk as u32 >= RiskLevel::Medium as u32 && self.config.human_approval_for_medium {
+                if risk as u32 >= RiskLevel::Medium as u32 && self.config.human_approval_for_medium
+                {
                     reasons.push("Human approval required at SemiAutonomous".into());
                     true
                 } else {
@@ -351,7 +356,11 @@ impl SelfModificationGuard {
 
         let now = Self::now_secs();
         let one_hour_ago = now.saturating_sub(3600);
-        let hourly = self.recent_timestamps.iter().filter(|&&t| t > one_hour_ago).count();
+        let hourly = self
+            .recent_timestamps
+            .iter()
+            .filter(|&&t| t > one_hour_ago)
+            .count();
         if hourly >= self.config.max_per_hour {
             return Err(format!(
                 "Hourly limit reached ({}/{})",
@@ -387,7 +396,11 @@ impl SelfModificationGuard {
         // Simulate trial quality: baseline + estimated delta + noise
         let estimated_delta = request.importance * request.learning_rate * 10.0;
         // Add some noise proportional to drift
-        let noise = if self.cumulative_drift > 0.05 { -0.02 } else { 0.01 };
+        let noise = if self.cumulative_drift > 0.05 {
+            -0.02
+        } else {
+            0.01
+        };
         let trial_quality = (baseline_quality + estimated_delta + noise).clamp(0.0, 1.0);
 
         let quality_delta = trial_quality - baseline_quality;
@@ -425,7 +438,14 @@ impl SelfModificationGuard {
 
         // Final quality gate
         if !trial.passed {
-            self.record_audit(request, &RiskLevel::Low, false, trial.quality_delta, false, autonomy);
+            self.record_audit(
+                request,
+                &RiskLevel::Low,
+                false,
+                trial.quality_delta,
+                false,
+                autonomy,
+            );
             return CommitResult {
                 modification_id: mod_id,
                 post_commit_quality: current_quality,
@@ -438,7 +458,14 @@ impl SelfModificationGuard {
         // Critical risk = block
         let pre_flight = self.pre_flight(request, autonomy);
         if pre_flight.risk == RiskLevel::Critical {
-            self.record_audit(request, &RiskLevel::Critical, false, trial.quality_delta, false, autonomy);
+            self.record_audit(
+                request,
+                &RiskLevel::Critical,
+                false,
+                trial.quality_delta,
+                false,
+                autonomy,
+            );
             return CommitResult {
                 modification_id: mod_id,
                 post_commit_quality: current_quality,
@@ -488,7 +515,14 @@ impl SelfModificationGuard {
         self.last_committed_id = Some(mod_id);
 
         // Record audit
-        self.record_audit(request, &pre_flight.risk, true, trial.quality_delta, true, autonomy);
+        self.record_audit(
+            request,
+            &pre_flight.risk,
+            true,
+            trial.quality_delta,
+            true,
+            autonomy,
+        );
 
         CommitResult {
             modification_id: mod_id,
@@ -510,7 +544,13 @@ impl SelfModificationGuard {
             return false;
         }
 
-        let pre_commit_quality = self.quality_history.iter().cloned().rev().nth(1).unwrap_or(0.5);
+        let pre_commit_quality = self
+            .quality_history
+            .iter()
+            .cloned()
+            .rev()
+            .nth(1)
+            .unwrap_or(0.5);
         let delta = quality - pre_commit_quality;
         self.post_commit_deltas.push(delta);
 
@@ -829,7 +869,13 @@ mod tests {
         let mut guard = SelfModificationGuard::with_defaults();
         let req = simple_request();
         let trial = guard.sandbox_trial(&req, 0.5);
-        let result = guard.commit(&req, &trial, &AutonomyLevel::FullyAutonomous, &[1, 2, 3], 0.5);
+        let result = guard.commit(
+            &req,
+            &trial,
+            &AutonomyLevel::FullyAutonomous,
+            &[1, 2, 3],
+            0.5,
+        );
 
         assert!(result.accepted);
         assert!(result.snapshot_id > 0);
@@ -859,7 +905,13 @@ mod tests {
         let mut guard = SelfModificationGuard::with_defaults();
         let req = simple_request();
         let trial = guard.sandbox_trial(&req, 0.5);
-        let _result = guard.commit(&req, &trial, &AutonomyLevel::FullyAutonomous, &[1, 2, 3], 0.5);
+        let _result = guard.commit(
+            &req,
+            &trial,
+            &AutonomyLevel::FullyAutonomous,
+            &[1, 2, 3],
+            0.5,
+        );
 
         let snapshot = guard.trigger_rollback("test rollback");
         assert!(snapshot.is_some());
@@ -877,7 +929,10 @@ mod tests {
 
         let last_audit = guard.audit_trail.last().unwrap();
         assert!(last_audit.rolled_back);
-        assert_eq!(last_audit.rollback_reason.as_deref(), Some("quality dropped"));
+        assert_eq!(
+            last_audit.rollback_reason.as_deref(),
+            Some("quality dropped")
+        );
     }
 
     #[test]
@@ -1004,7 +1059,10 @@ mod tests {
 
         let health = guard.health_check();
         assert!(!health.recommendations.is_empty());
-        assert!(health.recommendations.iter().any(|r| r.contains("cooldown")));
+        assert!(health
+            .recommendations
+            .iter()
+            .any(|r| r.contains("cooldown")));
     }
 
     #[test]
