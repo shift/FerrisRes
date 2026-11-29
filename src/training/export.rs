@@ -529,6 +529,10 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         layers_per_block: checkpoint.block_config.layers_per_block,
         boundary_layers: checkpoint.block_config.boundary_layers.clone(),
         visits: cfg.visits,
+        // The f32 trainer still runs per-visit attention; shared KV is not a
+        // trainer feature yet, so an exported checkpoint is per-visit.
+        kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
+        local_window: 0,
         tie_embeddings: cfg.tie_embeddings,
         layer_configs,
     })

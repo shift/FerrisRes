@@ -17,7 +17,7 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use ferrisres::inference::student_kv_cache::ModelKVCache;
-use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel};
+use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing};
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use ferrisres::model::gemma_mapper::gelu_tanh;
 use ferrisres::model::ternary::{
@@ -426,6 +426,8 @@ fn build_model() -> CpuBlockAttnResModel {
         vocab_size: MODEL_VOCAB,
         num_layers: MODEL_LAYERS,
         visits: 1,
+        kv_sharing: KvSharing::PerVisit,
+        local_window: 0,
         final_logit_softcapping: None,
         ple_model_projection: None,
         ple_projection_norm: None,

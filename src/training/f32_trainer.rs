@@ -2657,6 +2657,8 @@ mod tests {
             vocab_size: cfg.vocab,
             num_layers: cfg.num_layers,
             visits: 1,
+            kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
+            local_window: 0,
             final_logit_softcapping: None,
             ple_model_projection: None,
             ple_projection_norm: None,

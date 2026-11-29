@@ -695,6 +695,24 @@ pub struct PrefillProfile {
     pub lm_head: std::time::Duration,
 }
 
+/// How loop visits use the KV cache.
+///
+/// This is an architecture property, not a decode-time switch: sharing KV is
+/// learned behaviour, so a model trained per-visit must not be decoded shared.
+/// See `docs/looped-inference-memory.md` §5.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvSharing {
+    /// One KV slot per `(visit, layer)`: every visit writes and reads its own
+    /// K/V. This is the original behaviour and the default.
+    #[default]
+    PerVisit,
+    /// The first visit writes one slot per layer; later visits read that slot.
+    /// With `local_window > 0` a later visit also keeps a short ring of its own
+    /// most recent positions per layer.
+    FirstVisitShared,
+}
+
 /// Full BlockAttnRes model that runs on CPU with all Gemma 4 features.
 /// Manages layers, PLE pre-computation, KV sharing, embedding, and LM head.
 pub struct CpuBlockAttnResModel {
@@ -708,6 +726,13 @@ pub struct CpuBlockAttnResModel {
     /// Applications of the stored layer stack (looped depth). `1` is a plain
     /// transformer; the stored weights are shared by every visit.
     pub visits: usize,
+    /// How visits share the KV cache (see [`KvSharing`]). Persisted in the
+    /// checkpoint and checked on load.
+    pub kv_sharing: KvSharing,
+    /// In [`KvSharing::FirstVisitShared`] mode, how many of its most recent
+    /// positions each later visit keeps in a private ring buffer. `0` means the
+    /// later visits read only the shared slot. Ignored by `PerVisit`.
+    pub local_window: usize,
     pub final_logit_softcapping: Option<f32>,
 
     // PLE model-level weights
@@ -766,14 +791,51 @@ impl CpuBlockAttnResModel {
         out
     }
 
-    /// Grow the per-layer KV cache so every loop visit has its own slots.
-    /// A visit's attention must not see the previous visit's K/V, so the slots
-    /// are per `(visit, layer)` just as the loop is.
-    fn ensure_visit_cache(&self, cache: &mut crate::inference::student_kv_cache::ModelKVCache) {
-        if self.visits <= 1 {
-            return;
+    /// Number of [`LayerKVCache`] slots this model's loop mode needs.
+    ///
+    /// `PerVisit` needs `layers × visits`. `FirstVisitShared` needs one shared
+    /// slot per layer plus `local_window` ring slots per layer, i.e.
+    /// `layers × (1 + local_window)`; the visits themselves add no slots.
+    pub fn kv_cache_slots(&self) -> usize {
+        match self.kv_sharing {
+            KvSharing::PerVisit => self.layers.len() * self.visits.max(1),
+            KvSharing::FirstVisitShared => {
+                self.layers.len() * (1 + self.local_window)
+            }
         }
-        let need = self.layers.len() * self.visits;
+    }
+
+    /// Cache slot a visit reads and, when it is the writer, appends to.
+    ///
+    /// In shared mode every visit reads the first visit's slot for its layer;
+    /// later visits never append there.
+    fn visit_cache_index(&self, visit: usize, layer_idx: usize) -> usize {
+        match self.kv_sharing {
+            KvSharing::PerVisit => visit * self.layers.len() + layer_idx,
+            KvSharing::FirstVisitShared => layer_idx,
+        }
+    }
+
+    /// Ring slot a later visit writes its own K/V to in shared mode.
+    ///
+    /// Returns `None` when the mode is per-visit or `local_window == 0`. The
+    /// `local_window` slots for a layer follow the shared slots; positions wrap
+    /// modulo the window. Keys already carry RoPE at their absolute position, so
+    /// slot order inside the ring does not affect attention.
+    fn window_cache_index(&self, layer_idx: usize, pos: usize) -> Option<usize> {
+        if self.kv_sharing == KvSharing::PerVisit || self.local_window == 0 {
+            return None;
+        }
+        Some(self.layers.len() + layer_idx * self.local_window + pos % self.local_window)
+    }
+
+    /// Grow the KV cache to the slot count this loop mode needs.
+    ///
+    /// Per-visit keeps one slot per `(visit, layer)`: a visit's attention must
+    /// not see the previous visit's K/V. Shared mode keeps only the first
+    /// visit's slots (plus the optional local windows).
+    fn ensure_visit_cache(&self, cache: &mut crate::inference::student_kv_cache::ModelKVCache) {
+        let need = self.kv_cache_slots();
         while cache.layers.len() < need {
             let layer = &self.layers[cache.layers.len() % self.layers.len()];
             cache.layers.push(crate::inference::student_kv_cache::LayerKVCache::new(
@@ -995,7 +1057,7 @@ impl CpuBlockAttnResModel {
 
         for visit in 0..self.visits.max(1) {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let cache_idx = visit * self.layers.len() + layer_idx;
+            let cache_idx = self.visit_cache_index(visit, layer_idx);
             let ple_slice = ple_precomputed.as_ref().map(|pre| {
                 let mut slice = vec![0.0f32; seq * ple_dim];
                 for t in 0..seq {
@@ -1027,9 +1089,35 @@ impl CpuBlockAttnResModel {
             // Cache K/V for this layer. Move the buffers into `shared_kv` (no
             // per-layer clone); the cache append borrows them first.
             if !k_states.is_empty() {
-                timed!(kv_cache, {
-                    cache.layers[cache_idx].append_batch(&k_states, &v_states, seq);
-                });
+                if self.kv_sharing == KvSharing::FirstVisitShared && visit > 0 {
+                    // A later visit never grows the shared slot. If it keeps a
+                    // local window, the most recent positions go into that
+                    // layer's ring; earlier positions of this pass are not
+                    // needed for decode.
+                    if self.window_cache_index(layer_idx, 0).is_some() {
+                        let kv_dim = layer.num_kv_heads * layer.head_dim;
+                        let n = seq.min(self.local_window);
+                        let first_pos = seq - n;
+                        timed!(kv_cache, {
+                            for p in first_pos..seq {
+                                let slot = self
+                                    .window_cache_index(layer_idx, p)
+                                    .expect("a shared-mode window has a ring slot");
+                                let off = p * kv_dim;
+                                cache.layers[slot].write_ring_slot(
+                                    p % self.local_window,
+                                    &k_states[off..off + kv_dim],
+                                    &v_states[off..off + kv_dim],
+                                    (p + 1).min(self.local_window),
+                                );
+                            }
+                        });
+                    }
+                } else {
+                    timed!(kv_cache, {
+                        cache.layers[cache_idx].append_batch(&k_states, &v_states, seq);
+                    });
+                }
                 if should_store {
                     shared_kv.insert(layer_idx, (k_states, v_states));
                 }
@@ -1118,7 +1206,10 @@ impl CpuBlockAttnResModel {
 
         for visit in 0..self.visits.max(1) {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let cache_idx = visit * self.layers.len() + layer_idx;
+            let cache_idx = self.visit_cache_index(visit, layer_idx);
+            // Later visits in shared mode read the first visit's slot instead
+            // of writing one of their own.
+            let reads_shared = self.kv_sharing == KvSharing::FirstVisitShared && visit > 0;
             // PLE for this layer, single token
             let ple_input = cache.ple_prefix.as_ref().and_then(|pre| {
                 // Recompute PLE for this single token at this layer
@@ -1147,7 +1238,16 @@ impl CpuBlockAttnResModel {
 
             // K/V for new token
             let is_shared = layer_idx >= first_shared_layer && first_shared_layer > 0 && layer.kv_shared;
-            let (new_k, new_v) = if is_shared {
+            let window_slot = if reads_shared {
+                self.window_cache_index(layer_idx, pos)
+            } else {
+                None
+            };
+            let (new_k, new_v) = if reads_shared && window_slot.is_none() {
+                // This visit writes nothing: it attends purely to the first
+                // visit's cache, so its K/V projections are not needed.
+                (Vec::new(), Vec::new())
+            } else if is_shared {
                 // Use shared K/V — get from source layer cache
                 let kv_source = Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
                 if let Some(source_kv) = cache.layers.get(kv_source) {
@@ -1177,11 +1277,46 @@ impl CpuBlockAttnResModel {
                 (k_new, v_normed)
             };
 
-            // Append new K/V to cache
-            cache.layers[cache_idx].append(&new_k, &new_v);
+            // Append new K/V to cache. A later shared-mode visit writes only to
+            // its local-window ring, never to the shared slot.
+            if reads_shared {
+                if let Some(slot) = window_slot {
+                    let valid = (pos + 1).min(self.local_window);
+                    cache.layers[slot].write_ring_slot(
+                        pos % self.local_window,
+                        &new_k,
+                        &new_v,
+                        valid,
+                    );
+                }
+            } else {
+                cache.layers[cache_idx].append(&new_k, &new_v);
+            }
 
-            // Get full cached K/V for attention
-            let (full_k, full_v) = if is_shared {
+            // Get full cached K/V for attention. In shared mode a later visit
+            // concatenates the ring after the shared prefix; RoPE is absolute,
+            // so a valid key's score is unchanged by the slot order.
+            let combined: Option<(Vec<f32>, Vec<f32>)> = if reads_shared {
+                window_slot.map(|slot| {
+                    let (sk, sv) = cache.layers[cache_idx].get();
+                    let (wk, wv) = cache.layers[slot].get();
+                    let mut ck = Vec::with_capacity(sk.len() + wk.len());
+                    ck.extend_from_slice(sk);
+                    ck.extend_from_slice(wk);
+                    let mut cv = Vec::with_capacity(sv.len() + wv.len());
+                    cv.extend_from_slice(sv);
+                    cv.extend_from_slice(wv);
+                    (ck, cv)
+                })
+            } else {
+                None
+            };
+            let (full_k, full_v) = if reads_shared {
+                match &combined {
+                    Some((ck, cv)) => (ck.as_slice(), cv.as_slice()),
+                    None => cache.layers[cache_idx].get(),
+                }
+            } else if is_shared {
                 let kv_source = Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
                 let kv_source = visit * self.layers.len() + kv_source;
                 if let Some(source_kv) = cache.layers.get(kv_source) {
@@ -3295,6 +3430,8 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
         vocab_size: vs,
         num_layers: config.num_layers,
         visits: 1,
+        kv_sharing: KvSharing::PerVisit,
+        local_window: 0,
         final_logit_softcapping: config.final_logit_softcapping,
 
         // PLE model-level weights
@@ -3619,6 +3756,117 @@ mod tests {
         out
     }
 
+    // ---- Shared-across-visits KV mode (`docs/looped-inference-memory.md` §5) ----
+
+    use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
+
+    /// Deterministic pseudo-random weights, so every run builds the same model.
+    fn det_weights(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 40) as f32) / ((1u64 << 23) as f32) - 1.0) * scale
+            })
+            .collect()
+    }
+
+    const TINY_HIDDEN: usize = 8;
+    const TINY_VOCAB: usize = 16;
+    const TINY_LAYERS: usize = 2;
+    const TINY_TOKENS: [u32; 5] = [1, 4, 2, 7, 3];
+
+    /// Two-layer, one-block model with every weight derived from `seed`.
+    ///
+    /// `head_dim = 4`, `num_heads = 2`, `num_kv_heads = 1`, `inter_dim = 16`.
+    fn tiny_model(
+        kv_sharing: KvSharing,
+        local_window: usize,
+        visits: usize,
+    ) -> CpuBlockAttnResModel {
+        let hd = TINY_HIDDEN;
+        let (heads, kv_heads, head_dim, inter) = (2usize, 1usize, 4usize, 16usize);
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+
+        let layers = (0..TINY_LAYERS)
+            .map(|idx| {
+                let s = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(idx as u64 + 1);
+                CpuBlockAttnResLayer {
+                    layer_number: idx,
+                    hidden_dim: hd,
+                    num_heads: heads,
+                    num_kv_heads: kv_heads,
+                    head_dim,
+                    intermediate_dim: inter,
+                    attn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
+                    q_proj: CpuLinear::from_weight(det_weights(q_dim * hd, s + 1, 0.2), hd, q_dim),
+                    k_proj: CpuLinear::from_weight(det_weights(kv_dim * hd, s + 2, 0.2), hd, kv_dim),
+                    v_proj: CpuLinear::from_weight(det_weights(kv_dim * hd, s + 3, 0.2), hd, kv_dim),
+                    out_proj: CpuLinear::from_weight(det_weights(hd * q_dim, s + 4, 0.2), q_dim, hd),
+                    q_norm: CpuRmsNorm::from_weight(vec![1.0f32; head_dim], 1e-6),
+                    k_norm: CpuRmsNorm::from_weight(vec![1.0f32; head_dim], 1e-6),
+                    v_norm: CpuRmsNorm::from_weight(vec![1.0f32; kv_dim], 1e-6),
+                    post_attn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
+                    pre_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
+                    ffn_gate: Some(CpuLinear::from_weight(det_weights(inter * hd, s + 5, 0.2), hd, inter)),
+                    ffn_up: Some(CpuLinear::from_weight(det_weights(inter * hd, s + 6, 0.2), hd, inter)),
+                    ffn_down: Some(CpuLinear::from_weight(det_weights(hd * inter, s + 7, 0.2), inter, hd)),
+                    moe: None,
+                    post_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
+                    layer_scalar: 1.0,
+                    ple_input_gate: None,
+                    ple_projection: None,
+                    ple_post_norm: None,
+                    rope_theta: 10_000.0,
+                    partial_rotary_factor: 1.0,
+                    use_gelu: false,
+                    kv_shared: false,
+                }
+            })
+            .collect();
+
+        CpuBlockAttnResModel {
+            layers,
+            embed_tokens: det_weights(TINY_VOCAB * hd, 0xDEAD_BEEF, 0.2),
+            lm_head: det_weights(hd * TINY_VOCAB, 0xFEED_FACE, 0.2),
+            final_norm: vec![1.0f32; hd],
+            hidden_dim: hd,
+            vocab_size: TINY_VOCAB,
+            num_layers: TINY_LAYERS,
+            visits,
+            kv_sharing,
+            local_window,
+            final_logit_softcapping: None,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+            hidden_size_per_layer_input: 0,
+            num_kv_shared_layers: 0,
+            block_config: BlockConfig {
+                num_blocks: 1,
+                layers_per_block: TINY_LAYERS,
+                boundary_layers: vec![1],
+                attn_res_proj: vec![0.0; hd * hd],
+                attn_res_norm: vec![1.0; hd],
+            },
+            lora_manager: None,
+        }
+    }
+
+    fn tiny_cache(model: &CpuBlockAttnResModel) -> crate::inference::student_kv_cache::ModelKVCache {
+        let kv_dims = vec![model.layers[0].num_kv_heads * model.layers[0].head_dim; model.num_layers];
+        crate::inference::student_kv_cache::ModelKVCache::new(
+            model.num_layers,
+            model.hidden_dim,
+            &kv_dims,
+            model.block_config.layers_per_block,
+            model.hidden_size_per_layer_input,
+        )
+    }
+
     #[test]
     fn prefill_attention_matches_serial_reference() {
         let (heads, kv_heads, head_dim) = (8usize, 2usize, 4usize);
@@ -3649,5 +3897,131 @@ mod tests {
             worst = worst.max((a - b).abs());
         }
         assert_eq!(worst, 0.0, "parallel attention differs from the serial loop by {worst}");
+    }
+
+    /// SHA-256 of the raw f32 little-endian bytes. Two logit vectors have the
+    /// same digest iff they are bit-identical, which is what criterion 1 asks.
+    fn logits_sha256(logits: &[f32]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for value in logits {
+            hasher.update(value.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        digest.iter().map(|byte| format!("{:02x}", byte)).collect()
+    }
+
+    /// Golden digest captured from `origin/int/looped-trainer` (the base this
+    /// branch starts from) with the same tiny model, seed and tokens.
+    const PER_VISIT_GOLDEN_SHA256: &str =
+        "8ecca94672ed2815f15c231425bc5a4281dc341e7f037074df489c057d3586cf";
+
+    /// Criterion 1: the default mode is bit-identical to the per-visit base.
+    #[test]
+    fn per_visit_logits_are_bit_identical_to_base() {
+        assert_eq!(KvSharing::default(), KvSharing::PerVisit);
+        let model = tiny_model(KvSharing::default(), 0, 2);
+        let logits = model.forward(&TINY_TOKENS);
+        assert_eq!(logits.len(), TINY_TOKENS.len() * TINY_VOCAB);
+        assert_eq!(
+            logits_sha256(&logits),
+            PER_VISIT_GOLDEN_SHA256,
+            "per-visit logits changed; the default mode must not alter the model"
+        );
+    }
+
+    /// Criterion 2: shared mode allocates one slot per layer, not
+    /// `layers × visits`.
+    #[test]
+    fn first_visit_shared_allocates_one_slot_per_layer() {
+        let shared = tiny_model(KvSharing::FirstVisitShared, 0, 4);
+        let mut cache = tiny_cache(&shared);
+        let logits = shared.forward_prefill(&TINY_TOKENS, &mut cache);
+        assert_eq!(logits.len(), TINY_TOKENS.len() * TINY_VOCAB);
+        assert_eq!(cache.layers.len(), TINY_LAYERS);
+        assert_eq!(cache.layers.len(), shared.kv_cache_slots());
+
+        // The contrast: the same loop per-visit still needs 2 × 4 slots.
+        let per_visit = tiny_model(KvSharing::PerVisit, 0, 4);
+        let mut pv_cache = tiny_cache(&per_visit);
+        let _ = per_visit.forward_prefill(&TINY_TOKENS, &mut pv_cache);
+        assert_eq!(pv_cache.layers.len(), TINY_LAYERS * 4);
+    }
+
+    /// Criterion 3: a shared checkpoint decodes at `visits = 4`, and the same
+    /// checkpoint refused under `per_visit` is a named error.
+    #[test]
+    fn shared_checkpoint_decodes_and_per_visit_load_is_rejected() {
+        use crate::model::checkpoint::{load_model_with_kv_sharing, save_model};
+
+        let model = tiny_model(KvSharing::FirstVisitShared, 0, 4);
+        let base = std::env::temp_dir().join(format!(
+            "frs-kvshare-{}-shared-checkpoint",
+            std::process::id()
+        ));
+        let path = base.to_string_lossy().to_string();
+        save_model(&model, &path).expect("save shared checkpoint");
+
+        // The runtime setting matches: load, prefill and decode all succeed.
+        let loaded = load_model_with_kv_sharing(&path, KvSharing::FirstVisitShared, 0)
+            .expect("shared checkpoint loads in shared mode");
+        assert_eq!(loaded.kv_sharing, KvSharing::FirstVisitShared);
+        assert_eq!(loaded.local_window, 0);
+        assert_eq!(loaded.visits, 4);
+
+        let mut cache = tiny_cache(&loaded);
+        let mut logits = loaded.forward_prefill(&TINY_TOKENS[..1], &mut cache);
+        for &token in &TINY_TOKENS[1..] {
+            logits = loaded.forward_decode(token, &mut cache);
+        }
+        assert_eq!(logits.len(), TINY_VOCAB);
+        assert!(logits.iter().all(|v| v.is_finite()), "decode produced non-finite logits");
+        assert_eq!(cache.layers.len(), TINY_LAYERS, "decode must not grow past one slot per layer");
+
+        // The runtime is configured per-visit: the saved mode differs.
+        let err = match load_model_with_kv_sharing(&path, KvSharing::PerVisit, 0) {
+            Ok(_) => panic!("a shared checkpoint must not load as per-visit"),
+            Err(err) => err,
+        };
+        match err {
+            crate::error::FerrisResError::KvSharingMismatch(msg) => {
+                assert!(msg.contains("kv_sharing"), "error must name the setting: {msg}");
+            }
+            other => panic!("expected KvSharingMismatch, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(format!("{path}.safetensors"));
+        let _ = std::fs::remove_file(format!("{path}.json"));
+    }
+
+    /// The local window: `layers × (1 + local_window)` slots when it is on, and
+    /// exactly `layers` when it is zero.
+    #[test]
+    fn local_window_allocates_one_shared_slot_plus_the_window() {
+        let window = 3usize;
+        let model = tiny_model(KvSharing::FirstVisitShared, window, 4);
+        let mut cache = tiny_cache(&model);
+        let _ = model.forward_prefill(&TINY_TOKENS, &mut cache);
+        assert_eq!(cache.layers.len(), TINY_LAYERS * (1 + window));
+        assert_eq!(cache.layers.len(), model.kv_cache_slots());
+
+        // Every layer's ring holds the last `window` positions of the prompt.
+        for layer_idx in 0..TINY_LAYERS {
+            let ring = &cache.layers[TINY_LAYERS + layer_idx * window];
+            let kv_dim = model.layers[layer_idx].num_kv_heads * model.layers[layer_idx].head_dim;
+            assert_eq!(ring.k.len(), window * kv_dim);
+            assert_eq!(ring.len, TINY_TOKENS.len().min(window));
+        }
+
+        // A decode step with a window must attend over shared + ring.
+        let logits = model.forward_decode(5, &mut cache);
+        assert_eq!(logits.len(), TINY_VOCAB);
+        assert!(logits.iter().all(|v| v.is_finite()));
+
+        // Window 0 is exactly one slot per layer (criterion 2).
+        let no_window = tiny_model(KvSharing::FirstVisitShared, 0, 4);
+        let mut no_window_cache = tiny_cache(&no_window);
+        let _ = no_window.forward_prefill(&TINY_TOKENS, &mut no_window_cache);
+        assert_eq!(no_window_cache.layers.len(), TINY_LAYERS);
     }
 }

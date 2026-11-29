@@ -31,7 +31,7 @@
 use std::path::Path;
 
 use crate::error::{FerrisResError, Result};
-use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
+use crate::model::cpu_block_attn_res::{CpuBlockAttnResModel, KvSharing};
 use crate::model::safetensors::{TensorToWrite, SafeDtype, write_safetensors};
 
 /// Model configuration stored as JSON alongside the safetensors weights.
@@ -54,6 +54,14 @@ pub struct BlockMoeResConfig {
     /// `1` is a plain transformer; the weights are shared, never copied.
     #[serde(default = "default_visits")]
     pub visits: usize,
+    /// How loop visits share the KV cache. Persisted because it is learned
+    /// behaviour: a per-visit model must not be decoded shared, and the reverse
+    /// is equally wrong.
+    #[serde(default)]
+    pub kv_sharing: KvSharing,
+    /// Positions each later visit keeps in a private ring in shared mode.
+    #[serde(default)]
+    pub local_window: usize,
     /// The LM head is the transposed embedding table; no `lm_head` tensor is
     /// stored. Set by `export` for a checkpoint trained with `--tie-embeddings`.
     #[serde(default)]
@@ -342,7 +350,37 @@ pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
 /// Reads:
 /// - `{path}.safetensors` — model weights
 /// - `{path}.json` — model configuration
+///
+/// The checkpoint's saved loop KV mode is honoured as-is. Use
+/// [`load_model_with_kv_sharing`] when the run has its own configured mode and
+/// a mismatch must fail.
 pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
+    load_model_impl(path, None)
+}
+
+/// Load a checkpoint and require its saved loop KV mode to match the runtime.
+///
+/// KV sharing is learned behaviour (`docs/looped-inference-memory.md` §5): a
+/// per-visit-trained checkpoint decoded shared, or the reverse, evaluates a
+/// different architecture. The mismatch is a named error, like
+/// [`FerrisResError::ArchitectureMismatch`].
+///
+/// The expected mode comes from `[model.loop]` (`kv_sharing`, `local_window`).
+/// TODO(flag): the CLI does not expose those yet; `src/inference/cpu_generator.rs`
+/// and `src/main.rs` are owned by `feat/cpu-generator-visits` and the flag is
+/// wired after that branch lands.
+pub fn load_model_with_kv_sharing(
+    path: &str,
+    kv_sharing: KvSharing,
+    local_window: usize,
+) -> Result<CpuBlockAttnResModel> {
+    load_model_impl(path, Some((kv_sharing, local_window)))
+}
+
+fn load_model_impl(
+    path: &str,
+    expected_kv: Option<(KvSharing, usize)>,
+) -> Result<CpuBlockAttnResModel> {
     use crate::model::safetensors::MmapedSafetensors;
     use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
     use crate::model::cpu_moe::CpuMoELayer;
@@ -356,6 +394,18 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
         .map_err(|e| FerrisResError::Shape(format!("Failed to read config {}: {}", json_path, e)))?;
     let config: BlockMoeResConfig = serde_json::from_str(&config_json)
         .map_err(|e| FerrisResError::Shape(format!("Failed to parse config: {}", e)))?;
+
+    if let Some((expected_mode, expected_window)) = expected_kv {
+        let window_differs = expected_mode == KvSharing::FirstVisitShared
+            && config.local_window != expected_window;
+        if config.kv_sharing != expected_mode || window_differs {
+            return Err(FerrisResError::KvSharingMismatch(format!(
+                "checkpoint '{}' was saved with kv_sharing={:?}, local_window={}; \
+                 this run is configured for kv_sharing={:?}, local_window={}",
+                path, config.kv_sharing, config.local_window, expected_mode, expected_window
+            )));
+        }
+    }
 
     // Mmap safetensors
     let mmap = MmapedSafetensors::open(Path::new(&st_path))
@@ -480,6 +530,8 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
         vocab_size: config.vocab_size,
         num_layers: config.num_layers,
         visits: config.visits.max(1),
+        kv_sharing: config.kv_sharing,
+        local_window: config.local_window,
         final_logit_softcapping: config.final_logit_softcapping,
         hidden_size_per_layer_input: config.hidden_size_per_layer_input,
         num_kv_shared_layers: config.num_kv_shared_layers,
@@ -542,6 +594,8 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         layers_per_block: model.block_config.layers_per_block,
         boundary_layers: model.block_config.boundary_layers.clone(),
         visits: model.visits,
+        kv_sharing: model.kv_sharing,
+        local_window: model.local_window,
         tie_embeddings: model.lm_head.is_empty(),
         layer_configs,
     }
@@ -566,6 +620,8 @@ mod tests {
             layers_per_block: 5,
             boundary_layers: vec![4, 9, 14, 19, 24, 29, 34],
             visits: 1,
+            kv_sharing: KvSharing::PerVisit,
+            local_window: 0,
             tie_embeddings: false,
             layer_configs: vec![],
         };

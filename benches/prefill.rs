@@ -25,7 +25,7 @@
 use std::time::{Duration, Instant};
 
 use ferrisres::inference::student_kv_cache::ModelKVCache;
-use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel};
+use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing};
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use ferrisres::model::cpu_moe::{CpuMoELayer, TernaryExpert};
 use ferrisres::model::ternary::pack_ternary;
@@ -134,6 +134,8 @@ fn small_model() -> CpuBlockAttnResModel {
         vocab_size: VOCAB,
         num_layers: LAYERS,
         visits: 1,
+        kv_sharing: KvSharing::PerVisit,
+        local_window: 0,
         final_logit_softcapping: Some(30.0),
         ple_model_projection: None,
         ple_projection_norm: None,

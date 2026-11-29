@@ -30,6 +30,13 @@ pub enum FerrisResError {
     /// architecture.
     #[error("architecture mismatch: {0}")]
     ArchitectureMismatch(String),
+
+    /// A checkpoint's loop KV mode (`kv_sharing` / `local_window`) differs from
+    /// the run that tries to load it. KV sharing is learned behaviour, so
+    /// decoding a per-visit model shared (or the reverse) silently evaluates a
+    /// different architecture.
+    #[error("kv sharing mismatch: {0}")]
+    KvSharingMismatch(String),
 }
 
 impl From<std::io::Error> for FerrisResError {
