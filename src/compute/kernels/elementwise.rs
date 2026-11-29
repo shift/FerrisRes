@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
+use wgpu::{Device, Queue, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
 
@@ -87,11 +87,14 @@ pub struct ElementWiseOp {
     mul_bind_group_layout: wgpu::BindGroupLayout,
     device: Arc<Device>,
     queue: Arc<Queue>,
+    params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl ElementWiseOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
         tracing::debug!(event = "creating_elementwiseop_compute_pipelines", "Creating ElementWiseOp compute pipelines");
+        let params_pool = crate::compute::params_pool::ParamsPool::new(device, queue, 16, 4096)
+            .expect("elementwise params pool");
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ElementWise Shader"),
@@ -281,13 +284,14 @@ impl ElementWiseOp {
             mul_bind_group_layout,
             device: Arc::clone(device),
             queue: Arc::clone(queue),
+            params_pool,
         }
     }
 
     /// Uniform params shared by every elementwise entry point: the op's own
     /// scalar (`param`) and the fast grid dimension the shader uses to flatten
     /// the 2D dispatch back into one element index.
-    fn params(&self, param: u32, grid_x: u32, label: &str) -> wgpu::Buffer {
+    fn params(&self, param: u32, grid_x: u32, _label: &str) -> wgpu::Buffer {
         let data = [
             param.to_le_bytes(),
             grid_x.to_le_bytes(),
@@ -295,14 +299,7 @@ impl ElementWiseOp {
             0u32.to_le_bytes(),
         ]
         .concat();
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some(label),
-            size: 16,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, &data);
-        buffer
+        self.params_pool.write(&data).buffer().clone()
     }
 
     pub fn dispatch_add(

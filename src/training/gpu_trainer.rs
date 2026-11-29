@@ -92,6 +92,10 @@ pub struct GpuModel {
     param_order: Vec<String>,
     /// Gradient accumulation across `batch_size` windows.
     grad_acc: BTreeMap<String, GpuBuffer>,
+    /// Windows accumulated since the last reset. The first window copies into
+    /// the accumulator instead of adding to it, which avoids both a host zero
+    /// fill and an aliasing temp on the common batch-size-1 path.
+    windows_accumulated: u32,
     /// Node ids from the most recent forward pass, keyed by a stable name.
     /// Tests read them back to localise a parity failure to one op.
     trace: BTreeMap<String, NodeId>,
@@ -251,6 +255,7 @@ impl GpuModel {
             param_nodes,
             param_order,
             grad_acc: BTreeMap::new(),
+            windows_accumulated: 0,
             trace: BTreeMap::new(),
             adam,
         })
@@ -749,17 +754,28 @@ impl GpuModel {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gpu_train_accumulate"),
             });
+        let first = self.windows_accumulated == 0;
         for name in &self.param_order {
             let grad = self.graph.get_node(self.param_nodes[name]).unwrap().grad().clone();
             let numel = self.param_numel(name);
-            self.elementwise.dispatch_add(
-                &mut enc,
-                &self.grad_acc[name],
-                &grad,
-                &self.grad_acc[name],
-                numel as u32,
-            )?;
+            if first {
+                self.elementwise.dispatch_copy(
+                    &mut enc,
+                    &grad,
+                    &self.grad_acc[name],
+                    numel as u32,
+                )?;
+            } else {
+                self.elementwise.dispatch_add(
+                    &mut enc,
+                    &self.grad_acc[name],
+                    &grad,
+                    &self.grad_acc[name],
+                    numel as u32,
+                )?;
+            }
         }
+        self.windows_accumulated += 1;
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         Ok(())
@@ -779,6 +795,7 @@ impl GpuModel {
             self.elementwise
                 .dispatch_scale(&mut enc, buf, buf, 0.0, numel)?;
         }
+        self.windows_accumulated = 0;
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         Ok(())

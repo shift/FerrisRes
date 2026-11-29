@@ -22,8 +22,8 @@
 use std::sync::Arc;
 
 use wgpu::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
-    ComputePipeline, Device, Queue, ShaderStages,
+    BindGroupLayoutEntry, BindingType, BufferBindingType, ComputePipeline, Device, Queue,
+    ShaderStages,
 };
 
 use crate::compute::GpuBuffer;
@@ -210,6 +210,7 @@ pub struct SgemmOp {
     layout: wgpu::BindGroupLayout,
     device: Arc<Device>,
     queue: Arc<Queue>,
+    params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl SgemmOp {
@@ -265,12 +266,15 @@ impl SgemmOp {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             })
         };
+        let params_pool =
+            crate::compute::params_pool::ParamsPool::new(device, queue, 16, 4096)?;
         Ok(Self {
             nn_pipeline: make("SGEMM NN Pipeline", &nn_shader),
             tn_pipeline: make("SGEMM TN Pipeline", &tn_shader),
             layout,
             device: Arc::clone(device),
             queue: Arc::clone(queue),
+            params_pool,
         })
     }
 
@@ -331,14 +335,7 @@ impl SgemmOp {
         gx_rows: u32,
     ) -> Result<()> {
         let params: [u32; 4] = [m, k, n, flags];
-        let params_buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("SGEMM Params"),
-            size: 16,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params));
+        let params_buffer = self.params_pool.write(bytemuck::cast_slice(&params));
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("SGEMM Bind Group"),
             layout: &self.layout,
@@ -357,7 +354,7 @@ impl SgemmOp {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: params_buffer.as_entire_binding(),
+                    resource: params_buffer.buffer().as_entire_binding(),
                 },
             ],
         });

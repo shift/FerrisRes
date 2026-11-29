@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use wgpu::{BindGroupLayout, BufferDescriptor, BufferUsages, ComputePipeline, Device, Queue};
+use wgpu::{BindGroupLayout, ComputePipeline, Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
 use crate::error::Result;
@@ -681,11 +681,14 @@ pub struct TrainOps {
     layer_scale_fwd: Kernel,
     layer_scale_bwd_x: Kernel,
     layer_scale_bwd_s: Kernel,
+    params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl TrainOps {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
         let d = device.as_ref();
+        let params_pool = crate::compute::params_pool::ParamsPool::new(&device, &queue, 32, 4096)
+            .expect("train ops params pool");
         Self {
             rmsnorm_fwd: kernel(d, "rmsnorm_no_scale_fwd", RMSNORM_FWD, "main", &[true, false], true),
             rmsnorm_bwd: kernel(d, "rmsnorm_no_scale_bwd", RMSNORM_BWD, "main", &[true, true, false], true),
@@ -708,6 +711,7 @@ impl TrainOps {
             layer_scale_bwd_s: kernel(d, "layer_scale_bwd_s", LAYER_SCALE_BWD_S, "main", &[true, true, false], true),
             device,
             queue,
+            params_pool,
         }
     }
 
@@ -716,17 +720,7 @@ impl TrainOps {
     }
 
     fn params(&self, bytes: &[u8]) -> GpuBuffer {
-        let size = bytes.len().max(16);
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("train_op_params"),
-            size: size as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut padded = bytes.to_vec();
-        padded.resize(size, 0);
-        self.queue.write_buffer(&buffer, 0, &padded);
-        GpuBuffer::from_existing(buffer, size)
+        self.params_pool.write(bytes)
     }
 
     fn dispatch(

@@ -2,6 +2,7 @@ pub mod pipeline;
 pub mod buffer;
 pub mod memory;
 pub mod kernels;
+pub mod params_pool;
 pub mod cache;
 pub mod turboquant;
 pub mod async_pipeline;
