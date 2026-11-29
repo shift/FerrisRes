@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -163,8 +164,6 @@ if r.returncode != 0:
 built = Path("/tmp/ferrisres-target/release/ferrisres")
 if not built.exists():
     fail("build", f"expected binary missing at {built}")
-import shutil
-
 shutil.copy2(built, BIN)
 BIN.chmod(0o755)
 STATE["build_seconds"] = round(time.time() - T0, 1)
