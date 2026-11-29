@@ -310,9 +310,12 @@ impl GpuModel {
     }
 
     fn alloc(&self, numel: usize, label: &str) -> Result<GpuBuffer> {
-        GpuBuffer::zeros(
+        // Not `zeros`: every activation output is written by the op that
+        // records it, and a host-side zero fill of seq x hidden x layers is
+        // hundreds of MiB of pointless PCIe traffic per step. Gradient buffers
+        // are cleared on the device by `zero_all_grads` before backward.
+        GpuBuffer::new(
             &self.device,
-            &self.queue,
             numel * std::mem::size_of::<f32>(),
             Some(label),
         )
@@ -763,16 +766,20 @@ impl GpuModel {
     }
 
     pub fn reset_accumulators(&mut self) -> Result<()> {
+        // One encoder, one scale-to-zero kernel per accumulator. The previous
+        // version allocated a host zero buffer of each accumulator's size and
+        // copied it over PCIe on every step.
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_train_reset_acc"),
+            });
         for buf in self.grad_acc.values() {
-            let zeros = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some("grad_acc_zero"))?;
-            let mut enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("gpu_train_reset_acc"),
-                });
-            enc.copy_buffer_to_buffer(zeros.buffer(), 0, buf.buffer(), 0, buf.size() as u64);
-            self.queue.submit(std::iter::once(enc.finish()));
+            let numel = (buf.size() / std::mem::size_of::<f32>()) as u32;
+            self.elementwise
+                .dispatch_scale(&mut enc, buf, buf, 0.0, numel)?;
         }
+        self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         Ok(())
     }

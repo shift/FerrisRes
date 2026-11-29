@@ -172,6 +172,9 @@ pub struct ComputationGraph {
     next_id: usize,
     device: Arc<Device>,
     queue: Arc<Queue>,
+    /// Lazily sized device zero buffer reused by `zero_all_grads`, so clearing
+    /// gradients does not upload a host zero buffer per node.
+    zero_source: Option<GpuBuffer>,
 }
 
 impl ComputationGraph {
@@ -183,6 +186,7 @@ impl ComputationGraph {
             next_id: 0,
             device,
             queue,
+            zero_source: None,
         }
     }
 
@@ -195,7 +199,7 @@ impl ComputationGraph {
     pub fn add_parameter(&mut self, name: &str, buf: GpuBuffer) -> Result<NodeId> {
         let numel = buf.size() / std::mem::size_of::<f32>();
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some(&format!("grad_param_{}", name)))?;
+        let grad = GpuBuffer::new(&self.device, buf.size(), Some(&format!("grad_param_{}", name)))?;
 
         let kind = NodeKind::Parameter {
             name: name.to_string(),
@@ -219,7 +223,7 @@ impl ComputationGraph {
     pub fn add_input(&mut self, name: &str, buf: GpuBuffer) -> Result<NodeId> {
         let numel = buf.size() / std::mem::size_of::<f32>();
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some(&format!("grad_input_{}", name)))?;
+        let grad = GpuBuffer::new(&self.device, buf.size(), Some(&format!("grad_input_{}", name)))?;
 
         let kind = NodeKind::Input {
             name: name.to_string(),
@@ -250,7 +254,7 @@ impl ComputationGraph {
         n: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_matmul"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::MatMul { m, k, n };
         tracing::debug!(event = "graph_record_matmul_id_m_k", "Graph: record matmul id={:?} M={} K={} N={}", id, m, k, n);
@@ -281,7 +285,7 @@ impl ComputationGraph {
         numel: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_add"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::Add { numel };
         tracing::debug!(event = "graph_record_add_id_numel", "Graph: record add id={:?} numel={}", id, numel);
@@ -312,7 +316,7 @@ impl ComputationGraph {
         numel: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_scale"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::Scale { scale, numel };
         tracing::debug!(event = "graph_record_scale_id_scale_numel", "Graph: record scale id={:?} scale={} numel={}", id, scale, numel);
@@ -342,7 +346,7 @@ impl ComputationGraph {
         numel: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_relu"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::ReLU { numel };
         tracing::debug!(event = "graph_record_relu_id_numel", "Graph: record relu id={:?} numel={}", id, numel);
@@ -373,7 +377,7 @@ impl ComputationGraph {
         eps: f32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_rmsnorm"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::RmsNorm { hidden_dim, eps };
         tracing::debug!(event = "graph_record_rmsnorm_id_hidden_dim", "Graph: record rmsnorm id={:?} hidden_dim={} eps={}", id, hidden_dim, eps);
@@ -404,7 +408,7 @@ impl ComputationGraph {
         cols: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_softmax"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::Softmax { rows, cols };
         tracing::debug!(event = "graph_record_softmax_id_rows_cols", "Graph: record softmax id={:?} rows={} cols={}", id, rows, cols);
@@ -437,7 +441,7 @@ impl ComputationGraph {
         out_features: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_linear"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let mut inputs = vec![input_id, weight_id];
         if let Some(bid) = bias_id {
@@ -474,7 +478,7 @@ impl ComputationGraph {
         hidden_dim: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_embedding"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::Embedding { vocab_size, hidden_dim };
         tracing::debug!(event = "graph_record_embedding_id_vocab_dim", "Graph: record embedding id={:?} vocab={} dim={}", id, vocab_size, hidden_dim);
@@ -506,7 +510,7 @@ impl ComputationGraph {
         vocab_size: u32,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(&self.device, &self.queue, output_buf.size(), Some("grad_loss"))?;
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::Loss { batch_size, vocab_size };
         tracing::debug!(event = "graph_record_loss_id_batch_vocab", "Graph: record loss id={:?} batch={} vocab={}", id, batch_size, vocab_size);
@@ -777,18 +781,41 @@ impl ComputationGraph {
         self.nodes.retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
     }
 
-    pub fn zero_all_grads(&self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
+    pub fn zero_all_grads(&mut self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
+        let max_size = self
+            .nodes
+            .values()
+            .filter(|node| node.requires_grad)
+            .map(|node| node.grad.size())
+            .max()
+            .unwrap_or(0);
+        if max_size == 0 {
+            return Ok(());
+        }
+        // One device zero buffer, reused for every node. The old code created
+        // and uploaded a fresh host zero buffer of each gradient's size for
+        // every node on every backward step.
+        let need_new = self
+            .zero_source
+            .as_ref()
+            .map(|buf| buf.size() < max_size)
+            .unwrap_or(true);
+        if need_new {
+            self.zero_source =
+                Some(GpuBuffer::zeros(&self.device, &self.queue, max_size, Some("zero_source"))?);
+        }
+        let zero = self.zero_source.as_ref().expect("zero source");
         for (_id, node) in &self.nodes {
-            if node.requires_grad {
-                self.zero_buffer(encoder, &node.grad)?;
+            if node.requires_grad && node.grad.size() > 0 {
+                encoder.copy_buffer_to_buffer(
+                    zero.buffer(),
+                    0,
+                    node.grad.buffer(),
+                    0,
+                    node.grad.size() as u64,
+                );
             }
         }
-        Ok(())
-    }
-
-    fn zero_buffer(&self, encoder: &mut wgpu::CommandEncoder, buf: &GpuBuffer) -> Result<()> {
-        let zero_buf = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some("zero_temp"))?;
-        encoder.copy_buffer_to_buffer(zero_buf.buffer(), 0, buf.buffer(), 0, buf.size() as u64);
         Ok(())
     }
 }
