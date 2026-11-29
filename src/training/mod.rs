@@ -15,6 +15,7 @@ pub mod shadow_weights;
 pub mod bit_moe;
 pub mod f32_trainer;
 pub mod train_loop;
+pub mod master_free;
 pub mod export;
 pub mod gpu_trainer;
 pub mod gpu_train_loop;

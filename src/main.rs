@@ -160,6 +160,13 @@ enum Commands {
         /// Unused unless `--precision ternary`.
         #[arg(long, default_value_t = 64)]
         ternary_group_size: usize,
+        /// Ternary update rule: `ste` (default), `discrete` or `adapter`.
+        /// `ste` keeps the f32 latent master; `discrete` updates the integer
+        /// weights directly with only per-group scales continuous; `adapter`
+        /// freezes the ternary base and trains a low-rank f32 adapter. The
+        /// latter two are research prototypes and require `--precision ternary`.
+        #[arg(long, default_value = "ste")]
+        ternary_update: String,
         /// A HuggingFace `tokenizer.json`. Without it the built-in byte
         /// tokenizer (259 ids) is used. The model vocabulary follows this file.
         #[arg(long)]
@@ -467,14 +474,14 @@ async fn main() -> anyhow::Result<()> {
             target_tolerance, epochs, batch_size, learning_rate, data,
             data_format, chat_template, seq_len, vocab, seed, checkpoint_every,
             output, resume, log_every, lora_rank, device, precision,
-            ternary_group_size, tokenizer,
+            ternary_group_size, tokenizer, ternary_update,
         } => cmd_train(
             hidden_dim, num_blocks, block_size, heads, kv_heads, head_dim,
             intermediate, visits, experts, tie_embeddings, target_params,
             target_tolerance, epochs, batch_size, learning_rate, data,
             data_format, chat_template, seq_len, vocab, seed, checkpoint_every,
             output, resume, log_every, lora_rank, device, precision,
-            ternary_group_size, tokenizer,
+            ternary_group_size, tokenizer, ternary_update,
         ).await,
         Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
@@ -662,8 +669,10 @@ async fn cmd_train(
     precision: String,
     ternary_group_size: usize,
     tokenizer_path: Option<String>,
+    ternary_update: String,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
+    use ferrisres::training::master_free::{MasterFreeConfig, TernaryUpdate};
     use ferrisres::training::ternary::{Precision, TernaryConfig};
     use ferrisres::training::train_loop::TrainOptions;
 
@@ -676,6 +685,21 @@ async fn cmd_train(
     }
 
     let precision: Precision = precision.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
+    let ternary_update: TernaryUpdate = ternary_update
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("{}", e))?;
+    if ternary_update != TernaryUpdate::Ste {
+        anyhow::ensure!(
+            precision == Precision::Ternary,
+            "--ternary-update {} requires --precision ternary",
+            ternary_update.as_str()
+        );
+        anyhow::ensure!(
+            device == "cpu",
+            "--ternary-update {} is a CPU prototype; --device gpu supports only ste",
+            ternary_update.as_str()
+        );
+    }
     if precision == Precision::Ternary {
         TernaryConfig::with_group_size(ternary_group_size)
             .validate()
@@ -861,7 +885,21 @@ async fn cmd_train(
     };
 
     let report = match device.as_str() {
-        "cpu" => ferrisres::training::train_loop::run(&options, &tokens)?,
+        "cpu" => {
+            if ternary_update == TernaryUpdate::Ste {
+                ferrisres::training::train_loop::run(&options, &tokens)?
+            } else {
+                ferrisres::training::master_free::run(
+                    &options,
+                    &tokens,
+                    MasterFreeConfig {
+                        update: ternary_update,
+                        group_size: ternary_group_size,
+                        ..MasterFreeConfig::default()
+                    },
+                )?
+            }
+        }
         "gpu" => {
             anyhow::ensure!(
                 config.visits == 1 && config.experts == 1 && !config.tie_embeddings,
