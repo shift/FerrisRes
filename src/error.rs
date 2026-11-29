@@ -19,6 +19,11 @@ pub enum FerrisResError {
 
     #[error("Not supported: {0}")]
     Unsupported(String),
+
+    /// A checkpoint was trained at a different precision than the run that
+    /// tries to resume it. Mixing them silently would train a different model.
+    #[error("precision mismatch: {0}")]
+    PrecisionMismatch(String),
 }
 
 impl From<std::io::Error> for FerrisResError {

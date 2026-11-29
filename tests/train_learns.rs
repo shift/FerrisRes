@@ -49,6 +49,8 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         output,
         resume: None,
         log_every: 0,
+        precision: ferrisres::training::ternary::Precision::F32,
+        ternary_group_size: 64,
     }
 }
 

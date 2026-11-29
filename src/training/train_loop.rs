@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{FerrisResError, Result};
 
 use super::f32_trainer::{Adam, F32BlockConfig, F32Config, F32Model, Gradients};
+use super::ternary::{self, Precision, TernaryConfig, TernaryTensor};
 
 /// Everything the loop needs that is not the token stream itself.
 #[derive(Debug, Clone)]
@@ -45,6 +46,12 @@ pub struct TrainOptions {
     pub resume: Option<PathBuf>,
     /// Log one loss line every N steps. Zero logs only the first and last.
     pub log_every: u64,
+    /// Precision the model is trained in. `F32` is the historical path.
+    /// `Bf16`/`Ternary` keep a full-precision master and derive the forward
+    /// weights, so gradients flow through the quantiser (STE).
+    pub precision: Precision,
+    /// Weights sharing one ternary scale (64 or 128). Unused for f32/bf16.
+    pub ternary_group_size: usize,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -68,7 +75,7 @@ pub struct TrainReport {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -80,10 +87,15 @@ const ADAM_EPS: f32 = 1e-8;
 pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
     let cfg = options.config;
+    let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
+    ternary_config
+        .validate()
+        .map_err(FerrisResError::Shape)?;
 
     let (mut model, mut adam, start_step) = match &options.resume {
         Some(path) => {
-            let (model, adam, step) = load_checkpoint(path)?;
+            let (model, adam, step, checkpoint_precision) = load_checkpoint(path)?;
+            ensure_precision(path, checkpoint_precision, options.precision)?;
             if model.config != cfg {
                 return Err(FerrisResError::Shape(format!(
                     "checkpoint {} has config {:?} but the CLI flags build {:?}",
@@ -119,6 +131,14 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
 
     let mut initial_loss = f32::NAN;
     let mut final_loss = f32::NAN;
+    // The shipping-precision copy is rebuilt from the master after every
+    // optimizer step. f32 keeps no copy at all, so the historical path pays
+    // nothing.
+    let mut forward_model = if options.precision.is_transformed() {
+        Some(precision_copy(&model, options.precision, ternary_config))
+    } else {
+        None
+    };
 
     for step in (start_step + 1)..=total_step {
         let step_started = std::time::Instant::now();
@@ -130,6 +150,13 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let window = ((step - 1) % windows_per_epoch as u64) as usize;
         let mut grads = Gradients::zeros(&cfg);
         let mut step_loss = 0.0f32;
+        // The master weights stay full precision; the forward/backward pass
+        // runs on the shipping-precision copy. Gradients computed there are
+        // applied to the master unchanged, which is the STE.
+        let compute_model = forward_model.as_ref().unwrap_or(&model);
+        let should_log = options.log_every > 0
+            && (step % options.log_every == 0 || step == total_step);
+        let mut layer_output_norms: Vec<f32> = Vec::new();
 
         for b in 0..options.batch_size {
             let window = (window + b) % windows_per_epoch;
@@ -137,8 +164,15 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             let input = &tokens[begin..begin + options.seq_len];
 
             let t = std::time::Instant::now();
-            let (logits, cache) = model.forward(input);
+            let (logits, cache) = compute_model.forward(input);
             ms_forward += t.elapsed().as_secs_f64() * 1e3;
+            if should_log && b + 1 == options.batch_size {
+                layer_output_norms = cache
+                    .layers
+                    .iter()
+                    .map(|layer| ternary::l2_norm(&layer.x_out))
+                    .collect();
+            }
             let t = std::time::Instant::now();
             // `cross_entropy` shifts internally; a pre-shifted slice made the
             // gradient and the logged loss predict two tokens ahead.
@@ -152,7 +186,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             }
             step_loss += loss;
             let t = std::time::Instant::now();
-            let gradients = model.backward(&cache, &d_logits);
+            let gradients = compute_model.backward(&cache, &d_logits);
             ms_backward += t.elapsed().as_secs_f64() * 1e3;
             grads.accumulate(&gradients, 1.0 / options.batch_size as f32);
         }
@@ -166,10 +200,16 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let t = std::time::Instant::now();
         adam.step(&mut model, &grads, options.learning_rate, ADAM_BETA1, ADAM_BETA2, ADAM_EPS);
         ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
+        // Refresh the quantised copy from the updated master so the next
+        // forward pass sees the optimizer's result (STE, not post-hoc
+        // conversion).
+        if let Some(copy) = forward_model.as_mut() {
+            *copy = precision_copy(&model, options.precision, ternary_config);
+        }
 
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
-            save_checkpoint(&options.output, &model, &adam, step)?;
+            save_checkpoint(&options.output, &model, &adam, step, options.precision)?;
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
             tracing::info!(
                 event = "checkpoint_saved_step_path",
@@ -207,10 +247,18 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                 ms_optimizer,
                 ms_checkpoint
             );
+            if options.precision == Precision::Ternary {
+                log_ternary_stats(
+                    step,
+                    forward_model.as_ref().unwrap_or(&model),
+                    ternary_config,
+                    &layer_output_norms,
+                );
+            }
         }
     }
 
-    save_checkpoint(&options.output, &model, &adam, total_step)?;
+    save_checkpoint(&options.output, &model, &adam, total_step, options.precision)?;
 
     let report = TrainReport {
         initial_loss,
@@ -274,23 +322,119 @@ fn params_fingerprint(model: &F32Model) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// Precision helpers
+// ---------------------------------------------------------------------------
+
+/// Copy `model` and replace every eligible tensor with its forward-only
+/// shipping-precision value. The original (master) model is not touched.
+fn precision_copy(
+    model: &F32Model,
+    precision: Precision,
+    config: TernaryConfig,
+) -> F32Model {
+    let mut copy = model.clone();
+    for (name, values) in copy.tensors_mut() {
+        if let Some(transformed) = ternary::forward_weight(&name, values, precision, config) {
+            values.copy_from_slice(&transformed);
+        }
+    }
+    copy
+}
+
+/// One line per layer with the fraction of zero ternary weights and the norm
+/// of the layer's output from the most recent forward pass. A layer drifting
+/// to all-zero is visible as `zero_fraction -> 1` together with a collapsing
+/// `output_norm`.
+fn log_ternary_stats(
+    step: u64,
+    model: &F32Model,
+    config: TernaryConfig,
+    layer_output_norms: &[f32],
+) {
+    for (layer, params) in model.layers.iter().enumerate() {
+        let weights: [&[f32]; 7] = [
+            &params.q,
+            &params.k,
+            &params.v,
+            &params.o,
+            &params.gate,
+            &params.up,
+            &params.down,
+        ];
+        let mut zeros = 0usize;
+        let mut total = 0usize;
+        for values in weights {
+            let quantised = TernaryTensor::quantise(values, config);
+            zeros += quantised.values.iter().filter(|&&v| v == 0).count();
+            total += quantised.values.len();
+        }
+        let zero_fraction = if total == 0 {
+            0.0
+        } else {
+            zeros as f32 / total as f32
+        };
+        let output_norm = layer_output_norms.get(layer).copied().unwrap_or(f32::NAN);
+        tracing::info!(
+            event = "ternary_layer_stats",
+            step,
+            layer,
+            zero_fraction,
+            output_norm,
+            "ternary layer: step={} layer={} zero_fraction={:.4} output_norm={:.4}",
+            step,
+            layer,
+            zero_fraction,
+            output_norm
+        );
+    }
+}
+
+/// Refuse to resume a checkpoint trained at a different precision. Named
+/// error rather than silently mixing a ternary master with an f32 run.
+fn ensure_precision(
+    path: &Path,
+    checkpoint: Precision,
+    requested: Precision,
+) -> Result<()> {
+    if checkpoint != requested {
+        return Err(FerrisResError::PrecisionMismatch(format!(
+            "checkpoint {} was trained with --precision {} but this run uses --precision {}; refusing to mix precisions",
+            path.display(),
+            checkpoint,
+            requested
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Checkpoint format
 // ---------------------------------------------------------------------------
 //
-// Version 1, little-endian throughout:
+// Version 2, little-endian throughout:
 //
-//   magic[8] = "FRTRAIN1", version u32, step u64
+//   magic[8] = "FRTRAIN1", version u32, step u64, precision u32
 //   config: 8 x u64 (hidden, layers, heads, kv_heads, head_dim, intermediate,
 //           vocab, max_seq) + rope_theta f32 + eps f32
 //   block: num_blocks u64, layers_per_block u64, boundary count u64, boundaries
 //   tensors: count u64, then name (len u64 + UTF-8), element count u64, f32s
 //   adam: t u32, m (len u64 + f32s), v (len u64 + f32s)
 //
+// Version 1 had no precision field; it is read as `f32`. Version 2 writes the
+// `Precision::code()` and still stores the full-precision master weights, so a
+// ternary run can be resumed without re-quantising a quantised checkpoint.
+//
 // The GPU [`super::checkpointing::CheckpointStore`] is activation
 // checkpointing for the wgpu model, so it does not fit this CPU trainer; the
 // parameter layout below is the same stable one `F32Model::tensors` exposes.
 
-pub(crate) fn save_checkpoint(path: &Path, model: &F32Model, adam: &Adam, step: u64) -> Result<()> {
+pub(crate) fn save_checkpoint(
+    path: &Path,
+    model: &F32Model,
+    adam: &Adam,
+    step: u64,
+    precision: Precision,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -302,6 +446,7 @@ pub(crate) fn save_checkpoint(path: &Path, model: &F32Model, adam: &Adam, step: 
     w.write_all(CHECKPOINT_MAGIC)?;
     write_u32(&mut w, CHECKPOINT_VERSION)?;
     write_u64(&mut w, step)?;
+    write_u32(&mut w, precision.code())?;
     write_config(&mut w, &model.config)?;
     write_u64(&mut w, model.block_config.num_blocks as u64)?;
     write_u64(&mut w, model.block_config.layers_per_block as u64)?;
@@ -325,7 +470,7 @@ pub(crate) fn save_checkpoint(path: &Path, model: &F32Model, adam: &Adam, step: 
     Ok(())
 }
 
-pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64)> {
+pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Precision)> {
     let file = File::open(path)?;
     let mut r = BufReader::new(file);
 
@@ -338,13 +483,26 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64)> {
         )));
     }
     let version = read_u32(&mut r)?;
-    if version != CHECKPOINT_VERSION {
+    if version != 1 && version != CHECKPOINT_VERSION {
         return Err(FerrisResError::Unsupported(format!(
-            "checkpoint version {} is not supported (expected {})",
+            "checkpoint version {} is not supported (expected 1 or {})",
             version, CHECKPOINT_VERSION
         )));
     }
     let step = read_u64(&mut r)?;
+    let precision = if version >= 2 {
+        let code = read_u32(&mut r)?;
+        Precision::from_code(code).ok_or_else(|| {
+            FerrisResError::Shape(format!(
+                "checkpoint {} records unknown precision code {}",
+                path.display(),
+                code
+            ))
+        })?
+    } else {
+        // Version 1 predates precision selection: its weights are f32.
+        Precision::F32
+    };
     let config = read_config(&mut r)?;
     let block_config = F32BlockConfig {
         num_blocks: read_u64(&mut r)? as usize,
@@ -393,7 +551,7 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64)> {
     read_f32_slice(&mut r, &mut v, "adam.v")?;
 
     let adam = Adam { m, v, t: adam_t };
-    Ok((model, adam, step))
+    Ok((model, adam, step, precision))
 }
 
 fn write_config<W: Write>(w: &mut W, cfg: &F32Config) -> std::io::Result<()> {

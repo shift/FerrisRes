@@ -122,6 +122,16 @@ enum Commands {
         /// `WGPU_ADAPTER_INDEX` selects the adapter for `gpu`.
         #[arg(long, default_value = "cpu")]
         device: String,
+        /// Training precision: `f32` (default), `bf16` or `ternary`.
+        /// `bf16` and `ternary` keep an f32 master and train through a
+        /// straight-through estimator; quantised post-hoc conversion is not
+        /// used.
+        #[arg(long, default_value = "f32")]
+        precision: String,
+        /// Weights sharing one ternary scale: `64` (default) or `128`.
+        /// Unused unless `--precision ternary`.
+        #[arg(long, default_value_t = 64)]
+        ternary_group_size: usize,
         /// A HuggingFace `tokenizer.json`. Without it the built-in byte
         /// tokenizer (259 ids) is used. The model vocabulary follows this file.
         #[arg(long)]
@@ -427,12 +437,12 @@ async fn main() -> anyhow::Result<()> {
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
             seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            tokenizer,
+            precision, ternary_group_size, tokenizer,
         } => cmd_train(
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
             seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            tokenizer,
+            precision, ternary_group_size, tokenizer,
         ).await,
         Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
@@ -608,9 +618,12 @@ async fn cmd_train(
     log_every: u64,
     lora_rank: Option<usize>,
     device: String,
+    precision: String,
+    ternary_group_size: usize,
     tokenizer_path: Option<String>,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
+    use ferrisres::training::ternary::{Precision, TernaryConfig};
     use ferrisres::training::train_loop::TrainOptions;
 
     if let Some(rank) = lora_rank {
@@ -620,6 +633,21 @@ async fn cmd_train(
             rank
         );
     }
+
+    let precision: Precision = precision.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
+    if precision == Precision::Ternary {
+        TernaryConfig::with_group_size(ternary_group_size)
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+    }
+    info!(
+        event = "training_precision",
+        precision = precision.as_str(),
+        ternary_group_size,
+        "Training precision: {} (group size {} for ternary)",
+        precision,
+        ternary_group_size
+    );
 
     let data_path = data.as_deref().ok_or_else(|| {
         anyhow::anyhow!("--data is required: pass a text or JSONL corpus")
@@ -715,6 +743,8 @@ async fn cmd_train(
         output: std::path::PathBuf::from(&output),
         resume: resume.map(std::path::PathBuf::from),
         log_every,
+        precision,
+        ternary_group_size,
     };
 
     let report = match device.as_str() {
