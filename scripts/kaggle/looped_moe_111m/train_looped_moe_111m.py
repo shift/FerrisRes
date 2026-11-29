@@ -229,12 +229,19 @@ with CORPUS_SRC.open("rb") as fh:
     text_bytes = fh.read(4_000_000)
 TRAIN_CORPUS = WORK / "looped-corpus.txt"
 TRAIN_CORPUS.write_bytes(text_bytes)
-TOK = TOKENIZER_OUT / "tokenizer.json"
-carried = sorted(glob.glob("/kaggle/input/**/tokenizer-32k/tokenizer.json", recursive=True))
-if carried and not TOK.exists():
-    log(f"carrying tokenizer from {carried[0]}")
-    TOKENIZER_OUT.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(carried[0], TOK)
+# The documented Small shape's 110,729,480 parameters assume a 32,768-token
+# vocabulary. The repo's pinned artifact is exactly that; a tokenizer carried
+# from an input dataset has a different vocabulary (27,734 in the first run)
+# and would train a different, smaller model.
+TOK = REPO / "artifacts" / "frs-tokenizer-32k" / "0.1.0" / "tokenizer.json"
+if not TOK.exists():
+    carried = sorted(glob.glob("/kaggle/input/**/tokenizer.json", recursive=True))
+    wanted = [
+        p for p in carried if "32768" in p or "32k" in p
+    ]
+    if wanted:
+        log(f"using carried 32k tokenizer {wanted[0]}")
+        TOK = Path(wanted[0])
 if not TOK.exists():
     sample = WORK / "tokenizer-sample.txt"
     sample.write_bytes(text_bytes[: 2_000_000])
@@ -251,6 +258,7 @@ if not TOK.exists():
         timeout=1800,
     )
     (LOG_DIR / "tokenizer.log").write_text(r.stdout + r.stderr)
+    TOK = TOKENIZER_OUT / "tokenizer.json"
     if r.returncode != 0 or not TOK.exists():
         fail("tokenizer", "tokenizer train failed", r.stdout + r.stderr)
 STATE["tokenizer"] = str(TOK)

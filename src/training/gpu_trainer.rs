@@ -842,6 +842,15 @@ impl GpuModel {
         Ok((logits, loss))
     }
 
+    /// Drop every activation node from the tape. Safe once the backward pass
+    /// has run: parameter gradients live on the parameter nodes, which are
+    /// kept. The training loop calls this before allocating the accumulation
+    /// buffers, so a deep (looped) forward does not have to coexist with them.
+    pub fn clear_activations(&mut self) {
+        self.graph.clear_activations();
+        self.trace.clear();
+    }
+
     pub fn node_id(&self, name: &str) -> Option<NodeId> {
         self.trace.get(name).copied()
     }
