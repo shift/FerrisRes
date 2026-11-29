@@ -1,0 +1,15 @@
+{
+  "id": "sectionme/ferrisres-ternary-perf",
+  "title": "FerrisRes ternary perf breakdown",
+  "code_file": "train_ternary_perf.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "sectionme/ferrisres-pile-60k"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
