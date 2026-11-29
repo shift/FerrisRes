@@ -2656,6 +2656,7 @@ mod tests {
             hidden_dim: h,
             vocab_size: cfg.vocab,
             num_layers: cfg.num_layers,
+            visits: 1,
             final_logit_softcapping: None,
             ple_model_projection: None,
             ple_projection_norm: None,
@@ -2872,6 +2873,47 @@ mod tests {
             "inter-block output differs from the q·key reference by {}",
             max_diff
         );
+    }
+
+    /// The same gate for a looped model: the cache needs one slot per
+    /// `(visit, layer)` pair, and a visit must not attend to the previous
+    /// visit's K/V.
+    #[test]
+    fn cpu_prefill_decode_matches_forward_looped() {
+        use crate::inference::student_kv_cache::ModelKVCache;
+
+        let mut cfg = two_block_config();
+        cfg.visits = 2;
+        let block = F32BlockConfig::plain();
+        let mut cpu = cpu_dense_block_model(&cfg, &block, 0xC0FF_EE05);
+        cpu.visits = cfg.visits;
+        let tokens: Vec<u32> = vec![1, 4, 2, 7, 0, 3];
+
+        let full = cpu.forward(&tokens);
+
+        let kv_dims = vec![cfg.kv_dim(); cfg.num_layers];
+        let mut cache = ModelKVCache::new(
+            cfg.num_layers,
+            cfg.hidden,
+            &kv_dims,
+            block.layers_per_block,
+            0,
+        );
+
+        let mut step_logits: Vec<Vec<f32>> = Vec::new();
+        step_logits.push(cpu.forward_prefill(&tokens[..1], &mut cache));
+        for &tok in &tokens[1..] {
+            step_logits.push(cpu.forward_decode(tok, &mut cache));
+        }
+        assert_eq!(cache.layers.len(), cfg.num_layers * cfg.visits);
+
+        let mut max_diff = 0.0f32;
+        for t in 0..tokens.len() {
+            for j in 0..cfg.vocab {
+                max_diff = max_diff.max((full[t * cfg.vocab + j] - step_logits[t][j]).abs());
+            }
+        }
+        assert!(max_diff <= 1e-4, "looped prefill/decode differs by {max_diff}");
     }
 
     /// Prefill the first token, then decode the rest one token at a time; the

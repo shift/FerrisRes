@@ -80,6 +80,140 @@ fn device() -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
     )
 }
 
+/// Looped depth, top-1 MoE and a tied head in one tiny model. This is the
+/// gate the real Small shape relies on: the GPU must reproduce the CPU oracle
+/// when the stored stack runs twice, two experts route per token, and the LM
+/// head is the embedding table.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn looped_moe_tied_matches_cpu_forward_and_gradients() {
+    let cfg = F32Config {
+        hidden: 64,
+        num_layers: 2,
+        num_heads: 4,
+        num_kv_heads: 1,
+        head_dim: 16,
+        intermediate: 128,
+        vocab: 48,
+        max_seq: 12,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 2,
+        experts: 2,
+        tie_embeddings: true,
+    };
+    let seed = 0x5EED_1234u64;
+    let toks = tokens(cfg.vocab, 10, 7);
+    let (dev, queue) = device();
+
+    let cpu = F32Model::new_random(cfg, seed);
+    let mut gpu = GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu)
+        .expect("upload model");
+    assert!(cpu.tensors().iter().all(|(n, _)| n != "lm_head"), "tied model stores no head");
+    assert!(!cpu.layers[0].router.is_empty(), "routed model has a router");
+
+    let (cpu_logits, cpu_cache) = cpu.forward(&toks);
+    let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    let gpu_logits = gpu
+        .read_logits(logits_node, toks.len() * cfg.vocab)
+        .expect("read logits");
+    let logit_err = max_abs(&gpu_logits, &cpu_logits);
+    eprintln!("PARITY looped_moe_tied logits max_abs={logit_err:.3e}");
+    // Localise a mismatch to one activation of the first layer application.
+    {
+        let h = cfg.hidden;
+        let checks: [(&str, &[f32], usize); 5] = [
+            ("S0.L0.h_attn", &cpu_cache.layers[0].h_attn, toks.len() * h),
+            ("S0.L0.x_mid", &cpu_cache.layers[0].x_mid, toks.len() * h),
+            ("S0.L0.ffn_out", &cpu_cache.layers[0].ffn_out, toks.len() * h),
+            ("S0.L0.x_out", &cpu_cache.layers[0].x_out, toks.len() * h),
+            ("S2.L0.x_out", &cpu_cache.layers[2].x_out, toks.len() * h),
+        ];
+        for (name, want, len) in checks {
+            if let Some(id) = gpu.node_id(name) {
+                let got = gpu.read_logits(id, len).expect("read");
+                eprintln!("TRACE {name} max_abs={:.3e}", max_abs(&got, want));
+            } else {
+                eprintln!("TRACE {name} MISSING");
+            }
+        }
+        if let Some(id) = gpu.node_id("h_final") {
+            let got = gpu.read_logits(id, toks.len() * h).unwrap();
+            eprintln!("TRACE h_final max_abs={:.3e}", max_abs(&got, &cpu_cache.h_final));
+        }
+    }
+
+    assert!(logit_err < 1e-3, "logits differ by {logit_err}");
+
+    let (cpu_ce, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+    let gpu_ce = F32Model::cross_entropy(&gpu_logits, &toks, cfg.vocab).0;
+    eprintln!("PARITY looped_moe_tied loss cpu={cpu_ce:.6} gpu={gpu_ce:.6}");
+    assert!((cpu_ce - gpu_ce).abs() < 1e-4, "loss differs");
+
+    let cpu_grads = cpu.backward(&cpu_cache, &d_logits);
+    gpu.backward(loss_node).expect("gpu backward");
+
+    let mut worst_rel = 0.0f32;
+    let mut worst_rel_name = String::new();
+    let mut worst_abs = 0.0f32;
+    let mut worst_abs_name = String::new();
+    let mut checked = 0usize;
+    for (name, want) in cpu_grads.tensors() {
+        let got = gpu.read_grad(&name).expect("read grad");
+        let rel = rel_err(&got, want);
+        let abs = max_abs(&got, want);
+        if rel > worst_rel {
+            worst_rel = rel;
+            worst_rel_name = name.clone();
+        }
+        if abs > worst_abs {
+            worst_abs = abs;
+            worst_abs_name = name.clone();
+        }
+        assert!(rel < 1e-2, "gradient {name} relative L2 error {rel}");
+        assert!(abs < 1e-3, "gradient {name} absolute error {abs}");
+        checked += 1;
+    }
+    eprintln!(
+        "PARITY looped_moe_tied gradients checked={checked} worst_rel={worst_rel:.3e} \
+         ({worst_rel_name}) worst_abs={worst_abs:.3e} ({worst_abs_name})"
+    );
+
+    // The embedding receives the tied-head gradient as well as the token
+    // gather's; a tied head that dropped it would leave the head rows that
+    // never appear in the window at zero.
+    let embed_grad = gpu.read_grad("embed").expect("embed grad");
+    assert!(embed_grad.iter().any(|v| v.abs() > 1e-6), "tied head must reach the embedding");
+
+    // Every unselected expert keeps a zero gradient, and at least one expert
+    // per layer was selected (otherwise the comparison above is vacuous).
+    for layer in 0..cfg.num_layers {
+        let selected: Vec<usize> = cpu_cache
+            .layers
+            .iter()
+            .filter(|lc| lc.step % cfg.num_layers == layer)
+            .flat_map(|lc| lc.selected_experts.iter().map(|&e| e as usize))
+            .collect();
+        for e in 0..cfg.experts {
+            let name = if e == 0 {
+                format!("layer{}.gate", layer)
+            } else {
+                format!("layer{}.expert{}.gate", layer, e)
+            };
+            let grad = gpu.read_grad(&name).expect("expert grad");
+            let used = selected.iter().any(|&s| s == e);
+            if !used {
+                assert!(
+                    grad.iter().all(|v| v.abs() < 1e-12),
+                    "unselected expert {} in layer {} must have zero gradient",
+                    e,
+                    layer
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
 fn tiny_model_matches_cpu_forward_backward_and_step() {
@@ -106,20 +240,20 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
     let lc = &cpu_cache.layers[0];
     let checks: [(&str, &[f32], usize); 15] = [
         ("embed_scaled", &cpu_cache.x_embed, cfg.max_seq * h),
-        ("L0.h_attn", &lc.h_attn, cfg.max_seq * h),
-        ("L0.q_proj", &lc.q_proj, cfg.max_seq * q_dim),
-        ("L0.v_norm", &lc.v, cfg.max_seq * kv_dim),
-        ("L0.q_rope", &lc.q, cfg.max_seq * q_dim),
-        ("L0.k_rope", &lc.k, cfg.max_seq * kv_dim),
-        ("L0.attn", &lc.attn_concat, cfg.max_seq * q_dim),
-        ("L0.attn_out", &lc.attn_out, cfg.max_seq * h),
-        ("L0.post_attn", &lc.post_attn_normed, cfg.max_seq * h),
-        ("L0.x_mid", &lc.x_mid, cfg.max_seq * h),
-        ("L0.h_ffn", &lc.h_ffn, cfg.max_seq * h),
-        ("L0.gate", &lc.gate_pre, cfg.max_seq * cfg.intermediate),
-        ("L0.act", &lc.act, cfg.max_seq * cfg.intermediate),
-        ("L0.ffn_out", &lc.ffn_out, cfg.max_seq * h),
-        ("L0.x_out", &lc.x_out, cfg.max_seq * h),
+        ("S0.L0.h_attn", &lc.h_attn, cfg.max_seq * h),
+        ("S0.L0.q_proj", &lc.q_proj, cfg.max_seq * q_dim),
+        ("S0.L0.v_norm", &lc.v, cfg.max_seq * kv_dim),
+        ("S0.L0.q_rope", &lc.q, cfg.max_seq * q_dim),
+        ("S0.L0.k_rope", &lc.k, cfg.max_seq * kv_dim),
+        ("S0.L0.attn", &lc.attn_concat, cfg.max_seq * q_dim),
+        ("S0.L0.attn_out", &lc.attn_out, cfg.max_seq * h),
+        ("S0.L0.post_attn", &lc.post_attn_normed, cfg.max_seq * h),
+        ("S0.L0.x_mid", &lc.x_mid, cfg.max_seq * h),
+        ("S0.L0.h_ffn", &lc.h_ffn, cfg.max_seq * h),
+        ("S0.L0.gate", &lc.gate_pre, cfg.max_seq * cfg.intermediate),
+        ("S0.L0.act", &lc.act, cfg.max_seq * cfg.intermediate),
+        ("S0.L0.ffn_out", &lc.ffn_out, cfg.max_seq * h),
+        ("S0.L0.x_out", &lc.x_out, cfg.max_seq * h),
     ];
     for (name, want, len) in checks {
         let id = gpu.node_id(name).expect("trace node");

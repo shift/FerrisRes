@@ -862,15 +862,7 @@ async fn cmd_train(
 
     let report = match device.as_str() {
         "cpu" => ferrisres::training::train_loop::run(&options, &tokens)?,
-        "gpu" => {
-            anyhow::ensure!(
-                config.visits == 1 && config.experts == 1 && !config.tie_embeddings,
-                "--device gpu cannot express --visits {}, --experts {} or a tied head yet; refusing to drop them and train a different model (use --device cpu)",
-                config.visits,
-                config.experts
-            );
-            ferrisres::training::gpu_train_loop::run(&options, &tokens).await?
-        }
+        "gpu" => ferrisres::training::gpu_train_loop::run(&options, &tokens).await?,
         other => anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", other),
     };
 

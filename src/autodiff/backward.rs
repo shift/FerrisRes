@@ -1212,6 +1212,101 @@ impl BackwardPass {
                 )?;
             }
 
+            NodeKind::RowGather { rows, cols, indices } => {
+                let input_id = inputs[0];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (dinput, dinput_size) = Self::node_grad_info(graph, input_id)?;
+                let idx = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(indices),
+                    Some("row_gather_bwd_indices"),
+                )?;
+                self.ops.row_gather_backward(
+                    encoder,
+                    &idx,
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dinput, dinput_size),
+                    *rows,
+                    *cols,
+                )?;
+            }
+
+            NodeKind::RowScatterScale { rows, cols, indices } => {
+                let values_id = inputs[0];
+                let scale_id = inputs[1];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (values, values_size) = Self::node_buf_info(graph, values_id)?;
+                let (scale, scale_size) = Self::node_buf_info(graph, scale_id)?;
+                let (dvalues, dvalues_size) = Self::node_grad_info(graph, values_id)?;
+                let (dscale, dscale_size) = Self::node_grad_info(graph, scale_id)?;
+                let idx = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(indices),
+                    Some("row_scatter_bwd_indices"),
+                )?;
+                self.ops.row_scatter_scale_backward(
+                    encoder,
+                    &idx,
+                    &GpuBuffer::from_existing(values, values_size),
+                    &GpuBuffer::from_existing(scale, scale_size),
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dvalues, dvalues_size),
+                    &GpuBuffer::from_existing(dscale, dscale_size),
+                    *rows,
+                    *cols,
+                )?;
+            }
+
+            NodeKind::RouterTop1 { rows, experts, selected, probs } => {
+                let logits_id = inputs[0];
+                let (dgate, dgate_size) = Self::node_grad_info(graph, output_id)?;
+                let (dlogits, dlogits_size) = Self::node_grad_info(graph, logits_id)?;
+                let probs_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(probs),
+                    Some("router_top1_probs"),
+                )?;
+                let selected_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(selected),
+                    Some("router_top1_selected"),
+                )?;
+                self.ops.router_top1_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dgate, dgate_size),
+                    &probs_buf,
+                    &selected_buf,
+                    &GpuBuffer::from_existing(dlogits, dlogits_size),
+                    *rows,
+                    *experts,
+                )?;
+            }
+
+            NodeKind::TiedHead { m, k, n } => {
+                let hidden_id = inputs[0];
+                let embed_id = inputs[1];
+                let (dlogits, dlogits_size) = Self::node_grad_info(graph, output_id)?;
+                let (hidden, hidden_size) = Self::node_buf_info(graph, hidden_id)?;
+                let (embed, embed_size) = Self::node_buf_info(graph, embed_id)?;
+                let (dh, dh_size) = Self::node_grad_info(graph, hidden_id)?;
+                let (dembed, dembed_size) = Self::node_grad_info(graph, embed_id)?;
+                self.ops.tied_head_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dlogits, dlogits_size),
+                    &GpuBuffer::from_existing(embed, embed_size),
+                    &GpuBuffer::from_existing(hidden, hidden_size),
+                    &GpuBuffer::from_existing(dh, dh_size),
+                    &GpuBuffer::from_existing(dembed, dembed_size),
+                    *m,
+                    *k,
+                    *n,
+                )?;
+            }
+
             NodeKind::Parameter { .. } | NodeKind::Input { .. } => {
                 tracing::debug!(event = "backward_skipping_leaf_node", "Backward: skipping leaf node");
             }

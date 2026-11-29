@@ -425,6 +425,7 @@ fn build_model() -> CpuBlockAttnResModel {
         hidden_dim: h,
         vocab_size: MODEL_VOCAB,
         num_layers: MODEL_LAYERS,
+        visits: 1,
         final_logit_softcapping: None,
         ple_model_projection: None,
         ple_projection_norm: None,
