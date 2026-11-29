@@ -30,8 +30,9 @@ Entry: looped + MoE answer on CPU (done). Exit gates, all measured:
 1. `--device gpu` accepts `--visits 10 --experts 2 --tie-embeddings` with no `Unsupported`;
 2. **CPU/GPU parity** for that shape: forward loss and gradients within a stated tolerance,
    with the observed max delta reported;
-3. a ≤20-minute Kaggle run at `hidden 768, stored 8, visits 10, experts 2` producing a falling
-   loss and zero-fraction ~0.25.
+3. a ≤20-minute Kaggle run at `hidden 768, stored 8, experts 2` with **sampled visits**
+   `R∈{2..10}` producing a falling loss, zero-fraction ~0.25, and gate statistics that do not
+   collapse (arXiv:2611.29704, arXiv:2610.00673).
 
 Anything that says "documented limitation" in place of 1–3 is not a milestone.
 
