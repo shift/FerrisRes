@@ -225,17 +225,27 @@ pub struct WgpuCompute {
 /// Limits to request for a device, given the adapter's limits and the features
 /// we enable.
 ///
-/// `wgpu::Limits::default()` carries `max_immediate_size: 0`. If `IMMEDIATES`
-/// is enabled while that limit stays 0, every pipeline layout that declares
-/// immediate data fails validation with
+/// Start from the adapter's real limits, not `wgpu::Limits::default()`.
+/// `default()` caps `max_buffer_size` at 256 MiB and
+/// `max_storage_buffer_binding_size` at 128 MiB; a seq-1024 logits buffer is
+/// exactly 128 MiB and only fits by luck, while seq 2048 (256 MiB) is rejected
+/// on hardware that reports far more (`Buffer binding ... exceeds
+/// max_*_buffer_binding_size limit`). The trainer's 8k target needs the real
+/// numbers.
+///
+/// `wgpu::Limits::default()` also carries `max_immediate_size: 0`. If
+/// `IMMEDIATES` is enabled while that limit stays 0, every pipeline layout that
+/// declares immediate data fails validation with
 /// `Immediate data has size N which exceeds device immediate data size limit
 /// 0..0`. The adapter reports the real size (Vulkan push-constant bytes), so
 /// take it whenever the feature is on. With the feature off the limit stays 0,
 /// which is correct: no layout may declare immediate data.
 pub(crate) fn device_limits(adapter: &wgpu::Limits, features: wgpu::Features) -> wgpu::Limits {
-    let mut limits = wgpu::Limits::default();
+    let mut limits = adapter.clone();
     if features.contains(wgpu::Features::IMMEDIATES) {
         limits.max_immediate_size = adapter.max_immediate_size;
+    } else {
+        limits.max_immediate_size = 0;
     }
     limits
 }
@@ -421,7 +431,7 @@ impl WgpuCompute {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_limits, pick_adapter, sort_order};
+    use super::{device_limits, pick_adapter, sort_order, WgpuCompute};
     use wgpu::DeviceType;
 
     /// The regression this module exists for: `Limits::default()` reports no
@@ -430,6 +440,48 @@ mod tests {
     #[test]
     fn default_limits_have_no_immediate_space() {
         assert_eq!(wgpu::Limits::default().max_immediate_size, 0);
+    }
+
+    #[test]
+    fn request_device_accepts_the_adapter_limits() {
+        // Constructing the real device with the adapter's limits is the part a
+        // unit test on the function cannot cover: wgpu rejects a request it
+        // cannot satisfy. Skips (loudly) on a host with no adapter.
+        let compute = match pollster::block_on(WgpuCompute::new()) {
+            Ok(compute) => compute,
+            Err(e) => {
+                eprintln!("skipped: no adapter ({e})");
+                return;
+            }
+        };
+        let granted = compute.device().limits();
+        assert!(
+            granted.max_buffer_size >= wgpu::Limits::default().max_buffer_size,
+            "a device built from the adapter reported a smaller buffer limit than the default"
+        );
+        assert!(
+            granted.max_storage_buffer_binding_size
+                >= wgpu::Limits::default().max_storage_buffer_binding_size,
+            "binding limit was clamped below the default"
+        );
+    }
+
+    #[test]
+    fn memory_limits_come_from_the_adapter() {
+        // A T4 reports more than the defaults; the device request must keep it.
+        let adapter = wgpu::Limits {
+            max_buffer_size: 2 * 1024 * 1024 * 1024,
+            max_storage_buffer_binding_size: 2 * 1024 * 1024 * 1024,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits(&adapter, wgpu::Features::empty());
+        assert_eq!(limits.max_buffer_size, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            limits.max_storage_buffer_binding_size,
+            2 * 1024 * 1024 * 1024
+        );
+        // And the defaults really are the bottleneck this test guards.
+        assert_eq!(wgpu::Limits::default().max_buffer_size, 256 * 1024 * 1024);
     }
 
     #[test]
