@@ -13,12 +13,17 @@ use crate::compute::pipeline::WgpuCompute;
 use crate::error::{FerrisResError, Result};
 use crate::training::f32_trainer::{Adam, F32BlockConfig, F32Model};
 use crate::training::gpu_trainer::GpuModel;
+use crate::training::ternary::{Precision, TernaryConfig};
 use crate::training::train_loop::{load_checkpoint, save_checkpoint, validate, TrainOptions, TrainReport};
 
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
     let cfg = options.config;
+    let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
+    ternary_config
+        .validate()
+        .map_err(FerrisResError::Shape)?;
 
     let compute = WgpuCompute::new()
         .await
@@ -35,7 +40,15 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
     let (mut model, start_step) = match &options.resume {
         Some(path) => {
-            let (cpu_model, cpu_adam, step) = load_checkpoint(path)?;
+            let (cpu_model, cpu_adam, step, checkpoint_precision) = load_checkpoint(path)?;
+            if checkpoint_precision != options.precision {
+                return Err(FerrisResError::PrecisionMismatch(format!(
+                    "checkpoint {} was trained with --precision {} but this run uses --precision {}; refusing to mix precisions",
+                    path.display(),
+                    checkpoint_precision,
+                    options.precision
+                )));
+            }
             if cpu_model.config != cfg {
                 return Err(FerrisResError::Shape(format!(
                     "checkpoint {} has config {:?} but the CLI flags build {:?}",
@@ -50,10 +63,12 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                     path.display()
                 )));
             }
-            let mut model = GpuModel::from_f32_model(
+            let mut model = GpuModel::from_f32_model_with_precision(
                 std::sync::Arc::clone(&device),
                 std::sync::Arc::clone(&queue),
                 &cpu_model,
+                options.precision,
+                ternary_config,
             )?;
             restore_adam(&mut model, &cpu_model, &cpu_adam)?;
             tracing::info!(
@@ -65,11 +80,13 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             (model, step)
         }
         None => (
-            GpuModel::new(
+            GpuModel::new_with_precision(
                 std::sync::Arc::clone(&device),
                 std::sync::Arc::clone(&queue),
                 cfg,
                 options.seed,
+                options.precision,
+                ternary_config,
             )?,
             0,
         ),
@@ -141,11 +158,14 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         let t = std::time::Instant::now();
         model.step_accumulated(options.learning_rate, options.batch_size as u32)?;
         model.reset_accumulators()?;
+        // Refresh the forward-only weights from the updated f32 master. The
+        // next forward pass therefore trains through the quantiser (STE).
+        model.refresh_forward_weights()?;
         ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
 
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
-            save_gpu_checkpoint(&options.output, &model, step)?;
+            save_gpu_checkpoint(&options.output, &model, step, options.precision)?;
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
         }
 
@@ -181,10 +201,26 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 ms_optimizer,
                 ms_checkpoint
             );
+            if options.precision == Precision::Ternary {
+                for (layer, zero_fraction, output_norm) in model.ternary_layer_stats()? {
+                    tracing::info!(
+                        event = "ternary_layer_stats",
+                        step,
+                        layer,
+                        zero_fraction,
+                        output_norm,
+                        "ternary layer: step={} layer={} zero_fraction={:.4} output_norm={:.4}",
+                        step,
+                        layer,
+                        zero_fraction,
+                        output_norm
+                    );
+                }
+            }
         }
     }
 
-    save_gpu_checkpoint(&options.output, &model, total_step)?;
+    save_gpu_checkpoint(&options.output, &model, total_step, options.precision)?;
 
     let after = model.read_param("embed")?;
     let report = TrainReport {
@@ -208,7 +244,12 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
 /// Build the `FRTRAIN1` writer's [`Adam`] from the GPU optimizer state. Reads
 /// one tensor at a time; only called at checkpoint boundaries.
-fn save_gpu_checkpoint(path: &PathBuf, model: &GpuModel, step: u64) -> Result<()> {
+fn save_gpu_checkpoint(
+    path: &PathBuf,
+    model: &GpuModel,
+    step: u64,
+    precision: Precision,
+) -> Result<()> {
     let cpu = model.to_f32_model()?;
     let mut m = Vec::with_capacity(cpu.param_count());
     let mut v = Vec::with_capacity(cpu.param_count());
@@ -222,7 +263,7 @@ fn save_gpu_checkpoint(path: &PathBuf, model: &GpuModel, step: u64) -> Result<()
         v,
         t: model.adam.timestep(),
     };
-    save_checkpoint(path, &cpu, &adam, step)?;
+    save_checkpoint(path, &cpu, &adam, step, precision)?;
     tracing::info!(
         event = "checkpoint_saved_step_path",
         "Checkpoint saved: step={} path={}",

@@ -25,6 +25,7 @@ use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
 use crate::training::f32_trainer::{F32Config, F32Model};
 use crate::training::optimizer::AdamOptimizer;
+use crate::training::ternary::{self, Precision, TernaryConfig};
 
 /// Reads a buffer back as f32. The controller needs logits and checkpoints on
 /// the CPU; no activation leaves the device during a training step.
@@ -46,7 +47,18 @@ pub struct GpuModel {
     backward: BackwardPass,
     /// One buffer per parameter, in `F32Model::tensors` order. The graph holds
     /// a second handle to the same allocation, so updating either updates both.
+    /// This is the **master** copy the optimizer updates; it stays f32.
     weights: BTreeMap<String, GpuBuffer>,
+    /// Shipping-precision copies used only as forward inputs. Empty for
+    /// `--precision f32`. The matmul reads this buffer, while the graph records
+    /// the master parameter node, so the backward pass accumulates the STE
+    /// gradient into the master's gradient buffer.
+    forward_weights: BTreeMap<String, GpuBuffer>,
+    /// Per-layer zero fraction of ternary weights, refreshed with the forward
+    /// weights so the diagnostic does not need a second readback.
+    ternary_zero_fractions: BTreeMap<usize, f32>,
+    precision: Precision,
+    ternary_config: TernaryConfig,
     param_nodes: BTreeMap<String, NodeId>,
     param_order: Vec<String>,
     /// Gradient accumulation across `batch_size` windows.
@@ -64,8 +76,26 @@ impl GpuModel {
         config: F32Config,
         seed: u64,
     ) -> Result<Self> {
+        Self::new_with_precision(device, queue, config, seed, Precision::F32, TernaryConfig::default())
+    }
+
+    /// As [`Self::new`], with an explicit training precision.
+    pub fn new_with_precision(
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        config: F32Config,
+        seed: u64,
+        precision: Precision,
+        ternary_config: TernaryConfig,
+    ) -> Result<Self> {
         let model = F32Model::new_random(config, seed);
-        Self::from_f32_model(device, queue, &model)
+        Self::from_f32_model_with_precision(
+            device,
+            queue,
+            &model,
+            precision,
+            ternary_config,
+        )
     }
 
     /// Upload a CPU model's parameters. Both paths therefore start from the
@@ -74,6 +104,24 @@ impl GpuModel {
         device: Arc<Device>,
         queue: Arc<Queue>,
         model: &F32Model,
+    ) -> Result<Self> {
+        Self::from_f32_model_with_precision(
+            device,
+            queue,
+            model,
+            Precision::F32,
+            TernaryConfig::default(),
+        )
+    }
+
+    /// Upload a CPU model's parameters as f32 master weights and derive the
+    /// forward-only shipping-precision copies.
+    pub fn from_f32_model_with_precision(
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        model: &F32Model,
+        precision: Precision,
+        ternary_config: TernaryConfig,
     ) -> Result<Self> {
         if model.block_config != crate::training::f32_trainer::F32BlockConfig::plain() {
             return Err(FerrisResError::Unsupported(
@@ -87,6 +135,10 @@ impl GpuModel {
         let mut graph = ComputationGraph::new(Arc::clone(&device), Arc::clone(&queue));
 
         let mut weights = BTreeMap::new();
+        // For a transformed precision this holds the shipping-precision buffer
+        // registered as the graph parameter, so backward uses the same weights
+        // the forward pass used. The master stays optimizer-only.
+        let mut forward_weights = BTreeMap::new();
         let mut param_nodes = BTreeMap::new();
         let mut param_order = Vec::new();
         let mut adam = AdamOptimizer::new(
@@ -99,19 +151,42 @@ impl GpuModel {
         );
 
         for (name, values) in model.tensors() {
-            let buf = GpuBuffer::new_device_local(
+            let master = GpuBuffer::new_device_local(
                 &device,
                 &queue,
                 bytemuck::cast_slice(values),
-                Some(&format!("param_{}", name)),
+                Some(&format!("param_master_{}", name)),
             )?;
+            let param_buf = match ternary::forward_weight(
+                &name,
+                values,
+                precision,
+                ternary_config,
+            ) {
+                Some(transformed) => {
+                    let buf = GpuBuffer::new_device_local(
+                        &device,
+                        &queue,
+                        bytemuck::cast_slice(&transformed),
+                        Some(&format!("param_forward_{}", name)),
+                    )?;
+                    forward_weights.insert(name.clone(), buf.clone());
+                    buf
+                }
+                None => master.clone(),
+            };
             let numel = values.len();
-            let id = graph.add_parameter(&name, buf.clone())?;
+            let id = graph.add_parameter(&name, param_buf)?;
             adam.register_param(&name, numel)?;
             param_nodes.insert(name.clone(), id);
             param_order.push(name.clone());
-            weights.insert(name, buf);
+            weights.insert(name, master);
         }
+        let ternary_zero_fractions = if precision == Precision::Ternary {
+            layer_zero_fractions_from_cpu(model, ternary_config)
+        } else {
+            BTreeMap::new()
+        };
 
         Ok(Self {
             config: model.config,
@@ -123,6 +198,10 @@ impl GpuModel {
             elementwise,
             backward,
             weights,
+            forward_weights,
+            ternary_zero_fractions,
+            precision,
+            ternary_config,
             param_nodes,
             param_order,
             grad_acc: BTreeMap::new(),
@@ -197,6 +276,12 @@ impl GpuModel {
         self.graph.get_node(id).expect("graph node").buf().clone()
     }
 
+    /// The buffer the forward pass must read for `name`: the shipping-precision
+    /// copy when one exists, otherwise the f32 master.
+    fn weight_buf(&self, name: &str) -> &GpuBuffer {
+        self.forward_weights.get(name).unwrap_or(&self.weights[name])
+    }
+
     fn param_id(&self, name: &str) -> NodeId {
         self.param_nodes[name]
     }
@@ -236,7 +321,7 @@ impl GpuModel {
         self.matmul.dispatch(
             enc,
             &self.node_buf(input),
-            &self.weights[weight],
+            self.weight_buf(weight),
             &out,
             m as u32,
             k as u32,
@@ -272,7 +357,7 @@ impl GpuModel {
         self.ops.mul_broadcast_forward(
             enc,
             &self.node_buf(n),
-            &self.weights[weight],
+            self.weight_buf(weight),
             &out,
             rows as u32,
             dim as u32,
@@ -687,4 +772,134 @@ impl GpuModel {
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         Ok(())
     }
+
+    /// Training precision this model was built with.
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    /// Rebuild every shipping-precision forward buffer from the current master
+    /// weights. Called after each optimizer step; this is what makes the
+    /// quantiser part of training rather than a post-hoc conversion.
+    ///
+    /// The transform currently runs on the host: the master buffer is read
+    /// back, quantised, and written to the forward buffer. A device-side
+    /// quantise kernel would remove this readback, but correctness (and the
+    /// per-layer zero statistic) is established here first.
+    pub fn refresh_forward_weights(&mut self) -> Result<()> {
+        if !self.precision.is_transformed() {
+            return Ok(());
+        }
+        let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for name in &self.param_order {
+            let master = self.read_param(name)?;
+            let Some(transformed) = ternary::forward_weight(
+                name,
+                &master,
+                self.precision,
+                self.ternary_config,
+            ) else {
+                continue;
+            };
+            let buf = self.forward_weights.get_mut(name).ok_or_else(|| {
+                FerrisResError::Device(format!(
+                    "{} precision: no forward buffer registered for `{}`",
+                    self.precision, name
+                ))
+            })?;
+            self.queue
+                .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(&transformed));
+            if self.precision == Precision::Ternary {
+                if let Some(layer) = layer_index(name) {
+                    let quantised =
+                        ternary::TernaryTensor::quantise(&master, self.ternary_config);
+                    let zeros = quantised.values.iter().filter(|&&v| v == 0).count();
+                    let entry = layer_zeros.entry(layer).or_insert((0, 0));
+                    entry.0 += zeros;
+                    entry.1 += quantised.values.len();
+                }
+            }
+        }
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        self.ternary_zero_fractions = layer_zeros
+            .into_iter()
+            .map(|(layer, (zeros, total))| {
+                (
+                    layer,
+                    if total == 0 { 0.0 } else { zeros as f32 / total as f32 },
+                )
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// `(layer, zero_fraction, output_norm)` for every layer, read from the
+    /// most recent forward pass. Only meaningful for `--precision ternary`.
+    /// `output_norm` is the L2 norm of the layer's residual output, so a layer
+    /// collapsing toward all-zero shows both a zero fraction near 1 and an
+    /// output norm near 0.
+    pub fn ternary_layer_stats(&self) -> Result<Vec<(usize, f32, f32)>> {
+        let mut stats = Vec::with_capacity(self.config.num_layers);
+        for layer in 0..self.config.num_layers {
+            let zero_fraction = self
+                .ternary_zero_fractions
+                .get(&layer)
+                .copied()
+                .unwrap_or(f32::NAN);
+            let output_norm = match self.trace.get(&format!("L{}.x_out", layer)) {
+                Some(&id) => {
+                    let buf = self.graph.get_node(id).expect("trace node").buf().clone();
+                    let values = read_f32(
+                        &self.device,
+                        &self.queue,
+                        &buf,
+                        buf.size() / std::mem::size_of::<f32>(),
+                    )?;
+                    ternary::l2_norm(&values)
+                }
+                None => f32::NAN,
+            };
+            stats.push((layer, zero_fraction, output_norm));
+        }
+        Ok(stats)
+    }
+}
+
+/// `layer3.q` -> `Some(3)`.
+fn layer_index(name: &str) -> Option<usize> {
+    name.split_once('.')
+        .and_then(|(prefix, _)| prefix.strip_prefix("layer"))
+        .and_then(|index| index.parse::<usize>().ok())
+}
+
+/// Per-layer zero fraction of the ternary forward weights, computed from the
+/// CPU master at construction time.
+fn layer_zero_fractions_from_cpu(
+    model: &F32Model,
+    config: TernaryConfig,
+) -> BTreeMap<usize, f32> {
+    let mut out = BTreeMap::new();
+    for (layer, params) in model.layers.iter().enumerate() {
+        let weights: [&[f32]; 7] = [
+            &params.q,
+            &params.k,
+            &params.v,
+            &params.o,
+            &params.gate,
+            &params.up,
+            &params.down,
+        ];
+        let mut zeros = 0usize;
+        let mut total = 0usize;
+        for values in weights {
+            let quantised = ternary::TernaryTensor::quantise(values, config);
+            zeros += quantised.values.iter().filter(|&&v| v == 0).count();
+            total += quantised.values.len();
+        }
+        out.insert(
+            layer,
+            if total == 0 { 0.0 } else { zeros as f32 / total as f32 },
+        );
+    }
+    out
 }
