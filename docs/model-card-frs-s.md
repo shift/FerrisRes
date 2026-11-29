@@ -158,6 +158,10 @@ measured once for 2 B tokens, and a perplexity delta at the chosen quantisation.
   `hidden 768, 8 dense layers, no visits, no experts, 81.8M params`, trained 1,039 of
   20,284 planned steps (loss 10.61 → 7.46) before being stopped. It is a dense
   approximation and must not be labelled `frs-s`.
+- **Distribution:** private, personal use. The model and its corpus are not published, so the
+  AGPL-or-commercial question and output-attribution obligations do not attach yet. Provenance is
+  still recorded per corpus record and share-alike text is excluded, so a release build would be a
+  rebuild rather than a re-ingest if that changes.
 - Loop visits and top-1 experts are implemented on CPU (`feat/looped-trainer`) but the GPU path
   refuses that shape; until it runs, no checkpoint can be called 111M Small.
 - Visit count is a sampled range, not a constant; see `docs/research-landscape.md` §A.
