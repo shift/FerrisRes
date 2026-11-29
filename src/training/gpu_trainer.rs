@@ -810,6 +810,11 @@ impl GpuModel {
 
     /// As [`Self::refresh_forward_weights`], returning where the time went.
     ///
+    /// Only tensors that actually get a forward copy are read back. Under
+    /// `--precision ternary` the embedding and LM head stay f32, so reading
+    /// them back every step moved ~200 MiB across PCIe for nothing. The
+    /// quantised tensor is reused for the per-layer zero statistic instead of
+    /// quantising the same master twice.
     /// `read_ms`, `quantise_ms` and `upload_ms` are summed over every tensor in
     /// this refresh, so a step that refreshes none reports all zero.
     pub fn refresh_forward_weights_timed(&mut self) -> Result<RefreshStats> {
@@ -819,6 +824,9 @@ impl GpuModel {
         }
         let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         for name in &self.param_order {
+            if !self.forward_weights.contains_key(name) {
+                continue;
+            }
             let t = std::time::Instant::now();
             let master = self.read_param(name)?;
             stats.read_ms += t.elapsed().as_secs_f64() * 1e3;
@@ -826,16 +834,22 @@ impl GpuModel {
             stats.tensors += 1;
 
             let t = std::time::Instant::now();
-            let transformed = ternary::forward_weight(
-                name,
-                &master,
-                self.precision,
-                self.ternary_config,
-            );
-            stats.quantise_ms += t.elapsed().as_secs_f64() * 1e3;
-            let Some(transformed) = transformed else {
-                continue;
+            let transformed = match self.precision {
+                Precision::Bf16 => ternary::round_slice_to_bf16(&master),
+                Precision::Ternary => {
+                    let quantised = ternary::TernaryTensor::quantise(&master, self.ternary_config);
+                    if let Some(layer) = layer_index(name) {
+                        let zeros = quantised.values.iter().filter(|&&v| v == 0).count();
+                        let entry = layer_zeros.entry(layer).or_insert((0, 0));
+                        entry.0 += zeros;
+                        entry.1 += quantised.values.len();
+                    }
+                    quantised.dequantise()
+                }
+                Precision::F32 => continue,
             };
+            stats.quantise_ms += t.elapsed().as_secs_f64() * 1e3;
+
             let buf = self.forward_weights.get_mut(name).ok_or_else(|| {
                 FerrisResError::Device(format!(
                     "{} precision: no forward buffer registered for `{}`",
@@ -847,16 +861,6 @@ impl GpuModel {
                 .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(&transformed));
             stats.upload_ms += t.elapsed().as_secs_f64() * 1e3;
             stats.bytes_written += (transformed.len() * std::mem::size_of::<f32>()) as u64;
-            if self.precision == Precision::Ternary {
-                if let Some(layer) = layer_index(name) {
-                    let quantised =
-                        ternary::TernaryTensor::quantise(&master, self.ternary_config);
-                    let zeros = quantised.values.iter().filter(|&&v| v == 0).count();
-                    let entry = layer_zeros.entry(layer).or_insert((0, 0));
-                    entry.0 += zeros;
-                    entry.1 += quantised.values.len();
-                }
-            }
         }
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         self.ternary_zero_fractions = layer_zeros
