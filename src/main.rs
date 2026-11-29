@@ -77,6 +77,34 @@ enum Commands {
         /// Number of transformer layers is `num_blocks * block_size`.
         #[arg(long, default_value_t = 8)]
         block_size: usize,
+        /// Attention heads. Defaults to `hidden_dim / head_dim`.
+        #[arg(long)]
+        heads: Option<usize>,
+        /// Key/value heads (MQA uses 1). Defaults to `--heads`.
+        #[arg(long)]
+        kv_heads: Option<usize>,
+        /// Width of one attention head. 64 unless set.
+        #[arg(long, default_value_t = 64)]
+        head_dim: usize,
+        /// FFN width per expert. Defaults to `4 * hidden_dim`.
+        #[arg(long)]
+        intermediate: Option<usize>,
+        /// Applications of the stored layer stack (looped depth).
+        /// `1` is a plain transformer; the weights are shared, never copied.
+        #[arg(long, default_value_t = 1)]
+        visits: usize,
+        /// Experts per FFN block, top-1 routed. `1` is dense.
+        #[arg(long, default_value_t = 1)]
+        experts: usize,
+        /// Tie the LM head to the embedding table (one parameter tensor).
+        #[arg(long)]
+        tie_embeddings: bool,
+        /// Refuse to train when the exact parameter count differs from this
+        /// target by more than `--target-tolerance` (fraction, default 5%).
+        #[arg(long)]
+        target_params: Option<usize>,
+        #[arg(long, default_value_t = 0.05)]
+        target_tolerance: f64,
         /// Epochs to run from the resume point.
         #[arg(long, default_value_t = 1)]
         epochs: u32,
@@ -434,15 +462,19 @@ async fn main() -> anyhow::Result<()> {
             .map_err(anyhow::Error::from)
         }
         Commands::Train {
-            hidden_dim, num_blocks, block_size, epochs, batch_size,
-            learning_rate, data, data_format, chat_template, seq_len, vocab,
-            seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, tokenizer,
+            hidden_dim, num_blocks, block_size, heads, kv_heads, head_dim,
+            intermediate, visits, experts, tie_embeddings, target_params,
+            target_tolerance, epochs, batch_size, learning_rate, data,
+            data_format, chat_template, seq_len, vocab, seed, checkpoint_every,
+            output, resume, log_every, lora_rank, device, precision,
+            ternary_group_size, tokenizer,
         } => cmd_train(
-            hidden_dim, num_blocks, block_size, epochs, batch_size,
-            learning_rate, data, data_format, chat_template, seq_len, vocab,
-            seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, tokenizer,
+            hidden_dim, num_blocks, block_size, heads, kv_heads, head_dim,
+            intermediate, visits, experts, tie_embeddings, target_params,
+            target_tolerance, epochs, batch_size, learning_rate, data,
+            data_format, chat_template, seq_len, vocab, seed, checkpoint_every,
+            output, resume, log_every, lora_rank, device, precision,
+            ternary_group_size, tokenizer,
         ).await,
         Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
@@ -603,6 +635,15 @@ async fn cmd_train(
     hidden_dim: usize,
     num_blocks: usize,
     block_size: usize,
+    heads: Option<usize>,
+    kv_heads: Option<usize>,
+    head_dim: usize,
+    intermediate: Option<usize>,
+    visits: usize,
+    experts: usize,
+    tie_embeddings: bool,
+    target_params: Option<usize>,
+    target_tolerance: f64,
     epochs: u32,
     batch_size: u32,
     learning_rate: f64,
@@ -703,34 +744,106 @@ async fn cmd_train(
         );
     }
 
-    // The reference model has no batch axis, so each window is one sequence.
-    // Heads and head_dim are derived from --hidden-dim: 64-wide heads keep the
-    // defaults (8 heads at hidden 512) close to the inference model.
-    let head_dim = 64usize;
-    let num_heads = (hidden_dim / head_dim).max(1);
+    // Heads and head_dim default to 64-wide heads (8 heads at hidden 512).
+    // `--heads 16 --kv-heads 1 --head-dim 48 --intermediate 2048` is the
+    // documented MQA Small shape.
+    anyhow::ensure!(head_dim > 0 && head_dim % 2 == 0, "--head-dim must be even and > 0");
+    anyhow::ensure!(hidden_dim % head_dim == 0, "--hidden-dim must be a multiple of --head-dim");
+    let num_heads = heads.unwrap_or(hidden_dim / head_dim).max(1);
+    let num_kv_heads = kv_heads.unwrap_or(num_heads).max(1);
+    anyhow::ensure!(
+        num_heads % num_kv_heads == 0,
+        "--heads ({}) must be a multiple of --kv-heads ({})",
+        num_heads,
+        num_kv_heads
+    );
+    let intermediate = intermediate.unwrap_or(4 * hidden_dim);
+    anyhow::ensure!(visits > 0, "--visits must be > 0");
+    anyhow::ensure!(experts > 0, "--experts must be > 0");
     let config = F32Config {
         hidden: hidden_dim,
         num_layers: num_blocks.max(1) * block_size.max(1),
         num_heads,
-        num_kv_heads: num_heads,
+        num_kv_heads,
         head_dim,
-        intermediate: 4 * hidden_dim,
+        intermediate,
         vocab,
         max_seq: seq_len,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits,
+        experts,
+        tie_embeddings,
     };
     info!(
         event = "f32_model_config",
-        "f32 model: hidden={} layers={} heads={} head_dim={} intermediate={} vocab={} seq_len={}",
+        "f32 model: hidden={} stored_layers={} visits={} experts={} tied={} heads={} kv_heads={} head_dim={} intermediate={} vocab={} seq_len={}",
         config.hidden,
         config.num_layers,
+        config.visits,
+        config.experts,
+        config.tie_embeddings,
         config.num_heads,
+        config.num_kv_heads,
         config.head_dim,
         config.intermediate,
         config.vocab,
         config.max_seq
     );
+
+    // Exact parameter accounting, from the same layout the model allocates.
+    let parameter_count = config.param_count();
+    let allocated = ferrisres::training::f32_trainer::F32Model::new_random(config, seed).param_count();
+    anyhow::ensure!(
+        parameter_count == allocated,
+        "parameter accounting disagrees with the allocated model: formula {} vs tensors {}",
+        parameter_count,
+        allocated
+    );
+    println!(
+        "parameters: {} (hidden {}, stored {}, visits {}, experts {}, vocab {}, tied {})",
+        parameter_count,
+        config.hidden,
+        config.num_layers,
+        config.visits,
+        config.experts,
+        config.vocab,
+        config.tie_embeddings
+    );
+    info!(
+        event = "training_parameter_count",
+        parameters = parameter_count,
+        hidden = config.hidden,
+        stored_layers = config.num_layers,
+        visits = config.visits,
+        experts = config.experts,
+        vocab = config.vocab,
+        tie_embeddings = config.tie_embeddings,
+        "Exact parameter count: {}",
+        parameter_count
+    );
+    if let Some(target) = target_params {
+        anyhow::ensure!(
+            target > 0,
+            "--target-params must be > 0"
+        );
+        let relative = (parameter_count as f64 - target as f64).abs() / target as f64;
+        anyhow::ensure!(
+            relative <= target_tolerance,
+            "parameter count {} is {:.2}% away from --target-params {} (tolerance {:.2}%); refusing to train a shape that is not the target",
+            parameter_count,
+            relative * 100.0,
+            target,
+            target_tolerance * 100.0
+        );
+        info!(
+            event = "training_parameter_target_ok",
+            parameters = parameter_count,
+            target,
+            relative,
+            "Parameter count within target"
+        );
+    }
 
     let options = TrainOptions {
         config,
@@ -749,16 +862,25 @@ async fn cmd_train(
 
     let report = match device.as_str() {
         "cpu" => ferrisres::training::train_loop::run(&options, &tokens)?,
-        "gpu" => ferrisres::training::gpu_train_loop::run(&options, &tokens).await?,
+        "gpu" => {
+            anyhow::ensure!(
+                config.visits == 1 && config.experts == 1 && !config.tie_embeddings,
+                "--device gpu cannot express --visits {}, --experts {} or a tied head yet; refusing to drop them and train a different model (use --device cpu)",
+                config.visits,
+                config.experts
+            );
+            ferrisres::training::gpu_train_loop::run(&options, &tokens).await?
+        }
         other => anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", other),
     };
 
     info!(
         event = "training_summary_steps_lr",
-        "Training summary: resumed_from={} steps={} total_step={} initial_loss={:.6} final_loss={:.6} params_changed={} checkpoint={}",
+        "Training summary: resumed_from={} steps={} total_step={} parameters={} initial_loss={:.6} final_loss={:.6} params_changed={} checkpoint={}",
         report.resumed_from,
         report.steps_run,
         report.total_step,
+        report.parameter_count,
         report.initial_loss,
         report.final_loss,
         report.params_changed,

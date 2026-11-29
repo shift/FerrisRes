@@ -45,7 +45,7 @@ use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -96,11 +96,11 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
     let version = read_u32(&mut r)?;
-    if version != 1 && version != CHECKPOINT_VERSION {
+    if version != 1 && version != 2 && version != CHECKPOINT_VERSION {
         return Err(export_error(
             "checkpoint_version",
             format!(
-                "version {} is not supported (expected 1 or {})",
+                "version {} is not supported (expected 1, 2 or {})",
                 version, CHECKPOINT_VERSION
             ),
         ));
@@ -111,7 +111,15 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         // export is well-defined regardless; the code is validated elsewhere.
         let _precision = read_u32(&mut r)?;
     }
-    let config = read_config(&mut r)?;
+    if version >= 3 {
+        // stored layers, visits, experts, tie_embeddings; the config repeats
+        // them and is checked below by the layout.
+        let _stored_layers = read_u64(&mut r)?;
+        let _visits = read_u64(&mut r)?;
+        let _experts = read_u64(&mut r)?;
+        let _tied = read_u32(&mut r)?;
+    }
+    let config = read_config(&mut r, version)?;
     let block_config = F32BlockConfig {
         num_blocks: read_u64(&mut r)? as usize,
         layers_per_block: read_u64(&mut r)? as usize,
@@ -328,6 +336,33 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
 
 fn validate_mapping(checkpoint: &TrainedCheckpoint) -> Result<()> {
     let cfg = &checkpoint.config;
+    if cfg.visits != 1 {
+        return Err(export_error(
+            "looped_depth_not_exportable",
+            format!(
+                "checkpoint repeats its stored layers {} times (visits={}); the CPU inference layout stores one visit, so exporting it would produce a different function",
+                cfg.visits, cfg.visits
+            ),
+        ));
+    }
+    if cfg.experts != 1 {
+        return Err(export_error(
+            "moe_not_exportable",
+            format!(
+                "checkpoint has {} experts per FFN; MoE export is not implemented yet, and writing a dense artefact would drop {} expert(s)",
+                cfg.experts,
+                cfg.experts - 1
+            ),
+        ));
+    }
+    if cfg.tie_embeddings {
+        return Err(export_error(
+            "tied_head_not_exportable",
+            format!(
+                "checkpoint uses a tied LM head; the CPU inference layout expects a separate `lm_head` tensor, and duplicating the embedding would change the parameter count"
+            ),
+        ));
+    }
     if cfg.eps != CPU_RMS_EPS {
         return Err(export_error(
             "eps_not_representable",
@@ -427,7 +462,7 @@ fn tensor_layout(cfg: &F32Config) -> Vec<(String, usize)> {
     let kv_dim = cfg.kv_dim();
     let inter = cfg.intermediate;
 
-    let mut layout = Vec::with_capacity(4 + cfg.num_layers * 14);
+    let mut layout = Vec::with_capacity(4 + cfg.num_layers * (14 + 3 * cfg.experts));
     layout.push(("embed".to_string(), cfg.vocab * h));
     for layer in 0..cfg.num_layers {
         let n = |suffix: &str| format!("layer{}.{}", layer, suffix);
@@ -444,14 +479,25 @@ fn tensor_layout(cfg: &F32Config) -> Vec<(String, usize)> {
             ("gate", h * inter),
             ("up", h * inter),
             ("down", inter * h),
-            ("post_ffn_norm", h),
-            ("layer_scalar", 1),
         ] {
             layout.push((n(suffix), len));
         }
+        for e in 1..cfg.experts {
+            let en = |suffix: &str| format!("layer{}.expert{}.{}", layer, e, suffix);
+            layout.push((en("gate"), h * inter));
+            layout.push((en("up"), h * inter));
+            layout.push((en("down"), inter * h));
+        }
+        if cfg.experts > 1 {
+            layout.push((n("router"), h * cfg.experts));
+        }
+        layout.push((n("post_ffn_norm"), h));
+        layout.push((n("layer_scalar"), 1));
     }
     layout.push(("final_norm".to_string(), h));
-    layout.push(("lm_head".to_string(), h * cfg.vocab));
+    if !cfg.tie_embeddings {
+        layout.push(("lm_head".to_string(), h * cfg.vocab));
+    }
     layout.push(("attn_res_norm".to_string(), h));
     layout
 }
@@ -466,8 +512,8 @@ fn export_error(code: &str, detail: String) -> FerrisResError {
     FerrisResError::Unsupported(format!("export: {}: {}", code, detail))
 }
 
-fn read_config<R: Read>(r: &mut R) -> Result<F32Config> {
-    Ok(F32Config {
+fn read_config<R: Read>(r: &mut R, version: u32) -> Result<F32Config> {
+    let mut cfg = F32Config {
         hidden: read_u64(r)? as usize,
         num_layers: read_u64(r)? as usize,
         num_heads: read_u64(r)? as usize,
@@ -478,7 +524,16 @@ fn read_config<R: Read>(r: &mut R) -> Result<F32Config> {
         max_seq: read_u64(r)? as usize,
         rope_theta: read_f32(r)?,
         eps: read_f32(r)?,
-    })
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+    };
+    if version >= 3 {
+        cfg.visits = read_u64(r)? as usize;
+        cfg.experts = read_u64(r)? as usize;
+        cfg.tie_embeddings = read_u32(r)? != 0;
+    }
+    Ok(cfg)
 }
 
 fn read_u32<R: Read>(r: &mut R) -> Result<u32> {

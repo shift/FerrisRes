@@ -36,6 +36,9 @@ fn loss_falls_below_half_and_parameters_change() {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     };
     let tokens: Vec<u32> = (0..cfg.max_seq).map(|i| (i * 7 + 3) as u32 % cfg.vocab as u32).collect();
 
@@ -105,6 +108,9 @@ fn batched_training_still_learns() {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     };
     // Four distinct windows, so the mean of their gradients differs from the
     // last one.

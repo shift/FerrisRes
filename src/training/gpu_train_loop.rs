@@ -20,6 +20,12 @@ use crate::training::train_loop::{load_checkpoint, save_checkpoint, validate, Tr
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
     let cfg = options.config;
+    if cfg.visits != 1 || cfg.experts != 1 || cfg.tie_embeddings {
+        return Err(FerrisResError::Unsupported(format!(
+            "the GPU trainer cannot express visits={}, experts={} or tie_embeddings={}; refusing to train a different model",
+            cfg.visits, cfg.experts, cfg.tie_embeddings
+        )));
+    }
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config
         .validate()
@@ -230,6 +236,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         resumed_from: start_step,
         total_step,
         params_changed: before != after,
+        parameter_count: options.config.param_count(),
         checkpoint: options.output.clone(),
     };
     tracing::info!(

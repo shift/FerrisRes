@@ -34,6 +34,9 @@ fn config() -> F32Config {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     }
 }
 

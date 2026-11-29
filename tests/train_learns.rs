@@ -21,6 +21,9 @@ fn tiny_config() -> F32Config {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     }
 }
 
@@ -100,6 +103,68 @@ fn resume_restores_the_recorded_step() {
     assert_eq!(resumed.steps_run, 5);
     assert_eq!(resumed.total_step, 10);
     assert!(resumed.initial_loss.is_finite());
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// Two visits of the stored stack and top-1 routing with two experts must
+/// train: loss falls, the parameter count is reported, and the checkpoint
+/// records the looped/MoE shape.
+#[test]
+fn looped_moe_training_reduces_loss() {
+    let output = temp_checkpoint("looped-moe");
+    let mut opts = options(20, output.clone());
+    opts.config.visits = 2;
+    opts.config.experts = 2;
+    opts.config.tie_embeddings = true;
+    let expected_params = opts.config.param_count();
+    let report = run(&opts, &fixed_tokens()).expect("looped/MoE training failed");
+
+    println!(
+        "looped MoE: visits={} experts={} params={} initial_loss={:.6} final_loss={:.6}",
+        opts.config.visits,
+        opts.config.experts,
+        report.parameter_count,
+        report.initial_loss,
+        report.final_loss
+    );
+    assert_eq!(report.parameter_count, expected_params);
+    assert!(report.final_loss < report.initial_loss, "loss did not fall");
+    assert!(report.params_changed);
+
+    // The checkpoint carries visits/experts/tied metadata: resuming with the
+    // same shape works, and changing any of them is refused by name.
+    let mut resume = opts.clone();
+    resume.resume = Some(output.clone());
+    run(&resume, &fixed_tokens()).expect("same-shape resume failed");
+
+    for (field, mutate) in [
+        (
+            "visits",
+            (|c: &mut F32Config| c.visits = 3) as fn(&mut F32Config),
+        ),
+        ("experts", |c: &mut F32Config| c.experts = 1),
+        ("tie_embeddings", |c: &mut F32Config| c.tie_embeddings = false),
+    ] {
+        let mut changed = resume.clone();
+        mutate(&mut changed.config);
+        let err = run(&changed, &fixed_tokens()).expect_err("mismatch was accepted");
+        let text = err.to_string();
+        assert!(
+            matches!(
+                err,
+                ferrisres::error::FerrisResError::ArchitectureMismatch(_)
+            ),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains(field),
+            "error does not name `{}`: {}",
+            field,
+            text
+        );
+    }
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }
