@@ -21,7 +21,7 @@ use crate::autodiff::gpu_ops::TrainOps;
 use crate::autodiff::{BackwardPass, ComputationGraph, NodeId};
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::compute::kernels::ternary_quantise::TernaryQuantiseOp;
-use crate::compute::kernels::matmul::MatMulOp;
+use crate::compute::kernels::sgemm::SgemmOp;
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
 use crate::training::f32_trainer::{F32Config, F32Model};
@@ -65,7 +65,8 @@ pub struct GpuModel {
     queue: Arc<Queue>,
     graph: ComputationGraph,
     ops: TrainOps,
-    matmul: MatMulOp,
+    /// Register-blocked products for the training graph.
+    sgemm: SgemmOp,
     elementwise: ElementWiseOp,
     backward: BackwardPass,
     /// One buffer per parameter, in `F32Model::tensors` order. The graph holds
@@ -157,7 +158,7 @@ impl GpuModel {
             ));
         }
         let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
-        let matmul = MatMulOp::new(&device, &queue);
+        let sgemm = SgemmOp::new(&device, &queue)?;
         let elementwise = ElementWiseOp::new(&device, &queue);
         let backward = BackwardPass::new(Arc::clone(&device), Arc::clone(&queue));
         let mut graph = ComputationGraph::new(Arc::clone(&device), Arc::clone(&queue));
@@ -237,7 +238,7 @@ impl GpuModel {
             queue,
             graph,
             ops,
-            matmul,
+            sgemm,
             elementwise,
             backward,
             weights,
@@ -363,7 +364,7 @@ impl GpuModel {
         label: &str,
     ) -> Result<NodeId> {
         let out = self.alloc(m * n, label)?;
-        self.matmul.dispatch(
+        self.sgemm.dispatch_nn(
             enc,
             &self.node_buf(input),
             self.weight_buf(weight),
