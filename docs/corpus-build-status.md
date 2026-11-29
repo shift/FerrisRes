@@ -62,3 +62,17 @@ by config if a legal decision later permits them.
 Expected outcome: ~400–500 M tokens. The remaining distance to 1.56 B is a **sourcing
 decision** — a larger permissive web corpus, or accepting share-alike text — and is not
 resolved here.
+
+## Correction: the nixpkgs pin (2026-11-29)
+
+The first build pinned nixpkgs at `ac62194c…` and labelled it *"nixos-25.05 as of 2026-01-02"*.
+That is a **May-2025 branch**, roughly eighteen months stale, and inconsistent with `flake.lock`,
+which pins a 2026-04 nixpkgs. The label was wrong on its own terms.
+
+Repinned to **`nixos-26.11`** (`113c61690ba6e41a3ad5d24e97c0e34f87667543`, the current stable
+release) with the tarball's sha256 computed rather than copied, and the docs slice rebuilt
+(19,919,877 chars used against a 20,000,000 cap). The reason for the old value is recorded in the
+build script so it cannot be reverted silently.
+
+Lesson for the build generally: a pin must name a revision *and* the branch it came from, and the
+two must agree; a stale corpus source is invisible until someone checks the date.
