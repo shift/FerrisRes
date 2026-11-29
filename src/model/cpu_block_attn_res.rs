@@ -705,6 +705,9 @@ pub struct CpuBlockAttnResModel {
     pub hidden_dim: usize,
     pub vocab_size: usize,
     pub num_layers: usize,
+    /// Applications of the stored layer stack (looped depth). `1` is a plain
+    /// transformer; the stored weights are shared by every visit.
+    pub visits: usize,
     pub final_logit_softcapping: Option<f32>,
 
     // PLE model-level weights
@@ -738,11 +741,52 @@ pub struct BlockConfig {
 }
 
 impl CpuBlockAttnResModel {
+    /// LM-head logits. With a tied head (`lm_head` empty) this is
+    /// `logits[t, v] = hidden[t] . embed[v]`, i.e. `h @ embed^T`; otherwise it
+    /// is the stored `[hidden, vocab]` head. No duplicate head tensor exists
+    /// for a tied model.
+    fn head_logits(&self, hidden: &[f32], seq: usize) -> Vec<f32> {
+        let hd = self.hidden_dim;
+        let vs = self.vocab_size;
+        if !self.lm_head.is_empty() {
+            return matmul(hidden, &self.lm_head, seq, hd, vs);
+        }
+        let mut out = vec![0.0f32; seq * vs];
+        for t in 0..seq {
+            let x = &hidden[t * hd..(t + 1) * hd];
+            for v in 0..vs {
+                let w = &self.embed_tokens[v * hd..(v + 1) * hd];
+                let mut acc = 0.0f32;
+                for c in 0..hd {
+                    acc += x[c] * w[c];
+                }
+                out[t * vs + v] = acc;
+            }
+        }
+        out
+    }
+
+    /// Grow the per-layer KV cache so every loop visit has its own slots.
+    /// A visit's attention must not see the previous visit's K/V, so the slots
+    /// are per `(visit, layer)` just as the loop is.
+    fn ensure_visit_cache(&self, cache: &mut crate::inference::student_kv_cache::ModelKVCache) {
+        if self.visits <= 1 {
+            return;
+        }
+        let need = self.layers.len() * self.visits;
+        while cache.layers.len() < need {
+            let layer = &self.layers[cache.layers.len() % self.layers.len()];
+            cache.layers.push(crate::inference::student_kv_cache::LayerKVCache::new(
+                self.hidden_dim,
+                layer.num_kv_heads * layer.head_dim,
+            ));
+        }
+    }
+
     /// Full forward pass: token IDs → logits.
     pub fn forward(&self, token_ids: &[u32]) -> Vec<f32> {
         let seq = token_ids.len();
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
 
         // 1. Embedding (Gemma scales by sqrt(hidden_dim))
         let mut hidden = vec![0.0f32; seq * hd];
@@ -782,6 +826,7 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
 
+        for _visit in 0..self.visits.max(1) {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // Get PLE slice for this layer
             let ple_slice = ple_precomputed.as_ref().map(|pre| {
@@ -835,10 +880,11 @@ impl CpuBlockAttnResModel {
                 }
             }
         }
+        }
 
         // 4. Final norm + LM head
         hidden = rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = matmul(&hidden, &self.lm_head, seq, hd, vs);
+        let mut logits = self.head_logits(&hidden, seq);
 
         // 5. Final logit softcapping
         if let Some(cap) = self.final_logit_softcapping {
@@ -897,7 +943,6 @@ impl CpuBlockAttnResModel {
 
         let seq = token_ids.len();
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
 
         // Store token IDs for PLE recomputation during decode
         cache.cached_token_ids = token_ids.to_vec();
@@ -946,8 +991,11 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
         cache.block_token_count = seq;
+        self.ensure_visit_cache(cache);
 
+        for visit in 0..self.visits.max(1) {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let cache_idx = visit * self.layers.len() + layer_idx;
             let ple_slice = ple_precomputed.as_ref().map(|pre| {
                 let mut slice = vec![0.0f32; seq * ple_dim];
                 for t in 0..seq {
@@ -980,7 +1028,7 @@ impl CpuBlockAttnResModel {
             // per-layer clone); the cache append borrows them first.
             if !k_states.is_empty() {
                 timed!(kv_cache, {
-                    cache.layers[layer_idx].append_batch(&k_states, &v_states, seq);
+                    cache.layers[cache_idx].append_batch(&k_states, &v_states, seq);
                 });
                 if should_store {
                     shared_kv.insert(layer_idx, (k_states, v_states));
@@ -1002,6 +1050,7 @@ impl CpuBlockAttnResModel {
                 }
             }
         }
+        }
 
         // Store the full-prefix running sums for decode.
         cache.block_reps.clear();
@@ -1014,7 +1063,7 @@ impl CpuBlockAttnResModel {
         // 4. Final norm + LM head
         let logits = timed!(lm_head, {
             let normed = rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-            let mut logits = matmul(&normed, &self.lm_head, seq, hd, vs);
+            let mut logits = self.head_logits(&normed, seq);
             if let Some(cap) = self.final_logit_softcapping {
                 for l in logits.iter_mut() { *l = (*l / cap).tanh() * cap; }
             }
@@ -1035,7 +1084,6 @@ impl CpuBlockAttnResModel {
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
         let pos = cache.seq_len(); // Current position before appending
 
         cache.cached_token_ids.push(new_token_id);
@@ -1066,8 +1114,11 @@ impl CpuBlockAttnResModel {
 
         // 3. Per-layer decode
         let first_shared_layer = self.num_layers.saturating_sub(self.num_kv_shared_layers);
+        self.ensure_visit_cache(cache);
 
+        for visit in 0..self.visits.max(1) {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let cache_idx = visit * self.layers.len() + layer_idx;
             // PLE for this layer, single token
             let ple_input = cache.ple_prefix.as_ref().and_then(|pre| {
                 // Recompute PLE for this single token at this layer
@@ -1127,18 +1178,19 @@ impl CpuBlockAttnResModel {
             };
 
             // Append new K/V to cache
-            cache.layers[layer_idx].append(&new_k, &new_v);
+            cache.layers[cache_idx].append(&new_k, &new_v);
 
             // Get full cached K/V for attention
             let (full_k, full_v) = if is_shared {
                 let kv_source = Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
+                let kv_source = visit * self.layers.len() + kv_source;
                 if let Some(source_kv) = cache.layers.get(kv_source) {
                     source_kv.get()
                 } else {
-                    cache.layers[layer_idx].get()
+                    cache.layers[cache_idx].get()
                 }
             } else {
-                cache.layers[layer_idx].get()
+                cache.layers[cache_idx].get()
             };
             let _total_seq = full_k.len() / kv_dim;
 
@@ -1173,10 +1225,11 @@ impl CpuBlockAttnResModel {
                 }
             }
         }
+        }
 
         // 4. Final norm + LM head
         hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = matmul(&hidden, &self.lm_head, 1, hd, vs);
+        let mut logits = self.head_logits(&hidden, 1);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() { *l = (*l / cap).tanh() * cap; }
         }
@@ -1238,7 +1291,6 @@ impl CpuBlockAttnResModel {
     ) -> Vec<f32> {
         let seq = token_ids.len();
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
 
         // 1. Embedding (CPU — just a lookup)
         let mut hidden = vec![0.0f32; seq * hd];
@@ -1271,6 +1323,7 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
 
+        for _visit in 0..self.visits.max(1) {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let ple_slice = ple_precomputed.as_ref().map(|pre| {
                 let mut slice = vec![0.0f32; seq * ple_dim];
@@ -1425,10 +1478,11 @@ impl CpuBlockAttnResModel {
                 }
             }
         }
+        }
 
         // 4. Final norm + LM head (CPU — too large for GPU buffer)
         hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = matmul(&hidden, &self.lm_head, seq, hd, vs);
+        let mut logits = self.head_logits(&hidden, seq);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() { *l = (*l / cap).tanh() * cap; }
         }
@@ -3240,6 +3294,7 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
         hidden_dim: hd,
         vocab_size: vs,
         num_layers: config.num_layers,
+        visits: 1,
         final_logit_softcapping: config.final_logit_softcapping,
 
         // PLE model-level weights

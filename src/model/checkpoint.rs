@@ -50,8 +50,24 @@ pub struct BlockMoeResConfig {
     pub num_blocks: usize,
     pub layers_per_block: usize,
     pub boundary_layers: Vec<usize>,
+    /// How many times the stored layer stack is applied (looped depth).
+    /// `1` is a plain transformer; the weights are shared, never copied.
+    #[serde(default = "default_visits")]
+    pub visits: usize,
+    /// The LM head is the transposed embedding table; no `lm_head` tensor is
+    /// stored. Set by `export` for a checkpoint trained with `--tie-embeddings`.
+    #[serde(default)]
+    pub tie_embeddings: bool,
     // Per-layer config (compressed — only stores deviations from defaults)
     pub layer_configs: Vec<LayerConfig>,
+}
+
+fn default_visits() -> usize {
+    1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -66,6 +82,12 @@ pub struct LayerConfig {
     pub has_moe: bool,
     pub num_experts: usize,
     pub top_k: usize,
+    /// Divide the selected experts' weights by their sum (standard top-k
+    /// renormalisation). The reference trainer scales each top-1 expert by its
+    /// raw softmax probability, so an exported trainer checkpoint sets this to
+    /// false. Defaults to true for existing models.
+    #[serde(default = "default_true")]
+    pub moe_renormalize_topk: bool,
     pub inter_dim: usize,
 }
 
@@ -352,7 +374,13 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
 
     // Embedding
     let embed_tokens = load("embed_tokens")?;
-    let lm_head = load("lm_head")?;
+    // A tied head has no `lm_head` tensor: the forward pass multiplies by the
+    // transposed embedding table directly.
+    let lm_head = if config.tie_embeddings {
+        Vec::new()
+    } else {
+        load("lm_head")?
+    };
     let final_norm = load("final_norm")?;
 
     // Block config
@@ -406,6 +434,7 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
                 expert_down,
                 num_experts: lc.num_experts,
                 top_k: lc.top_k,
+                renormalize_topk: lc.moe_renormalize_topk,
                 intermediate_dim: lc.inter_dim,
                 hidden_dim: config.hidden_dim,
                 use_gelu: lc.use_gelu,
@@ -450,6 +479,7 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
         hidden_dim: config.hidden_dim,
         vocab_size: config.vocab_size,
         num_layers: config.num_layers,
+        visits: config.visits.max(1),
         final_logit_softcapping: config.final_logit_softcapping,
         hidden_size_per_layer_input: config.hidden_size_per_layer_input,
         num_kv_shared_layers: config.num_kv_shared_layers,
@@ -491,6 +521,7 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
             has_moe: layer.moe.is_some(),
             num_experts: layer.moe.as_ref().map(|m| m.num_experts).unwrap_or(0),
             top_k: layer.moe.as_ref().map(|m| m.top_k).unwrap_or(0),
+            moe_renormalize_topk: layer.moe.as_ref().map(|m| m.renormalize_topk).unwrap_or(true),
             inter_dim: layer.moe.as_ref().map(|m| m.intermediate_dim)
                 .or(layer.ffn_gate.as_ref().map(|g| g.out_features()))
                 .unwrap_or(0),
@@ -510,6 +541,8 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         num_blocks: model.block_config.num_blocks,
         layers_per_block: model.block_config.layers_per_block,
         boundary_layers: model.block_config.boundary_layers.clone(),
+        visits: model.visits,
+        tie_embeddings: model.lm_head.is_empty(),
         layer_configs,
     }
 }
@@ -532,6 +565,8 @@ mod tests {
             num_blocks: 7,
             layers_per_block: 5,
             boundary_layers: vec![4, 9, 14, 19, 24, 29, 34],
+            visits: 1,
+            tie_embeddings: false,
             layer_configs: vec![],
         };
         let json = serde_json::to_string(&config).unwrap();

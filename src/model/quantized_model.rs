@@ -246,6 +246,7 @@ mod tests {
             hidden_dim: hd,
             vocab_size: vs,
             num_layers,
+            visits: 1,
             final_logit_softcapping: Some(30.0),
             ple_model_projection: None,
             ple_projection_norm: None,

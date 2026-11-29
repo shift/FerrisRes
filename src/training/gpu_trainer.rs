@@ -66,6 +66,21 @@ pub struct GpuModel {
     /// Node ids from the most recent forward pass, keyed by a stable name.
     /// Tests read them back to localise a parity failure to one op.
     trace: BTreeMap<String, NodeId>,
+    /// Per-visit `x` checkpoints for `visits` too deep to keep in one graph.
+    /// Each is `[seq, hidden]` and is the only activation that survives a
+    /// visit; the backward pass rebuilds that visit and seeds it with the
+    /// upstream gradient.
+    visit_checkpoints: Vec<GpuBuffer>,
+    /// The input node that feeds the final norm/head in checkpointed mode.
+    visit_final_input: Option<NodeId>,
+    /// Last-visit per-layer output norms, captured before the graph is freed.
+    last_layer_norms: Vec<f32>,
+    /// Token window of the most recent forward, kept so the checkpointed
+    /// backward can rebuild visit 0's embedding.
+    last_tokens: Vec<u32>,
+    /// Enable visit-level checkpointing. Set from `visits` at construction and
+    /// overridable by tests.
+    checkpoint_visits: bool,
     pub adam: AdamOptimizer,
 }
 
@@ -206,6 +221,15 @@ impl GpuModel {
             param_order,
             grad_acc: BTreeMap::new(),
             trace: BTreeMap::new(),
+            visit_checkpoints: Vec::new(),
+            visit_final_input: None,
+            last_layer_norms: Vec::new(),
+            last_tokens: Vec::new(),
+            // Ten visits of Small activations do not fit in a T4's 16 GB when
+            // one graph holds every visit. Four is comfortably inside the
+            // single-graph budget; the threshold is deliberately based on the
+            // visit count, not on measured free memory.
+            checkpoint_visits: model.config.visits >= 4,
             adam,
         })
     }
@@ -284,6 +308,22 @@ impl GpuModel {
 
     fn param_id(&self, name: &str) -> NodeId {
         self.param_nodes[name]
+    }
+
+    /// Submit the work encoded so far and start a fresh encoder. Needed only
+    /// when the next graph edge depends on a value that has to be read back
+    /// (top-1 routing); the rest of the forward pass stays one submission.
+    fn flush_encoder(&mut self, enc: &mut wgpu::CommandEncoder) -> Result<()> {
+        let finished = std::mem::replace(
+            enc,
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu_train_forward_resume"),
+                }),
+        );
+        self.queue.submit(std::iter::once(finished.finish()));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        Ok(())
     }
 
     /// Wrap an add: forward dispatch, then record. `a` and `b` have `numel`
@@ -367,37 +407,17 @@ impl GpuModel {
             .record_mul_broadcast(n, wid, out, rows as u32, dim as u32)
     }
 
-    /// Record one forward pass. Returns `(logits_node, loss_node)`; the logits
-    /// node's buffer can be read back for the loss value. The tape is rebuilt
-    /// every step while parameter nodes stay put.
-    pub fn forward(&mut self, tokens: &[u32]) -> Result<(NodeId, NodeId)> {
+    /// Token gather plus `sqrt(hidden)` scale. Extracted so the checkpointed
+    /// backward can rebuild visit 0's input and produce the embedding
+    /// gradient, which lives outside the stored layer stack.
+    fn embedding_forward(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        tokens: &[u32],
+        seq: usize,
+    ) -> Result<NodeId> {
         let cfg = self.config;
-        let seq = tokens.len();
-        if seq == 0 || seq > cfg.max_seq {
-            return Err(FerrisResError::Shape(format!(
-                "sequence length {} outside 1..={}",
-                seq, cfg.max_seq
-            )));
-        }
         let h = cfg.hidden;
-        let heads = cfg.num_heads;
-        let kv_heads = cfg.num_kv_heads;
-        let head_dim = cfg.head_dim;
-        let q_dim = cfg.q_dim();
-        let kv_dim = cfg.kv_dim();
-        let inter = cfg.intermediate;
-        let eps = cfg.eps;
-
-        self.graph.clear_activations();
-        self.trace.clear();
-
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu_train_forward"),
-            });
-
-        // Embedding: gather then scale by sqrt(hidden), as the CPU oracle does.
         let ids_buf = GpuBuffer::new_device_local(
             &self.device,
             &self.queue,
@@ -407,7 +427,7 @@ impl GpuModel {
         let ids = self.graph.add_input("token_ids", ids_buf)?;
         let emb = self.alloc(seq * h, "embed")?;
         self.ops.embedding_forward(
-            &mut enc,
+            enc,
             &self.node_buf(ids),
             &self.weights["embed"],
             &emb,
@@ -426,23 +446,46 @@ impl GpuModel {
         let sqrt_h = (h as f32).sqrt();
         let scaled = self.alloc(seq * h, "embed_scaled")?;
         self.elementwise
-            .dispatch_scale(&mut enc, &self.node_buf(emb), &scaled, sqrt_h, (seq * h) as u32)?;
-        let mut x = self.graph.record_scale(emb, scaled, sqrt_h, (seq * h) as u32)?;
-        self.trace.insert("embed_scaled".to_string(), x);
+            .dispatch_scale(enc, &self.node_buf(emb), &scaled, sqrt_h, (seq * h) as u32)?;
+        self.graph.record_scale(emb, scaled, sqrt_h, (seq * h) as u32)
+    }
 
+    /// Apply the stored layer stack once, from `x_in` to the scaled
+    /// output. `visit` only selects the trace names and is not otherwise
+    /// part of the maths: the same parameter nodes are reused every time.
+    fn apply_stack(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        x_in: NodeId,
+        seq: usize,
+        visit: usize,
+        trace: bool,
+    ) -> Result<NodeId> {
+        let cfg = self.config;
+        let h = cfg.hidden;
+        let heads = cfg.num_heads;
+        let kv_heads = cfg.num_kv_heads;
+        let head_dim = cfg.head_dim;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let inter = cfg.intermediate;
+        let eps = cfg.eps;
+        let mut x = x_in;
         for layer in 0..cfg.num_layers {
+            let step = visit * cfg.num_layers + layer;
             let n = |suffix: &str| format!("layer{}.{}", layer, suffix);
-            let attn_norm = self.rmsnorm_weighted(&mut enc, x, seq, h, &n("attn_norm"), "h_attn")?;
-            self.trace.insert(format!("L{layer}.h_attn"), attn_norm);
-            let q_proj = self.matmul(&mut enc, attn_norm, &n("q"), seq, h, q_dim, "q_proj")?;
-            self.trace.insert(format!("L{layer}.q_proj"), q_proj);
-            let k_proj = self.matmul(&mut enc, attn_norm, &n("k"), seq, h, kv_dim, "k_proj")?;
-            let v_raw = self.matmul(&mut enc, attn_norm, &n("v"), seq, h, kv_dim, "v_raw")?;
+            let tag = |name: &str| format!("S{}.L{}.{}", step, layer, name);
+            let attn_norm = self.rmsnorm_weighted(enc, x, seq, h, &n("attn_norm"), "h_attn")?;
+            if trace { self.trace.insert(tag("h_attn"), attn_norm); }
+            let q_proj = self.matmul(enc, attn_norm, &n("q"), seq, h, q_dim, "q_proj")?;
+            if trace { self.trace.insert(tag("q_proj"), q_proj); }
+            let k_proj = self.matmul(enc, attn_norm, &n("k"), seq, h, kv_dim, "k_proj")?;
+            let v_raw = self.matmul(enc, attn_norm, &n("v"), seq, h, kv_dim, "v_raw")?;
 
             // Per-head V norm without a learned scale.
             let v_norm = self.alloc(seq * kv_dim, "v_norm")?;
             self.ops.rmsnorm_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(v_raw),
                 &v_norm,
                 (seq * kv_heads) as u32,
@@ -456,10 +499,10 @@ impl GpuModel {
                 head_dim as u32,
                 eps,
             )?;
-            self.trace.insert(format!("L{layer}.v_norm"), v);
+            if trace { self.trace.insert(tag("v_norm"), v); }
 
             let q_normed = self.rmsnorm_weighted(
-                &mut enc,
+                enc,
                 q_proj,
                 seq * heads,
                 head_dim,
@@ -467,7 +510,7 @@ impl GpuModel {
                 "q_normed",
             )?;
             let k_normed = self.rmsnorm_weighted(
-                &mut enc,
+                enc,
                 k_proj,
                 seq * kv_heads,
                 head_dim,
@@ -477,7 +520,7 @@ impl GpuModel {
 
             let q_rope = self.alloc(seq * q_dim, "q_rope")?;
             self.ops.rope_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(q_normed),
                 &q_rope,
                 seq as u32,
@@ -495,11 +538,11 @@ impl GpuModel {
                 cfg.rope_theta,
                 0,
             )?;
-            self.trace.insert(format!("L{layer}.q_rope"), q);
+            if trace { self.trace.insert(tag("q_rope"), q); }
 
             let k_rope = self.alloc(seq * kv_dim, "k_rope")?;
             self.ops.rope_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(k_normed),
                 &k_rope,
                 seq as u32,
@@ -517,13 +560,13 @@ impl GpuModel {
                 cfg.rope_theta,
                 0,
             )?;
-            self.trace.insert(format!("L{layer}.k_rope"), k);
+            if trace { self.trace.insert(tag("k_rope"), k); }
 
             // GQA: expand each KV head for its query group, then run one
             // causal attention op over the expanded layout.
             let k_exp = self.alloc(seq * q_dim, "k_exp")?;
             self.ops.gqa_expand_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(k),
                 &k_exp,
                 seq as u32,
@@ -542,7 +585,7 @@ impl GpuModel {
 
             let v_exp = self.alloc(seq * q_dim, "v_exp")?;
             self.ops.gqa_expand_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(v),
                 &v_exp,
                 seq as u32,
@@ -561,7 +604,7 @@ impl GpuModel {
 
             let attn = self.alloc(seq * q_dim, "attn")?;
             self.ops.attention_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(q),
                 &self.node_buf(k_exp),
                 &self.node_buf(v_exp),
@@ -582,40 +625,177 @@ impl GpuModel {
                 1.0,
             )?;
 
-            self.trace.insert(format!("L{layer}.attn"), attn);
-            let attn_out = self.matmul(&mut enc, attn, &n("o"), seq, q_dim, h, "attn_out")?;
-            self.trace.insert(format!("L{layer}.attn_out"), attn_out);
+            if trace { self.trace.insert(tag("attn"), attn); }
+            let attn_out = self.matmul(enc, attn, &n("o"), seq, q_dim, h, "attn_out")?;
+            if trace { self.trace.insert(tag("attn_out"), attn_out); }
             let post_attn =
-                self.rmsnorm_weighted(&mut enc, attn_out, seq, h, &n("post_attn_norm"), "post_attn")?;
-            self.trace.insert(format!("L{layer}.post_attn"), post_attn);
-            let x_mid = self.add(&mut enc, x, post_attn, seq * h, "x_mid")?;
-            self.trace.insert(format!("L{layer}.x_mid"), x_mid);
+                self.rmsnorm_weighted(enc, attn_out, seq, h, &n("post_attn_norm"), "post_attn")?;
+            if trace { self.trace.insert(tag("post_attn"), post_attn); }
+            let x_mid = self.add(enc, x, post_attn, seq * h, "x_mid")?;
+            if trace { self.trace.insert(tag("x_mid"), x_mid); }
 
-            let h_ffn = self.rmsnorm_weighted(&mut enc, x_mid, seq, h, &n("pre_ffn_norm"), "h_ffn")?;
-            self.trace.insert(format!("L{layer}.h_ffn"), h_ffn);
-            let gate = self.matmul(&mut enc, h_ffn, &n("gate"), seq, h, inter, "gate")?;
-            let up = self.matmul(&mut enc, h_ffn, &n("up"), seq, h, inter, "up")?;
-            let act = self.alloc(seq * inter, "act")?;
-            self.ops.silu_mul_forward(
-                &mut enc,
-                &self.node_buf(gate),
-                &self.node_buf(up),
-                &act,
-                (seq * inter) as u32,
-            )?;
-            let act = self.graph.record_silu_mul(gate, up, act, (seq * inter) as u32)?;
-            self.trace.insert(format!("L{layer}.gate"), gate);
-            self.trace.insert(format!("L{layer}.act"), act);
-            let ffn_out = self.matmul(&mut enc, act, &n("down"), seq, inter, h, "ffn_out")?;
-            self.trace.insert(format!("L{layer}.ffn_out"), ffn_out);
+            let h_ffn = self.rmsnorm_weighted(enc, x_mid, seq, h, &n("pre_ffn_norm"), "h_ffn")?;
+            if trace { self.trace.insert(tag("h_ffn"), h_ffn); }
+            let ffn_out = if cfg.experts == 1 {
+                let gate = self.matmul(enc, h_ffn, &n("gate"), seq, h, inter, "gate")?;
+                let up = self.matmul(enc, h_ffn, &n("up"), seq, h, inter, "up")?;
+                let act = self.alloc(seq * inter, "act")?;
+                self.ops.silu_mul_forward(
+                    enc,
+                    &self.node_buf(gate),
+                    &self.node_buf(up),
+                    &act,
+                    (seq * inter) as u32,
+                )?;
+                let act = self.graph.record_silu_mul(gate, up, act, (seq * inter) as u32)?;
+                if trace { self.trace.insert(tag("gate"), gate); }
+                if trace { self.trace.insert(tag("act"), act); }
+                self.matmul(enc, act, &n("down"), seq, inter, h, "ffn_out")?
+            } else {
+                // Top-1 MoE. The router is an f32 `[hidden, experts]` matmul.
+                // Only the selected experts' FFNs are dispatched, on their own
+                // gathered rows; an expert with no routed token records no ops
+                // at all, so its weights keep a genuine zero gradient.
+                let router_logits =
+                    self.matmul(enc, h_ffn, &n("router"), seq, h, cfg.experts, "router_logits")?;
+                // The selection is data, so read the router logits once and
+                // resume the graph with a fresh encoder. This is one small
+                // readback per layer application (seq x experts floats).
+                self.flush_encoder(enc)?;
+                let raw = read_f32(
+                    &self.device,
+                    &self.queue,
+                    &self.node_buf(router_logits),
+                    seq * cfg.experts,
+                )?;
+                let (selected, probs, gate_scale) =
+                    top1_routing(&raw, seq, cfg.experts);
+
+                let gate_buf = self.alloc(seq, "router_gate")?;
+                self.queue
+                    .write_buffer(gate_buf.buffer(), 0, bytemuck::cast_slice(&gate_scale));
+                let gate_scale_node = self.graph.record_router_top1(
+                    router_logits,
+                    gate_buf,
+                    seq as u32,
+                    cfg.experts as u32,
+                    selected.clone(),
+                    probs,
+                )?;
+                if trace { self.trace.insert(tag("router_logits"), router_logits); }
+                if trace { self.trace.insert(tag("gate_scale"), gate_scale_node); }
+
+                let mut contributions: Vec<NodeId> = Vec::new();
+                for e in 0..cfg.experts {
+                    let rows: Vec<u32> = selected
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(t, &s)| if s as usize == e { Some(t as u32) } else { None })
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let nrows = rows.len();
+                    let idx_buf = GpuBuffer::new_device_local(
+                        &self.device,
+                        &self.queue,
+                        bytemuck::cast_slice(&rows),
+                        Some("expert_row_indices"),
+                    )?;
+                    let gathered = self.alloc(nrows * h, "expert_rows")?;
+                    self.ops.row_gather_forward(
+                        enc,
+                        &self.node_buf(h_ffn),
+                        &idx_buf,
+                        &gathered,
+                        nrows as u32,
+                        h as u32,
+                    )?;
+                    let h_rows = self.graph.record_row_gather(
+                        h_ffn,
+                        gathered,
+                        nrows as u32,
+                        h as u32,
+                        rows.clone(),
+                    )?;
+
+                    let weight = |suffix: &str| {
+                        if e == 0 {
+                            n(suffix)
+                        } else {
+                            format!("layer{}.expert{}.{}", layer, e, suffix)
+                        }
+                    };
+                    let gate =
+                        self.matmul(enc, h_rows, &weight("gate"), nrows, h, inter, "expert_gate")?;
+                    let up =
+                        self.matmul(enc, h_rows, &weight("up"), nrows, h, inter, "expert_up")?;
+                    let act = self.alloc(nrows * inter, "expert_act")?;
+                    self.ops.silu_mul_forward(
+                        enc,
+                        &self.node_buf(gate),
+                        &self.node_buf(up),
+                        &act,
+                        (nrows * inter) as u32,
+                    )?;
+                    let act =
+                        self.graph.record_silu_mul(gate, up, act, (nrows * inter) as u32)?;
+                    let out =
+                        self.matmul(enc, act, &weight("down"), nrows, inter, h, "expert_out")?;
+
+                    // The expert output is multiplied by the selected softmax
+                    // probability, which is what makes the router differentiable.
+                    let scale_buf = self.alloc(nrows, "expert_prob")?;
+                    self.ops.row_gather_forward(
+                        enc,
+                        &self.node_buf(gate_scale_node),
+                        &idx_buf,
+                        &scale_buf,
+                        nrows as u32,
+                        1,
+                    )?;
+                    let row_prob = self.graph.record_row_gather(
+                        gate_scale_node,
+                        scale_buf,
+                        nrows as u32,
+                        1,
+                        rows.clone(),
+                    )?;
+
+                    let scattered = self.alloc(seq * h, "expert_scatter")?;
+                    self.ops.row_scatter_scale_forward(
+                        enc,
+                        &self.node_buf(out),
+                        &self.node_buf(row_prob),
+                        &idx_buf,
+                        &scattered,
+                        nrows as u32,
+                        h as u32,
+                    )?;
+                    contributions.push(self.graph.record_row_scatter_scale(
+                        out,
+                        row_prob,
+                        scattered,
+                        nrows as u32,
+                        h as u32,
+                        rows,
+                    )?);
+                }
+                let mut sum = contributions.remove(0);
+                for other in contributions {
+                    sum = self.add(enc, sum, other, seq * h, "moe_sum")?;
+                }
+                sum
+            };
+            if trace { self.trace.insert(tag("ffn_out"), ffn_out); }
             let post_ffn =
-                self.rmsnorm_weighted(&mut enc, ffn_out, seq, h, &n("post_ffn_norm"), "post_ffn")?;
-            let summed = self.add(&mut enc, x_mid, post_ffn, seq * h, "x_sum")?;
+                self.rmsnorm_weighted(enc, ffn_out, seq, h, &n("post_ffn_norm"), "post_ffn")?;
+            let summed = self.add(enc, x_mid, post_ffn, seq * h, "x_sum")?;
 
             let scaled = self.alloc(seq * h, "layer_out")?;
             let scalar_id = self.param_id(&n("layer_scalar"));
             self.ops.layer_scale_forward(
-                &mut enc,
+                enc,
                 &self.node_buf(summed),
                 &self.node_buf(scalar_id),
                 &scaled,
@@ -627,12 +807,125 @@ impl GpuModel {
                 scaled,
                 (seq * h) as u32,
             )?;
-            self.trace.insert(format!("L{layer}.x_out"), x);
+            if trace { self.trace.insert(tag("x_out"), x); }
+        }
+        Ok(x)
+    }
+
+    /// Record one forward pass. Returns `(logits_node, loss_node)`; the logits
+    /// node's buffer can be read back for the loss value. The tape is rebuilt
+    /// every step while parameter nodes stay put.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<(NodeId, NodeId)> {
+        let cfg = self.config;
+        let seq = tokens.len();
+        if seq == 0 || seq > cfg.max_seq {
+            return Err(FerrisResError::Shape(format!(
+                "sequence length {} outside 1..={}",
+                seq, cfg.max_seq
+            )));
+        }
+        let h = cfg.hidden;
+
+        self.graph.clear_activations();
+        self.trace.clear();
+        // Drop the previous step's visit checkpoints; the graph no longer
+        // references them and the backward pass has consumed them.
+        self.visit_checkpoints.clear();
+        self.visit_final_input = None;
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_train_forward"),
+            });
+
+        let mut x = self.embedding_forward(&mut enc, tokens, seq)?;
+        self.trace.insert("embed_scaled".to_string(), x);
+        self.last_tokens = tokens.to_vec();
+
+        // Looped depth: the stored layer stack is applied `visits` times.
+        self.last_layer_norms.clear();
+        if self.checkpoint_visits {
+            // One visit at a time. Only its `[seq, hidden]` output survives;
+            // the backward pass rebuilds the visit and seeds it with the
+            // upstream gradient, so ten visits cost one visit's activations.
+            self.visit_checkpoints.clear();
+            let mut x_node = x;
+            for visit in 0..cfg.visits {
+                let last = visit + 1 == cfg.visits;
+                let x_out = self.apply_stack(&mut enc, x_node, seq, visit, last)?;
+                let cp = self.alloc(seq * h, "visit_checkpoint")?;
+                enc.copy_buffer_to_buffer(
+                    self.node_buf(x_out).buffer(),
+                    0,
+                    cp.buffer(),
+                    0,
+                    (seq * h * std::mem::size_of::<f32>()) as u64,
+                );
+                self.flush_encoder(&mut enc)?;
+                if last {
+                    let mut norms = Vec::with_capacity(cfg.num_layers);
+                    for layer in 0..cfg.num_layers {
+                        let step = visit * cfg.num_layers + layer;
+                        if let Some(&id) = self.trace.get(&format!("S{}.L{}.x_out", step, layer)) {
+                            let buf = self.node_buf(id);
+                            let values = read_f32(
+                                &self.device,
+                                &self.queue,
+                                &buf,
+                                buf.size() / std::mem::size_of::<f32>(),
+                            )?;
+                            norms.push(ternary::l2_norm(&values));
+                        }
+                    }
+                    self.last_layer_norms = norms;
+                }
+                self.graph.clear_activations();
+                self.trace.clear();
+                self.visit_checkpoints.push(cp.clone());
+                if !last {
+                    x_node = self.graph.add_input("visit_input", cp)?;
+                }
+            }
+            let final_buf = self.visit_checkpoints.last().unwrap().clone();
+            let x_final = self.graph.add_input("visit_final", final_buf)?;
+            self.visit_final_input = Some(x_final);
+            x = x_final;
+        } else {
+            self.visit_final_input = None;
+            for visit in 0..cfg.visits {
+                x = self.apply_stack(&mut enc, x, seq, visit, true)?;
+            }
         }
 
         let h_final = self.rmsnorm_weighted(&mut enc, x, seq, h, "final_norm", "h_final")?;
         self.trace.insert("h_final".to_string(), h_final);
-        let logits = self.matmul(&mut enc, h_final, "lm_head", seq, h, cfg.vocab, "logits")?;
+        let logits = if cfg.tie_embeddings {
+            // Tied head: logits = h @ embed^T with embed stored [vocab, hidden].
+            // The embedding parameter node is the one the token gather already
+            // used, so its gradient accumulates from both uses.
+            let out = self.alloc(seq * cfg.vocab, "logits")?;
+            self.ops.tied_head_forward(
+                &mut enc,
+                &self.node_buf(h_final),
+                &self.weight_buf("embed"),
+                &out,
+                seq as u32,
+                h as u32,
+                cfg.vocab as u32,
+            )?;
+            let embed_id = self.param_id("embed");
+            self.graph.record_tied_head(
+                h_final,
+                embed_id,
+                out,
+                seq as u32,
+                h as u32,
+                cfg.vocab as u32,
+            )?
+        } else {
+            self.matmul(&mut enc, h_final, "lm_head", seq, h, cfg.vocab, "logits")?
+        };
 
         // Next-token targets: row t predicts tokens[t + 1]. The loss op divides
         // by `batch_size`, so pass seq - 1 rows to match the CPU loss exactly.
@@ -658,6 +951,21 @@ impl GpuModel {
         Ok((logits, loss))
     }
 
+    /// Drop every activation node from the tape. Safe once the backward pass
+    /// has run: parameter gradients live on the parameter nodes, which are
+    /// kept. The training loop calls this before allocating the accumulation
+    /// buffers, so a deep (looped) forward does not have to coexist with them.
+    pub fn clear_activations(&mut self) {
+        self.graph.clear_activations();
+        self.trace.clear();
+    }
+
+    /// Force (or disable) visit-level checkpointing. The parity tests set it
+    /// explicitly so both graphs are checked.
+    pub fn set_visit_checkpointing(&mut self, on: bool) {
+        self.checkpoint_visits = on;
+    }
+
     pub fn node_id(&self, name: &str) -> Option<NodeId> {
         self.trace.get(name).copied()
     }
@@ -675,9 +983,80 @@ impl GpuModel {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gpu_train_backward"),
             });
+        if !self.checkpoint_visits {
+            self.backward.run(&mut self.graph, &mut enc, loss)?;
+            self.queue.submit(std::iter::once(enc.finish()));
+            self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+            return Ok(());
+        }
+
+        let h = self.config.hidden;
+        let final_input = self.visit_final_input.ok_or_else(|| {
+            FerrisResError::Device(
+                "checkpointed backward needs the final visit input node".into(),
+            )
+        })?;
+        let final_size = self
+            .graph
+            .get_node(final_input)
+            .ok_or_else(|| FerrisResError::Device("final visit input node missing".into()))?
+            .buf()
+            .size();
+        let seq = final_size / std::mem::size_of::<f32>() / h;
+        let dx_bytes = seq * h * std::mem::size_of::<f32>();
+
+        // Head graph: zero every gradient (parameters included) exactly once,
+        // then propagate the loss to `dL/dx_final`.
         self.backward.run(&mut self.graph, &mut enc, loss)?;
-        self.queue.submit(std::iter::once(enc.finish()));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        let mut dx = self.alloc(seq * h, "dx_visit")?;
+        {
+            let grad = self
+                .graph
+                .get_node(final_input)
+                .unwrap()
+                .grad()
+                .buffer()
+                .clone();
+            enc.copy_buffer_to_buffer(&grad, 0, dx.buffer(), 0, dx_bytes as u64);
+        }
+        self.flush_encoder(&mut enc)?;
+        self.graph.clear_activations();
+        self.trace.clear();
+        self.visit_final_input = None;
+
+        // Rebuild each visit from its checkpoint and seed the rebuilt output
+        // with the gradient that arrived from the following visit. Parameter
+        // gradients accumulate across all rebuilds; nothing is zeroed here.
+        for visit in (0..self.visit_checkpoints.len()).rev() {
+            // Visit 0's input is the embedding graph, not a checkpoint, and its
+            // gradient must reach the embedding table.
+            let x_in = if visit == 0 {
+                let tokens = self.last_tokens.clone();
+                self.embedding_forward(&mut enc, &tokens, seq)?
+            } else {
+                // The input of visit v is the output of visit v-1.
+                let checkpoint = self.visit_checkpoints[visit - 1].clone();
+                self.graph.add_input("visit_back_in", checkpoint)?
+            };
+            let x_out = self.apply_stack(&mut enc, x_in, seq, visit, false)?;
+            self.backward
+                .run_seeded(&mut self.graph, &mut enc, x_out, &dx)?;
+            let next = self.alloc(seq * h, "dx_visit")?;
+            {
+                let grad = self
+                    .graph
+                    .get_node(x_in)
+                    .ok_or_else(|| FerrisResError::Device("visit input vanished".into()))?
+                    .grad()
+                    .buffer()
+                    .clone();
+                enc.copy_buffer_to_buffer(&grad, 0, next.buffer(), 0, dx_bytes as u64);
+            }
+            self.flush_encoder(&mut enc)?;
+            self.graph.clear_activations();
+            self.trace.clear();
+            dx = next;
+        }
         Ok(())
     }
 
@@ -846,18 +1225,24 @@ impl GpuModel {
                 .get(&layer)
                 .copied()
                 .unwrap_or(f32::NAN);
-            let output_norm = match self.trace.get(&format!("L{}.x_out", layer)) {
-                Some(&id) => {
-                    let buf = self.graph.get_node(id).expect("trace node").buf().clone();
-                    let values = read_f32(
-                        &self.device,
-                        &self.queue,
-                        &buf,
-                        buf.size() / std::mem::size_of::<f32>(),
-                    )?;
-                    ternary::l2_norm(&values)
+            let last_step = (self.config.visits - 1) * self.config.num_layers + layer;
+            let cached_norm = self.last_layer_norms.get(layer).copied();
+            let output_norm = if let Some(norm) = cached_norm {
+                norm
+            } else {
+                match self.trace.get(&format!("S{}.L{}.x_out", last_step, layer)) {
+                    Some(&id) => {
+                        let buf = self.graph.get_node(id).expect("trace node").buf().clone();
+                        let values = read_f32(
+                            &self.device,
+                            &self.queue,
+                            &buf,
+                            buf.size() / std::mem::size_of::<f32>(),
+                        )?;
+                        ternary::l2_norm(&values)
+                    }
+                    None => f32::NAN,
                 }
-                None => f32::NAN,
             };
             stats.push((layer, zero_fraction, output_norm));
         }
@@ -873,28 +1258,32 @@ fn layer_index(name: &str) -> Option<usize> {
 }
 
 /// Per-layer zero fraction of the ternary forward weights, computed from the
-/// CPU master at construction time.
+/// CPU master at construction time. Every expert's FFN is included, because
+/// each one is a quantised parameter tensor the layer owns.
 fn layer_zero_fractions_from_cpu(
     model: &F32Model,
     config: TernaryConfig,
 ) -> BTreeMap<usize, f32> {
     let mut out = BTreeMap::new();
     for (layer, params) in model.layers.iter().enumerate() {
-        let weights: [&[f32]; 7] = [
-            &params.q,
-            &params.k,
-            &params.v,
-            &params.o,
-            &params.gate,
-            &params.up,
-            &params.down,
-        ];
         let mut zeros = 0usize;
         let mut total = 0usize;
-        for values in weights {
-            let quantised = ternary::TernaryTensor::quantise(values, config);
-            zeros += quantised.values.iter().filter(|&&v| v == 0).count();
-            total += quantised.values.len();
+        for expert in 0..params.expert_count() {
+            let (gate, up, down) = params.expert(expert);
+            let weights: [&[f32]; 7] = [
+                &params.q,
+                &params.k,
+                &params.v,
+                &params.o,
+                gate,
+                up,
+                down,
+            ];
+            for values in weights {
+                let quantised = ternary::TernaryTensor::quantise(values, config);
+                zeros += quantised.values.iter().filter(|&&v| v == 0).count();
+                total += quantised.values.len();
+            }
         }
         out.insert(
             layer,
@@ -902,4 +1291,31 @@ fn layer_zero_fractions_from_cpu(
         );
     }
     out
+}
+
+/// Top-1 routing exactly as [`F32Model::forward`] computes it: a stable
+/// softmax over the router logits, the first index with the largest
+/// probability, and that probability as the expert-output scale.
+fn top1_routing(raw: &[f32], seq: usize, experts: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let mut selected = vec![0u32; seq];
+    let mut probs = vec![0.0f32; seq * experts];
+    let mut gate_scale = vec![0.0f32; seq];
+    for t in 0..seq {
+        let row = &raw[t * experts..(t + 1) * experts];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+        let mut best = 0usize;
+        let mut best_p = -1.0f32;
+        for e in 0..experts {
+            let p = (row[e] - max).exp() / sum;
+            probs[t * experts + e] = p;
+            if p > best_p {
+                best_p = p;
+                best = e;
+            }
+        }
+        selected[t] = best as u32;
+        gate_scale[t] = best_p;
+    }
+    (selected, probs, gate_scale)
 }

@@ -25,6 +25,9 @@ fn tiny_config() -> F32Config {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     }
 }
 
@@ -132,13 +135,41 @@ fn every_checkpoint_tensor_round_trips_exactly() {
             .get_tensor_f32(&expected)
             .unwrap_or_else(|e| panic!("exported tensor `{}` missing: {:?}", expected, e));
         assert_eq!(got.len(), values.len(), "length mismatch for `{}`", name);
-        assert_eq!(
-            got.as_slice(),
-            values.as_slice(),
-            "f32 data mismatch for `{}` -> `{}`",
-            name,
-            expected
-        );
+
+        // The loader's `CpuLinear` stores [out, in]; the trainer stores
+        // [in, out]. Every projection is exported transposed. Embedding, head,
+        // norms and the router keep their orientation.
+        let suffix = name.rsplit('.').next().unwrap_or("");
+        let cfg = &checkpoint.config;
+        let dims = match suffix {
+            "q" => Some((cfg.hidden, cfg.q_dim())),
+            "k" | "v" => Some((cfg.hidden, cfg.kv_dim())),
+            "o" => Some((cfg.q_dim(), cfg.hidden)),
+            "gate" | "up" if name.contains("expert") => Some((cfg.hidden, cfg.intermediate)),
+            "down" if name.contains("expert") => Some((cfg.intermediate, cfg.hidden)),
+            "gate" | "up" => Some((cfg.hidden, cfg.intermediate)),
+            "down" => Some((cfg.intermediate, cfg.hidden)),
+            _ => None,
+        };
+        if let Some((in_dim, out_dim)) = dims {
+            for i in 0..in_dim {
+                for o in 0..out_dim {
+                    assert_eq!(
+                        got[o * in_dim + i], values[i * out_dim + o],
+                        "transposed mismatch for `{}` -> `{}` at [{},{}]",
+                        name, expected, i, o
+                    );
+                }
+            }
+        } else {
+            assert_eq!(
+                got.as_slice(),
+                values.as_slice(),
+                "f32 data mismatch for `{}` -> `{}`",
+                name,
+                expected
+            );
+        }
         compared += 1;
     }
 
@@ -312,6 +343,92 @@ fn export_refuses_unrepresentable_eps_with_a_named_error() {
         "expected a named error, got `{}`",
         text
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A looped, top-1 MoE, tied-head checkpoint must export to weights the loader
+/// can actually run: `visits` in the config, `moe.*` tensors, no `lm_head`,
+/// and the router probability (not a renormalised 1.0) scales each expert.
+#[test]
+fn looped_moe_tied_checkpoint_exports_and_loads() {
+    use ferrisres::training::ternary::Precision;
+
+    let dir = scratch_dir("looped-moe-tied");
+    let mut cfg = tiny_config();
+    cfg.visits = 2;
+    cfg.experts = 2;
+    cfg.tie_embeddings = true;
+    let tokens: Vec<u32> = (0..64u32).map(|i| (i * 5 + 1) % cfg.vocab as u32).collect();
+    let options = TrainOptions {
+        config: cfg,
+        seq_len: 8,
+        batch_size: 1,
+        epochs: 1,
+        learning_rate: 1e-2,
+        seed: 11,
+        checkpoint_every: 0,
+        output: dir.join("looped.bin"),
+        resume: None,
+        log_every: 0,
+        precision: Precision::F32,
+        ternary_group_size: 64,
+    };
+    let report = train_loop::run(&options, &tokens).expect("tiny looped training run");
+
+    let checkpoint = read_checkpoint(&report.checkpoint).expect("read checkpoint");
+    assert_eq!(checkpoint.config.visits, 2);
+    assert_eq!(checkpoint.config.experts, 2);
+    assert!(checkpoint.config.tie_embeddings);
+    assert!(
+        checkpoint.tensors.iter().all(|(name, _)| name != "lm_head"),
+        "a tied checkpoint has no lm_head tensor"
+    );
+
+    let output = dir.join("model");
+    export_checkpoint(&report.checkpoint, &output).expect("loop/MoE/tied export");
+
+    let config: BlockMoeResConfig =
+        serde_json::from_str(&std::fs::read_to_string(format!("{}.json", output.display())).unwrap())
+            .unwrap();
+    assert_eq!(config.visits, 2);
+    assert!(config.tie_embeddings);
+    for layer in &config.layer_configs {
+        assert!(layer.has_moe);
+        assert_eq!(layer.num_experts, 2);
+        assert_eq!(layer.top_k, 1);
+        assert!(
+            !layer.moe_renormalize_topk,
+            "top-1 must keep the raw router probability as the expert scale"
+        );
+    }
+
+    let st_path = PathBuf::from(format!("{}.safetensors", output.display()));
+    let mmap = MmapedSafetensors::open(&st_path).expect("open exported safetensors");
+    assert!(
+        mmap.get_tensor_f32("lm_head").is_err(),
+        "a tied export must not duplicate the head"
+    );
+    for e in 0..2 {
+        for proj in ["gate", "up", "down"] {
+            let name = format!("layers.0.moe.expert.{}.{}", e, proj);
+            let tensor = mmap.get_tensor_f32(&name).unwrap_or_else(|_| panic!("missing {name}"));
+            assert_eq!(tensor.len(), cfg.hidden * cfg.intermediate);
+        }
+    }
+    assert_eq!(
+        mmap.get_tensor_f32("layers.0.moe.router").unwrap().len(),
+        cfg.hidden * cfg.experts
+    );
+
+    let model = checkpoint::load_model(&output.to_string_lossy()).expect("load_model");
+    assert_eq!(model.visits, 2);
+    assert!(model.lm_head.is_empty(), "tied model derives the head from embed_tokens");
+    assert!(model.layers[0].moe.is_some());
+    assert!(!model.layers[0].moe.as_ref().unwrap().renormalize_topk);
+    let logits = model.forward(&[1, 2, 3, 4]);
+    assert_eq!(logits.len(), 4 * cfg.vocab);
+    assert!(logits.iter().all(|v| v.is_finite()), "exported model must run");
 
     std::fs::remove_dir_all(&dir).ok();
 }

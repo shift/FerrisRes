@@ -142,6 +142,12 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
             let t = std::time::Instant::now();
             model.backward(loss_node)?;
+            // The activations are dead once the backward pass has run. Free
+            // them before the accumulation buffers are allocated: a looped
+            // forward holds ten visits of every activation, and keeping them
+            // alive through the first accumulation is what pushed a T4 out of
+            // memory.
+            model.clear_activations();
             ms_backward += t.elapsed().as_secs_f64() * 1e3;
 
             let t = std::time::Instant::now();
@@ -230,6 +236,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         resumed_from: start_step,
         total_step,
         params_changed: before != after,
+        parameter_count: options.config.param_count(),
         checkpoint: options.output.clone(),
     };
     tracing::info!(

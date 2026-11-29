@@ -649,6 +649,186 @@ fn main() {
 "#;
 
 // ---------------------------------------------------------------------------
+// MoE row routing and tied-head kernels
+// ---------------------------------------------------------------------------
+
+const ROW_GATHER_FWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read> indices: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    out[i] = input[indices[r] * p.cols + c];
+}
+"#;
+
+const ROW_GATHER_BWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> indices: array<u32>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dinput: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    // Row indices within one gather are unique, so this accumulation has no
+    // write-write race.
+    let dst = indices[r] * p.cols + c;
+    dinput[dst] = dinput[dst] + dout[i];
+}
+"#;
+
+const ROW_SCATTER_SCALE_FWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> values: array<f32>;
+@group(0) @binding(1) var<storage, read> scale: array<f32>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    out[indices[r] * p.cols + c] = values[i] * scale[r];
+}
+"#;
+
+const ROW_SCATTER_SCALE_BWD_A: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> scale: array<f32>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dvalues: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    dvalues[i] = dout[indices[r] * p.cols + c] * scale[r];
+}
+"#;
+
+const ROW_SCATTER_SCALE_BWD_S: &str = r#"
+struct P { rows: u32, cols: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> values: array<f32>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dscale: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wid.x * 256u + lid.x;
+    if (r >= p.rows) { return; }
+    let base = indices[r] * p.cols;
+    var acc: f32 = 0.0;
+    for (var c: u32 = 0u; c < p.cols; c = c + 1u) {
+        acc = acc + dout[base + c] * values[r * p.cols + c];
+    }
+    dscale[r] = acc;
+}
+"#;
+
+const ROUTER_TOP1_BWD: &str = r#"
+struct P { numel: u32, experts: u32, _pad: u32, _pad2: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dgate: array<f32>;
+@group(0) @binding(1) var<storage, read> probs: array<f32>;
+@group(0) @binding(2) var<storage, read> selected: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dlogits: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let t = i / p.experts;
+    let j = i % p.experts;
+    let s = selected[t];
+    let ds = dgate[t];
+    let ps = probs[t * p.experts + s];
+    var onehot = 0.0;
+    if (j == s) { onehot = 1.0; }
+    // d logit_j = ds * p_s * (1[j=s] - p_j)
+    dlogits[i] = dlogits[i] + ds * ps * (onehot - probs[i]);
+}
+"#;
+
+const TIED_HEAD_FWD: &str = r#"
+struct P { m: u32, k: u32, n: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> hidden: array<f32>;
+@group(0) @binding(1) var<storage, read> embed: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    let total = p.m * p.n;
+    if (i >= total) { return; }
+    let row = i / p.n;
+    let col = i % p.n;
+    var acc: f32 = 0.0;
+    for (var c: u32 = 0u; c < p.k; c = c + 1u) {
+        acc = acc + hidden[row * p.k + c] * embed[col * p.k + c];
+    }
+    out[i] = acc;
+}
+"#;
+
+const TIED_HEAD_GRAD_A: &str = r#"
+struct P { m: u32, k: u32, n: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dlogits: array<f32>;
+@group(0) @binding(1) var<storage, read> embed: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dh: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    let total = p.m * p.k;
+    if (i >= total) { return; }
+    let row = i / p.k;
+    let col = i % p.k;
+    var acc: f32 = 0.0;
+    for (var j: u32 = 0u; j < p.n; j = j + 1u) {
+        // embed is [vocab=n, hidden=k].
+        acc = acc + dlogits[row * p.n + j] * embed[j * p.k + col];
+    }
+    dh[i] = dh[i] + acc;
+}
+"#;
+
+const TIED_HEAD_GRAD_B: &str = r#"
+struct P { m: u32, k: u32, n: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dlogits: array<f32>;
+@group(0) @binding(1) var<storage, read> hidden: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dembed: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    let total = p.n * p.k;
+    if (i >= total) { return; }
+    let j = i / p.k;
+    let col = i % p.k;
+    var acc: f32 = 0.0;
+    for (var t: u32 = 0u; t < p.m; t = t + 1u) {
+        acc = acc + dlogits[t * p.n + j] * hidden[t * p.k + col];
+    }
+    dembed[i] = dembed[i] + acc;
+}
+"#;
+
+// ---------------------------------------------------------------------------
 // TrainOps
 // ---------------------------------------------------------------------------
 
@@ -676,6 +856,15 @@ pub struct TrainOps {
     layer_scale_fwd: Kernel,
     layer_scale_bwd_x: Kernel,
     layer_scale_bwd_s: Kernel,
+    row_gather_fwd: Kernel,
+    row_gather_bwd: Kernel,
+    row_scatter_scale_fwd: Kernel,
+    row_scatter_scale_bwd_a: Kernel,
+    row_scatter_scale_bwd_s: Kernel,
+    router_top1_bwd: Kernel,
+    tied_head_fwd: Kernel,
+    tied_head_grad_a: Kernel,
+    tied_head_grad_b: Kernel,
 }
 
 impl TrainOps {
@@ -701,6 +890,15 @@ impl TrainOps {
             layer_scale_fwd: kernel(d, "layer_scale_fwd", LAYER_SCALE_FWD, "main", &[true, true, false], true),
             layer_scale_bwd_x: kernel(d, "layer_scale_bwd_x", LAYER_SCALE_BWD_X, "main", &[true, true, false], true),
             layer_scale_bwd_s: kernel(d, "layer_scale_bwd_s", LAYER_SCALE_BWD_S, "main", &[true, true, false], true),
+            row_gather_fwd: kernel(d, "row_gather_fwd", ROW_GATHER_FWD, "main", &[true, true, false], true),
+            row_gather_bwd: kernel(d, "row_gather_bwd", ROW_GATHER_BWD, "main", &[true, true, false], true),
+            row_scatter_scale_fwd: kernel(d, "row_scatter_scale_fwd", ROW_SCATTER_SCALE_FWD, "main", &[true, true, true, false], true),
+            row_scatter_scale_bwd_a: kernel(d, "row_scatter_scale_bwd_a", ROW_SCATTER_SCALE_BWD_A, "main", &[true, true, true, false], true),
+            row_scatter_scale_bwd_s: kernel(d, "row_scatter_scale_bwd_s", ROW_SCATTER_SCALE_BWD_S, "main", &[true, true, true, false], true),
+            router_top1_bwd: kernel(d, "router_top1_bwd", ROUTER_TOP1_BWD, "main", &[true, true, true, false], true),
+            tied_head_fwd: kernel(d, "tied_head_fwd", TIED_HEAD_FWD, "main", &[true, true, false], true),
+            tied_head_grad_a: kernel(d, "tied_head_grad_a", TIED_HEAD_GRAD_A, "main", &[true, true, false], true),
+            tied_head_grad_b: kernel(d, "tied_head_grad_b", TIED_HEAD_GRAD_B, "main", &[true, true, false], true),
             device,
             queue,
         }
@@ -1068,6 +1266,198 @@ impl TrainOps {
         let p_s = params_n(numel, 1);
         self.dispatch(&self.layer_scale_bwd_s, enc, &[dout, x, dscalar], &p_s, numel, (1, 1, 1))
     }
+
+    pub fn row_gather_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        input: &GpuBuffer,
+        indices: &GpuBuffer,
+        out: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(&self.row_gather_fwd, enc, &[input, indices, out], &p, total, (gx, gy, 1))
+    }
+
+    pub fn row_gather_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        indices: &GpuBuffer,
+        dout: &GpuBuffer,
+        dinput: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(&self.row_gather_bwd, enc, &[indices, dout, dinput], &p, total, (gx, gy, 1))
+    }
+
+    pub fn row_scatter_scale_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        values: &GpuBuffer,
+        scale: &GpuBuffer,
+        indices: &GpuBuffer,
+        out: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(
+            &self.row_scatter_scale_fwd,
+            enc,
+            &[values, scale, indices, out],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn row_scatter_scale_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        indices: &GpuBuffer,
+        values: &GpuBuffer,
+        scale: &GpuBuffer,
+        dout: &GpuBuffer,
+        dvalues: &GpuBuffer,
+        dscale: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(
+            &self.row_scatter_scale_bwd_a,
+            enc,
+            &[dout, scale, indices, dvalues],
+            &p,
+            total,
+            (gx, gy, 1),
+        )?;
+        let p_rows = params_mul(rows, cols, 0, 1);
+        let g_rows = groups(rows, 256);
+        self.dispatch(
+            &self.row_scatter_scale_bwd_s,
+            enc,
+            &[dout, values, indices, dscale],
+            &p_rows,
+            rows,
+            (g_rows, 1, 1),
+        )
+    }
+
+    pub fn router_top1_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dgate: &GpuBuffer,
+        probs: &GpuBuffer,
+        selected: &GpuBuffer,
+        dlogits: &GpuBuffer,
+        rows: u32,
+        experts: u32,
+    ) -> Result<()> {
+        let total = rows * experts;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_router(total, experts, gx);
+        self.dispatch(
+            &self.router_top1_bwd,
+            enc,
+            &[dgate, probs, selected, dlogits],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn tied_head_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        hidden: &GpuBuffer,
+        embed: &GpuBuffer,
+        out: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        let total = m * n;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_tied(m, k, n, gx);
+        self.dispatch(&self.tied_head_fwd, enc, &[hidden, embed, out], &p, total, (gx, gy, 1))
+    }
+
+    pub fn tied_head_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dlogits: &GpuBuffer,
+        embed: &GpuBuffer,
+        hidden: &GpuBuffer,
+        dh: &GpuBuffer,
+        dembed: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        let a_total = m * k;
+        let ga = groups(a_total, 256);
+        let (gx, gy) = grid(ga);
+        let p = params_tied(m, k, n, gx);
+        self.dispatch(&self.tied_head_grad_a, enc, &[dlogits, embed, dh], &p, a_total, (gx, gy, 1))?;
+        let b_total = n * k;
+        let gb = groups(b_total, 256);
+        let (gx, gy) = grid(gb);
+        let p = params_tied(m, k, n, gx);
+        self.dispatch(
+            &self.tied_head_grad_b,
+            enc,
+            &[dlogits, hidden, dembed],
+            &p,
+            b_total,
+            (gx, gy, 1),
+        )
+    }
+}
+
+fn params_tied(m: u32, k: u32, n: u32, grid_x: u32) -> Vec<u8> {
+    [
+        m.to_le_bytes(),
+        k.to_le_bytes(),
+        n.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
+    [
+        numel.to_le_bytes(),
+        experts.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
 }
 
 fn params_rms(dim: u32, rows: u32, eps: f32) -> Vec<u8> {
