@@ -262,6 +262,7 @@ TIMING_RE = re.compile(
     r"bwd=([0-9.]+) acc=([0-9.]+) opt=([0-9.]+) ckpt=([0-9.]+)"
 )
 LOSS_RE = re.compile(r"step (\d+)/(\d+) loss=([0-9.eE+-]+)")
+PARAMS_RE = re.compile(r"^parameters: (\d+) \(hidden")
 LAYER_RE = re.compile(
     r"ternary layer: step=(\d+) layer=(\d+) zero_fraction=([0-9.]+) output_norm=([0-9.]+)"
 )
@@ -275,6 +276,14 @@ cmd = [
     "--hidden-dim", "768",
     "--num-blocks", "2",
     "--block-size", "4",
+    # The documented Small layout: FFN 2048, 16 Q heads of width 48, one KV
+    # head, tied head. The CLI defaults (4*hidden FFN, no MQA) would build a
+    # different ~176M model, not the 110.7M one this task is about.
+    "--intermediate", "2048",
+    "--heads", "16",
+    "--kv-heads", "1",
+    "--head-dim", "48",
+    "--target-params", "111000000",
     "--seq-len", str(SEQ_LEN),
     "--visits", "10",
     "--experts", "2",
@@ -306,6 +315,9 @@ with train_log.open("w") as lf:
         lf.write(line + "\n")
         lf.flush()
         print(line, flush=True)
+        pm = PARAMS_RE.search(line)
+        if pm:
+            STATE["parameters"] = int(pm.group(1))
         lm = LOSS_RE.search(line)
         if lm:
             losses.append({"step": int(lm.group(1)), "total": int(lm.group(2)), "loss": float(lm.group(3))})
