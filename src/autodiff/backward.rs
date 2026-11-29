@@ -523,6 +523,41 @@ impl BackwardPass {
         Ok(())
     }
 
+    /// Backpropagate from an explicit seed gradient on `output_id` instead of
+    /// from a scalar loss. Used by visit-level checkpointing: a rebuilt visit
+    /// is seeded with `dL/dx_out` from the next visit.
+    ///
+    /// Unlike [`Self::run`], this does **not** zero any gradient: the parameter
+    /// gradients already hold the contributions from later visits and must be
+    /// accumulated into, and the newly rebuilt nodes' buffers start at zero.
+    pub fn run_seeded(
+        &self,
+        graph: &mut ComputationGraph,
+        encoder: &mut wgpu::CommandEncoder,
+        output_id: NodeId,
+        seed: &GpuBuffer,
+    ) -> Result<()> {
+        let output = graph
+            .get_node(output_id)
+            .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", output_id)))?;
+        let grad = output.grad().buffer().clone();
+        let grad_size = output.grad().size();
+        let seed_buf = seed.buffer().clone();
+        let seed_size = seed.size();
+        let copy = grad_size.min(seed_size);
+        encoder.copy_buffer_to_buffer(&seed_buf, 0, &grad, 0, copy as u64);
+
+        let tape_snapshot: Vec<(NodeId, NodeKind, Vec<NodeId>)> = graph
+            .tape()
+            .iter()
+            .map(|e| (e.output_id(), e.op().clone(), e.inputs().to_vec()))
+            .collect();
+        for (id, op, inputs) in tape_snapshot.iter().rev() {
+            self.backward_entry(graph, encoder, *id, op, inputs)?;
+        }
+        Ok(())
+    }
+
     fn node_buf_info(graph: &ComputationGraph, id: NodeId) -> Result<(wgpu::Buffer, usize)> {
         let node = graph.get_node(id).ok_or_else(|| {
             FerrisResError::Device(format!("node {:?} not found", id))

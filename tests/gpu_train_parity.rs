@@ -214,6 +214,74 @@ fn looped_moe_tied_matches_cpu_forward_and_gradients() {
     }
 }
 
+/// The same looped/MoE/tied model with visit-level checkpointing forced on.
+/// This is the path that keeps a T4 inside memory at `visits=10`: the forward
+/// keeps one visit, and the backward rebuilds each visit seeded with
+/// `dL/dx_out`. The result must be the same as the single-graph path.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn checkpointed_visits_match_cpu_forward_and_gradients() {
+    let cfg = F32Config {
+        hidden: 64,
+        num_layers: 2,
+        num_heads: 4,
+        num_kv_heads: 1,
+        head_dim: 16,
+        intermediate: 128,
+        vocab: 48,
+        max_seq: 12,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 4,
+        experts: 2,
+        tie_embeddings: true,
+    };
+    let toks = tokens(cfg.vocab, 10, 7);
+    let (dev, queue) = device();
+    let cpu = F32Model::new_random(cfg, 0x5EED_1234);
+    let mut gpu = GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu)
+        .expect("upload model");
+    gpu.set_visit_checkpointing(true);
+
+    let (cpu_logits, cpu_cache) = cpu.forward(&toks);
+    let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    let gpu_logits = gpu
+        .read_logits(logits_node, toks.len() * cfg.vocab)
+        .expect("read logits");
+    let logit_err = max_abs(&gpu_logits, &cpu_logits);
+    eprintln!("PARITY checkpointed logits max_abs={logit_err:.3e}");
+    assert!(logit_err < 1e-3, "logits differ by {logit_err}");
+
+    let (_, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+    let cpu_grads = cpu.backward(&cpu_cache, &d_logits);
+    gpu.backward(loss_node).expect("gpu backward");
+
+    let mut worst_rel = 0.0f32;
+    let mut worst_rel_name = String::new();
+    let mut worst_abs = 0.0f32;
+    let mut checked = 0usize;
+    for (name, want) in cpu_grads.tensors() {
+        let got = gpu.read_grad(&name).expect("read grad");
+        let rel = rel_err(&got, want);
+        let abs = max_abs(&got, want);
+        if rel > worst_rel {
+            worst_rel = rel;
+            worst_rel_name = name.clone();
+        }
+        worst_abs = worst_abs.max(abs);
+        if rel >= 1e-2 {
+            eprintln!("BADGRAD {name} rel={rel:.3e} abs={abs:.3e}");
+        }
+        assert!(rel < 1e-2, "gradient {name} relative L2 error {rel}");
+        assert!(abs < 1e-3, "gradient {name} absolute error {abs}");
+        checked += 1;
+    }
+    eprintln!(
+        "PARITY checkpointed gradients checked={checked} worst_rel={worst_rel:.3e} \
+         ({worst_rel_name}) worst_abs={worst_abs:.3e}"
+    );
+}
+
 #[test]
 #[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
 fn tiny_model_matches_cpu_forward_backward_and_step() {
