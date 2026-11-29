@@ -96,6 +96,90 @@ both is how a plan looks balanced when it is not.
 | Add active-parameter counts to the tier table | the MoE ratio is otherwise misleading |
 | Measure a per-subject eval (German, Rust, Nix, tools, security) | an aggregate score hides a subject regression from oversampling |
 
+## Measured gaps (2026-11-29)
+
+The audit above is about written targets. This section is about the bytes we actually have.
+Method: `training_data.jsonl.zst` (650 MB compressed, schema `{text, meta.pile_set_name}`)
+was streamed and sampled — 70 396 documents / 382 M characters for the source shares, the
+first ~35 600 documents for the keyword rates. These are **measurements on that file**, not
+targets.
+
+| source | share of text |
+|---|---:|
+| Pile-CC | 24.3 % |
+| PubMed Central | 18.5 % |
+| ArXiv | 11.7 % |
+| Github | 9.9 % |
+| FreeLaw | 7.9 % |
+| StackExchange | 6.8 % |
+| Wikipedia (en) | 5.4 % |
+| USPTO Backgrounds | 4.7 % |
+| PubMed abstracts | 4.0 % |
+| DM Mathematics | 1.6 % |
+
+**42.8 % of the text is archival** (PubMed Central + ArXiv + FreeLaw + USPTO). That is recall
+of facts that go stale, and a tool returns them on demand.
+
+Keyword prevalence over 35 624 documents:
+
+| signal | documents | share |
+|---|---:|---:|
+| fenced code block | 76 | 0.2 % |
+| Python `def` | 222 | 0.6 % |
+| **Rust `fn`** | **5** | **0.0 %** |
+| `import` | 774 | 2.2 % |
+| JSON object | 320 | 0.9 % |
+| SQL | 228 | 0.6 % |
+| `assert` | 349 | 1.0 % |
+| error trace / compiler error | 45 | 0.1 % |
+| math expression | 264 | 0.7 % |
+| **tool call** | **0** | **0.0 %** |
+
+The corpus contains no tool calls at all, five Rust functions, and one document in a thousand
+with an error trace. Those are the three capabilities the harness needs most.
+
+## Proposed allocation of the unallocated ~440M
+
+| slice | format | source | tokens | gap it closes |
+|---|---|---|---:|---|
+| Harness wire format | exact system prompt, tool schemas, role sequence, special tokens as the runner emits them | generated from the workflow files | 20–40 M | tool calls are 0 % of the corpus |
+| Tool trajectories | `(state, action, observation, next)`, including failures and the recovery | teachers run through the harness | 80–120 M | act → observe → revise |
+| Observation parsing | real error text → the extracted fact (`E0308`, `test_total`, `exit=1`, missing flake input) | rustc index, cargo/clippy, pytest, nix build logs, git | 40–60 M | error traces are 0.1 % |
+| Rust + Nix | std docs, `E0xxx` explanations, clippy lints, cargo book, nixpkgs manual, Nix errors | documentation corpora | 60–80 M | Rust `fn` in 5 of 35 k documents |
+| Revision pairs | failing attempt + the diff that fixed it | repository history (`fix:` commits, reverts), review threads | 30–50 M | the second attempt, not the first |
+| Abstention | unanswerable-from-context → “I don't know, search for X”; states where no tool applies | synthetic + out-of-scope runs | 15–25 M | without it the model always calls something |
+| Partial-output handling | empty `content` with `tool_calls`; `finish_reason=length`; `reasoning_content` only; 429 + `Retry-After` | the failure shapes observed in production | 5–10 M | met today for the first time at runtime |
+| Structured formats | JSON-schema conformance, unified diffs, patch application, TOML/YAML/CSV extraction | synthetic + real | 20–30 M | formats are learnable |
+| Review comments → edits | reviewer sentence → the exact change made | review threads | 15–25 M | how the loop actually corrects itself |
+| Exact arithmetic | expression + exact result + the CALM program computing it | synthetic | 10–20 M | derivation pairs, not answers |
+| German SFT/tools | the SFT and tool slices in DE, not only prose | translated/authored | 20–30 M | EN+DE is claimed; DE is prose-heavy today |
+| Long-running mechanics | compaction, handoff, resume, checkpoint-refusal text, incidents | harness production text | 10–15 M | the 20 M slice lacks the harness vocabulary |
+| **total** | | | **330–500 M** | ≈ the unallocated budget |
+
+Two additions that are easy to miss:
+
+- **`failure_class` vocabulary** — `model_no_action`, `protocol_error`, `timeout`,
+  `provider_error`, `harness_error`, with labelled examples. It teaches a router to separate
+  “my fault” from “the world's fault”, which decides retry versus escalate.
+- **Negative tool calls** — unknown tool name, missing required argument, `arguments` as an
+  object instead of a JSON string, with the provider's rejection beside it.
+
+## Structural rule for every row above
+
+Generate the slice **through the harness**, so the bytes trained on are byte-identical to the
+bytes seen at inference: same prompt layout, same tool ordering, same error strings. A corpus
+that is *about* tool calling but formatted differently from the runner is worse than useless
+at 111M — it teaches a format that never appears.
+
+## What not to add
+
+- More archival prose: 42.8 % of the current text is already supervision spent on stale facts.
+- Opinion and heuristic collections (Hacker Laws and similar): fluency without capability, and
+  CC-BY-SA share-alike text in a permissively released weight set is a licence risk for no
+  return.
+- Unverified chain-of-thought traces: they teach plausible reasoning with no ground truth and
+  make a model sound better while measuring worse.
+
 ## Caveat
 
 No source has been fetched; `source-index.md` still marks every row `planned`.
