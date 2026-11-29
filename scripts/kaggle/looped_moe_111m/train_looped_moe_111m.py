@@ -347,7 +347,11 @@ STATE["exit_code"] = proc.returncode
 if not CKPT.exists():
     fail("export", f"no checkpoint at {CKPT}; the run stopped before the first save", train_log.read_text())
 
-r = run([str(BIN), "export", str(CKPT), str(EXPORT_PREFIX)], env=ENV, timeout=1800)
+r = run(
+    [str(BIN), "export", "--checkpoint", str(CKPT), "--output", str(EXPORT_PREFIX)],
+    env=ENV,
+    timeout=1800,
+)
 (LOG_DIR / "export.log").write_text(r.stdout + r.stderr)
 log(f"export rc={r.returncode}")
 print(r.stdout[-4000:], flush=True)
