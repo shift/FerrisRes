@@ -1,5 +1,5 @@
 {
-  "id": "sectionme/ferrisres-ternary-perf",
+  "id": "sectionme/ferrisres-ternary-perf-breakdown",
   "title": "FerrisRes ternary perf breakdown",
   "code_file": "train_ternary_perf.py",
   "language": "python",
