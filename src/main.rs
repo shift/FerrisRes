@@ -132,6 +132,12 @@ enum Commands {
         /// Unused unless `--precision ternary`.
         #[arg(long, default_value_t = 64)]
         ternary_group_size: usize,
+        /// Refresh the ternary/bf16 forward copy every N optimizer steps.
+        /// `1` reproduces the historical per-step refresh; the default lets the
+        /// quantised copy lag while the f32 master still receives every
+        /// gradient. The final step always refreshes.
+        #[arg(long, default_value_t = 10)]
+        ternary_refresh_every: u64,
         /// A HuggingFace `tokenizer.json`. Without it the built-in byte
         /// tokenizer (259 ids) is used. The model vocabulary follows this file.
         #[arg(long)]
@@ -437,12 +443,12 @@ async fn main() -> anyhow::Result<()> {
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
             seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, tokenizer,
+            precision, ternary_group_size, ternary_refresh_every, tokenizer,
         } => cmd_train(
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
             seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, tokenizer,
+            precision, ternary_group_size, ternary_refresh_every, tokenizer,
         ).await,
         Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
@@ -620,6 +626,7 @@ async fn cmd_train(
     device: String,
     precision: String,
     ternary_group_size: usize,
+    ternary_refresh_every: u64,
     tokenizer_path: Option<String>,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
@@ -644,9 +651,11 @@ async fn cmd_train(
         event = "training_precision",
         precision = precision.as_str(),
         ternary_group_size,
-        "Training precision: {} (group size {} for ternary)",
+        ternary_refresh_every,
+        "Training precision: {} (group size {} for ternary, refresh every {} step(s))",
         precision,
-        ternary_group_size
+        ternary_group_size,
+        ternary_refresh_every
     );
 
     let data_path = data.as_deref().ok_or_else(|| {
@@ -745,6 +754,7 @@ async fn cmd_train(
         log_every,
         precision,
         ternary_group_size,
+        ternary_refresh_every,
     };
 
     let report = match device.as_str() {

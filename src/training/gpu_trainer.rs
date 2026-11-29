@@ -36,6 +36,23 @@ pub fn read_f32(device: &Device, queue: &Queue, buf: &GpuBuffer, len: usize) -> 
     Ok(bytemuck::cast_slice(&out).to_vec())
 }
 
+/// Where a forward-weight refresh spent its time, and how much it moved.
+///
+/// Instrumentation only: the trainer logs it, nothing branches on it. The
+/// fields are a `u64`/`f64` so one line per step can be compared across steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RefreshStats {
+    /// Number of tensors read back and rewritten.
+    pub tensors: usize,
+    /// Master bytes read from the device (PCIe device→host).
+    pub bytes_read: u64,
+    /// Forward-copy bytes written to the device (PCIe host→device).
+    pub bytes_written: u64,
+    pub read_ms: f64,
+    pub quantise_ms: f64,
+    pub upload_ms: f64,
+}
+
 pub struct GpuModel {
     pub config: F32Config,
     device: Arc<Device>,
@@ -779,26 +796,44 @@ impl GpuModel {
     }
 
     /// Rebuild every shipping-precision forward buffer from the current master
-    /// weights. Called after each optimizer step; this is what makes the
-    /// quantiser part of training rather than a post-hoc conversion.
+    /// weights. Called after each optimizer step (or every N steps, see
+    /// `--ternary-refresh-every`); this is what makes the quantiser part of
+    /// training rather than a post-hoc conversion.
     ///
     /// The transform currently runs on the host: the master buffer is read
     /// back, quantised, and written to the forward buffer. A device-side
     /// quantise kernel would remove this readback, but correctness (and the
     /// per-layer zero statistic) is established here first.
     pub fn refresh_forward_weights(&mut self) -> Result<()> {
+        self.refresh_forward_weights_timed().map(|_| ())
+    }
+
+    /// As [`Self::refresh_forward_weights`], returning where the time went.
+    ///
+    /// `read_ms`, `quantise_ms` and `upload_ms` are summed over every tensor in
+    /// this refresh, so a step that refreshes none reports all zero.
+    pub fn refresh_forward_weights_timed(&mut self) -> Result<RefreshStats> {
+        let mut stats = RefreshStats::default();
         if !self.precision.is_transformed() {
-            return Ok(());
+            return Ok(stats);
         }
         let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         for name in &self.param_order {
+            let t = std::time::Instant::now();
             let master = self.read_param(name)?;
-            let Some(transformed) = ternary::forward_weight(
+            stats.read_ms += t.elapsed().as_secs_f64() * 1e3;
+            stats.bytes_read += (master.len() * std::mem::size_of::<f32>()) as u64;
+            stats.tensors += 1;
+
+            let t = std::time::Instant::now();
+            let transformed = ternary::forward_weight(
                 name,
                 &master,
                 self.precision,
                 self.ternary_config,
-            ) else {
+            );
+            stats.quantise_ms += t.elapsed().as_secs_f64() * 1e3;
+            let Some(transformed) = transformed else {
                 continue;
             };
             let buf = self.forward_weights.get_mut(name).ok_or_else(|| {
@@ -807,8 +842,11 @@ impl GpuModel {
                     self.precision, name
                 ))
             })?;
+            let t = std::time::Instant::now();
             self.queue
                 .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(&transformed));
+            stats.upload_ms += t.elapsed().as_secs_f64() * 1e3;
+            stats.bytes_written += (transformed.len() * std::mem::size_of::<f32>()) as u64;
             if self.precision == Precision::Ternary {
                 if let Some(layer) = layer_index(name) {
                     let quantised =
@@ -830,7 +868,7 @@ impl GpuModel {
                 )
             })
             .collect();
-        Ok(())
+        Ok(stats)
     }
 
     /// `(layer, zero_fraction, output_norm)` for every layer, read from the

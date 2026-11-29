@@ -57,6 +57,7 @@ fn train_tiny(dir: &Path) -> PathBuf {
         log_every: 0,
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
@@ -300,6 +301,7 @@ fn export_refuses_unrepresentable_eps_with_a_named_error() {
         log_every: 0,
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
     };
     options.config.eps = 1e-5;
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 3) % 32).collect();
