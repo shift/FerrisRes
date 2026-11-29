@@ -173,7 +173,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         // the STE master receiving every gradient.
         let t = std::time::Instant::now();
         if should_refresh(step, total_step, options.ternary_refresh_every) {
-            refresh_stats = model.refresh_forward_weights_timed()?;
+            refresh_stats = model.refresh_forward_weights_timed(options.ternary_quantise_device)?;
         }
         ms_refresh += t.elapsed().as_secs_f64() * 1e3;
 
@@ -211,9 +211,11 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 refresh_tensors = refresh_stats.tensors,
                 refresh_bytes_read = refresh_stats.bytes_read,
                 refresh_bytes_written = refresh_stats.bytes_written,
+                refresh_device = refresh_stats.used_device,
+                refresh_device_bytes = refresh_stats.device_bytes,
                 checkpoint_ms = ms_checkpoint,
                 tokens_per_s = tokens as f64 / (total_ms / 1e3),
-                "step timing: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B) ckpt={:.1}",
+                "step timing: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B, device={} {} B) ckpt={:.1}",
                 total_ms,
                 ms_forward,
                 ms_read_logits,
@@ -229,6 +231,8 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 refresh_stats.tensors,
                 refresh_stats.bytes_read,
                 refresh_stats.bytes_written,
+                refresh_stats.used_device,
+                refresh_stats.device_bytes,
                 ms_checkpoint
             );
             if options.precision == Precision::Ternary {

@@ -52,6 +52,7 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
         ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     }
 }
 

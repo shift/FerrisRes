@@ -16,6 +16,7 @@ pub mod fft;
 pub mod conv3d;
 pub mod immediates;
 pub mod ternary_matmul;
+pub mod ternary_quantise;
 pub mod sparse_ternary;
 pub mod optimizer_scale;
 pub mod paged_attention;

@@ -20,6 +20,7 @@ use wgpu::{Device, Queue};
 use crate::autodiff::gpu_ops::TrainOps;
 use crate::autodiff::{BackwardPass, ComputationGraph, NodeId};
 use crate::compute::kernels::elementwise::ElementWiseOp;
+use crate::compute::kernels::ternary_quantise::TernaryQuantiseOp;
 use crate::compute::kernels::matmul::MatMulOp;
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
@@ -51,6 +52,11 @@ pub struct RefreshStats {
     pub read_ms: f64,
     pub quantise_ms: f64,
     pub upload_ms: f64,
+    /// True when the ternary master was quantised on the device, so the bytes
+    /// above are only the zero-count readback.
+    pub used_device: bool,
+    /// Master bytes read and written entirely on the device (no PCIe).
+    pub device_bytes: u64,
 }
 
 pub struct GpuModel {
@@ -76,6 +82,11 @@ pub struct GpuModel {
     ternary_zero_fractions: BTreeMap<usize, f32>,
     precision: Precision,
     ternary_config: TernaryConfig,
+    /// Device quantiser for `--precision ternary`; `None` for f32/bf16 and for
+    /// a host-only build. The host path remains the fallback.
+    ternary_quantise: Option<TernaryQuantiseOp>,
+    /// One `atomic<u32>` zero counter per parameter, read once per refresh.
+    quantise_zeros: Option<GpuBuffer>,
     param_nodes: BTreeMap<String, NodeId>,
     param_order: Vec<String>,
     /// Gradient accumulation across `batch_size` windows.
@@ -204,6 +215,21 @@ impl GpuModel {
         } else {
             BTreeMap::new()
         };
+        let ternary_quantise = if precision == Precision::Ternary {
+            Some(TernaryQuantiseOp::new(&device, &queue)?)
+        } else {
+            None
+        };
+        let quantise_zeros = if precision == Precision::Ternary {
+            Some(GpuBuffer::zeros(
+                &device,
+                &queue,
+                param_order.len() * std::mem::size_of::<u32>(),
+                Some("ternary_zero_counts"),
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             config: model.config,
@@ -219,6 +245,8 @@ impl GpuModel {
             ternary_zero_fractions,
             precision,
             ternary_config,
+            ternary_quantise,
+            quantise_zeros,
             param_nodes,
             param_order,
             grad_acc: BTreeMap::new(),
@@ -805,7 +833,7 @@ impl GpuModel {
     /// quantise kernel would remove this readback, but correctness (and the
     /// per-layer zero statistic) is established here first.
     pub fn refresh_forward_weights(&mut self) -> Result<()> {
-        self.refresh_forward_weights_timed().map(|_| ())
+        self.refresh_forward_weights_timed(true).map(|_| ())
     }
 
     /// As [`Self::refresh_forward_weights`], returning where the time went.
@@ -817,7 +845,16 @@ impl GpuModel {
     /// quantising the same master twice.
     /// `read_ms`, `quantise_ms` and `upload_ms` are summed over every tensor in
     /// this refresh, so a step that refreshes none reports all zero.
-    pub fn refresh_forward_weights_timed(&mut self) -> Result<RefreshStats> {
+    pub fn refresh_forward_weights_timed(
+        &mut self,
+        device_quantise: bool,
+    ) -> Result<RefreshStats> {
+        if device_quantise
+            && self.precision == Precision::Ternary
+            && self.ternary_quantise.is_some()
+        {
+            return self.refresh_forward_weights_on_device();
+        }
         let mut stats = RefreshStats::default();
         if !self.precision.is_transformed() {
             return Ok(stats);
@@ -863,6 +900,88 @@ impl GpuModel {
             stats.bytes_written += (transformed.len() * std::mem::size_of::<f32>()) as u64;
         }
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        self.ternary_zero_fractions = layer_zeros
+            .into_iter()
+            .map(|(layer, (zeros, total))| {
+                (
+                    layer,
+                    if total == 0 { 0.0 } else { zeros as f32 / total as f32 },
+                )
+            })
+            .collect();
+        Ok(stats)
+    }
+
+    /// Ternary refresh without a master readback: one WGSL pass per tensor
+    /// writes the dequantised forward copy in place and counts zeros.
+    fn refresh_forward_weights_on_device(&mut self) -> Result<RefreshStats> {
+        let mut stats = RefreshStats {
+            used_device: true,
+            ..RefreshStats::default()
+        };
+        let zeros_len = self.quantise_zeros.as_ref().map(|b| b.size()).unwrap_or(0);
+        if zeros_len > 0 {
+            // Clear the counters with a 224-byte host write, not a readback.
+            self.queue
+                .write_buffer(self.quantise_zeros.as_ref().unwrap().buffer(), 0, &vec![0u8; zeros_len]);
+        }
+        let max_abs = self.ternary_config.scale_rule == ternary::ScaleRule::MaxAbs;
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_train_refresh_device"),
+            });
+        {
+            let quantise = self.ternary_quantise.as_ref().expect("ternary quantiser");
+            let zeros = self.quantise_zeros.as_ref().expect("zero counters");
+            for (index, name) in self.param_order.iter().enumerate() {
+                let Some(forward) = self.forward_weights.get(name) else {
+                    continue;
+                };
+                let master = &self.weights[name];
+                let numel = (master.size() / std::mem::size_of::<f32>()) as u32;
+                quantise.dispatch(
+                    &mut enc,
+                    master,
+                    forward,
+                    zeros,
+                    numel,
+                    self.ternary_config.group_size as u32,
+                    max_abs,
+                    index as u32,
+                )?;
+                stats.tensors += 1;
+                stats.device_bytes += u64::from(numel) * 8;
+            }
+        }
+        self.queue.submit(std::iter::once(enc.finish()));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+        let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        if zeros_len > 0 {
+            let t = std::time::Instant::now();
+            let mut raw = vec![0u8; zeros_len];
+            self.quantise_zeros
+                .as_ref()
+                .unwrap()
+                .read(&self.device, &self.queue, &mut raw)?;
+            let counts: &[u32] = bytemuck::cast_slice(&raw);
+            stats.read_ms += t.elapsed().as_secs_f64() * 1e3;
+            stats.bytes_read += zeros_len as u64;
+            for (index, name) in self.param_order.iter().enumerate() {
+                let Some(layer) = layer_index(name) else {
+                    continue;
+                };
+                if !self.forward_weights.contains_key(name) {
+                    continue;
+                }
+                let numel = self.param_numel(name);
+                let zeros = counts.get(index).copied().unwrap_or(0) as usize;
+                let entry = layer_zeros.entry(layer).or_insert((0, 0));
+                entry.0 += zeros;
+                entry.1 += numel;
+            }
+        }
         self.ternary_zero_fractions = layer_zeros
             .into_iter()
             .map(|(layer, (zeros, total))| {

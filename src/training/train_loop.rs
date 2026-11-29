@@ -57,6 +57,9 @@ pub struct TrainOptions {
     /// quantised copy lag the f32 master; the STE master still receives every
     /// gradient. The final step always refreshes.
     pub ternary_refresh_every: u64,
+    /// Ternary refresh path: quantise on the device (true, default) or read
+    /// the master back and quantise on the host (false, the fallback).
+    pub ternary_quantise_device: bool,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to

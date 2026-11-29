@@ -138,6 +138,11 @@ enum Commands {
         /// gradient. The final step always refreshes.
         #[arg(long, default_value_t = 10)]
         ternary_refresh_every: u64,
+        /// Where to rebuild the ternary forward copy: `device` (a WGSL pass,
+        /// default, no PCIe readback) or `host` (read the master back and
+        /// quantise on the CPU; the fallback path).
+        #[arg(long, default_value = "device")]
+        ternary_quantise: String,
         /// A HuggingFace `tokenizer.json`. Without it the built-in byte
         /// tokenizer (259 ids) is used. The model vocabulary follows this file.
         #[arg(long)]
@@ -443,12 +448,14 @@ async fn main() -> anyhow::Result<()> {
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
             seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, ternary_refresh_every, tokenizer,
+            precision, ternary_group_size, ternary_refresh_every, ternary_quantise,
+            tokenizer,
         } => cmd_train(
             hidden_dim, num_blocks, block_size, epochs, batch_size,
             learning_rate, data, data_format, chat_template, seq_len, vocab,
             seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, ternary_refresh_every, tokenizer,
+            precision, ternary_group_size, ternary_refresh_every, ternary_quantise,
+            tokenizer,
         ).await,
         Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
@@ -627,6 +634,7 @@ async fn cmd_train(
     precision: String,
     ternary_group_size: usize,
     ternary_refresh_every: u64,
+    ternary_quantise: String,
     tokenizer_path: Option<String>,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
@@ -642,6 +650,14 @@ async fn cmd_train(
     }
 
     let precision: Precision = precision.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
+    let ternary_quantise_device = match ternary_quantise.as_str() {
+        "device" => true,
+        "host" => false,
+        other => anyhow::bail!(
+            "--ternary-quantise must be `device` or `host`, got {:?}",
+            other
+        ),
+    };
     if precision == Precision::Ternary {
         TernaryConfig::with_group_size(ternary_group_size)
             .validate()
@@ -755,6 +771,7 @@ async fn cmd_train(
         precision,
         ternary_group_size,
         ternary_refresh_every,
+        ternary_quantise_device,
     };
 
     let report = match device.as_str() {

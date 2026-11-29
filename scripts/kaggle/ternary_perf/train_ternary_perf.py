@@ -35,8 +35,11 @@ LOG_DIR = WORK / "logs"
 TOKENIZER_OUT = WORK / "tokenizer-32k"
 SUMMARY = WORK / "perf-summary.json"
 SEQ_LEN = 1024
-PROFILE_STEPS = int(os.environ.get("PROFILE_STEPS", "20"))
-CONFIGS = [1, 10]
+PROFILE_STEPS = int(os.environ.get("PROFILE_STEPS", "12"))
+# (refresh_every, quantise path). The first is the historical shape; the last
+# is the new default. The middle one isolates refresh cadence from device
+# quantisation.
+CONFIGS = [(1, "host"), (10, "host"), (10, "device")]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -228,13 +231,13 @@ TIMING_RE = re.compile(
     r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) readback=([0-9.]+) ce=([0-9.]+) "
     r"bwd=([0-9.]+) acc=([0-9.]+) adam=([0-9.]+) reset=([0-9.]+) refresh=([0-9.]+) "
     r"\(read=([0-9.]+) quant=([0-9.]+) upload=([0-9.]+), (\d+) tensors, "
-    r"(\d+)/(\d+) B\) ckpt=([0-9.]+)"
+    r"(\d+)/(\d+) B(?:, device=(true|false) (\d+) B)?\) ckpt=([0-9.]+)"
 )
 LOSS_RE = re.compile(r"step (\d+)/(\d+) loss=([0-9.eE+-]+)")
 FIELDS = [
     "total", "fwd", "readback", "ce", "bwd", "acc", "adam", "reset", "refresh",
     "refresh_read", "refresh_quantise", "refresh_upload", "tensors", "bytes_read",
-    "bytes_written", "ckpt",
+    "bytes_written", "device_flag", "device_bytes", "ckpt",
 ]
 
 
@@ -243,8 +246,8 @@ def median_of(series, key):
     return round(statistics.median(values), 3) if values else None
 
 
-def profile_run(refresh_every):
-    label = f"refresh{refresh_every}"
+def profile_run(refresh_every, quantise):
+    label = f"refresh{refresh_every}_{quantise}"
     out = Path(f"/tmp/perf_{label}.ckpt")
     cmd = [
         str(BIN), "train",
@@ -267,6 +270,8 @@ def profile_run(refresh_every):
         "--ternary-group-size", "64",
         "--ternary-refresh-every", str(refresh_every),
     ]
+    if quantise == "host":
+        cmd += ["--ternary-quantise", "host"]
     log(f"PROFILE {label}: " + " ".join(cmd))
     log_path = LOG_DIR / f"profile_{label}.log"
     series = []
@@ -289,8 +294,15 @@ def profile_run(refresh_every):
             if tm:
                 values = list(tm.groups())
                 rec = {}
-                for i, key in enumerate(FIELDS):
-                    rec[key] = float(values[i]) if i < 13 else int(values[i])
+                for key, value in zip(FIELDS, values):
+                    if value is None:
+                        continue
+                    if key == "device_flag":
+                        rec["used_device"] = value == "true"
+                    elif key in ("tensors", "bytes_read", "bytes_written", "device_bytes"):
+                        rec[key] = int(value)
+                    else:
+                        rec[key] = float(value)
                 series.append(rec)
                 if len(series) >= PROFILE_STEPS:
                     log(f"{label}: reached {PROFILE_STEPS} steps; stopping")
@@ -310,6 +322,7 @@ def profile_run(refresh_every):
     total_s = by["total"] / 1e3 if by["total"] else None
     return {
         "refresh_every": refresh_every,
+        "quantise": quantise,
         "steps_measured": len(series),
         "seconds": round(time.time() - started, 1),
         "median_ms_steady": by,
@@ -327,12 +340,17 @@ def profile_run(refresh_every):
 
 
 STATE["runs"] = {}
-for refresh_every in CONFIGS:
-    STATE["runs"][str(refresh_every)] = profile_run(refresh_every)
+for refresh_every, quantise in CONFIGS:
+    STATE["runs"][f"{refresh_every}_{quantise}"] = profile_run(refresh_every, quantise)
     write_state()
 
-base = STATE["runs"].get("1", {})
-new = STATE["runs"].get("10", {})
+base = STATE["runs"].get("1_host", {})
+new = STATE["runs"].get("10_device", {})
+host10 = STATE["runs"].get("10_host", {})
+if base.get("s_per_step") and host10.get("s_per_step"):
+    STATE["speedup_refresh_only"] = round(
+        base["s_per_step"] / host10["s_per_step"], 3
+    )
 if base.get("s_per_step") and new.get("s_per_step"):
     STATE["speedup"] = round(base["s_per_step"] / new["s_per_step"], 3)
     share = {
