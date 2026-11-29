@@ -1,0 +1,107 @@
+# Roadmap
+
+How to read this: every item carries one of three labels.
+
+- **Verified** — a command was run and the result recorded. The command is named.
+- **Implemented** — code exists and compiles, but no run has demonstrated the behaviour.
+- **Designed** — a written intention, no code.
+
+A green compile is not a passing check, and a kernel that "completed" is not a trained model.
+
+## Where we are (2026-11-29)
+
+| fact | value | label |
+|---|---|---|
+| library tests, integration branch | 1 707 passed, 0 failed | Verified (`cargo test --lib`) |
+| GPU vs CPU parity, tiny model, 841 steps | 6.471261 vs 6.477065 final loss | Verified |
+| ternary training, 111M-class shape | 1 039 / 20 284 steps, loss 10.613686 → 7.458887 | Verified — **dense approximation: no visits, no experts** |
+| per-layer zero-fraction, ternary | 0.2593–0.2626 | Verified |
+| looped depth + top-1 MoE, CPU | 1 707 tests; 20-step run loss 5.73 → 0.51 | Verified |
+| documented Small parameter count | 110 729 480 (tied head) | Verified (unit test) |
+| GPU support for visits / experts / tied head | refuses with `Unsupported` | **Implemented, not run** |
+| ternary artefact export | refuses looped/MoE/tied checkpoints | **Not implemented** |
+| master-free training | adapter ~4.6 % worse, discrete 0.72 nats worse (3 seeds, tiny) | Verified on tiny config only |
+| corpus | 81.8 M-token-scale plan; measured gaps in the Pile source | In progress |
+
+## M0 — make the real shape runnable (blocking everything)
+
+Entry: looped + MoE answer on CPU (done). Exit gates, all measured:
+
+1. `--device gpu` accepts `--visits 10 --experts 2 --tie-embeddings` with no `Unsupported`;
+2. **CPU/GPU parity** for that shape: forward loss and gradients within a stated tolerance,
+   with the observed max delta reported;
+3. a ≤20-minute Kaggle run at `hidden 768, stored 8, experts 2` with **sampled visits**
+   `R∈{2..10}` producing a falling loss, zero-fraction ~0.25, and gate statistics that do not
+   collapse (arXiv:2611.29704, arXiv:2610.00673).
+
+Anything that says "documented limitation" in place of 1–3 is not a milestone.
+
+## M1 — a real `frs-s` checkpoint
+
+1. **Export** a ternary artefact: ternary weights + scales + embedding/head, no f32 latent,
+   ~36 MB, loadable by `infer`. Today this is impossible, which is why no 36 MB model exists.
+2. **Shrink training state**: latent in bf16, 8-bit optimiser state → checkpoint ~250 MB
+   instead of 1.51 GB.
+3. **Train to the plan**: 20 284 steps with resume across the 9 h session limit; record steps,
+   tokens/s, loss, zero-fraction, and the wall clock.
+4. **Gate**: the exported artefact answers a fixed prompt set coherently enough to beat
+   random-init at the same config; the checkpoint resumes to the same loss.
+
+## M2 — speed
+
+1. Attribute the 28.2 s/step with a per-phase breakdown (forward, backward, optimizer,
+   refresh, upload) — **before** optimising.
+2. `--ternary-refresh-every N` (default 10) and no redundant per-step weight upload.
+3. Device-side quantise only if 1–2 are insufficient.
+4. Fix the two 8k blockers: 1-D dispatch grid over 65 535 (`rmsnorm_no_scale_fwd`) and the
+   256/128 MiB `device_limits()` defaults.
+5. Gate: measured s/step at the real shape, before vs after, on the same checkpoint.
+
+## M3 — numerics
+
+1. Checked CALM arithmetic (overflow and division-by-zero become errors, not values).
+2. Activation-aware group scales (AWQ-lite) as a fourth arm of the master-free experiment.
+3. Decide master-free: adopt `adapter` if the rank sweep closes the 4.6 % gap at hidden ≥ 256;
+   otherwise keep the latent and never ship it.
+4. Gate: `docs/numerics.md` updated with measured numbers, not bounds.
+
+## M4 — corpus and evaluation
+
+1. Build the twelve slices in `docs/corpus-distribution.md` (measured gaps: tool calls 0 %,
+   Rust in 5 of 35 k documents, error traces 0.1 %).
+2. Generate every slice through the harness, so training bytes equal inference bytes.
+3. Benchmark both arms (bare and harness) with `failure_class` recorded; EHTLE for contract
+   behaviour, kept as a separate instrument.
+4. Gate: per-category counts, not an aggregate score; a delta below 5 tasks per category is
+   not reported as a delta.
+
+## M5 — deployment
+
+1. Measure L3 residency on the actual i5: peak vs sustained tokens/s, not the calculated 163.
+2. Pi 5: the Nano sibling, direct-kernel boot, USB.
+3. Telegram frontend on the free-first ladder (local → c-base → OpenRouter free).
+
+## M6 — research options (not on the critical path)
+
+| option | why it is deferred | what would promote it |
+|---|---|---|
+| **Engram / conditional memory** (arXiv:2601.07372) | third novel axis; evidence at 5.7–27 B; ~1 KB/token at 8 layers | the one-layer, 2-bit ablation in `docs/conditional-memory.md` beating baseline beyond seed noise |
+| **CRT / Ozaki exact matmul** (arXiv:2609.37693) | does not address our bottleneck (host-side refresh); ~2–3× net on a T4 | a requirement for provable exactness in CALM |
+| **2:4 sparse ternary** | one lever at a time; ternary is not yet proven | ternary at the target quality, then sparsity measured against it |
+
+## What we will not do
+
+- Train a 3B+ model: ~2 tok/s at 6.3 GB/s, and 2 B tokens is 20+ weeks of free quota.
+- Pad the corpus with archival prose: 42.8 % of the current text is already stale facts.
+- Ship an unverified chain-of-thought corpus: it makes a model sound better and measure worse.
+- Call a dense stack "111M Small", or a completed kernel "trained".
+
+## Open risks
+
+| risk | mitigation |
+|---|---|
+| looped/MoE GPU path never reaches CPU parity | parity gate before any long run |
+| 111M cannot be trained inside the quota at current speed | M2 before M1's long run |
+| master-free training does not scale | keep latent, ship ternary only |
+| export of looped/MoE artefacts stays unimplemented | M1.1 is a gate, not an afterthought |
+| corpus slices drift from the harness format | generate through the harness |
