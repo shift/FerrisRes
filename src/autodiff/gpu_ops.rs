@@ -124,17 +124,21 @@ fn grid(groups: u32) -> (u32, u32) {
 // ---------------------------------------------------------------------------
 
 const RMSNORM_FWD: &str = r#"
-struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+// `grid_x` flattens the 2-D workgroup grid: a row index above 65,535 (seq
+// 8192 x 12 KV heads = 98,304) cannot be dispatched in one dimension, so the
+// host folds it and this shader recovers the row.
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> y: array<f32>;
 @group(0) @binding(2) var<uniform> p: P;
 var<workgroup> sh: array<f32, 256>;
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * p.grid_x + wg.x;
     let c = lid.x;
     var ss = 0.0;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let v = x[row.x * p.dim + i];
+        let v = x[row * p.dim + i];
         ss = ss + v * v;
     }
     sh[c] = ss;
@@ -147,14 +151,14 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row
     }
     let inv = inverseSqrt(sh[0] / f32(p.dim) + p.eps);
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         y[idx] = x[idx] * inv;
     }
 }
 "#;
 
 const RMSNORM_BWD: &str = r#"
-struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> dy: array<f32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dx: array<f32>;
@@ -164,12 +168,13 @@ var<workgroup> sdx: array<f32, 256>;
 var<workgroup> inv_shared: f32;
 var<workgroup> c_shared: f32;
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * p.grid_x + wg.x;
     let c = lid.x;
     var a = 0.0;
     var b = 0.0;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         let v = x[idx];
         a = a + v * v;
         b = b + dy[idx] * v;
@@ -196,7 +201,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row
     let inv = inv_shared;
     let cc = c_shared;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         dx[idx] = dx[idx] + inv * dy[idx] - cc * x[idx];
     }
 }
@@ -782,8 +787,9 @@ impl TrainOps {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        let p = params_rms(dim, rows, eps);
-        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (rows, 1, 1))
+        let (gx, gy) = grid(rows);
+        let p = params_rms(dim, rows, eps, gx);
+        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (gx, gy, 1))
     }
 
     pub fn rmsnorm_backward(
@@ -796,8 +802,9 @@ impl TrainOps {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        let p = params_rms(dim, rows, eps);
-        self.dispatch(&self.rmsnorm_bwd, enc, &[dy, x, dx], &p, rows * dim, (rows, 1, 1))
+        let (gx, gy) = grid(rows);
+        let p = params_rms(dim, rows, eps, gx);
+        self.dispatch(&self.rmsnorm_bwd, enc, &[dy, x, dx], &p, rows * dim, (gx, gy, 1))
     }
 
     pub fn mul_broadcast_forward(
@@ -1070,11 +1077,15 @@ impl TrainOps {
     }
 }
 
-fn params_rms(dim: u32, rows: u32, eps: f32) -> Vec<u8> {
+fn params_rms(dim: u32, rows: u32, eps: f32, grid_x: u32) -> Vec<u8> {
     [
         dim.to_le_bytes(),
         rows.to_le_bytes(),
         eps.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
         0u32.to_le_bytes(),
     ]
     .concat()
@@ -1171,9 +1182,31 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 mod tests {
     use super::{grid, MAX_WORKGROUPS};
 
+    /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
+    /// the 65,535-per-dimension cap. Folding over two dimensions must cover
+    /// every row exactly once.
     #[test]
-    fn grid_arithmetic_covers_every_element() {
-        let cases = [
+    fn rmsnorm_rows_above_the_grid_cap_fold_into_two_dimensions() {
+        let rows = 8192u32 * 12;
+        assert!(rows > MAX_WORKGROUPS);
+        let (gx, gy) = grid(rows);
+        assert_eq!(gx, MAX_WORKGROUPS);
+        assert_eq!(gy, 2);
+        let mut seen = vec![false; rows as usize];
+        for y in 0..gy {
+            for x in 0..gx {
+                let row = y * gx + x;
+                if row < rows {
+                    assert!(!seen[row as usize], "row {row} dispatched twice");
+                    seen[row as usize] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "some rows were never dispatched");
+    }
+
+    #[test]
+    fn grid_arithmetic_covers_every_element() {        let cases = [
             1u32,
             256,
             MAX_WORKGROUPS * 256 - 1,
