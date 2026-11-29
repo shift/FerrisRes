@@ -61,3 +61,53 @@ An `openscad` bench tier, exact where possible:
 
 It gives the "read the error, revise" capability a domain where feedback is fast, deterministic and
 geometric — three properties most code errors do not have.
+
+## Slice: `openscad-syntax` (language knowledge)
+
+The CLI-oracle slice above teaches *repair*; this one teaches *the language*. Without it the model
+can fix a model it was shown but cannot write one from a description.
+
+### Coverage matrix
+
+Every row must appear at least a few hundred times, with varied identifiers and dimensions, because
+a 111M model learns shapes by frequency, not by rule:
+
+| construct | what to cover |
+|---|---|
+| primitives | `cube`, `sphere`, `cylinder` (all four signatures), `polyhedron`, `circle`, `square`, `polygon` |
+| transforms | `translate`, `rotate` (axis and angles), `scale`, `mirror`, `resize`, `multmatrix`, `color` |
+| booleans | `union`, `difference`, `intersection`, nesting order and precedence |
+| extrusion | `linear_extrude` (twist, scale, slices), `rotate_extrude` (angle, convexity) |
+| hull / minkowski | when they are the right tool, and what they cost |
+| modules | definition, parameters, defaults, `children()`, `$children`, recursion |
+| functions | definition, `let`, ternaries, list comprehensions, recursion, vector/matrix maths |
+| control flow | `for`, `if`, `each`, `intersection_for`, `assert`, `echo` |
+| special vars | `$fn`, `$fa`, `$fs`, `$t`, `$preview`, `$vpr`/`$vpt` (and when not to use `$fn`) |
+| file structure | `include` vs `use`, library layout, top-level vs module scope |
+| text / import / export | `text`, `import`, `surface`, `projection`, `offset` |
+| idioms | countersink and counterbore holes, fillets via `minkowski`, chamfers, brackets, clips, threads, snap fits |
+| failure modes | non-manifold results, zero-thickness walls, a `difference` that removes everything, CGAL vs Manifold backend differences |
+
+### Shapes
+
+| shape | content |
+|---|---|
+| annotated programs | a model, then a short structured walkthrough of its tree (module names, transforms, why order matters) |
+| construct drills | one construct, three variants, one deliberate misuse with its fix |
+| intent → code | prose dimensions → model, labelled by the CLI as rendering |
+| code → intent | model → one paragraph describing what it builds |
+| error pairs | diagnostic → minimal fix (shared with the oracle slice) |
+
+Target **20–40 M chars** for the syntax slice — the largest OpenSCAD investment, and the one that
+makes the model useful unaided rather than only after an error.
+
+### Tokenizer
+
+`.scad` is dense in `$`, `{}`, `[]`, `();` and decimal numbers. Run `ferrisres tokenizer fertility`
+on a `.scad` file before generating; if fertility is worse than Rust, that is evidence for the
+code-aware vocabulary variant rather than a reason to shrink the slice.
+
+### Licence
+
+Generated models and CC0/MIT collections only. OpenSCAD's own examples are GPL-2.0 and are not
+ingested. Record the licence per record as everywhere else.
