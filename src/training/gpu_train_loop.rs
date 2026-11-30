@@ -106,7 +106,10 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         let mut ms_cross_entropy = 0.0f64;
         let mut ms_backward = 0.0f64;
         let mut ms_accumulate = 0.0f64;
-        let mut ms_optimizer = 0.0f64;
+        let mut ms_adam = 0.0f64;
+        let mut ms_reset = 0.0f64;
+        let mut ms_refresh = 0.0f64;
+        let mut refresh_stats = crate::training::gpu_trainer::RefreshStats::default();
         let mut ms_checkpoint = 0.0f64;
         let first_window = ((step - 1) % windows_per_epoch as u64) as usize;
         let mut step_loss = 0.0f32;
@@ -163,11 +166,22 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
         let t = std::time::Instant::now();
         model.step_accumulated(options.learning_rate, options.batch_size as u32)?;
+        ms_adam += t.elapsed().as_secs_f64() * 1e3;
+
+        let t = std::time::Instant::now();
         model.reset_accumulators()?;
+        ms_reset += t.elapsed().as_secs_f64() * 1e3;
+
         // Refresh the forward-only weights from the updated f32 master. The
         // next forward pass therefore trains through the quantiser (STE).
-        model.refresh_forward_weights()?;
-        ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
+        // `--ternary-refresh-every 1` refreshes after every step, which is the
+        // historical behaviour; the default lags the quantised copy and keeps
+        // the STE master receiving every gradient.
+        let t = std::time::Instant::now();
+        if should_refresh(step, total_step, options.ternary_refresh_every) {
+            refresh_stats = model.refresh_forward_weights_timed(options.ternary_quantise_device)?;
+        }
+        ms_refresh += t.elapsed().as_secs_f64() * 1e3;
 
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
@@ -194,17 +208,37 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 cross_entropy_ms = ms_cross_entropy,
                 backward_ms = ms_backward,
                 accumulate_ms = ms_accumulate,
-                optimizer_ms = ms_optimizer,
+                adam_ms = ms_adam,
+                reset_ms = ms_reset,
+                refresh_ms = ms_refresh,
+                refresh_read_ms = refresh_stats.read_ms,
+                refresh_quantise_ms = refresh_stats.quantise_ms,
+                refresh_upload_ms = refresh_stats.upload_ms,
+                refresh_tensors = refresh_stats.tensors,
+                refresh_bytes_read = refresh_stats.bytes_read,
+                refresh_bytes_written = refresh_stats.bytes_written,
+                refresh_device = refresh_stats.used_device,
+                refresh_device_bytes = refresh_stats.device_bytes,
                 checkpoint_ms = ms_checkpoint,
                 tokens_per_s = tokens as f64 / (total_ms / 1e3),
-                "step timing: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} opt={:.1} ckpt={:.1}",
+                "step timing: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B, device={} {} B) ckpt={:.1}",
                 total_ms,
                 ms_forward,
                 ms_read_logits,
                 ms_cross_entropy,
                 ms_backward,
                 ms_accumulate,
-                ms_optimizer,
+                ms_adam,
+                ms_reset,
+                ms_refresh,
+                refresh_stats.read_ms,
+                refresh_stats.quantise_ms,
+                refresh_stats.upload_ms,
+                refresh_stats.tensors,
+                refresh_stats.bytes_read,
+                refresh_stats.bytes_written,
+                refresh_stats.used_device,
+                refresh_stats.device_bytes,
                 ms_checkpoint
             );
             if options.precision == Precision::Ternary {
@@ -299,4 +333,36 @@ fn restore_adam(model: &mut GpuModel, cpu: &F32Model, adam: &Adam) -> Result<()>
     }
     model.adam.set_timestep(adam.t);
     Ok(())
+}
+
+/// Whether this optimizer step refreshes the shipping-precision forward copy.
+///
+/// `refresh_every <= 1` refreshes after every step, which is the historical
+/// behaviour and the reference for "N=1 is identical". `refresh_every = N`
+/// refreshes on steps N, 2N, …. The final step always refreshes so a resumed
+/// run starts from a copy that reflects the checkpoint's master.
+fn should_refresh(step: u64, total_step: u64, refresh_every: u64) -> bool {
+    refresh_every <= 1 || step % refresh_every == 0 || step == total_step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_refresh;
+
+    #[test]
+    fn refresh_every_one_is_every_step() {
+        for step in 1..=7 {
+            assert!(should_refresh(step, 7, 1), "step {step}");
+            assert!(should_refresh(step, 7, 0), "zero means every step");
+        }
+    }
+
+    #[test]
+    fn refresh_every_n_lags_the_copy() {
+        for step in 1..=19u64 {
+            assert_eq!(should_refresh(step, 100, 10), step % 10 == 0, "step {step}");
+        }
+        // The last step is always refreshed, even when it is not a multiple.
+        assert!(should_refresh(23, 23, 10));
+    }
 }

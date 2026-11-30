@@ -52,6 +52,14 @@ pub struct TrainOptions {
     pub precision: Precision,
     /// Weights sharing one ternary scale (64 or 128). Unused for f32/bf16.
     pub ternary_group_size: usize,
+    /// Refresh the shipping-precision forward copy every N optimizer steps.
+    /// `1` reproduces the historical per-step refresh. Larger values let the
+    /// quantised copy lag the f32 master; the STE master still receives every
+    /// gradient. The final step always refreshes.
+    pub ternary_refresh_every: u64,
+    /// Ternary refresh path: quantise on the device (true, default) or read
+    /// the master back and quantise on the host (false, the fallback).
+    pub ternary_quantise_device: bool,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -210,9 +218,13 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
         // Refresh the quantised copy from the updated master so the next
         // forward pass sees the optimizer's result (STE, not post-hoc
-        // conversion).
+        // conversion). `--ternary-refresh-every` may let the copy lag.
         if let Some(copy) = forward_model.as_mut() {
-            *copy = precision_copy(&model, options.precision, ternary_config);
+            if should_refresh(step, total_step, options.ternary_refresh_every) {
+                let t = std::time::Instant::now();
+                *copy = precision_copy(&model, options.precision, ternary_config);
+                ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
+            }
         }
 
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
@@ -292,6 +304,11 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         report.final_loss
     );
     Ok(report)
+}
+
+/// The GPU loop's `should_refresh`, for the CPU reference path.
+fn should_refresh(step: u64, total_step: u64, refresh_every: u64) -> bool {
+    refresh_every <= 1 || step % refresh_every == 0 || step == total_step
 }
 
 pub(crate) fn validate(options: &TrainOptions, tokens: &[u32]) -> Result<()> {

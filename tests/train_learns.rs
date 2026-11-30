@@ -58,6 +58,8 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         log_every: 0,
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     }
 }
 
@@ -90,6 +92,43 @@ fn train_loop_reduces_loss_and_changes_parameters() {
     );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+#[test]
+fn ternary_refresh_every_lags_the_copy_but_still_trains() {
+    use ferrisres::training::ternary::Precision;
+
+    let output_a = temp_checkpoint("ternary-refresh-1");
+    let mut every_step = options(20, output_a.clone());
+    every_step.precision = Precision::Ternary;
+    every_step.ternary_refresh_every = 1;
+    let a = run(&every_step, &fixed_tokens()).expect("refresh-every-1 run failed");
+
+    let output_b = temp_checkpoint("ternary-refresh-10");
+    let mut lagging = options(20, output_b.clone());
+    lagging.precision = Precision::Ternary;
+    lagging.ternary_refresh_every = 10;
+    let b = run(&lagging, &fixed_tokens()).expect("refresh-every-10 run failed");
+
+    // The first step reads the copy built at construction, so the refresh
+    // cadence cannot change the first loss.
+    assert_eq!(
+        a.initial_loss.to_bits(),
+        b.initial_loss.to_bits(),
+        "refresh cadence changed the first step, which it must not"
+    );
+    assert!(b.final_loss.is_finite());
+    assert!(b.params_changed, "the lagging run moved no parameter");
+    // Lagging the quantised copy must not stop the run from learning.
+    assert!(
+        b.final_loss < b.initial_loss,
+        "loss rose with refresh_every=10: initial={} final={}",
+        b.initial_loss,
+        b.final_loss
+    );
+
+    let _ = std::fs::remove_dir_all(output_a.parent().expect("checkpoint has a parent"));
+    let _ = std::fs::remove_dir_all(output_b.parent().expect("checkpoint has a parent"));
 }
 
 #[test]
