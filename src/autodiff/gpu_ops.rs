@@ -611,20 +611,34 @@ const EMBEDDING_BWD: &str = r#"
 struct P { seq: u32, vocab: u32, hidden: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> ids: array<u32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dtable: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dtable: array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> p: P;
+
+// Scatter, not gather. The old kernel dispatched over the whole vocab x hidden
+// table (25.2M elements) and looped over all seq tokens inside each element:
+// 25.8 billion comparisons per step at seq 1024. Scatter each token position
+// once and add into the table with a CAS float atomic. Duplicate tokens in the
+// window therefore accumulate instead of racing.
+fn atomic_add_f32(idx: u32, value: f32) {
+    var old = atomicLoad(&dtable[idx]);
+    loop {
+        let current = bitcast<f32>(old);
+        let next = bitcast<u32>(current + value);
+        let result = atomicCompareExchangeWeak(&dtable[idx], old, next);
+        if (result.exchanged) { break; }
+        old = result.old_value;
+    }
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let total = p.vocab * p.hidden;
+    let total = p.seq * p.hidden;
     let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
     if (i >= total) { return; }
-    let v = i / p.hidden;
+    let t = i / p.hidden;
     let d = i % p.hidden;
-    var s = 0.0;
-    for (var t = 0u; t < p.seq; t = t + 1u) {
-        if (ids[t] == v) { s = s + dout[t * p.hidden + d]; }
-    }
-    dtable[i] = dtable[i] + s;
+    let v = ids[t];
+    atomic_add_f32(v * p.hidden + d, dout[i]);
 }
 "#;
 
@@ -1055,7 +1069,7 @@ impl TrainOps {
         vocab: u32,
         hidden: u32,
     ) -> Result<()> {
-        let total = vocab * hidden;
+        let total = seq * hidden;
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_emb(seq, vocab, hidden, gx);
