@@ -224,7 +224,7 @@ fn loss_grad(
 /// Wall-clock split of one profiling backward pass. Times include the
 /// per-op submit/poll overhead, so they compare products against each other
 /// rather than predicting a normal step exactly.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct BackwardSplit {
     pub da_ms: f64,
     pub dw_ms: f64,
@@ -232,6 +232,19 @@ pub struct BackwardSplit {
     pub da_calls: usize,
     pub dw_calls: usize,
     pub other_calls: usize,
+    /// `(label, ms, calls)` for each non-MatMul node category.
+    pub by_kind: Vec<(&'static str, f64, usize)>,
+}
+
+impl BackwardSplit {
+    fn add_kind(&mut self, label: &'static str, ms: f64) {
+        if let Some(entry) = self.by_kind.iter_mut().find(|e| e.0 == label) {
+            entry.1 += ms;
+            entry.2 += 1;
+        } else {
+            self.by_kind.push((label, ms, 1));
+        }
+    }
 }
 
 pub struct BackwardPass {
@@ -630,6 +643,20 @@ impl BackwardPass {
                     stats.dw_calls += 1;
                 }
                 _ => {
+                    let label = match op {
+                        NodeKind::Attention { .. } => "attention",
+                        NodeKind::RmsNormNoScale { .. } => "rmsnorm",
+                        NodeKind::MulBroadcast { .. } => "mul_broadcast",
+                        NodeKind::Add { .. } => "add",
+                        NodeKind::Rope { .. } => "rope",
+                        NodeKind::GqaExpand { .. } => "gqa",
+                        NodeKind::SiluMul { .. } => "silu",
+                        NodeKind::LayerScale { .. } => "layer_scale",
+                        NodeKind::EmbeddingGather { .. } => "embedding",
+                        NodeKind::Loss { .. } => "loss",
+                        NodeKind::Scale { .. } => "scale",
+                        _ => "other",
+                    };
                     let mut enc = self.device.create_command_encoder(
                         &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_other") },
                     );
@@ -637,8 +664,10 @@ impl BackwardPass {
                     self.backward_entry(graph, &mut enc, *output_id, op, inputs)?;
                     self.queue.submit(std::iter::once(enc.finish()));
                     self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-                    stats.other_ms += t.elapsed().as_secs_f64() * 1e3;
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    stats.other_ms += ms;
                     stats.other_calls += 1;
+                    stats.add_kind(label, ms);
                 }
             }
         }

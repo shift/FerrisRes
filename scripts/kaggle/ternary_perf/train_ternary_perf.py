@@ -40,7 +40,7 @@ SEQ_LEN = 1024
 # the last is the new default and runs long enough to report a loss trend over
 # 60 optimizer steps. The middle one isolates refresh cadence from device
 # quantisation.
-CONFIGS = [(1, "host", 24), (10, "host", 12), (10, "device", 60)]
+CONFIGS = [(1, "host", 3)]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()

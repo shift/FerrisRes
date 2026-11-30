@@ -1103,6 +1103,15 @@ impl GpuModel {
                 stats.other_ms,
                 stats.other_calls
             );
+            for (label, ms, calls) in &stats.by_kind {
+                tracing::info!(
+                    event = "backward_split_kind",
+                    "backward split kind: {}={:.1}ms ({} calls)",
+                    label,
+                    ms,
+                    calls
+                );
+            }
             return Ok(());
         }
         let mut enc = self
