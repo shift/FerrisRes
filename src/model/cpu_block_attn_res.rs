@@ -2854,6 +2854,15 @@ impl CpuBlockAttnResModel {
     /// If `drop_unpacked` is true, only packed 2-bit weights are kept
     /// (minimum memory, packed-only forward path).
     pub fn quantize_for_inference(&self, drop_unpacked: bool) -> TernaryBlockAttnResModel {
+        // The ternary format has no linear-attention state or gate tensors;
+        // converting a hybrid model would silently produce a full-attention
+        // artefact. Refuse by name, as the safetensors save and decode paths do.
+        if self.attention != crate::model::linear_attention::AttentionPattern::Full {
+            panic!(
+                "CpuBlockAttnResModel::quantize_for_inference: {} is not implemented; the ternary inference format has no linear-attention state or gate tensors",
+                self.attention.name()
+            );
+        }
         use crate::model::ternary_linear::TernaryLinear;
         use crate::model::ternary_moe::{TernaryMoELayer, TernaryWeight};
 

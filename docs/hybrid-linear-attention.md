@@ -26,6 +26,12 @@ compares validation loss against the all-attention baseline.
   attention over an empty cache.
 - Export refuses a hybrid checkpoint with `hybrid_attention_not_exportable`
   until the CPU inference checkpoint has constant-state layers.
+- `--device gpu` refuses a hybrid configuration with `Unsupported`, naming
+  `hybrid_3_to_1_linear_attention`. The GPU trainer has no linear-attention
+  kernel; before this refusal it uploaded the gate tensors, never read them,
+  trained full attention and wrote a v4 checkpoint labelled with the requested
+  pattern. `quantize_for_inference` refuses a hybrid model for the same reason:
+  the ternary inference format has no linear state or gate tensors.
 
 ## State size
 
@@ -53,6 +59,9 @@ can exceed 1 and make the state grow instead of contract.
 - `full_attention_default_is_unchanged`
 - `hybrid_attention_decode_is_refused_by_name`
 - `hybrid_attention_checkpoint_round_trips_at_version_4`
+- `gpu_training_refuses_the_hybrid_pattern_by_name`
+- `gpu_training_still_accepts_full_attention`
+- `a_refused_hybrid_gpu_run_writes_no_checkpoint`
 
 ## Training smoke (observation only)
 
