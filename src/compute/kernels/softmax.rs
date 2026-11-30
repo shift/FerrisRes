@@ -1,7 +1,10 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 const SOFTMAX_WGSL: &str = r#"
 struct Params {
@@ -278,7 +281,10 @@ impl SoftmaxOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::debug!(event = "softmaxop_pipeline_created", "SoftmaxOp pipeline created");
+        tracing::debug!(
+            event = "softmaxop_pipeline_created",
+            "SoftmaxOp pipeline created"
+        );
 
         // === Backward pipeline ===
         let backward_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -352,60 +358,61 @@ impl SoftmaxOp {
         });
 
         // --- Immediate-data pipeline (no uniform buffer) ---
-        let (immediate_pipeline, immediate_bgl) =
-            if device.features().contains(wgpu::Features::IMMEDIATES)
-                && device.limits().max_immediate_size >= 4
-            {
-                let imm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("Softmax Immediate Shader"),
-                    source: wgpu::ShaderSource::Wgsl(SOFTMAX_IMMEDIATE_WGSL.into()),
-                });
+        let (immediate_pipeline, immediate_bgl) = if device
+            .features()
+            .contains(wgpu::Features::IMMEDIATES)
+            && device.limits().max_immediate_size >= 4
+        {
+            let imm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Softmax Immediate Shader"),
+                source: wgpu::ShaderSource::Wgsl(SOFTMAX_IMMEDIATE_WGSL.into()),
+            });
 
-                let imm_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("Softmax Immediate BGL"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
+            let imm_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Softmax Immediate BGL"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
                         },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
                         },
-                    ],
-                });
+                        count: None,
+                    },
+                ],
+            });
 
-                let imm_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("Softmax Immediate Pipeline Layout"),
-                    bind_group_layouts: &[Some(&imm_bgl)],
-                    immediate_size: 4, // sizeof(Params) = 4 bytes (1 × u32)
-                });
+            let imm_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Softmax Immediate Pipeline Layout"),
+                bind_group_layouts: &[Some(&imm_bgl)],
+                immediate_size: 4, // sizeof(Params) = 4 bytes (1 × u32)
+            });
 
-                let imm_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("Softmax Immediate Pipeline"),
-                    layout: Some(&imm_layout),
-                    module: &imm_shader,
-                    entry_point: Some("softmax_main"),
-                    cache: None,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                });
+            let imm_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Softmax Immediate Pipeline"),
+                layout: Some(&imm_layout),
+                module: &imm_shader,
+                entry_point: Some("softmax_main"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
-                (Some(imm_pipeline), Some(imm_bgl))
-            } else {
-                (None, None)
-            };
+            (Some(imm_pipeline), Some(imm_bgl))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             pipeline,
@@ -432,8 +439,7 @@ impl SoftmaxOp {
         }
 
         // Use immediate-data path if available (no uniform buffer needed)
-        if let (Some(ref pipeline), Some(ref bgl)) =
-            (&self.immediate_pipeline, &self.immediate_bgl)
+        if let (Some(ref pipeline), Some(ref bgl)) = (&self.immediate_pipeline, &self.immediate_bgl)
         {
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Softmax Immediate Bind Group"),
@@ -471,7 +477,8 @@ impl SoftmaxOp {
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+            self.queue
+                .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Softmax Bind Group"),
@@ -504,7 +511,12 @@ impl SoftmaxOp {
             drop(pass);
         }
 
-        tracing::debug!(event = "softmaxop_dispatched_rows_cols", "SoftmaxOp dispatched: rows={} cols={}", rows, cols);
+        tracing::debug!(
+            event = "softmaxop_dispatched_rows_cols",
+            "SoftmaxOp dispatched: rows={} cols={}",
+            rows,
+            cols
+        );
 
         Ok(())
     }
@@ -537,7 +549,8 @@ impl SoftmaxOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Softmax Backward Bind Group"),
@@ -573,10 +586,7 @@ impl SoftmaxOp {
 
         drop(pass);
 
-        tracing::debug!(
-            "Softmax backward dispatched: rows={} cols={}",
-            rows, cols
-        );
+        tracing::debug!("Softmax backward dispatched: rows={} cols={}", rows, cols);
 
         Ok(())
     }
@@ -633,8 +643,16 @@ mod tests {
         let dy = vec![1.0f32, 0.0, 0.0, 0.0];
         let grad = softmax_backward_ref(&dy, &s, 1, 4);
 
-        assert!((grad[0] - 0.1875).abs() < 1e-5, "Expected 0.1875, got {}", grad[0]);
-        assert!((grad[1] - (-0.0625)).abs() < 1e-5, "Expected -0.0625, got {}", grad[1]);
+        assert!(
+            (grad[0] - 0.1875).abs() < 1e-5,
+            "Expected 0.1875, got {}",
+            grad[0]
+        );
+        assert!(
+            (grad[1] - (-0.0625)).abs() < 1e-5,
+            "Expected -0.0625, got {}",
+            grad[1]
+        );
         assert!((grad[2] - (-0.0625)).abs() < 1e-5);
         assert!((grad[3] - (-0.0625)).abs() < 1e-5);
 

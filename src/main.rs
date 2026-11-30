@@ -1,21 +1,24 @@
-use std::sync::Arc;
-use std::time::Instant;
 use clap::{Parser, Subcommand};
-use tracing::{info, warn};
-use ferrisres::{WgpuCompute, DeviceProfile, BlockAttnResConfig, BlockAttnResModel, SimpleTokenizer};
-use ferrisres::compute::{GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp, ElementWiseOp};
+use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp};
 use ferrisres::model::gemma_mapper::{
-    self, Gemma4Config, Gemma4Teacher,
-    load_gemma4_model_mmap,
-    DistillationCheckpoint, load_gemma4_model_gguf,
+    self, load_gemma4_model_gguf, load_gemma4_model_mmap, DistillationCheckpoint, Gemma4Config,
+    Gemma4Teacher,
 };
 use ferrisres::model::tokenizer::HfTokenizer;
-use ferrisres::training::dataset::{
-    load_dataset_with, ChatTemplate, DataFormat, DatasetOptions,
+use ferrisres::training::dataset::{load_dataset_with, ChatTemplate, DataFormat, DatasetOptions};
+use ferrisres::{
+    BlockAttnResConfig, BlockAttnResModel, DeviceProfile, SimpleTokenizer, WgpuCompute,
 };
+use std::sync::Arc;
+use std::time::Instant;
+use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(name = "ferrisres", version, about = "Block AttnRes runtime for SLM/LLM training and inference")]
+#[command(
+    name = "ferrisres",
+    version,
+    about = "Block AttnRes runtime for SLM/LLM training and inference"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -422,36 +425,114 @@ async fn main() -> anyhow::Result<()> {
             allow_software,
             evidence_dir,
             command,
+        } => ferrisres::multi_gpu::launcher::run_workers(
+            world_size,
+            allow_software,
+            evidence_dir,
+            command,
+        )
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from),
+        Commands::Train {
+            hidden_dim,
+            num_blocks,
+            block_size,
+            epochs,
+            batch_size,
+            learning_rate,
+            data,
+            data_format,
+            chat_template,
+            seq_len,
+            vocab,
+            seed,
+            checkpoint_every,
+            output,
+            resume,
+            log_every,
+            lora_rank,
+            device,
+            precision,
+            ternary_group_size,
+            tokenizer,
         } => {
-            ferrisres::multi_gpu::launcher::run_workers(
-                world_size,
-                allow_software,
-                evidence_dir,
-                command,
+            cmd_train(
+                hidden_dim,
+                num_blocks,
+                block_size,
+                epochs,
+                batch_size,
+                learning_rate,
+                data,
+                data_format,
+                chat_template,
+                seq_len,
+                vocab,
+                seed,
+                checkpoint_every,
+                output,
+                resume,
+                log_every,
+                lora_rank,
+                device,
+                precision,
+                ternary_group_size,
+                tokenizer,
             )
             .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
         }
-        Commands::Train {
-            hidden_dim, num_blocks, block_size, epochs, batch_size,
-            learning_rate, data, data_format, chat_template, seq_len, vocab,
-            seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, tokenizer,
-        } => cmd_train(
-            hidden_dim, num_blocks, block_size, epochs, batch_size,
-            learning_rate, data, data_format, chat_template, seq_len, vocab,
-            seed, checkpoint_every, output, resume, log_every, lora_rank, device,
-            precision, ternary_group_size, tokenizer,
-        ).await,
         Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
         Commands::Infer {
-            model_path, config, config_path, model_format, tokenizer,
-            hidden_dim, num_blocks, block_size, prompt,
-            max_tokens, temperature, template, yarn_scale, image,
-            armor, cognitive, concepts_path, persist_kv, kv_path,
-            student, moe_experts, lora_path,
-        } => cmd_infer(model_path, config, config_path, model_format, tokenizer, hidden_dim, num_blocks, block_size, prompt, max_tokens, temperature, template, yarn_scale, image, armor, cognitive, concepts_path, persist_kv, kv_path, student, moe_experts, lora_path).await,
+            model_path,
+            config,
+            config_path,
+            model_format,
+            tokenizer,
+            hidden_dim,
+            num_blocks,
+            block_size,
+            prompt,
+            max_tokens,
+            temperature,
+            template,
+            yarn_scale,
+            image,
+            armor,
+            cognitive,
+            concepts_path,
+            persist_kv,
+            kv_path,
+            student,
+            moe_experts,
+            lora_path,
+        } => {
+            cmd_infer(
+                model_path,
+                config,
+                config_path,
+                model_format,
+                tokenizer,
+                hidden_dim,
+                num_blocks,
+                block_size,
+                prompt,
+                max_tokens,
+                temperature,
+                template,
+                yarn_scale,
+                image,
+                armor,
+                cognitive,
+                concepts_path,
+                persist_kv,
+                kv_path,
+                student,
+                moe_experts,
+                lora_path,
+            )
+            .await
+        }
         Commands::Benchmark {
             hidden_dim,
             num_blocks,
@@ -459,25 +540,87 @@ async fn main() -> anyhow::Result<()> {
             iterations,
         } => cmd_benchmark(hidden_dim, num_blocks, block_size, iterations).await,
         Commands::Distill {
-            model_path, config, seq_len, steps, learning_rate, temperature, data, output, log_every,
-            resume, model_format, tokenizer, checkpoint_every, converge, converge_patience,
-            data_format, chat_template, require_provenance,
-            armor: _, armor_config: _,
-        } => cmd_distill(model_path, config, seq_len, steps, learning_rate, temperature, data, output, log_every, resume, model_format, tokenizer, checkpoint_every, converge, converge_patience, data_format, chat_template, require_provenance).await,
+            model_path,
+            config,
+            seq_len,
+            steps,
+            learning_rate,
+            temperature,
+            data,
+            output,
+            log_every,
+            resume,
+            model_format,
+            tokenizer,
+            checkpoint_every,
+            converge,
+            converge_patience,
+            data_format,
+            chat_template,
+            require_provenance,
+            armor: _,
+            armor_config: _,
+        } => {
+            cmd_distill(
+                model_path,
+                config,
+                seq_len,
+                steps,
+                learning_rate,
+                temperature,
+                data,
+                output,
+                log_every,
+                resume,
+                model_format,
+                tokenizer,
+                checkpoint_every,
+                converge,
+                converge_patience,
+                data_format,
+                chat_template,
+                require_provenance,
+            )
+            .await
+        }
         Commands::Evaluate {
-            model_path, config, text,
+            model_path,
+            config,
+            text,
         } => cmd_evaluate(model_path, config, text).await,
         Commands::Serve {
-            model_path, config, model_format, tokenizer,
-            host, port, model_name, armor, cognitive, concepts_path,
-        } => cmd_serve(model_path, config, model_format, tokenizer, host, port, model_name, armor, cognitive, concepts_path).await,
+            model_path,
+            config,
+            model_format,
+            tokenizer,
+            host,
+            port,
+            model_name,
+            armor,
+            cognitive,
+            concepts_path,
+        } => {
+            cmd_serve(
+                model_path,
+                config,
+                model_format,
+                tokenizer,
+                host,
+                port,
+                model_name,
+                armor,
+                cognitive,
+                concepts_path,
+            )
+            .await
+        }
         Commands::Corpus { command } => ferrisres::corpus::run(command),
     }
 }
 
 fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
-    use ferrisres::tokenizer::{fertility, inspect};
     use ferrisres::tokenizer::train::{train, TrainConfig};
+    use ferrisres::tokenizer::{fertility, inspect};
 
     match command {
         TokenizerCommand::Train {
@@ -526,25 +669,67 @@ async fn cmd_info() -> anyhow::Result<()> {
     let compute = WgpuCompute::new().await?;
     let capability = compute.detect_capability();
     // Priority 1: env var override; Priority 2: hardware detection; Priority 3: Integrated fallback.
-    let profile = DeviceProfile::from_env()
-        .unwrap_or_else(|| DeviceProfile::from_vram_and_kind(capability.vram_mb, capability.gpu_kind));
+    let profile = DeviceProfile::from_env().unwrap_or_else(|| {
+        DeviceProfile::from_vram_and_kind(capability.vram_mb, capability.gpu_kind)
+    });
 
-    info!(event = "adapter", "Adapter: {} ({})", capability.adapter_name, capability.backend);
+    info!(
+        event = "adapter",
+        "Adapter: {} ({})", capability.adapter_name, capability.backend
+    );
     info!(event = "gpu_kind", "GPU kind: {:?}", capability.gpu_kind);
-    info!(event = "dedicated_vram_mb", "Dedicated VRAM: {} MB", capability.vram_mb);
-    info!(event = "system_ram_mb", "System RAM: {} MB", capability.shared_ram_mb);
-    info!(event = "effective_vram_mb", "Effective VRAM: {} MB", capability.effective_vram_mb());
+    info!(
+        event = "dedicated_vram_mb",
+        "Dedicated VRAM: {} MB", capability.vram_mb
+    );
+    info!(
+        event = "system_ram_mb",
+        "System RAM: {} MB", capability.shared_ram_mb
+    );
+    info!(
+        event = "effective_vram_mb",
+        "Effective VRAM: {} MB",
+        capability.effective_vram_mb()
+    );
 
     info!(event = "device_profile", "Device profile: {:?}", profile);
-    info!(event = "compute_mode", "Compute mode: {:?}", profile.compute_mode());
-    info!(event = "recommended_batch_size", "Recommended batch size: {}", profile.recommended_batch_size());
-    info!(event = "cache_size_mb", "Cache size: {} MB", profile.cache_size() / (1024 * 1024));
+    info!(
+        event = "compute_mode",
+        "Compute mode: {:?}",
+        profile.compute_mode()
+    );
+    info!(
+        event = "recommended_batch_size",
+        "Recommended batch size: {}",
+        profile.recommended_batch_size()
+    );
+    info!(
+        event = "cache_size_mb",
+        "Cache size: {} MB",
+        profile.cache_size() / (1024 * 1024)
+    );
 
-    info!(event = "max_workgroup_size", "Max workgroup size: {}", capability.max_compute_workgroup_size);
-    info!(event = "max_invocations_workgroup", "Max invocations/workgroup: {}", capability.max_compute_invocations_per_workgroup);
-    info!(event = "max_storage_buffer_mb", "Max storage buffer: {} MB", capability.max_storage_buffer_range / (1024 * 1024));
-    info!(event = "max_storage_buffers_stage", "Max storage buffers/stage: {}", capability.max_storage_buffers_per_shader_stage);
-    info!(event = "max_bind_groups", "Max bind groups: {}", capability.max_bind_groups);
+    info!(
+        event = "max_workgroup_size",
+        "Max workgroup size: {}", capability.max_compute_workgroup_size
+    );
+    info!(
+        event = "max_invocations_workgroup",
+        "Max invocations/workgroup: {}", capability.max_compute_invocations_per_workgroup
+    );
+    info!(
+        event = "max_storage_buffer_mb",
+        "Max storage buffer: {} MB",
+        capability.max_storage_buffer_range / (1024 * 1024)
+    );
+    info!(
+        event = "max_storage_buffers_stage",
+        "Max storage buffers/stage: {}", capability.max_storage_buffers_per_shader_stage
+    );
+    info!(
+        event = "max_bind_groups",
+        "Max bind groups: {}", capability.max_bind_groups
+    );
 
     Ok(())
 }
@@ -649,9 +834,9 @@ async fn cmd_train(
         ternary_group_size
     );
 
-    let data_path = data.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("--data is required: pass a text or JSONL corpus")
-    })?;
+    let data_path = data
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--data is required: pass a text or JSONL corpus"))?;
 
     let mut text = String::new();
     let mut examples = 0usize;
@@ -693,7 +878,9 @@ async fn cmd_train(
 
     info!(
         event = "tokenized_dataset_examples_tokens",
-        "Tokenized {} example(s) into {} token(s)", examples, tokens.len()
+        "Tokenized {} example(s) into {} token(s)",
+        examples,
+        tokens.len()
     );
     if tokens.len() < seq_len + 1 {
         anyhow::bail!(
@@ -812,7 +999,10 @@ async fn cmd_infer(
     moe_experts: usize,
     lora_path: Option<String>,
 ) -> anyhow::Result<()> {
-    info!(event = "initializing_inference_pipeline", "Initializing inference pipeline");
+    info!(
+        event = "initializing_inference_pipeline",
+        "Initializing inference pipeline"
+    );
 
     // Initialize Armor if enabled
     let mut armor_layer = if armor {
@@ -821,7 +1011,7 @@ async fn cmd_infer(
     } else {
         None
     };
-    
+
     // Check prompt with Armor before generation
     if let Some(ref mut layer) = armor_layer {
         match layer.verify_input(&prompt) {
@@ -840,7 +1030,10 @@ async fn cmd_infer(
     // Skip GPU init entirely when using --model-path for CPU inference.
     // ========================================================================
     if let Some(ref path) = model_path {
-        info!(event = "cpu_inference_path", "Loading model from {} for CPU inference", path);
+        info!(
+            event = "cpu_inference_path",
+            "Loading model from {} for CPU inference", path
+        );
 
         let model_path = std::path::Path::new(path);
 
@@ -850,11 +1043,20 @@ async fn cmd_infer(
                 Some(fmt) => {
                     let registry = ferrisres::PromptTemplateRegistry::new(fmt);
                     let result = registry.apply_single(&prompt);
-                    info!(event = "applied_template", "Applied {} template: {} chars → {} chars", template_name, prompt.len(), result.len());
+                    info!(
+                        event = "applied_template",
+                        "Applied {} template: {} chars → {} chars",
+                        template_name,
+                        prompt.len(),
+                        result.len()
+                    );
                     result
                 }
                 None => {
-                    info!(event = "unknown_template", "Unknown template '{}', using raw prompt", template_name);
+                    info!(
+                        event = "unknown_template",
+                        "Unknown template '{}', using raw prompt", template_name
+                    );
                     prompt.clone()
                 }
             }
@@ -863,35 +1065,44 @@ async fn cmd_infer(
         };
 
         // Tokenize — save the tokenizer for decoding later
-        let (tokens, decoder): (Vec<u32>, Box<dyn Fn(&[u32]) -> String>) = if let Some(ref tok_path) = tokenizer_path {
-            match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(std::path::Path::new(tok_path)) {
-                Ok(hf_tok) => {
-                    info!(event = "tokenizer_loaded", vocab_size = hf_tok.vocab_size(), "Loaded HfTokenizer");
-                    let enc = hf_tok.encode(&formatted_prompt);
-                    let dec = Box::new(move |ids: &[u32]| -> String {
-                        hf_tok.decode(ids)
-                    });
-                    (enc, dec)
+        let (tokens, decoder): (Vec<u32>, Box<dyn Fn(&[u32]) -> String>) =
+            if let Some(ref tok_path) = tokenizer_path {
+                match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
+                    std::path::Path::new(tok_path),
+                ) {
+                    Ok(hf_tok) => {
+                        info!(
+                            event = "tokenizer_loaded",
+                            vocab_size = hf_tok.vocab_size(),
+                            "Loaded HfTokenizer"
+                        );
+                        let enc = hf_tok.encode(&formatted_prompt);
+                        let dec = Box::new(move |ids: &[u32]| -> String { hf_tok.decode(ids) });
+                        (enc, dec)
+                    }
+                    Err(e) => {
+                        warn!(
+                            event = "tokenizer_fallback",
+                            "Failed to load tokenizer: {}", e
+                        );
+                        let tok = SimpleTokenizer::new();
+                        let enc = tok.encode(&formatted_prompt);
+                        let dec: Box<dyn Fn(&[u32]) -> String> =
+                            Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
+                        (enc, dec)
+                    }
                 }
-                Err(e) => {
-                    warn!(event = "tokenizer_fallback", "Failed to load tokenizer: {}", e);
-                    let tok = SimpleTokenizer::new();
-                    let enc = tok.encode(&formatted_prompt);
-                    let dec: Box<dyn Fn(&[u32]) -> String> = Box::new(|ids: &[u32]| {
-                        SimpleTokenizer::new().decode(ids)
-                    });
-                    (enc, dec)
-                }
-            }
-        } else {
-            info!(event = "using_simple_tokenizer", "No --tokenizer provided, using SimpleTokenizer");
-            let tok = SimpleTokenizer::new();
-            let enc = tok.encode(&formatted_prompt);
-            let dec: Box<dyn Fn(&[u32]) -> String> = Box::new(|ids: &[u32]| {
-                SimpleTokenizer::new().decode(ids)
-            });
-            (enc, dec)
-        };
+            } else {
+                info!(
+                    event = "using_simple_tokenizer",
+                    "No --tokenizer provided, using SimpleTokenizer"
+                );
+                let tok = SimpleTokenizer::new();
+                let enc = tok.encode(&formatted_prompt);
+                let dec: Box<dyn Fn(&[u32]) -> String> =
+                    Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
+                (enc, dec)
+            };
 
         // FerrisRes-native artefact exported from a training checkpoint.
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
@@ -953,47 +1164,88 @@ async fn cmd_infer(
                 gemma_mapper::MappedGemma4Model::from_mmap(gemma_config, &mmaped)
                     .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
             }
-            other => anyhow::bail!("Unknown model format: '{}'. Use 'gguf' or 'safetensors'.", other),
+            other => anyhow::bail!(
+                "Unknown model format: '{}'. Use 'gguf' or 'safetensors'.",
+                other
+            ),
         };
 
-        info!(event = "model_loaded", "Model loaded: {} layers, {} vocab", loaded_model.layers.len(), loaded_model.config.vocab_size);
+        info!(
+            event = "model_loaded",
+            "Model loaded: {} layers, {} vocab",
+            loaded_model.layers.len(),
+            loaded_model.config.vocab_size
+        );
 
         // ========================================================================
         // Student (ternary Block AttnRes + MoE) inference path
         // ========================================================================
         if student {
-            info!(event = "student_inference_path", "Converting to FerrisRes student model (ternary Block AttnRes)");
+            info!(
+                event = "student_inference_path",
+                "Converting to FerrisRes student model (ternary Block AttnRes)"
+            );
 
-            let mut student_model = ferrisres::model::cpu_block_attn_res::gemma4_to_block_attnres(&loaded_model);
-            info!(event = "student_created", layers = student_model.layers.len(), "Student model created from teacher weights");
+            let mut student_model =
+                ferrisres::model::cpu_block_attn_res::gemma4_to_block_attnres(&loaded_model);
+            info!(
+                event = "student_created",
+                layers = student_model.layers.len(),
+                "Student model created from teacher weights"
+            );
 
             // Optional MoE conversion
             if moe_experts > 1 {
-                ferrisres::model::cpu_block_attn_res::dense_ffn_to_moe(&mut student_model, moe_experts, 2, 0.01);
-                let moe_layers = student_model.layers.iter().filter(|l| l.moe.is_some()).count();
-                info!(event = "student_moe", moe_layers, experts = moe_experts, "MoE conversion complete");
+                ferrisres::model::cpu_block_attn_res::dense_ffn_to_moe(
+                    &mut student_model,
+                    moe_experts,
+                    2,
+                    0.01,
+                );
+                let moe_layers = student_model
+                    .layers
+                    .iter()
+                    .filter(|l| l.moe.is_some())
+                    .count();
+                info!(
+                    event = "student_moe",
+                    moe_layers,
+                    experts = moe_experts,
+                    "MoE conversion complete"
+                );
             }
 
             // Estimate memory usage
-            let total_ternary_kb: usize = student_model.layers.iter().map(|l| {
-                l.q_proj.memory_bytes() + l.k_proj.memory_bytes()
-                + l.v_proj.memory_bytes() + l.out_proj.memory_bytes()
-                + l.moe.as_ref().map_or(0, |m| m.expert_memory_bytes())
-                + l.ffn_gate.as_ref().map_or(0, |g| g.memory_bytes())
-                + l.ffn_up.as_ref().map_or(0, |u| u.memory_bytes())
-                + l.ffn_down.as_ref().map_or(0, |d| d.memory_bytes())
-            }).sum();
+            let total_ternary_kb: usize = student_model
+                .layers
+                .iter()
+                .map(|l| {
+                    l.q_proj.memory_bytes()
+                        + l.k_proj.memory_bytes()
+                        + l.v_proj.memory_bytes()
+                        + l.out_proj.memory_bytes()
+                        + l.moe.as_ref().map_or(0, |m| m.expert_memory_bytes())
+                        + l.ffn_gate.as_ref().map_or(0, |g| g.memory_bytes())
+                        + l.ffn_up.as_ref().map_or(0, |u| u.memory_bytes())
+                        + l.ffn_down.as_ref().map_or(0, |d| d.memory_bytes())
+                })
+                .sum();
             let embed_kb = student_model.embed_tokens.len() * 1 + student_model.lm_head.len() * 1; // ternary = 1 byte/value
-            info!(event = "student_memory", ternary_kb = total_ternary_kb / 1024, embed_kb = embed_kb / 1024, "Ternary student memory estimate");
+            info!(
+                event = "student_memory",
+                ternary_kb = total_ternary_kb / 1024,
+                embed_kb = embed_kb / 1024,
+                "Ternary student memory estimate"
+            );
 
             // Load and merge LoRA adapters if specified
             if let Some(ref lp) = lora_path {
                 info!(event = "lora_merging", path = %lp, "Loading LoRA adapters for merge-then-quantize");
                 // Attach LoRA with same config as training
-                let lora_config = ferrisres::training::lora::LoraConfig::targeting(8, vec![
-                    "q_proj", "k_proj", "v_proj", "o_proj",
-                    "moe.expert.*",
-                ]);
+                let lora_config = ferrisres::training::lora::LoraConfig::targeting(
+                    8,
+                    vec!["q_proj", "k_proj", "v_proj", "o_proj", "moe.expert.*"],
+                );
                 student_model.attach_lora(lora_config);
                 // Load trained adapter weights
                 match std::fs::read(lp) {
@@ -1001,22 +1253,32 @@ async fn cmd_infer(
                         if let Some(ref mut lora_m) = student_model.lora_manager {
                             match lora_m.deserialize_adapters(&lora_data) {
                                 Ok(()) => info!(event = "lora_loaded", bytes = lora_data.len()),
-                                Err(e) => { warn!(event = "lora_deserialize_failed", error = %e); }
+                                Err(e) => {
+                                    warn!(event = "lora_deserialize_failed", error = %e);
+                                }
                             }
                         }
                     }
-                    Err(e) => { warn!(event = "lora_read_failed", error = %e); }
+                    Err(e) => {
+                        warn!(event = "lora_read_failed", error = %e);
+                    }
                 }
                 // Merge LoRA into ternary weights (dequantize → merge → re-quantize)
                 student_model.merge_lora();
-                info!(event = "lora_merged", "LoRA merged into ternary base weights, adapters removed");
+                info!(
+                    event = "lora_merged",
+                    "LoRA merged into ternary base weights, adapters removed"
+                );
             }
 
             // Try GPU acceleration
             let gpu_accel: Option<ferrisres::model::gpu_forward::GpuMatmulAccelerator> =
                 match ferrisres::model::gpu_forward::GpuMatmulAccelerator::new() {
                     Ok(accel) => {
-                        info!(event = "gpu_available", "GPU available for student inference");
+                        info!(
+                            event = "gpu_available",
+                            "GPU available for student inference"
+                        );
                         Some(accel)
                     }
                     Err(e) => {
@@ -1030,14 +1292,29 @@ async fn cmd_infer(
                 let vram = gpu.estimated_vram_bytes();
                 let max_buf = gpu.max_buffer_bytes();
                 ferrisres::device::DispatchPlan::new(
-                    profile, 0, vram, max_buf,
+                    profile,
+                    0,
+                    vram,
+                    max_buf,
                     student_model.hidden_dim as u64,
-                    student_model.layers.first().map_or(8, |l| l.num_heads as u64),
-                    student_model.layers.first().map_or(256, |l| l.head_dim as u64),
-                    student_model.layers.first().map_or(6144, |l| l.intermediate_dim as u64),
+                    student_model
+                        .layers
+                        .first()
+                        .map_or(8, |l| l.num_heads as u64),
+                    student_model
+                        .layers
+                        .first()
+                        .map_or(256, |l| l.head_dim as u64),
+                    student_model
+                        .layers
+                        .first()
+                        .map_or(6144, |l| l.intermediate_dim as u64),
                     student_model.vocab_size as u64,
                     1, // decode: seq=1
-                    student_model.layers.first().map_or(1, |l| l.num_kv_heads as u64),
+                    student_model
+                        .layers
+                        .first()
+                        .map_or(1, |l| l.num_kv_heads as u64),
                 )
             });
 
@@ -1046,7 +1323,15 @@ async fn cmd_infer(
             }
 
             // Autoregressive generation on student model
-            let gen_tokens = generate_student(&student_model, &tokens, max_tokens, temperature as f32, None, gpu_accel.as_ref(), gpu_dispatch.as_ref());
+            let gen_tokens = generate_student(
+                &student_model,
+                &tokens,
+                max_tokens,
+                temperature as f32,
+                None,
+                gpu_accel.as_ref(),
+                gpu_dispatch.as_ref(),
+            );
 
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1058,7 +1343,12 @@ async fn cmd_infer(
                 output_text.clone()
             };
 
-            info!(event = "student_inference_complete", prompt_tokens = tokens.len(), generated_tokens = gen_tokens.len(), "Student model inference complete");
+            info!(
+                event = "student_inference_complete",
+                prompt_tokens = tokens.len(),
+                generated_tokens = gen_tokens.len(),
+                "Student model inference complete"
+            );
             println!("{}", display_output);
             return Ok(());
         }
@@ -1088,7 +1378,12 @@ async fn cmd_infer(
             output_text.clone()
         };
 
-        info!(event = "cpu_inference_complete", prompt_tokens = tokens.len(), generated_tokens = gen_tokens.len(), "CPU inference complete");
+        info!(
+            event = "cpu_inference_complete",
+            prompt_tokens = tokens.len(),
+            generated_tokens = gen_tokens.len(),
+            "CPU inference complete"
+        );
         println!("{}", display_output);
         return Ok(());
     }
@@ -1110,11 +1405,17 @@ async fn cmd_infer(
             Some(fmt) => {
                 let registry = ferrisres::PromptTemplateRegistry::new(fmt);
                 let result = registry.apply_single(&prompt);
-                info!(event = "applied_template", "Applied {} template", template_name);
+                info!(
+                    event = "applied_template",
+                    "Applied {} template", template_name
+                );
                 result
             }
             None => {
-                info!(event = "unknown_template", "Unknown template '{}', using raw prompt", template_name);
+                info!(
+                    event = "unknown_template",
+                    "Unknown template '{}', using raw prompt", template_name
+                );
                 prompt.clone()
             }
         }
@@ -1128,12 +1429,25 @@ async fn cmd_infer(
 
     let model_config = {
         let c = BlockAttnResConfig::new(hidden_dim);
-        BlockAttnResConfig { num_blocks, block_size, ..c }
+        BlockAttnResConfig {
+            num_blocks,
+            block_size,
+            ..c
+        }
     };
     // ========================================================================
-    let model = BlockAttnResModel::new(Arc::clone(&device), Arc::clone(&queue), model_config.clone(), vocab_size)?;
+    let model = BlockAttnResModel::new(
+        Arc::clone(&device),
+        Arc::clone(&queue),
+        model_config.clone(),
+        vocab_size,
+    )?;
 
-    info!(event = "encoded_tokens", "Encoded tokens ({})", tokens.len());
+    info!(
+        event = "encoded_tokens",
+        "Encoded tokens ({})",
+        tokens.len()
+    );
 
     // Keep a tokenizer for encode/decode operations later in the function
     let simple_tokenizer = SimpleTokenizer::new();
@@ -1147,45 +1461,71 @@ async fn cmd_infer(
                 match preprocessor.preprocess(&image_data) {
                     Ok(patches) => {
                         let num_patches = patches.len();
-                        info!(event = "image_preprocessed_float_values_from", "Image preprocessed: {} float values from {}", num_patches, image_path);
+                        info!(
+                            event = "image_preprocessed_float_values_from",
+                            "Image preprocessed: {} float values from {}", num_patches, image_path
+                        );
 
                         // Upload patches to GPU
                         let patch_bytes = bytemuck::cast_slice(&patches);
-                        let patch_buf = GpuBuffer::new(&device, patch_bytes.len(), Some("image_patches"))?;
+                        let patch_buf =
+                            GpuBuffer::new(&device, patch_bytes.len(), Some("image_patches"))?;
                         queue.write_buffer(patch_buf.buffer(), 0, patch_bytes);
 
                         // Run Im2ColOp to extract patch embeddings
                         use ferrisres::compute::kernels::im2col::Im2ColOp;
                         let im2col = Im2ColOp::new(&device, &queue);
                         let patch_dim = 768; // 16×16 patches × 3 channels = 768
-                        let output_size = (224 / 16) * (224 / 16) * patch_dim * std::mem::size_of::<f32>();
-                        let im2col_output = GpuBuffer::new(&device, output_size, Some("im2col_output"))?;
+                        let output_size =
+                            (224 / 16) * (224 / 16) * patch_dim * std::mem::size_of::<f32>();
+                        let im2col_output =
+                            GpuBuffer::new(&device, output_size, Some("im2col_output"))?;
 
-                        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("im2col_patches"),
-                        });
-                        im2col.dispatch_im2col(&mut encoder, &patch_buf, &im2col_output, 224, 224, 3, 16)?;
+                        let mut encoder =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("im2col_patches"),
+                            });
+                        im2col.dispatch_im2col(
+                            &mut encoder,
+                            &patch_buf,
+                            &im2col_output,
+                            224,
+                            224,
+                            3,
+                            16,
+                        )?;
                         queue.submit(std::iter::once(encoder.finish()));
 
                         image_patch_count = (224 / 16) * (224 / 16);
-                        info!(event = "im2col_patches_of_dim_uploaded_to", "Im2Col: {} patches of dim {} uploaded to GPU", image_patch_count, patch_dim);
+                        info!(
+                            event = "im2col_patches_of_dim_uploaded_to",
+                            "Im2Col: {} patches of dim {} uploaded to GPU",
+                            image_patch_count,
+                            patch_dim
+                        );
 
                         // In a full multimodal model, the im2col_output would be projected
                         // through a linear layer to match hidden_dim, then concatenated with
                         // text token embeddings. The patch embeddings are now on GPU ready
                         // for that projection step.
                     }
-                    Err(e) => warn!(event = "image_preprocess_error", "image preprocessing failed: {}", e),
+                    Err(e) => warn!(
+                        event = "image_preprocess_error",
+                        "image preprocessing failed: {}", e
+                    ),
                 }
             }
-            Err(e) => warn!(event = "image_read_error", "failed to read image {}: {}", image_path, e),
+            Err(e) => warn!(
+                event = "image_read_error",
+                "failed to read image {}: {}", image_path, e
+            ),
         }
     }
 
     // Build the full inference pipeline
-    use ferrisres::{TokenEmbedding, LMHead};
     use ferrisres::inference::generator::TokenGenerator;
-    
+    use ferrisres::{LMHead, TokenEmbedding};
+
     let embedding = TokenEmbedding::new(
         Arc::clone(&device),
         Arc::clone(&queue),
@@ -1206,10 +1546,12 @@ async fn cmd_infer(
         Arc::clone(&queue),
         2048, // max_seq_len
     )?;
-    
+
     // Initialize cognitive pipeline if requested
     let cognitive_pipeline = if cognitive {
-        use ferrisres::inference::cognitive_pipeline::{CognitivePipeline, CognitivePipelineConfig};
+        use ferrisres::inference::cognitive_pipeline::{
+            CognitivePipeline, CognitivePipelineConfig,
+        };
         let cp_config = CognitivePipelineConfig {
             concepts_enabled: true,
             concepts_path: concepts_path.clone().map(|p| p.into()),
@@ -1281,7 +1623,9 @@ async fn cmd_infer(
         info!(event = "cognitive_pipeline_enabled", "Cognitive pipeline enabled: concepts={}, llm_computer={}, mirror_test={}, tool_creation={}, plans={}, usage_tracking={}",
             cp_config.concepts_enabled, cp_config.llm_computer_enabled, cp_config.mirror_test_enabled,
             cp_config.tool_creation_enabled, cp_config.plan_execution_enabled, cp_config.tool_usage_tracking_enabled);
-        Some(std::sync::Arc::new(std::sync::Mutex::new(CognitivePipeline::new(cp_config))))
+        Some(std::sync::Arc::new(std::sync::Mutex::new(
+            CognitivePipeline::new(cp_config),
+        )))
     } else {
         None
     };
@@ -1290,22 +1634,28 @@ async fn cmd_infer(
         temperature: temperature as f32,
         max_tokens,
         context_extension: yarn_scale.map(|scale| {
-            ferrisres::inference::context_extension::ContextExtensionConfig::yarn(4096, (4096.0 * scale) as usize)
+            ferrisres::inference::context_extension::ContextExtensionConfig::yarn(
+                4096,
+                (4096.0 * scale) as usize,
+            )
         }),
         cognitive_pipeline,
         ..Default::default()
     };
-    
+
     let final_output = if let Some(ref pipeline_arc) = gen_config.cognitive_pipeline {
         // Use cognitive pipeline for full augmented generation
         let mut pipeline = pipeline_arc.lock().unwrap();
         let result = pipeline.process_generation(&formatted_prompt, |augmented_prompt| {
             let aug_tokens = simple_tokenizer.encode(augmented_prompt);
-            match generator.generate(&aug_tokens, &ferrisres::inference::generator::GenerateConfig {
-                temperature: temperature as f32,
-                max_tokens,
-                ..Default::default()
-            }) {
+            match generator.generate(
+                &aug_tokens,
+                &ferrisres::inference::generator::GenerateConfig {
+                    temperature: temperature as f32,
+                    max_tokens,
+                    ..Default::default()
+                },
+            ) {
                 Ok(tokens) => simple_tokenizer.decode(&tokens),
                 Err(_) => "[generation error]".to_string(),
             }
@@ -1318,7 +1668,7 @@ async fn cmd_infer(
         let output_tokens = generator.generate(&tokens, &gen_config)?;
         simple_tokenizer.decode(&output_tokens)
     };
-    
+
     // Sanitize output with Armor if enabled
     let display_output = if let Some(ref mut layer) = armor_layer {
         match layer.sanitize_output(&final_output) {
@@ -1332,8 +1682,15 @@ async fn cmd_infer(
         final_output.clone()
     };
 
-    info!(event = "generation_complete", "generated output{}",
-        if image_patch_count > 0 { format!(" (with {} image patches)", image_patch_count) } else { String::new() });
+    info!(
+        event = "generation_complete",
+        "generated output{}",
+        if image_patch_count > 0 {
+            format!(" (with {} image patches)", image_patch_count)
+        } else {
+            String::new()
+        }
+    );
     println!("{}", display_output);
 
     Ok(())
@@ -1345,7 +1702,10 @@ async fn cmd_benchmark(
     _block_size: usize,
     iterations: u32,
 ) -> anyhow::Result<()> {
-    info!(event = "initializing_benchmark_iterations", "Initializing benchmark ({} iterations)", iterations);
+    info!(
+        event = "initializing_benchmark_iterations",
+        "Initializing benchmark ({} iterations)", iterations
+    );
     warn!(
         event = "benchmark_gpu_only",
         "This subcommand measures GPU kernels only (matmul, RMSNorm, softmax, elementwise). \
@@ -1364,7 +1724,10 @@ async fn cmd_benchmark(
         }
     };
     let capability = compute.detect_capability();
-    info!(event = "adapter", "Adapter: {} ({})", capability.adapter_name, capability.backend);
+    info!(
+        event = "adapter",
+        "Adapter: {} ({})", capability.adapter_name, capability.backend
+    );
 
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
@@ -1397,7 +1760,10 @@ async fn cmd_benchmark(
         let flops = 2.0 * (size as f64).powi(3) * iterations as f64;
         let gflops = flops / elapsed.as_secs_f64() / 1e9;
 
-        info!(event = "matmul_x_total_gflops", "MatMul {}x{}: {:.2?} total, {:.2} GFLOPS", size, size, elapsed, gflops);
+        info!(
+            event = "matmul_x_total_gflops",
+            "MatMul {}x{}: {:.2?} total, {:.2} GFLOPS", size, size, elapsed, gflops
+        );
     }
 
     info!("");
@@ -1420,7 +1786,10 @@ async fn cmd_benchmark(
         let elapsed = start.elapsed();
         let us_per_call = elapsed.as_micros() as f64 / iterations as f64;
 
-        info!(event = "rmsnorm_hidden_dim_total_us_call", "RmsNorm hidden_dim={}: {:.2?} total, {:.1} us/call", hd, elapsed, us_per_call);
+        info!(
+            event = "rmsnorm_hidden_dim_total_us_call",
+            "RmsNorm hidden_dim={}: {:.2?} total, {:.1} us/call", hd, elapsed, us_per_call
+        );
     }
 
     info!("");
@@ -1442,7 +1811,10 @@ async fn cmd_benchmark(
         let elapsed = start.elapsed();
         let us_per_call = elapsed.as_micros() as f64 / iterations as f64;
 
-        info!(event = "softmax_x_total_us_call", "Softmax {}x{}: {:.2?} total, {:.1} us/call", rows, cols, elapsed, us_per_call);
+        info!(
+            event = "softmax_x_total_us_call",
+            "Softmax {}x{}: {:.2?} total, {:.1} us/call", rows, cols, elapsed, us_per_call
+        );
     }
 
     info!("");
@@ -1471,7 +1843,14 @@ async fn cmd_benchmark(
         let elapsed = start.elapsed();
         let us_per_call = elapsed.as_micros() as f64 / iterations as f64;
 
-        info!(event = "elementwise_numel_total_us_call", "ElementWise {} numel={}: {:.2?} total, {:.1} us/call", op_name, numel, elapsed, us_per_call);
+        info!(
+            event = "elementwise_numel_total_us_call",
+            "ElementWise {} numel={}: {:.2?} total, {:.1} us/call",
+            op_name,
+            numel,
+            elapsed,
+            us_per_call
+        );
     }
 
     info!("");
@@ -1561,7 +1940,10 @@ async fn cmd_distill(
     require_provenance: bool,
     // use_gpu removed — now determined by DispatchPlan from model size + device capabilities
 ) -> anyhow::Result<()> {
-    info!(event = "ferrisres_gemma_4_block_attnres_distillation", "=== FerrisRes Gemma 4 → Block AttnRes Distillation ===");
+    info!(
+        event = "ferrisres_gemma_4_block_attnres_distillation",
+        "=== FerrisRes Gemma 4 → Block AttnRes Distillation ==="
+    );
 
     // Parse config
     let config = match config_name.as_str() {
@@ -1594,10 +1976,20 @@ async fn cmd_distill(
         other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b", other),
     };
 
-    info!(event = "model_config", hidden = config.hidden_dim, layers = config.num_layers, heads = config.num_heads, vocab = config.vocab_size, "model config");
+    info!(
+        event = "model_config",
+        hidden = config.hidden_dim,
+        layers = config.num_layers,
+        heads = config.num_heads,
+        vocab = config.vocab_size,
+        "model config"
+    );
 
     // Load weights
-    info!(event = "loading_weights_from", "Loading weights from: {}", model_path);
+    info!(
+        event = "loading_weights_from",
+        "Loading weights from: {}", model_path
+    );
     let path = std::path::Path::new(&model_path);
     if !path.exists() {
         anyhow::bail!("Model file not found: {}", model_path);
@@ -1628,48 +2020,86 @@ async fn cmd_distill(
                 _ => load_gemma4_model_mmap(p, config.clone()),
             }
         };
-        load_model(path)
-            .map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?
+        load_model(path).map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?
     };
 
-    let total_params = model1.embed_tokens.len() + model1.layers.iter().map(|l| {
-            let attn = l.attn.q_proj.len() + l.attn.k_proj.len() + l.attn.v_proj.len() + l.attn.o_proj.len();
-            let ffn = match &l.ffn {
-                gemma_mapper::Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => gate_proj.len() + up_proj.len() + down_proj.len(),
-                gemma_mapper::Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
-                    router.len() + expert_gates.iter().map(|v| v.len()).sum::<usize>()
-                        + expert_ups.iter().map(|v| v.len()).sum::<usize>()
-                        + expert_downs.iter().map(|v| v.len()).sum::<usize>()
-                }
-            };
-            attn + ffn
-        }).sum::<usize>() + model1.final_norm.len() + model1.lm_head.len();
-    info!(event = "model_loaded", layers = model1.layers.len(), params = total_params, skeleton = use_skeleton, "model loaded");
+    let total_params = model1.embed_tokens.len()
+        + model1
+            .layers
+            .iter()
+            .map(|l| {
+                let attn = l.attn.q_proj.len()
+                    + l.attn.k_proj.len()
+                    + l.attn.v_proj.len()
+                    + l.attn.o_proj.len();
+                let ffn = match &l.ffn {
+                    gemma_mapper::Gemma4FfnWeights::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    } => gate_proj.len() + up_proj.len() + down_proj.len(),
+                    gemma_mapper::Gemma4FfnWeights::Moe {
+                        router,
+                        expert_gates,
+                        expert_ups,
+                        expert_downs,
+                    } => {
+                        router.len()
+                            + expert_gates.iter().map(|v| v.len()).sum::<usize>()
+                            + expert_ups.iter().map(|v| v.len()).sum::<usize>()
+                            + expert_downs.iter().map(|v| v.len()).sum::<usize>()
+                    }
+                };
+                attn + ffn
+            })
+            .sum::<usize>()
+        + model1.final_norm.len()
+        + model1.lm_head.len();
+    info!(
+        event = "model_loaded",
+        layers = model1.layers.len(),
+        params = total_params,
+        skeleton = use_skeleton,
+        "model loaded"
+    );
 
     // Create teacher (frozen) — compute logits, then free weights
     let teacher = Gemma4Teacher::new(model1);
-    info!(event = "teacher_model_created_frozen", "Teacher model created (frozen)");
+    info!(
+        event = "teacher_model_created_frozen",
+        "Teacher model created (frozen)"
+    );
 
     // Load training data
     let hf_tokenizer = if let Some(ref tok_path) = tokenizer_path {
         let tok = HfTokenizer::from_tokenizer_json(std::path::Path::new(tok_path))
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e))?;
-        info!(event = "loaded_tokenizer_with_vocab_size", "Loaded tokenizer with vocab size {}", tok.vocab_size());
+        info!(
+            event = "loaded_tokenizer_with_vocab_size",
+            "Loaded tokenizer with vocab size {}",
+            tok.vocab_size()
+        );
         Some(tok)
     } else {
-        info!(event = "no_tokenizer_specified_using_byte_fallback", "No tokenizer specified, using byte-fallback tokenization");
+        info!(
+            event = "no_tokenizer_specified_using_byte_fallback",
+            "No tokenizer specified, using byte-fallback tokenization"
+        );
         None
     };
 
     let token_ids = if let Some(ref dp) = data_path {
-        info!(event = "loading_training_data_from", "Loading training data from: {}", dp);
+        info!(
+            event = "loading_training_data_from",
+            "Loading training data from: {}", dp
+        );
         let path = std::path::Path::new(dp);
         let resolved_format = data_format
             .resolve(path)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let options = DatasetOptions { require_provenance };
-        let mut examples = load_dataset_with(path, data_format, &options)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let mut examples =
+            load_dataset_with(path, data_format, &options).map_err(|e| anyhow::anyhow!("{}", e))?;
 
         let mut ids: Vec<u32> = Vec::new();
         let mut example_count: u64 = 0;
@@ -1712,32 +2142,45 @@ async fn cmd_distill(
         }
 
         if hf_tokenizer.is_some() {
-            info!(event = "tokenized_to_tokens_using_provided_tokenizer", "Tokenized to {} tokens using provided tokenizer", ids.len());
+            info!(
+                event = "tokenized_to_tokens_using_provided_tokenizer",
+                "Tokenized to {} tokens using provided tokenizer",
+                ids.len()
+            );
         } else {
-            info!(event = "loaded_byte_level_tokens_from_training", "Loaded {} byte-level tokens from training data", ids.len());
+            info!(
+                event = "loaded_byte_level_tokens_from_training",
+                "Loaded {} byte-level tokens from training data",
+                ids.len()
+            );
         }
         ids
     } else {
-        info!(event = "no_training_data_provided_using_synthetic", "No training data provided, using synthetic tokens");
+        info!(
+            event = "no_training_data_provided_using_synthetic",
+            "No training data provided, using synthetic tokens"
+        );
         (0..10000).map(|i| i % config.vocab_size as u32).collect()
     };
 
     // === DispatchPlan: model-size-aware CPU/GPU delegation ===
     // No more --gpu flag. We detect GPU, measure model size, and compute
     // per-op dispatch decisions.
-    info!(event = "model_file_size", bytes = model_file_bytes, size_gb = format!("{:.2}", model_file_bytes as f64 / 1e9));
+    info!(
+        event = "model_file_size",
+        bytes = model_file_bytes,
+        size_gb = format!("{:.2}", model_file_bytes as f64 / 1e9)
+    );
 
     let gpu_accel: Option<ferrisres::model::gpu_forward::GpuMatmulAccelerator> =
         match ferrisres::model::gpu_forward::GpuMatmulAccelerator::new() {
-            Ok(mut accel) => {
-                match accel.validate_model(teacher.model()) {
-                    Ok(()) => Some(accel),
-                    Err(e) => {
-                        info!(event = "gpu_validation_failed", error = %e, "GPU validation failed, falling back to CPU");
-                        None
-                    }
+            Ok(mut accel) => match accel.validate_model(teacher.model()) {
+                Ok(()) => Some(accel),
+                Err(e) => {
+                    info!(event = "gpu_validation_failed", error = %e, "GPU validation failed, falling back to CPU");
+                    None
                 }
-            }
+            },
             Err(e) => {
                 info!(event = "gpu_unavailable", error = ?e, "No GPU available, using CPU-only dispatch");
                 None
@@ -1746,7 +2189,11 @@ async fn cmd_distill(
 
     // Build DispatchPlan from real measurements
     let (profile, vram_bytes, max_buffer_bytes) = match &gpu_accel {
-        Some(gpu) => (gpu.profile(), gpu.estimated_vram_bytes(), gpu.max_buffer_bytes()),
+        Some(gpu) => (
+            gpu.profile(),
+            gpu.estimated_vram_bytes(),
+            gpu.max_buffer_bytes(),
+        ),
         None => (ferrisres::device::DeviceProfile::Integrated, 0, 0),
     };
     let dispatch = ferrisres::device::DispatchPlan::new(
@@ -1765,7 +2212,10 @@ async fn cmd_distill(
     info!(event = "dispatch_plan", "\n{}", dispatch.summary());
 
     // Pre-compute teacher logits for each chunk, then drop teacher to free ~10GB
-    info!(event = "teacher_precompute_start", "pre-computing teacher logits");
+    info!(
+        event = "teacher_precompute_start",
+        "pre-computing teacher logits"
+    );
     let mut teacher_logits_chunks: Vec<Vec<f32>> = Vec::new();
     let mut frozen_states_per_chunk: Vec<Vec<Vec<f32>>> = Vec::new();
     let num_chunks = (token_ids.len() + seq_len - 1) / seq_len;
@@ -1786,10 +2236,9 @@ async fn cmd_distill(
                 "Streaming weights from disk to GPU via file I/O (skeleton model, low RAM)"
             );
             match ferrisres::model::safetensors::FileSafetensors::open(path) {
-                Ok(mut file_st) => match accel.upload_weights_resident_streaming(
-                    &teacher.model().config,
-                    &mut file_st,
-                ) {
+                Ok(mut file_st) => match accel
+                    .upload_weights_resident_streaming(&teacher.model().config, &mut file_st)
+                {
                     Ok(cache) => Some(cache),
                     Err(e) => {
                         tracing::warn!(event = "streaming_upload_failed", error = ?e, "Streaming upload failed");
@@ -1803,7 +2252,10 @@ async fn cmd_distill(
             }
         } else if dispatch.resident_mode {
             // Full model in RAM + VRAM fits: upload directly
-            info!(event = "resident_mode", "Uploading weights to GPU from loaded model (resident mode)");
+            info!(
+                event = "resident_mode",
+                "Uploading weights to GPU from loaded model (resident mode)"
+            );
             match accel.upload_weights_resident(teacher.model()) {
                 Ok(cache) => Some(cache),
                 Err(e) => {
@@ -1812,18 +2264,31 @@ async fn cmd_distill(
                 }
             }
         } else {
-            info!(event = "jit_mode", "Using JIT uploads (model too large for VRAM)");
+            info!(
+                event = "jit_mode",
+                "Using JIT uploads (model too large for VRAM)"
+            );
             None
         };
 
         if let Some(ref mut cache) = weight_cache {
             // Upload lm_head + final_norm to GPU for full-GPU forward
-            if let Err(e) = accel.enrich_cache_with_lm_head(cache, &teacher.model().lm_head, &teacher.model().final_norm) {
+            if let Err(e) = accel.enrich_cache_with_lm_head(
+                cache,
+                &teacher.model().lm_head,
+                &teacher.model().final_norm,
+            ) {
                 tracing::warn!(event = "lm_head_upload_failed", error = ?e, "LM head upload failed, will use CPU fallback");
             }
-            info!(event = "using_gpu_resident_for_teacher", "Using GPU resident weights for teacher forward (full GPU pipeline)");
+            info!(
+                event = "using_gpu_resident_for_teacher",
+                "Using GPU resident weights for teacher forward (full GPU pipeline)"
+            );
         } else {
-            info!(event = "using_gpu_matmul_acceleration_for_teacher", "Using GPU matmul acceleration for teacher forward");
+            info!(
+                event = "using_gpu_matmul_acceleration_for_teacher",
+                "Using GPU matmul acceleration for teacher forward"
+            );
         }
 
         // Limit pre-computed chunks to avoid OOM on Colab (12GB RAM limit)
@@ -1837,15 +2302,19 @@ async fn cmd_distill(
             let start = (chunk_idx * seq_len) % token_ids.len();
             let end = (start + seq_len).min(token_ids.len());
             let chunk: Vec<u32> = token_ids[start..end].to_vec();
-            if chunk.len() < seq_len { break; }
+            if chunk.len() < seq_len {
+                break;
+            }
 
             let logits = if let Some(cache) = &weight_cache {
-                accel.forward_resident_gpu(cache, teacher.model(), &chunk)
+                accel
+                    .forward_resident_gpu(cache, teacher.model(), &chunk)
                     .map_err(|e| anyhow::anyhow!("GPU resident forward failed: {:?}", e))?
             } else if use_skeleton {
                 anyhow::bail!("Skeleton model requires GPU resident weights but upload failed. Not enough RAM for JIT fallback.");
             } else {
-                accel.forward(teacher.model(), &chunk)
+                accel
+                    .forward(teacher.model(), &chunk)
                     .map_err(|e| anyhow::anyhow!("GPU forward failed: {:?}", e))?
             };
             teacher_logits_chunks.push(logits);
@@ -1891,7 +2360,9 @@ async fn cmd_distill(
             let start = (chunk_idx * seq_len) % token_ids.len();
             let end = (start + seq_len).min(token_ids.len());
             let chunk: Vec<u32> = token_ids[start..end].to_vec();
-            if chunk.len() < seq_len { break; }
+            if chunk.len() < seq_len {
+                break;
+            }
             let logits = teacher.forward(&chunk);
             teacher_logits_chunks.push(logits);
 
@@ -1916,7 +2387,11 @@ async fn cmd_distill(
             );
         }
     }
-    info!(event = "teacher_precompute_done", chunks = teacher_logits_chunks.len(), "teacher logits computed");
+    info!(
+        event = "teacher_precompute_done",
+        chunks = teacher_logits_chunks.len(),
+        "teacher logits computed"
+    );
 
     // Drop teacher to free ~10GB RAM
     drop(teacher);
@@ -1933,34 +2408,58 @@ async fn cmd_distill(
     };
     let model2 = load_model_full(path)
         .map_err(|e| anyhow::anyhow!("Failed to reload model for student: {}", e))?;
-    info!(event = "student_model_loaded", "Student model loaded for weight mapping");
+    info!(
+        event = "student_model_loaded",
+        "Student model loaded for weight mapping"
+    );
 
     // Convert teacher weights to CpuBlockAttnResModel (proper FerrisRes architecture)
     // This replaces the broken Gemma4Student with the correct BlockAttnRes student.
     let mut student = ferrisres::model::cpu_block_attn_res::gemma4_to_block_attnres(&model2);
-    info!(event = "student_ready", layers = student.layers.len(), "student CpuBlockAttnResModel created from teacher weights");
+    info!(
+        event = "student_ready",
+        layers = student.layers.len(),
+        "student CpuBlockAttnResModel created from teacher weights"
+    );
 
     // Drop mmap IMMEDIATELY after copying weights to student.
     // On low-RAM systems (Colab T4: 12GB), the mmap (10GB virtual) + student (4GB)
     // + MoE conversion (quadruples FFN) would OOM otherwise.
     drop(model2);
-    info!(event = "mmap_dropped", "Teacher mmap dropped, RAM freed for MoE conversion");
+    info!(
+        event = "mmap_dropped",
+        "Teacher mmap dropped, RAM freed for MoE conversion"
+    );
 
     // Estimate student model size after MoE expansion to choose expert count.
     // 4 full-size experts quadruples FFN params: ~7.3B total (29 GB as f32).
     // 2 experts doubles: ~4.2B total (17 GB as f32).
     // On 32 GB systems, 4 experts leaves <3 GB for optimizer/activations → OOM.
-    let student_params_pre_moe: usize = student.layers.iter().map(|l| {
-        l.q_proj.weight().len() + l.k_proj.weight().len() + l.v_proj.weight().len() + l.out_proj.weight().len()
-        + l.ffn_gate.as_ref().map_or(0, |g| g.weight().len())
-        + l.ffn_up.as_ref().map_or(0, |u| u.weight().len())
-        + l.ffn_down.as_ref().map_or(0, |d| d.weight().len())
-    }).sum::<usize>() + student.embed_tokens.len() + student.lm_head.len() + student.final_norm.len();
-    let ffn_params: usize = student.layers.iter().map(|l| {
-        l.ffn_gate.as_ref().map_or(0, |g| g.weight().len())
-        + l.ffn_up.as_ref().map_or(0, |u| u.weight().len())
-        + l.ffn_down.as_ref().map_or(0, |d| d.weight().len())
-    }).sum();
+    let student_params_pre_moe: usize = student
+        .layers
+        .iter()
+        .map(|l| {
+            l.q_proj.weight().len()
+                + l.k_proj.weight().len()
+                + l.v_proj.weight().len()
+                + l.out_proj.weight().len()
+                + l.ffn_gate.as_ref().map_or(0, |g| g.weight().len())
+                + l.ffn_up.as_ref().map_or(0, |u| u.weight().len())
+                + l.ffn_down.as_ref().map_or(0, |d| d.weight().len())
+        })
+        .sum::<usize>()
+        + student.embed_tokens.len()
+        + student.lm_head.len()
+        + student.final_norm.len();
+    let ffn_params: usize = student
+        .layers
+        .iter()
+        .map(|l| {
+            l.ffn_gate.as_ref().map_or(0, |g| g.weight().len())
+                + l.ffn_up.as_ref().map_or(0, |u| u.weight().len())
+                + l.ffn_down.as_ref().map_or(0, |d| d.weight().len())
+        })
+        .sum();
     let available_gb = {
         // Read total RAM from /proc/meminfo (Linux)
         let total_kb: u64 = std::fs::read_to_string("/proc/meminfo")
@@ -1976,26 +2475,52 @@ async fn cmd_distill(
     let est_4exp_gb = (student_params_pre_moe + 3 * ffn_params) as f64 * 4.0 / 1e9;
     let est_2exp_gb = (student_params_pre_moe + 1 * ffn_params) as f64 * 4.0 / 1e9;
     let num_experts = if est_4exp_gb > available_gb as f64 * 0.7 {
-        info!(event = "moe_ram_adapt", available_gb, est_4exp_gb = format!("{:.1}", est_4exp_gb), est_2exp_gb = format!("{:.1}", est_2exp_gb), "Using 2 experts (4 experts would exceed 70% RAM)");
+        info!(
+            event = "moe_ram_adapt",
+            available_gb,
+            est_4exp_gb = format!("{:.1}", est_4exp_gb),
+            est_2exp_gb = format!("{:.1}", est_2exp_gb),
+            "Using 2 experts (4 experts would exceed 70% RAM)"
+        );
         2
     } else {
-        info!(event = "moe_ram_adapt", available_gb, est_4exp_gb = format!("{:.1}", est_4exp_gb), "Using 4 experts (fits in RAM)");
+        info!(
+            event = "moe_ram_adapt",
+            available_gb,
+            est_4exp_gb = format!("{:.1}", est_4exp_gb),
+            "Using 4 experts (fits in RAM)"
+        );
         4
     };
 
     // Convert every dense FFN to MoE (FerrisRes ALWAYS produces MoE models)
     ferrisres::model::cpu_block_attn_res::dense_ffn_to_moe(&mut student, num_experts, 2, 0.01);
     let moe_layers = student.layers.iter().filter(|l| l.moe.is_some()).count();
-    info!(event = "moe_conversion", moe_layers = moe_layers, total_layers = student.layers.len(), experts = num_experts, "Converted dense FFN to MoE");
+    info!(
+        event = "moe_conversion",
+        moe_layers = moe_layers,
+        total_layers = student.layers.len(),
+        experts = num_experts,
+        "Converted dense FFN to MoE"
+    );
 
     // Attach LoRA adapters for training (rank 8, q_proj + v_proj)
     // Attention LoRA rank 8, expert FFN LoRA rank 4 (via separate config)
-    let lora_config = ferrisres::training::lora::LoraConfig::targeting(8, vec![
-        "q_proj", "k_proj", "v_proj", "o_proj",
-        "moe.expert.*",  // wildcard: matches all expert gate/up/down
-    ]);
+    let lora_config = ferrisres::training::lora::LoraConfig::targeting(
+        8,
+        vec![
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "moe.expert.*", // wildcard: matches all expert gate/up/down
+        ],
+    );
     student.attach_lora(lora_config);
-    info!(event = "lora_attached", "LoRA adapters attached to student model");
+    info!(
+        event = "lora_attached",
+        "LoRA adapters attached to student model"
+    );
 
     // Create optimizer routed by DeviceProfile
     let mut optimizer = ferrisres::training::optimizer_for_profile(&profile, learning_rate as f32);
@@ -2020,7 +2545,13 @@ async fn cmd_distill(
             optimizer.register_matrix(&name, moe.num_experts, moe.hidden_dim);
         }
     }
-    info!(event = "optimizer_created", optimizer = optimizer.name(), matrices = optimizer.num_registered(), state_mb = optimizer.state_bytes() as f64 / 1e6, "Optimizer created");
+    info!(
+        event = "optimizer_created",
+        optimizer = optimizer.name(),
+        matrices = optimizer.num_registered(),
+        state_mb = optimizer.state_bytes() as f64 / 1e6,
+        "Optimizer created"
+    );
 
     // Cache transposed lm_head for backward pass (d_logits → d_hidden)
     let lm_head_t: Vec<f32> = {
@@ -2058,7 +2589,10 @@ async fn cmd_distill(
         if let Ok(lora_data) = std::fs::read(&lora_path) {
             if let Some(ref mut lora_m) = student.lora_manager {
                 match lora_m.deserialize_adapters(&lora_data) {
-                    Ok(()) => info!(event = "lora_restored", adapters = lora_m.adapters_iter().count()),
+                    Ok(()) => info!(
+                        event = "lora_restored",
+                        adapters = lora_m.adapters_iter().count()
+                    ),
                     Err(e) => warn!(event = "lora_restore_failed", error = %e),
                 }
             }
@@ -2067,19 +2601,31 @@ async fn cmd_distill(
         // Load optimizer state
         if let Ok(opt_data) = std::fs::read(&opt_path) {
             match optimizer.deserialize_state(&opt_data) {
-                Ok(()) => info!(event = "optimizer_restored", timestep = optimizer.timestep()),
+                Ok(()) => info!(
+                    event = "optimizer_restored",
+                    timestep = optimizer.timestep()
+                ),
                 Err(e) => warn!(event = "optimizer_restore_failed", error = %e),
             }
         }
 
         if global_step > 0 {
-            info!(event = "resuming_from_checkpoint", step = global_step, optimizer = optimizer.name(), "Resumed from full checkpoint");
+            info!(
+                event = "resuming_from_checkpoint",
+                step = global_step,
+                optimizer = optimizer.name(),
+                "Resumed from full checkpoint"
+            );
         } else {
             // Fall back to old DistillationCheckpoint format
             match DistillationCheckpoint::load(std::path::Path::new(ckpt_path)) {
                 Ok(ckpt) => {
                     global_step = ckpt.global_step;
-                    info!(event = "resuming_from_checkpoint", step = global_step, "resuming from old checkpoint format");
+                    info!(
+                        event = "resuming_from_checkpoint",
+                        step = global_step,
+                        "resuming from old checkpoint format"
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(event = "checkpoint_load_failed", error = %e, "Failed to load checkpoint — starting fresh: {}", e);
@@ -2089,7 +2635,17 @@ async fn cmd_distill(
     }
 
     info!("");
-    info!(event = "distill_start", total_steps = steps, start_step = global_step, seq_len = seq_len, lr = learning_rate, temp = temperature, optimizer = optimizer.name(), moe_layers = moe_layers, "starting distillation");
+    info!(
+        event = "distill_start",
+        total_steps = steps,
+        start_step = global_step,
+        seq_len = seq_len,
+        lr = learning_rate,
+        temp = temperature,
+        optimizer = optimizer.name(),
+        moe_layers = moe_layers,
+        "starting distillation"
+    );
     info!("");
 
     // Since base weights don't change during training, we only need to run
@@ -2105,7 +2661,13 @@ async fn cmd_distill(
 
     // GPU-aware matmul helper: consults DispatchPlan, does tiled GPU when needed
     // Used for student-side operations (backprop through LM head).
-    let gpu_matmul = |a: &[f32], b: &[f32], m: usize, k: usize, n: usize, dispatch: &ferrisres::device::DispatchPlan| -> Vec<f32> {
+    let gpu_matmul = |a: &[f32],
+                      b: &[f32],
+                      m: usize,
+                      k: usize,
+                      n: usize,
+                      dispatch: &ferrisres::device::DispatchPlan|
+     -> Vec<f32> {
         match dispatch.should_gpu_matmul(m as u64, k as u64, n as u64) {
             ferrisres::device::OpTarget::Cpu => gemma_mapper::matmul(a, b, m, k, n),
             ferrisres::device::OpTarget::Gpu => {
@@ -2173,10 +2735,17 @@ async fn cmd_distill(
 
     // Frozen states were computed alongside teacher logits above.
     // Report stats.
-    let total_states_mb = frozen_states_per_chunk.iter()
+    let total_states_mb = frozen_states_per_chunk
+        .iter()
         .map(|c| c.iter().map(|s| s.len() * 4).sum::<usize>())
-        .sum::<usize>() as f64 / (1024.0 * 1024.0);
-    info!(event = "frozen_states_ready", chunks = frozen_states_per_chunk.len(), size_mb = total_states_mb as u32, "frozen states precomputed (alongside teacher logits)");
+        .sum::<usize>() as f64
+        / (1024.0 * 1024.0);
+    info!(
+        event = "frozen_states_ready",
+        chunks = frozen_states_per_chunk.len(),
+        size_mb = total_states_mb as u32,
+        "frozen states precomputed (alongside teacher logits)"
+    );
 
     // Run distillation using pre-computed teacher logits
     let mut results: Vec<gemma_mapper::DistillationStepResult> = Vec::new();
@@ -2213,13 +2782,18 @@ async fn cmd_distill(
 
         // KL divergence loss
         let kl_loss = gemma_mapper::kl_divergence_loss(
-            teacher_logits, &student_logits,
-            temperature as f32, vs, actual_seq,
+            teacher_logits,
+            &student_logits,
+            temperature as f32,
+            vs,
+            actual_seq,
         );
 
         // Hidden state matching loss: MSE between teacher and student per-layer states
         // Uses per_layer_hidden collected during forward_train (no extra forward pass)
-        let hidden_mse_loss = if chunk_idx < frozen_states_per_chunk.len() && !train_output.per_layer_hidden.is_empty() {
+        let hidden_mse_loss = if chunk_idx < frozen_states_per_chunk.len()
+            && !train_output.per_layer_hidden.is_empty()
+        {
             let teacher_states = &frozen_states_per_chunk[chunk_idx];
             let student_states = &train_output.per_layer_hidden;
             if teacher_states.len() == student_states.len() && !teacher_states.is_empty() {
@@ -2229,14 +2803,21 @@ async fn cmd_distill(
                     let t_state = &teacher_states[layer_idx];
                     let s_state = &student_states[layer_idx];
                     if t_state.len() == s_state.len() {
-                        let mse: f32 = t_state.iter().zip(s_state.iter())
+                        let mse: f32 = t_state
+                            .iter()
+                            .zip(s_state.iter())
                             .map(|(t, s)| (t - s) * (t - s))
-                            .sum::<f32>() / t_state.len() as f32;
+                            .sum::<f32>()
+                            / t_state.len() as f32;
                         total_mse += mse;
                         num_layers_compared += 1;
                     }
                 }
-                if num_layers_compared > 0 { total_mse / num_layers_compared as f32 } else { 0.0 }
+                if num_layers_compared > 0 {
+                    total_mse / num_layers_compared as f32
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             }
@@ -2251,7 +2832,9 @@ async fn cmd_distill(
             let mut total_balance = 0.0f32;
             for rd in &routing_data {
                 let ne = rd.gate_probs.len() / actual_seq.max(1);
-                if ne == 0 { continue; }
+                if ne == 0 {
+                    continue;
+                }
                 let mut f = vec![0.0f32; ne]; // fraction of tokens per expert
                 let mut p = vec![0.0f32; ne]; // mean router prob per expert
                 for t in 0..actual_seq {
@@ -2260,8 +2843,11 @@ async fn cmd_distill(
                     }
                     // Count from selected experts
                     for k in 0..rd.selected_experts.len() / actual_seq.max(1).max(1) {
-                        let idx = rd.selected_experts[t * (rd.selected_experts.len() / actual_seq.max(1).max(1)) + k];
-                        if idx < ne { f[idx] += 1.0; }
+                        let idx = rd.selected_experts
+                            [t * (rd.selected_experts.len() / actual_seq.max(1).max(1)) + k];
+                        if idx < ne {
+                            f[idx] += 1.0;
+                        }
                     }
                 }
                 for e in 0..ne {
@@ -2280,9 +2866,14 @@ async fn cmd_distill(
         let loss = kl_loss + 0.5 * hidden_mse_loss + 0.01 * balance_loss;
 
         // Update EMA
-        loss_ema = if loss_ema.is_nan() { loss }
-                   else { 0.9 * loss_ema + 0.1 * loss };
-        if loss < best_loss { best_loss = loss; }
+        loss_ema = if loss_ema.is_nan() {
+            loss
+        } else {
+            0.9 * loss_ema + 0.1 * loss
+        };
+        if loss < best_loss {
+            best_loss = loss;
+        }
 
         // Compute d_loss / d_student_logits (numerically stable)
         // d_kl/d_s_logit = (softmax(s/T) - softmax(t/T)) / T
@@ -2297,8 +2888,12 @@ async fn cmd_distill(
             for v in 0..vs {
                 let tl = teacher_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp;
                 let sl = student_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp;
-                if tl > t_max { t_max = tl; }
-                if sl > s_max { s_max = sl; }
+                if tl > t_max {
+                    t_max = tl;
+                }
+                if sl > s_max {
+                    s_max = sl;
+                }
             }
             // Compute stable softmax probabilities
             let mut t_sum = 0.0f32;
@@ -2306,8 +2901,12 @@ async fn cmd_distill(
             let mut t_probs = vec![0.0f32; vs];
             let mut s_probs = vec![0.0f32; vs];
             for v in 0..vs {
-                t_probs[v] = (teacher_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp - t_max).exp();
-                s_probs[v] = (student_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp - s_max).exp();
+                t_probs[v] = (teacher_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp
+                    - t_max)
+                    .exp();
+                s_probs[v] = (student_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp
+                    - s_max)
+                    .exp();
                 t_sum += t_probs[v];
                 s_sum += s_probs[v];
             }
@@ -2332,7 +2931,14 @@ async fn cmd_distill(
         // Memory: activations are already stored from forward_train().
         // Cost: O(layers × seq × rank × (in_f + out_f)) for LoRA + O(seq × experts × hd) for router.
         let d_hidden: Vec<f32> = {
-            gpu_matmul(&d_logits, &lm_head_t, actual_seq, vs, config.hidden_dim, &dispatch)
+            gpu_matmul(
+                &d_logits,
+                &lm_head_t,
+                actual_seq,
+                vs,
+                config.hidden_dim,
+                &dispatch,
+            )
         };
 
         let hd = config.hidden_dim;
@@ -2382,8 +2988,11 @@ async fn cmd_distill(
                 // O projection LoRA
                 if let Some(lora_layer) = lora_m.get(layer_idx, "o_proj") {
                     let (ga, gb) = compute_lora_grad(
-                        lora_layer, &act.post_attn_raw, &d_hidden,
-                        seq_for_grad, hd,
+                        lora_layer,
+                        &act.post_attn_raw,
+                        &d_hidden,
+                        seq_for_grad,
+                        hd,
                     );
                     total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
                     lora_grads.push((layer_idx, "o_proj".to_string(), ga, gb));
@@ -2393,10 +3002,8 @@ async fn cmd_distill(
                 if let Some(lora_layer) = lora_m.get(layer_idx, "q_proj") {
                     let q_dim = layer.num_heads * layer.head_dim;
                     let d_q = truncate_grad(&d_hidden, seq_for_grad, q_dim, hd);
-                    let (ga, gb) = compute_lora_grad(
-                        lora_layer, &act.pre_attn_normed, &d_q,
-                        seq_for_grad, hd,
-                    );
+                    let (ga, gb) =
+                        compute_lora_grad(lora_layer, &act.pre_attn_normed, &d_q, seq_for_grad, hd);
                     total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
                     lora_grads.push((layer_idx, "q_proj".to_string(), ga, gb));
                 }
@@ -2406,8 +3013,11 @@ async fn cmd_distill(
                     let kv_dim = layer.num_kv_heads * layer.head_dim;
                     let d_kv = truncate_grad(&d_hidden, seq_for_grad, kv_dim, hd);
                     let (ga, gb) = compute_lora_grad(
-                        lora_layer, &act.pre_attn_normed, &d_kv,
-                        seq_for_grad, hd,
+                        lora_layer,
+                        &act.pre_attn_normed,
+                        &d_kv,
+                        seq_for_grad,
+                        hd,
                     );
                     total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
                     lora_grads.push((layer_idx, "k_proj".to_string(), ga, gb));
@@ -2418,8 +3028,11 @@ async fn cmd_distill(
                     let kv_dim = layer.num_kv_heads * layer.head_dim;
                     let d_kv = truncate_grad(&d_hidden, seq_for_grad, kv_dim, hd);
                     let (ga, gb) = compute_lora_grad(
-                        lora_layer, &act.pre_attn_normed, &d_kv,
-                        seq_for_grad, hd,
+                        lora_layer,
+                        &act.pre_attn_normed,
+                        &d_kv,
+                        seq_for_grad,
+                        hd,
                     );
                     total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
                     lora_grads.push((layer_idx, "v_proj".to_string(), ga, gb));
@@ -2449,10 +3062,13 @@ async fn cmd_distill(
                                 _ => continue,
                             };
                             let ei = ea.expert_idx;
-                            let w = rd.map(|r| r.expert_weights[t * tk + k_idx]).unwrap_or(1.0 / tk as f32);
+                            let w = rd
+                                .map(|r| r.expert_weights[t * tk + k_idx])
+                                .unwrap_or(1.0 / tk as f32);
 
                             // d_expert_out = d_hidden[t] * routing_weight
-                            let d_expert_out: Vec<f32> = d_out_t[..hd].iter().map(|&x| x * w).collect();
+                            let d_expert_out: Vec<f32> =
+                                d_out_t[..hd].iter().map(|&x| x * w).collect();
 
                             // === Down projection backward ===
                             // combined [id] → down [id, hd] → expert_out [hd]
@@ -2469,12 +3085,23 @@ async fn cmd_distill(
 
                             // LoRA down gradient:
                             // input = combined [id], gradient = d_expert_out [hd]
-                            if let Some(lora_layer) = lora_m.get(layer_idx, &format!("moe.expert.{}.down", ei)) {
+                            if let Some(lora_layer) =
+                                lora_m.get(layer_idx, &format!("moe.expert.{}.down", ei))
+                            {
                                 let (ga, gb) = compute_lora_grad_single(
-                                    lora_layer, &ea.combined, &d_expert_out,
+                                    lora_layer,
+                                    &ea.combined,
+                                    &d_expert_out,
                                 );
                                 // Accumulate into existing grads or push new
-                                accumulate_lora_grad(&mut lora_grads, layer_idx, &format!("moe.expert.{}.down", ei), ga, gb, &mut total_grad_norm);
+                                accumulate_lora_grad(
+                                    &mut lora_grads,
+                                    layer_idx,
+                                    &format!("moe.expert.{}.down", ei),
+                                    ga,
+                                    gb,
+                                    &mut total_grad_norm,
+                                );
                             }
 
                             // === Gate + Up backward ===
@@ -2505,19 +3132,35 @@ async fn cmd_distill(
                             }
 
                             // LoRA gate gradient: input = token [hd], gradient = d_gated_pre [id]
-                            if let Some(lora_layer) = lora_m.get(layer_idx, &format!("moe.expert.{}.gate", ei)) {
-                                let (ga, gb) = compute_lora_grad_single(
-                                    lora_layer, &ea.input, &d_gated_pre,
+                            if let Some(lora_layer) =
+                                lora_m.get(layer_idx, &format!("moe.expert.{}.gate", ei))
+                            {
+                                let (ga, gb) =
+                                    compute_lora_grad_single(lora_layer, &ea.input, &d_gated_pre);
+                                accumulate_lora_grad(
+                                    &mut lora_grads,
+                                    layer_idx,
+                                    &format!("moe.expert.{}.gate", ei),
+                                    ga,
+                                    gb,
+                                    &mut total_grad_norm,
                                 );
-                                accumulate_lora_grad(&mut lora_grads, layer_idx, &format!("moe.expert.{}.gate", ei), ga, gb, &mut total_grad_norm);
                             }
 
                             // LoRA up gradient: input = token [hd], gradient = d_upped [id]
-                            if let Some(lora_layer) = lora_m.get(layer_idx, &format!("moe.expert.{}.up", ei)) {
-                                let (ga, gb) = compute_lora_grad_single(
-                                    lora_layer, &ea.input, &d_upped,
+                            if let Some(lora_layer) =
+                                lora_m.get(layer_idx, &format!("moe.expert.{}.up", ei))
+                            {
+                                let (ga, gb) =
+                                    compute_lora_grad_single(lora_layer, &ea.input, &d_upped);
+                                accumulate_lora_grad(
+                                    &mut lora_grads,
+                                    layer_idx,
+                                    &format!("moe.expert.{}.up", ei),
+                                    ga,
+                                    gb,
+                                    &mut total_grad_norm,
                                 );
-                                accumulate_lora_grad(&mut lora_grads, layer_idx, &format!("moe.expert.{}.up", ei), ga, gb, &mut total_grad_norm);
                             }
                         }
                     }
@@ -2531,32 +3174,39 @@ async fn cmd_distill(
 
                             for k in 0..tk {
                                 let ei = rd.selected_experts[t * tk + k];
-                                if ei >= ne { continue; }
+                                if ei >= ne {
+                                    continue;
+                                }
                                 let w = rd.expert_weights[t * tk + k];
 
                                 // dL/d_weight_k: signal from expert output contribution
                                 let mut d_weight_k = 0.0f32;
                                 for d in 0..hd.min(d_hidden.len() - t * hd) {
-                                    d_weight_k += d_hidden[t * hd + d] * moe.gate_weights[ei * hd + d];
+                                    d_weight_k +=
+                                        d_hidden[t * hd + d] * moe.gate_weights[ei * hd + d];
                                 }
 
                                 // Softmax Jacobian: d_weight/d_logit_e = w * (δ_{e,ei} - P_e)
                                 for e in 0..ne {
                                     let indicator = if e == ei { 1.0 } else { 0.0 };
-                                    d_logit[e] += d_weight_k * w * (indicator - rd.gate_probs[t * ne + e]);
+                                    d_logit[e] +=
+                                        d_weight_k * w * (indicator - rd.gate_probs[t * ne + e]);
                                 }
                             }
 
                             // Balance loss gradient
                             for e in 0..ne {
                                 let pe = rd.gate_probs[t * ne + e];
-                                d_logit[e] += 0.01 * ne as f32 * pe * (1.0 - pe) * (1.0 / ne as f32 - pe);
+                                d_logit[e] +=
+                                    0.01 * ne as f32 * pe * (1.0 - pe) * (1.0 / ne as f32 - pe);
                             }
 
                             // Accumulate into router gradient
                             for e in 0..ne {
                                 let dl = d_logit[e];
-                                if dl.abs() < 1e-10 { continue; }
+                                if dl.abs() < 1e-10 {
+                                    continue;
+                                }
                                 for d in 0..hd {
                                     router_grad[e * hd + d] += dl * rd.pre_ffn_input[t * hd + d];
                                 }
@@ -2564,7 +3214,9 @@ async fn cmd_distill(
                         }
 
                         let inv_seq = 1.0 / seq_for_grad.max(1) as f32;
-                        for g in router_grad.iter_mut() { *g *= inv_seq; }
+                        for g in router_grad.iter_mut() {
+                            *g *= inv_seq;
+                        }
                         total_grad_norm += router_grad.iter().map(|x| x * x).sum::<f32>();
                         router_grads.push((layer_idx, router_grad));
                     }
@@ -2575,14 +3227,16 @@ async fn cmd_distill(
         // Phase 2: Apply optimizer steps (mutable writes to LoRA A, B, router weights)
         if let Some(ref mut lora_m) = student.lora_manager {
             for (layer_idx, module_name, ga, gb) in lora_grads {
-                if let Some(ll) = lora_m.adapters_iter_mut()
+                if let Some(ll) = lora_m
+                    .adapters_iter_mut()
                     .find(|(li, mn, _)| *li == layer_idx && *mn == module_name)
                     .map(|(_, _, ll)| ll)
                 {
                     let a = ll.lora_a_mut();
                     optimizer.step(&format!("lora_a_{}_{}", layer_idx, module_name), &ga, a);
                 }
-                if let Some(ll) = lora_m.adapters_iter_mut()
+                if let Some(ll) = lora_m
+                    .adapters_iter_mut()
                     .find(|(li, mn, _)| *li == layer_idx && *mn == module_name)
                     .map(|(_, _, ll)| ll)
                 {
@@ -2612,7 +3266,11 @@ async fn cmd_distill(
         let per_step = elapsed / steps_done as f32;
         let remaining = target_step - global_step - 1;
         let eta = per_step * remaining as f32;
-        let loss_delta = if prev_loss.is_nan() { 0.0 } else { loss - prev_loss };
+        let loss_delta = if prev_loss.is_nan() {
+            0.0
+        } else {
+            loss - prev_loss
+        };
 
         results.push(gemma_mapper::DistillationStepResult {
             step: global_step,
@@ -2651,7 +3309,9 @@ async fn cmd_distill(
                         let lora_path = format!("{}.lora.bin", ckpt_path);
                         let lora_data = lora_m.serialize_adapters();
                         match std::fs::write(&lora_path, &lora_data) {
-                            Ok(()) => info!(event = "lora_saved", bytes = lora_data.len(), path = %lora_path),
+                            Ok(()) => {
+                                info!(event = "lora_saved", bytes = lora_data.len(), path = %lora_path)
+                            }
                             Err(e) => warn!(event = "lora_save_failed", error = %e),
                         }
                     }
@@ -2659,25 +3319,31 @@ async fn cmd_distill(
                     let opt_path = format!("{}.opt.bin", ckpt_path);
                     let opt_data = optimizer.serialize_state();
                     match std::fs::write(&opt_path, &opt_data) {
-                        Ok(()) => info!(event = "optimizer_saved", bytes = opt_data.len(), path = %opt_path),
+                        Ok(()) => {
+                            info!(event = "optimizer_saved", bytes = opt_data.len(), path = %opt_path)
+                        }
                         Err(e) => warn!(event = "optimizer_save_failed", error = %e),
                     }
                     // Save training metadata (global step)
                     let meta_path = format!("{}.meta.json", ckpt_path);
                     let meta = serde_json::json!({"global_step": global_step + 1});
                     match std::fs::write(&meta_path, meta.to_string()) {
-                        Ok(()) => {},
+                        Ok(()) => {}
                         Err(e) => warn!(event = "meta_save_failed", error = %e),
                     }
                     info!(event = "checkpoint_saved", step = global_step + 1, path = %ckpt_path, "Full checkpoint saved (model + LoRA + optimizer)");
                 }
-                Err(e) => warn!(event = "checkpoint_save_failed", step = global_step + 1, error = %e, "Failed to save checkpoint"),
+                Err(e) => {
+                    warn!(event = "checkpoint_save_failed", step = global_step + 1, error = %e, "Failed to save checkpoint")
+                }
             }
         }
 
         prev_loss = loss;
         global_step += 1;
-        if loss < 1e-6 { break; }
+        if loss < 1e-6 {
+            break;
+        }
 
         // Convergence detection
         if converge_threshold > 0.0 {
@@ -2704,20 +3370,39 @@ async fn cmd_distill(
 
     // Report results
     info!("");
-    info!(event = "distillation_results", "=== Distillation Results ===");
-    info!(event = "steps_completed", "Steps completed: {}", results.len());
+    info!(
+        event = "distillation_results",
+        "=== Distillation Results ==="
+    );
+    info!(
+        event = "steps_completed",
+        "Steps completed: {}",
+        results.len()
+    );
 
     if let Some(first) = results.first() {
-        info!(event = "initial_kl_loss", "Initial KL loss: {:.6}", first.kl_loss);
+        info!(
+            event = "initial_kl_loss",
+            "Initial KL loss: {:.6}", first.kl_loss
+        );
     }
     if let Some(last) = results.last() {
-        info!(event = "final_kl_loss", "Final KL loss:   {:.6}", last.kl_loss);
+        info!(
+            event = "final_kl_loss",
+            "Final KL loss:   {:.6}", last.kl_loss
+        );
     }
 
     // Log loss curve
     for result in &results {
         if result.step % log_every == 0 {
-            info!(event = "distill_step_summary", step = result.step, loss = result.kl_loss, lr = result.learning_rate, "distillation step summary");
+            info!(
+                event = "distill_step_summary",
+                step = result.step,
+                loss = result.kl_loss,
+                lr = result.learning_rate,
+                "distillation step summary"
+            );
         }
     }
 
@@ -2745,7 +3430,7 @@ async fn cmd_distill(
             let meta_path = format!("{}.meta.json", output_path);
             let meta = serde_json::json!({"global_step": global_step});
             match std::fs::write(&meta_path, meta.to_string()) {
-                Ok(()) => {},
+                Ok(()) => {}
                 Err(e) => warn!(event = "meta_save_failed", error = %e),
             }
         }
@@ -2759,7 +3444,10 @@ async fn cmd_distill(
         csv.push_str(&format!("{},{},{}\n", r.step, r.kl_loss, r.learning_rate));
     }
     std::fs::write(&csv_path, &csv)?;
-    info!(event = "loss_curve_saved", "Loss curve saved → {}", csv_path);
+    info!(
+        event = "loss_curve_saved",
+        "Loss curve saved → {}", csv_path
+    );
 
     info!("");
     info!(event = "distillation_complete", "Distillation complete!");
@@ -2801,36 +3489,57 @@ async fn cmd_serve(
                 gemma_mapper::MappedGemma4Model::from_mmap(gemma_config, &mmaped)
                     .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
             }
-            other => anyhow::bail!("Unknown model format: '{}'. Use 'gguf' or 'safetensors'.", other),
+            other => anyhow::bail!(
+                "Unknown model format: '{}'. Use 'gguf' or 'safetensors'.",
+                other
+            ),
         };
-        info!(event = "model_loaded", "Model loaded: {} layers", model.layers.len());
+        info!(
+            event = "model_loaded",
+            "Model loaded: {} layers",
+            model.layers.len()
+        );
         Some(Gemma4Teacher::new(model))
     } else {
-        info!(event = "no_model", "No --model-path provided, server will return placeholder responses");
+        info!(
+            event = "no_model",
+            "No --model-path provided, server will return placeholder responses"
+        );
         None
     };
 
     // Build tokenizer
-    let tokenizer: Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>> = if let Some(ref tok_path) = tokenizer_path {
-        match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(std::path::Path::new(tok_path)) {
-            Ok(hf_tok) => {
-                info!(event = "tokenizer_loaded", "Loaded HfTokenizer from {}", tok_path);
-                Arc::new(move |text: &str| hf_tok.encode(text))
+    let tokenizer: Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>> =
+        if let Some(ref tok_path) = tokenizer_path {
+            match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
+                std::path::Path::new(tok_path),
+            ) {
+                Ok(hf_tok) => {
+                    info!(
+                        event = "tokenizer_loaded",
+                        "Loaded HfTokenizer from {}", tok_path
+                    );
+                    Arc::new(move |text: &str| hf_tok.encode(text))
+                }
+                Err(e) => {
+                    warn!(
+                        event = "tokenizer_fallback",
+                        "Failed to load tokenizer: {}, using SimpleTokenizer", e
+                    );
+                    let tok = SimpleTokenizer::new();
+                    Arc::new(move |text: &str| tok.encode(text))
+                }
             }
-            Err(e) => {
-                warn!(event = "tokenizer_fallback", "Failed to load tokenizer: {}, using SimpleTokenizer", e);
-                let tok = SimpleTokenizer::new();
-                Arc::new(move |text: &str| tok.encode(text))
-            }
-        }
-    } else {
-        let tok = SimpleTokenizer::new();
-        Arc::new(move |text: &str| tok.encode(text))
-    };
+        } else {
+            let tok = SimpleTokenizer::new();
+            Arc::new(move |text: &str| tok.encode(text))
+        };
 
     // Build cognitive pipeline if requested
     let _cognitive_pipeline = if cognitive {
-        use ferrisres::inference::cognitive_pipeline::{CognitivePipeline, CognitivePipelineConfig};
+        use ferrisres::inference::cognitive_pipeline::{
+            CognitivePipeline, CognitivePipelineConfig,
+        };
         let cp_config = CognitivePipelineConfig {
             concepts_enabled: true,
             concepts_path: concepts_path.clone().map(std::path::PathBuf::from),
@@ -2848,7 +3557,10 @@ async fn cmd_serve(
             tool_usage_tracking_enabled: true,
             ..Default::default()
         };
-        info!(event = "cognitive_pipeline_enabled", "Cognitive pipeline enabled for server");
+        info!(
+            event = "cognitive_pipeline_enabled",
+            "Cognitive pipeline enabled for server"
+        );
         Some(CognitivePipeline::new(cp_config))
     } else {
         None
@@ -2869,7 +3581,10 @@ async fn cmd_serve(
     };
 
     let server = ferrisres::server::ApiServer::new(server_config, handler);
-    info!(event = "server_starting", "FerrisRes API server starting on {}:{}", host, port);
+    info!(
+        event = "server_starting",
+        "FerrisRes API server starting on {}:{}", host, port
+    );
     println!("FerrisRes API server starting on {}:{}", host, port);
     println!("Endpoints:");
     println!("  GET  /health              - Health check");
@@ -2890,11 +3605,16 @@ struct FerrisResApiHandler {
 }
 
 impl ferrisres::server::ApiHandler for FerrisResApiHandler {
-    fn chat_completion(&mut self, req: &ferrisres::server::ChatCompletionRequest) -> ferrisres::server::ChatCompletionResponse {
+    fn chat_completion(
+        &mut self,
+        req: &ferrisres::server::ChatCompletionRequest,
+    ) -> ferrisres::server::ChatCompletionResponse {
         use ferrisres::server::*;
 
         // Concatenate messages into a single prompt
-        let prompt: String = req.messages.iter()
+        let prompt: String = req
+            .messages
+            .iter()
             .map(|m| format!("{}: {}", m.role, m.content))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2953,7 +3673,10 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         }
     }
 
-    fn completion(&mut self, req: &ferrisres::server::CompletionRequest) -> ferrisres::server::ChatCompletionResponse {
+    fn completion(
+        &mut self,
+        req: &ferrisres::server::CompletionRequest,
+    ) -> ferrisres::server::ChatCompletionResponse {
         use ferrisres::server::*;
 
         let tokens = (self.tokenizer)(&req.prompt);
@@ -3043,28 +3766,43 @@ fn generate_cpu(
 
         // Diagnostic: dump top-5 logits on first 3 steps
         if step <= 2 {
-            let mut indexed: Vec<(usize, f32)> = last_logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+            let mut indexed: Vec<(usize, f32)> = last_logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i, v))
+                .collect();
             indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             info!(event = "logits_diagnostic", step = step, "Top-5 logits:");
             for (rank, (id, val)) in indexed.iter().take(5).enumerate() {
-                info!(event = "logit", step = step, rank = rank, token_id = id, value = val);
+                info!(
+                    event = "logit",
+                    step = step,
+                    rank = rank,
+                    token_id = id,
+                    value = val
+                );
             }
-            info!(event = "logits_range", step = step, min = indexed.last().unwrap().1, max = indexed[0].1, "Logit range");
+            info!(
+                event = "logits_range",
+                step = step,
+                min = indexed.last().unwrap().1,
+                max = indexed[0].1,
+                "Logit range"
+            );
         }
 
         // Temperature scaling + sampling
         let next_token = if temperature < 1e-6 {
             // Greedy: argmax
-            last_logits.iter()
+            last_logits
+                .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0)
         } else {
             // Temperature-scaled sampling
-            let scaled: Vec<f32> = last_logits.iter()
-                .map(|&l| l / temperature)
-                .collect();
+            let scaled: Vec<f32> = last_logits.iter().map(|&l| l / temperature).collect();
             // Softmax
             let max_val = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = scaled.iter().map(|&s| (s - max_val).exp()).collect();
@@ -3097,15 +3835,30 @@ fn generate_cpu(
 
         // Log the chosen token
         if step <= 5 || step % 10 == 0 {
-            info!(event = "chosen_token", step = step, token_id = next_token, total = all_tokens.len());
+            info!(
+                event = "chosen_token",
+                step = step,
+                token_id = next_token,
+                total = all_tokens.len()
+            );
         }
 
         if step % 10 == 0 {
-            info!(event = "cpu_gen_progress", step = step, tokens = all_tokens.len(), "Generating...");
+            info!(
+                event = "cpu_gen_progress",
+                step = step,
+                tokens = all_tokens.len(),
+                "Generating..."
+            );
         }
     }
 
-    info!(event = "cpu_gen_done", prompt_len = prompt_len, generated = all_tokens.len() - prompt_len, "Generation complete");
+    info!(
+        event = "cpu_gen_done",
+        prompt_len = prompt_len,
+        generated = all_tokens.len() - prompt_len,
+        "Generation complete"
+    );
     all_tokens[prompt_len..].to_vec()
 }
 
@@ -3129,22 +3882,42 @@ fn generate_student(
     let hd = model.hidden_dim;
 
     // Collect per-layer KV dims
-    let kv_dims: Vec<usize> = model.layers.iter().map(|l| l.num_kv_heads * l.head_dim).collect();
+    let kv_dims: Vec<usize> = model
+        .layers
+        .iter()
+        .map(|l| l.num_kv_heads * l.head_dim)
+        .collect();
     let layers_per_block = model.block_config.layers_per_block;
     let ple_dim = model.hidden_size_per_layer_input;
 
     // Create KV cache
     let mut cache = ferrisres::inference::student_kv_cache::ModelKVCache::new(
-        model.layers.len(), hd, &kv_dims, layers_per_block, ple_dim,
+        model.layers.len(),
+        hd,
+        &kv_dims,
+        layers_per_block,
+        ple_dim,
     );
 
-    info!(event = "student_gen_start", prompt_len = prompt_tokens.len(), max_new_tokens, "Starting student model generation (KV-cached)");
+    info!(
+        event = "student_gen_start",
+        prompt_len = prompt_tokens.len(),
+        max_new_tokens,
+        "Starting student model generation (KV-cached)"
+    );
 
     // === Prefill phase: process all prompt tokens at once (CPU, populates KV cache) ===
     let t0 = std::time::Instant::now();
     let logits = model.forward_prefill(prompt_tokens, &mut cache);
     let prefill_ms = t0.elapsed().as_millis();
-    info!(event = "student_prefill", prompt_len = prompt_tokens.len(), prefill_ms, cache_mb = cache.total_memory_bytes() / (1024*1024), gpu = gpu.is_some(), "Prefill complete");
+    info!(
+        event = "student_prefill",
+        prompt_len = prompt_tokens.len(),
+        prefill_ms,
+        cache_mb = cache.total_memory_bytes() / (1024 * 1024),
+        gpu = gpu.is_some(),
+        "Prefill complete"
+    );
 
     // Take logits for last position
     let last_logits = &logits[(prompt_tokens.len() - 1) * vs..prompt_tokens.len() * vs];
@@ -3154,14 +3927,18 @@ fn generate_student(
     all_tokens.push(first_token);
 
     // Pre-build GPU weight cache and upload to VRAM
-    let weight_cache = gpu.map(|_| {
-        ferrisres::model::cpu_block_attn_res::GpuWeightCache::build(model)
-    });
+    let weight_cache =
+        gpu.map(|_| ferrisres::model::cpu_block_attn_res::GpuWeightCache::build(model));
     let vram_cache = match (&weight_cache, gpu) {
         (Some(wc), Some(gpu_ref)) => {
             match ferrisres::model::cpu_block_attn_res::GpuVramCache::upload(wc, gpu_ref) {
                 Ok(vram) => {
-                    info!(event = "gpu_vram_uploaded", layers = vram.layers.len(), vram_mb = vram.total_vram_bytes / (1024*1024), "GPU VRAM weight cache uploaded");
+                    info!(
+                        event = "gpu_vram_uploaded",
+                        layers = vram.layers.len(),
+                        vram_mb = vram.total_vram_bytes / (1024 * 1024),
+                        "GPU VRAM weight cache uploaded"
+                    );
                     Some(vram)
                 }
                 Err(e) => {
@@ -3170,18 +3947,35 @@ fn generate_student(
                 }
             }
         }
-        _ => None
+        _ => None,
     };
     if gpu.is_some() {
-        let cache_mb = weight_cache.as_ref().map(|c| {
-            c.layers.iter().map(|l| {
-                l.q_packed.len() * 4 + l.q_scales.len() * 4 +
-                l.k_packed.len() * 4 + l.k_scales.len() * 4 +
-                l.v_packed.len() * 4 + l.v_scales.len() * 4 +
-                l.o_packed.len() * 4 + l.o_scales.len() * 4
-            }).sum::<usize>()
-        }).unwrap_or(0) / (1024 * 1024);
-        info!(event = "gpu_weight_cache", layers = model.layers.len(), cache_mb, vram = vram_cache.is_some(), "GPU weight cache built");
+        let cache_mb = weight_cache
+            .as_ref()
+            .map(|c| {
+                c.layers
+                    .iter()
+                    .map(|l| {
+                        l.q_packed.len() * 4
+                            + l.q_scales.len() * 4
+                            + l.k_packed.len() * 4
+                            + l.k_scales.len() * 4
+                            + l.v_packed.len() * 4
+                            + l.v_scales.len() * 4
+                            + l.o_packed.len() * 4
+                            + l.o_scales.len() * 4
+                    })
+                    .sum::<usize>()
+            })
+            .unwrap_or(0)
+            / (1024 * 1024);
+        info!(
+            event = "gpu_weight_cache",
+            layers = model.layers.len(),
+            cache_mb,
+            vram = vram_cache.is_some(),
+            "GPU weight cache built"
+        );
     }
 
     // === Decode phase: one token at a time using KV cache ===
@@ -3189,9 +3983,19 @@ fn generate_student(
         let t0 = std::time::Instant::now();
 
         let logits = if let (Some(gpu_ref), Some(vram)) = (gpu, vram_cache.as_ref()) {
-            model.forward_decode_gpu_vram(all_tokens[all_tokens.len() - 1], &mut cache, gpu_ref, vram)
+            model.forward_decode_gpu_vram(
+                all_tokens[all_tokens.len() - 1],
+                &mut cache,
+                gpu_ref,
+                vram,
+            )
         } else if let (Some(gpu_ref), Some(wc)) = (gpu, weight_cache.as_ref()) {
-            model.forward_decode_gpu_cached(all_tokens[all_tokens.len() - 1], &mut cache, gpu_ref, wc)
+            model.forward_decode_gpu_cached(
+                all_tokens[all_tokens.len() - 1],
+                &mut cache,
+                gpu_ref,
+                wc,
+            )
         } else if gpu.is_some() {
             model.forward_decode_gpu(all_tokens[all_tokens.len() - 1], &mut cache, gpu.unwrap())
         } else {
@@ -3202,18 +4006,35 @@ fn generate_student(
         let last_logits = &logits; // decode returns only last token's logits
 
         if step <= 3 {
-            let mut indexed: Vec<(usize, f32)> = last_logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+            let mut indexed: Vec<(usize, f32)> = last_logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i, v))
+                .collect();
             indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             info!(event = "student_logits", step, "Top-5 logits:");
             for (rank, (id, val)) in indexed.iter().take(5).enumerate() {
-                info!(event = "student_logit", step, rank, token_id = id, value = val);
+                info!(
+                    event = "student_logit",
+                    step,
+                    rank,
+                    token_id = id,
+                    value = val
+                );
             }
         }
 
         let next_token = sample_token(last_logits, temperature);
 
         if step % 10 == 0 || step == max_new_tokens - 1 {
-            info!(event = "student_gen_step", step, tokens_so_far = all_tokens.len(), forward_ms, next_token, "Generation progress");
+            info!(
+                event = "student_gen_step",
+                step,
+                tokens_so_far = all_tokens.len(),
+                forward_ms,
+                next_token,
+                "Generation progress"
+            );
         }
 
         all_tokens.push(next_token);
@@ -3232,7 +4053,8 @@ fn generate_student(
 /// Sample a token from logits with temperature.
 fn sample_token(logits: &[f32], temperature: f32) -> u32 {
     if temperature < 1e-6 {
-        logits.iter()
+        logits
+            .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(i, _)| i as u32)
@@ -3264,7 +4086,9 @@ fn rand_in_range(lo: f32, hi: f32) -> f32 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let state = ns.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let state = ns
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let x = ((state >> 33) as u32) as f32 / u32::MAX as f32;
     lo + x * (hi - lo)
 }
@@ -3278,12 +4102,11 @@ fn chrono_hash(s: &str) -> String {
     format!("{:x}", hasher.finish())
 }
 
-async fn cmd_evaluate(
-    model_path: String,
-    config_name: String,
-    text: String,
-) -> anyhow::Result<()> {
-    info!(event = "ferrisres_evaluation", "=== FerrisRes Evaluation ===");
+async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {
+    info!(
+        event = "ferrisres_evaluation",
+        "=== FerrisRes Evaluation ==="
+    );
 
     let config = match config_name.as_str() {
         "e2b" => Gemma4Config::gemma4_e2b(),
@@ -3302,7 +4125,11 @@ async fn cmd_evaluate(
 
     // Tokenize
     let token_ids: Vec<u32> = text.bytes().map(|b| b as u32).collect();
-    info!(event = "evaluating_on_byte_level_tokens", "Evaluating on {} byte-level tokens", token_ids.len());
+    info!(
+        event = "evaluating_on_byte_level_tokens",
+        "Evaluating on {} byte-level tokens",
+        token_ids.len()
+    );
 
     let logits = teacher.forward(&token_ids);
     let vs = config.vocab_size;
@@ -3319,7 +4146,9 @@ async fn cmd_evaluate(
             let mut max_logit = f32::NEG_INFINITY;
             for v in 0..vs {
                 let l = logits.get(offset + v).copied().unwrap_or(0.0);
-                if l > max_logit { max_logit = l; }
+                if l > max_logit {
+                    max_logit = l;
+                }
             }
             let mut sum_exp = 0.0f32;
             let mut probs = vec![0.0f32; vs];
@@ -3335,7 +4164,11 @@ async fn cmd_evaluate(
         }
     }
 
-    let avg_nll = if count > 0 { total_nll / count as f64 } else { f64::INFINITY };
+    let avg_nll = if count > 0 {
+        total_nll / count as f64
+    } else {
+        f64::INFINITY
+    };
     let perplexity = avg_nll.exp();
 
     info!(event = "tokens_evaluated", "Tokens evaluated: {}", count);
@@ -3373,7 +4206,9 @@ fn compute_lora_grad(
     let mut gb = vec![0.0f32; out_f * rank];
 
     // d_output has stride out_f (possibly truncated from hd)
-    let actual_seq = seq.min(input.len() / in_f.max(1)).min(d_output.len() / out_f.max(1));
+    let actual_seq = seq
+        .min(input.len() / in_f.max(1))
+        .min(d_output.len() / out_f.max(1));
 
     for r in 0..rank {
         for d in 0..in_f {
@@ -3455,7 +4290,8 @@ fn accumulate_lora_grad(
     gb: Vec<f32>,
     total_norm: &mut f32,
 ) {
-    if let Some((_, _, existing_a, existing_b)) = grads.iter_mut()
+    if let Some((_, _, existing_a, existing_b)) = grads
+        .iter_mut()
         .find(|(li, mn, _, _)| *li == layer_idx && mn == module_name)
     {
         for (i, v) in ga.iter().enumerate() {

@@ -3,25 +3,28 @@
 //! Provides prefill (batch), incremental decode, and streaming generation
 //! using a CPU KV cache with optional TurboQuant + recurrent block summaries.
 
-use std::collections::HashMap;
 use crate::error::Result;
 use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
 use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means, running_means,
     CpuBlockAttnResModel,
 };
-use crate::model::gemma_mapper::{apply_rope, apply_rope_gqa, gelu_tanh, rms_norm, matmul, per_head_rms_norm, per_head_rms_norm_no_scale};
+use crate::model::gemma_mapper::{
+    apply_rope, apply_rope_gqa, gelu_tanh, matmul, per_head_rms_norm, per_head_rms_norm_no_scale,
+    rms_norm,
+};
+use std::collections::HashMap;
 
 /// Per-layer CPU KV cache: stores K and V as contiguous f32 buffers.
 ///
 /// Layout: [max_seq_len, kv_dim] where kv_dim = num_kv_heads * head_dim.
 /// Supports append, random access, and reset.
 pub struct CpuLayerKVCache {
-    key_cache: Vec<f32>,     // [max_seq_len, kv_dim]
-    value_cache: Vec<f32>,   // [max_seq_len, kv_dim]
+    key_cache: Vec<f32>,   // [max_seq_len, kv_dim]
+    value_cache: Vec<f32>, // [max_seq_len, kv_dim]
     current_len: usize,
     max_seq_len: usize,
-    kv_dim: usize,           // num_kv_heads * head_dim
+    kv_dim: usize, // num_kv_heads * head_dim
 }
 
 impl CpuLayerKVCache {
@@ -89,7 +92,12 @@ pub struct CpuModelKVCache {
 }
 
 impl CpuModelKVCache {
-    pub fn new(num_layers: usize, max_seq_len: usize, num_kv_heads: usize, head_dim: usize) -> Self {
+    pub fn new(
+        num_layers: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Self {
         Self {
             layers: (0..num_layers)
                 .map(|_| CpuLayerKVCache::new(max_seq_len, num_kv_heads, head_dim))
@@ -214,7 +222,11 @@ impl CpuTokenGenerator {
     }
 
     /// Generate tokens from a prompt.
-    pub fn generate(&mut self, prompt_tokens: &[u32], config: &CpuGenerateConfig) -> Result<Vec<u32>> {
+    pub fn generate(
+        &mut self,
+        prompt_tokens: &[u32],
+        config: &CpuGenerateConfig,
+    ) -> Result<Vec<u32>> {
         if prompt_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -255,11 +267,7 @@ impl CpuTokenGenerator {
 
     /// Prefill: process all prompt tokens in batch, fill KV cache.
     /// Returns the first sampled token.
-    fn prefill(
-        &mut self,
-        token_ids: &[u32],
-        logit_processor: &mut LogitProcessor,
-    ) -> Result<u32> {
+    fn prefill(&mut self, token_ids: &[u32], logit_processor: &mut LogitProcessor) -> Result<u32> {
         let seq = token_ids.len();
         let hd = self.model.hidden_dim;
 
@@ -283,10 +291,15 @@ impl CpuTokenGenerator {
 
         // 3. Pre-compute PLE inputs
         let ple_dim = self.model.hidden_size_per_layer_input;
-        let ple_precomputed = self.model.precompute_ple(&hidden, token_ids, seq, hd, ple_dim);
+        let ple_precomputed = self
+            .model
+            .precompute_ple(&hidden, token_ids, seq, hd, ple_dim);
 
         // 4. Per-layer forward with KV caching
-        let first_shared_layer = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
+        let first_shared_layer = self
+            .model
+            .num_layers
+            .saturating_sub(self.model.num_kv_shared_layers);
 
         for layer_idx in 0..self.model.num_layers {
             // Get PLE slice for this layer
@@ -304,12 +317,15 @@ impl CpuTokenGenerator {
 
             // Determine KV sharing
             let layer_kv_shared = self.model.layers[layer_idx].kv_shared;
-            let is_shared = layer_idx >= first_shared_layer && first_shared_layer > 0 && layer_kv_shared;
+            let is_shared =
+                layer_idx >= first_shared_layer && first_shared_layer > 0 && layer_kv_shared;
 
             if is_shared {
                 // Shared layer: look up K/V from source
                 let source = CpuBlockAttnResModel::kv_shared_source_layer(
-                    layer_idx, first_shared_layer, &self.model.layers,
+                    layer_idx,
+                    first_shared_layer,
+                    &self.model.layers,
                 );
                 if let Some((sk, sv)) = self.shared_kv.get(&source) {
                     // Forward using shared K/V — no new K/V to store
@@ -348,7 +364,9 @@ impl CpuTokenGenerator {
                 if self.model.is_block_boundary(layer_idx) {
                     let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
                     let inter_out = self.model.inter_block_attention(&hidden, &means, seq);
-                    for i in 0..seq * hd { hidden[i] += inter_out[i]; }
+                    for i in 0..seq * hd {
+                        hidden[i] += inter_out[i];
+                    }
                 }
             }
         }
@@ -373,11 +391,7 @@ impl CpuTokenGenerator {
     }
 
     /// Decode a single token using cached K/V.
-    fn decode_token(
-        &mut self,
-        token_id: u32,
-        logit_processor: &mut LogitProcessor,
-    ) -> Result<u32> {
+    fn decode_token(&mut self, token_id: u32, logit_processor: &mut LogitProcessor) -> Result<u32> {
         let hd = self.model.hidden_dim;
         let pos = self.kv_cache.layer_ref(0).len();
 
@@ -393,21 +407,29 @@ impl CpuTokenGenerator {
                 self.block_reps = vec![vec![0.0f32; hd]; boundaries.len() + 1];
             }
             self.partial_count += 1;
-            for d in 0..hd { self.block_reps[0][d] += hidden[d]; }
+            for d in 0..hd {
+                self.block_reps[0][d] += hidden[d];
+            }
         }
 
         // 2. PLE for single token
         let ple_dim = self.model.hidden_size_per_layer_input;
-        let ple_precomputed = self.model.precompute_ple(&hidden, &[token_id], 1, hd, ple_dim);
+        let ple_precomputed = self
+            .model
+            .precompute_ple(&hidden, &[token_id], 1, hd, ple_dim);
 
         // 3. Per-layer decode — extract layer params to avoid borrow conflicts
-        let first_shared_layer = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
+        let first_shared_layer = self
+            .model
+            .num_layers
+            .saturating_sub(self.model.num_kv_shared_layers);
         let num_layers = self.model.num_layers;
 
         // Collect per-layer info needed for decode (avoids borrowing model.layers while mutating self)
         let layer_info: Vec<(bool, bool)> = (0..num_layers)
             .map(|idx| {
-                let kv_shared = idx >= first_shared_layer && first_shared_layer > 0
+                let kv_shared = idx >= first_shared_layer
+                    && first_shared_layer > 0
                     && self.model.layers[idx].kv_shared;
                 let is_boundary = self.model.is_block_boundary(idx);
                 (kv_shared, is_boundary)
@@ -424,19 +446,22 @@ impl CpuTokenGenerator {
                 slice
             });
 
-            hidden = self.decode_layer_forward(
-                layer_idx, &hidden, ple_slice.as_deref(), pos, kv_shared,
-            );
+            hidden =
+                self.decode_layer_forward(layer_idx, &hidden, ple_slice.as_deref(), pos, kv_shared);
 
             // Causal block tracking and inter-block attention.
             if has_blocks {
                 let bi = block_index_of_layer(&boundaries, layer_idx);
                 let entry = bi + 1;
-                for d in 0..hd { self.block_reps[entry][d] += hidden[d]; }
+                for d in 0..hd {
+                    self.block_reps[entry][d] += hidden[d];
+                }
                 if is_boundary {
                     let means = running_means(&self.block_reps, entry, self.partial_count, lpb);
                     let inter_out = self.model.inter_block_attention_single(&hidden, &means);
-                    for d in 0..hd { hidden[d] += inter_out[d]; }
+                    for d in 0..hd {
+                        hidden[d] += inter_out[d];
+                    }
                 }
             }
         }
@@ -458,7 +483,7 @@ impl CpuTokenGenerator {
     fn decode_layer_forward(
         &mut self,
         layer_idx: usize,
-        hidden: &[f32],     // [1, hd]
+        hidden: &[f32], // [1, hd]
         ple_input: Option<&[f32]>,
         pos: usize,
         kv_shared: bool,
@@ -481,15 +506,34 @@ impl CpuTokenGenerator {
 
         // Q projection + per-head norm + RoPE
         let mut q = self.model.layers[layer_idx].q_proj.forward(&normed, 1);
-        q = per_head_rms_norm(&q, self.model.layers[layer_idx].q_norm.weight(), 1, nh, head_d);
-        apply_rope(&mut q, 1, nh, head_d, pos, rope_theta, partial_rotary_factor);
+        q = per_head_rms_norm(
+            &q,
+            self.model.layers[layer_idx].q_norm.weight(),
+            1,
+            nh,
+            head_d,
+        );
+        apply_rope(
+            &mut q,
+            1,
+            nh,
+            head_d,
+            pos,
+            rope_theta,
+            partial_rotary_factor,
+        );
 
         // K/V: compute new K/V for this token
         let (new_k, new_v) = if kv_shared {
             // Shared layer: get K/V from shared source cache
-            let first_shared = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
+            let first_shared = self
+                .model
+                .num_layers
+                .saturating_sub(self.model.num_kv_shared_layers);
             let source = CpuBlockAttnResModel::kv_shared_source_layer(
-                layer_idx, first_shared, &self.model.layers,
+                layer_idx,
+                first_shared,
+                &self.model.layers,
             );
             if let Some((sk, sv)) = self.shared_kv.get(&source) {
                 let k_slice = sk[pos * kv_dim..(pos + 1) * kv_dim].to_vec();
@@ -501,9 +545,23 @@ impl CpuTokenGenerator {
         } else {
             let mut k = self.model.layers[layer_idx].k_proj.forward(&normed, 1);
             let v_raw = self.model.layers[layer_idx].v_proj.forward(&normed, 1);
-            k = per_head_rms_norm(&k, self.model.layers[layer_idx].k_norm.weight(), 1, nkv, head_d);
+            k = per_head_rms_norm(
+                &k,
+                self.model.layers[layer_idx].k_norm.weight(),
+                1,
+                nkv,
+                head_d,
+            );
             let v = per_head_rms_norm_no_scale(&v_raw, 1, nkv, head_d);
-            apply_rope_gqa(&mut k, 1, nkv, head_d, pos, rope_theta, partial_rotary_factor);
+            apply_rope_gqa(
+                &mut k,
+                1,
+                nkv,
+                head_d,
+                pos,
+                rope_theta,
+                partial_rotary_factor,
+            );
             (k, v)
         };
 
@@ -512,13 +570,17 @@ impl CpuTokenGenerator {
 
         // Store non-shared K/V for future KV sharing
         if !kv_shared {
-            let first_shared = self.model.num_layers.saturating_sub(self.model.num_kv_shared_layers);
+            let first_shared = self
+                .model
+                .num_layers
+                .saturating_sub(self.model.num_kv_shared_layers);
             if first_shared > 0 {
                 if let Some((existing_k, existing_v)) = self.shared_kv.get_mut(&layer_idx) {
                     existing_k.extend_from_slice(&new_k);
                     existing_v.extend_from_slice(&new_v);
                 } else {
-                    self.shared_kv.insert(layer_idx, (new_k.clone(), new_v.clone()));
+                    self.shared_kv
+                        .insert(layer_idx, (new_k.clone(), new_v.clone()));
                 }
             }
         }
@@ -536,10 +598,16 @@ impl CpuTokenGenerator {
         );
 
         // Post-attention norm
-        let attn_out = self.model.layers[layer_idx].post_attn_norm.forward(&attn_out);
+        let attn_out = self.model.layers[layer_idx]
+            .post_attn_norm
+            .forward(&attn_out);
 
         // Residual
-        let mut hidden: Vec<f32> = residual.iter().zip(attn_out.iter()).map(|(&r, &a)| r + a).collect();
+        let mut hidden: Vec<f32> = residual
+            .iter()
+            .zip(attn_out.iter())
+            .map(|(&r, &a)| r + a)
+            .collect();
 
         // === FFN ===
         let residual2 = hidden.clone();
@@ -558,11 +626,11 @@ impl CpuTokenGenerator {
 
         // PLE injection
         if let Some(ple_slice) = ple_input {
-            if let (Some(ref gate), Some(ref proj), Some(ref norm)) =
-                (&self.model.layers[layer_idx].ple_input_gate,
-                 &self.model.layers[layer_idx].ple_projection,
-                 &self.model.layers[layer_idx].ple_post_norm)
-            {
+            if let (Some(ref gate), Some(ref proj), Some(ref norm)) = (
+                &self.model.layers[layer_idx].ple_input_gate,
+                &self.model.layers[layer_idx].ple_projection,
+                &self.model.layers[layer_idx].ple_post_norm,
+            ) {
                 let gate_out = gate.forward(&hidden, 1);
                 let gate_gelu: Vec<f32> = gate_out.iter().map(|&x| gelu_tanh(x)).collect();
                 let mut gated = vec![0.0f32; ple_slice.len()];

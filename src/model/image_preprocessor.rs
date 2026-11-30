@@ -1,4 +1,4 @@
-use crate::error::{Result, FerrisResError};
+use crate::error::{FerrisResError, Result};
 
 pub struct ImagePreprocessor {
     pub target_height: u32,

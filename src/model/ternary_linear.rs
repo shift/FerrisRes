@@ -9,8 +9,8 @@
 
 use crate::model::cpu_linear::CpuLinear;
 use crate::model::ternary::{
-    pack_ternary, ternary_matmul, ternary_matmul_decode, ternary_matmul_packed,
-    ternary_stats, TernaryStats,
+    pack_ternary, ternary_matmul, ternary_matmul_decode, ternary_matmul_packed, ternary_stats,
+    TernaryStats,
 };
 
 /// Quantized linear layer using ternary {-1, 0, +1} weights.
@@ -71,7 +71,12 @@ impl TernaryLinear {
     }
 
     /// Create from raw ternary values and scale.
-    pub fn from_ternary(ternary: Vec<i8>, scale: f32, in_features: usize, out_features: usize) -> Self {
+    pub fn from_ternary(
+        ternary: Vec<i8>,
+        scale: f32,
+        in_features: usize,
+        out_features: usize,
+    ) -> Self {
         let packed = pack_ternary(&ternary);
         Self {
             packed_weights: packed,
@@ -195,7 +200,11 @@ impl TernaryLinear {
     pub fn compression_ratio(&self) -> f32 {
         let fp32 = self.fp32_equivalent_bytes() as f32;
         let actual = self.memory_bytes() as f32;
-        if actual > 0.0 { fp32 / actual } else { 1.0 }
+        if actual > 0.0 {
+            fp32 / actual
+        } else {
+            1.0
+        }
     }
 
     /// Quantization quality statistics.
@@ -224,9 +233,7 @@ mod tests {
 
     #[test]
     fn test_forward_matches_dequantized() {
-        let weights: Vec<f32> = (0..8 * 4)
-            .map(|i| (i as f32 * 1.618).sin() * 0.5)
-            .collect();
+        let weights: Vec<f32> = (0..8 * 4).map(|i| (i as f32 * 1.618).sin() * 0.5).collect();
         let linear = CpuLinear::from_weight(weights.clone(), 4, 8);
         let ternary_layer = TernaryLinear::from_cpu_linear(&linear);
 
@@ -257,9 +264,7 @@ mod tests {
 
     #[test]
     fn test_forward_packed_matches_unpacked() {
-        let weights: Vec<f32> = (0..8 * 4)
-            .map(|i| (i as f32 * 2.718).sin() * 0.3)
-            .collect();
+        let weights: Vec<f32> = (0..8 * 4).map(|i| (i as f32 * 2.718).sin() * 0.3).collect();
         let linear = CpuLinear::from_weight(weights, 4, 8);
         let ternary_layer = TernaryLinear::from_cpu_linear(&linear);
 
@@ -282,9 +287,7 @@ mod tests {
 
     #[test]
     fn test_forward_decode_matches_general() {
-        let weights: Vec<f32> = (0..6 * 4)
-            .map(|i| (i as f32 * 0.7).cos() * 0.4)
-            .collect();
+        let weights: Vec<f32> = (0..6 * 4).map(|i| (i as f32 * 0.7).cos() * 0.4).collect();
         let linear = CpuLinear::from_weight(weights, 4, 6);
         let ternary_layer = TernaryLinear::from_cpu_linear(&linear);
 
@@ -363,22 +366,38 @@ mod tests {
         let actual_bytes = ternary_layer.memory_bytes();
 
         // FP32: 1536*1536*4 = ~9.4 MB
-        assert!(fp32_bytes > 9_000_000, "FP32 should be ~9.4 MB, got {}", fp32_bytes);
+        assert!(
+            fp32_bytes > 9_000_000,
+            "FP32 should be ~9.4 MB, got {}",
+            fp32_bytes
+        );
 
         // Packed ternary: ~590 KB + unpacked: ~2.4 MB (until drop_unpacked)
         // With both packed and unpacked stored, ~3 MB
-        assert!(actual_bytes < 4_000_000, "Ternary should be < 4 MB, got {}", actual_bytes);
+        assert!(
+            actual_bytes < 4_000_000,
+            "Ternary should be < 4 MB, got {}",
+            actual_bytes
+        );
 
         // Compression ratio should be > 2x (even with both representations stored)
         let ratio = ternary_layer.compression_ratio();
-        assert!(ratio > 2.0, "compression ratio should be > 2x, got {}", ratio);
+        assert!(
+            ratio > 2.0,
+            "compression ratio should be > 2x, got {}",
+            ratio
+        );
 
         // After dropping unpacked, ratio should be ~12-16x
         let mut slim = ternary_layer.clone();
         slim.drop_unpacked();
         assert!(!slim.has_unpacked());
         let slim_bytes = slim.memory_bytes();
-        assert!(slim_bytes < 700_000, "packed-only should be < 700 KB, got {}", slim_bytes);
+        assert!(
+            slim_bytes < 700_000,
+            "packed-only should be < 700 KB, got {}",
+            slim_bytes
+        );
     }
 
     #[test]

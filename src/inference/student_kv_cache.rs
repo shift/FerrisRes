@@ -142,9 +142,10 @@ impl ModelKVCache {
         layers_per_block: usize,
         ple_dim: usize,
     ) -> Self {
-        let layers = kv_dims.iter().map(|&kv_dim| {
-            LayerKVCache::new(hidden_dim, kv_dim)
-        }).collect();
+        let layers = kv_dims
+            .iter()
+            .map(|&kv_dim| LayerKVCache::new(hidden_dim, kv_dim))
+            .collect();
 
         Self {
             layers,

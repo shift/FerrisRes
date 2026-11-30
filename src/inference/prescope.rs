@@ -15,7 +15,6 @@
 //! On RPi with USB SSD (~5ms expert load), prefetching hides nearly all
 //! the load latency behind FFN computation (~3ms on RPi).
 
-
 /// Scope router: lightweight linear prediction of expert selection.
 ///
 /// Each layer has a scope router that takes the post-attention hidden state
@@ -45,7 +44,12 @@ impl ScopeRouter {
         let weights = (0..num_layers)
             .map(|_| vec![0.0f32; hidden_dim * num_experts])
             .collect();
-        Self { weights, hidden_dim, num_experts, top_k }
+        Self {
+            weights,
+            hidden_dim,
+            num_experts,
+            top_k,
+        }
     }
 
     /// Predict which experts the next layer will select.
@@ -68,7 +72,8 @@ impl ScopeRouter {
 
         // Partial sort for top-k
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scores.into_iter()
+        scores
+            .into_iter()
             .take(self.top_k)
             .map(|(idx, _)| idx)
             .collect()
@@ -168,11 +173,7 @@ impl PreScopeManager {
     ///
     /// Call this when the actual routing for a layer is determined.
     /// Updates accuracy statistics.
-    pub fn verify_prediction(
-        &mut self,
-        layer: usize,
-        actual_experts: &[usize],
-    ) {
+    pub fn verify_prediction(&mut self, layer: usize, actual_experts: &[usize]) {
         // Find the prediction for this layer
         if let Some(pos) = self.pending.iter().position(|r| r.layer == layer) {
             let request = self.pending.remove(pos);
@@ -228,11 +229,11 @@ mod tests {
 
         // Set weights so that expert 0 and 2 score highest for input [1,0,0,0]
         let mut w = vec![0.0f32; 4 * 4]; // hidden_dim × num_experts
-        // w[d * num_experts + e] = score for expert e from dimension d
+                                         // w[d * num_experts + e] = score for expert e from dimension d
         w[0 * 4 + 0] = 10.0; // dim 0 → expert 0
-        w[0 * 4 + 2] = 8.0;  // dim 0 → expert 2
-        w[0 * 4 + 1] = 1.0;  // dim 0 → expert 1
-        w[0 * 4 + 3] = 0.5;  // dim 0 → expert 3
+        w[0 * 4 + 2] = 8.0; // dim 0 → expert 2
+        w[0 * 4 + 1] = 1.0; // dim 0 → expert 1
+        w[0 * 4 + 3] = 0.5; // dim 0 → expert 3
         router.set_weights(0, w);
 
         let hidden = vec![1.0f32, 0.0, 0.0, 0.0];

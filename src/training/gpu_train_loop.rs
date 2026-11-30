@@ -14,16 +14,16 @@ use crate::error::{FerrisResError, Result};
 use crate::training::f32_trainer::{Adam, F32BlockConfig, F32Model};
 use crate::training::gpu_trainer::GpuModel;
 use crate::training::ternary::{Precision, TernaryConfig};
-use crate::training::train_loop::{load_checkpoint, save_checkpoint, validate, TrainOptions, TrainReport};
+use crate::training::train_loop::{
+    load_checkpoint, save_checkpoint, validate, TrainOptions, TrainReport,
+};
 
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
     let cfg = options.config;
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
-    ternary_config
-        .validate()
-        .map_err(FerrisResError::Shape)?;
+    ternary_config.validate().map_err(FerrisResError::Shape)?;
 
     let compute = WgpuCompute::new()
         .await
@@ -283,9 +283,11 @@ fn restore_adam(model: &mut GpuModel, cpu: &F32Model, adam: &Adam) -> Result<()>
                 name
             )));
         }
-        model
-            .adam
-            .load_state(&name, &adam.m[offset..offset + n], &adam.v[offset..offset + n])?;
+        model.adam.load_state(
+            &name,
+            &adam.m[offset..offset + n],
+            &adam.v[offset..offset + n],
+        )?;
         offset += n;
     }
     model.adam.set_timestep(adam.t);

@@ -10,8 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::inference::lsp_tools::{compiler_error_loss, Diagnostic, DiagnosticSeverity};
 use crate::inference::tool_search::{Tool, ToolCall, ToolResult};
-use crate::inference::lsp_tools::{Diagnostic, DiagnosticSeverity, compiler_error_loss};
 
 // ---------------------------------------------------------------------------
 // WasmRuntime — the sandbox
@@ -71,33 +71,45 @@ impl WasmRuntime {
     /// Returns `i32` = number of errors found (0 = valid code).
     /// Error details are written to the module's linear memory starting at
     /// the address returned by `error_output_ptr()`.
-    pub fn execute_parse(&self, module_path: &Path, code: &str) -> Result<WasmParseResult, WasmError> {
+    pub fn execute_parse(
+        &self,
+        module_path: &Path,
+        code: &str,
+    ) -> Result<WasmParseResult, WasmError> {
         let wasm_bytes = self.load_module(module_path)?;
         self.execute_parse_from_bytes(&wasm_bytes, code)
     }
 
     /// Execute parse from raw WASM bytes (for embedded modules).
-    pub fn execute_parse_from_bytes(&self, wasm_bytes: &[u8], code: &str) -> Result<WasmParseResult, WasmError> {
+    pub fn execute_parse_from_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        code: &str,
+    ) -> Result<WasmParseResult, WasmError> {
         // Compile module
         let module = wasmi::Module::new(&self.engine, wasm_bytes)
             .map_err(|e| WasmError::Compile(e.to_string()))?;
 
         // Create store with fuel
         let mut store = wasmi::Store::new(&self.engine, ());
-        store.set_fuel(self.config.max_fuel)
+        store
+            .set_fuel(self.config.max_fuel)
             .map_err(|e| WasmError::Runtime(e.to_string()))?;
 
         // Create linker (no host functions — pure sandbox)
         let linker = wasmi::Linker::new(&self.engine);
 
         // Instantiate
-        let instance = linker.instantiate(&mut store, &module)
+        let instance = linker
+            .instantiate(&mut store, &module)
             .map_err(|e| WasmError::Instantiate(e.to_string()))?;
-        let instance = instance.start(&mut store)
+        let instance = instance
+            .start(&mut store)
             .map_err(|e| WasmError::Start(e.to_string()))?;
 
         // Allocate input in memory
-        let memory = instance.get_memory(&store, "memory")
+        let memory = instance
+            .get_memory(&store, "memory")
             .ok_or_else(|| WasmError::Runtime("No exported 'memory'".into()))?;
 
         // Write input string to linear memory (at a high offset to avoid data sections)
@@ -111,23 +123,28 @@ impl WasmRuntime {
         let needed = (input_offset + code_len + 4096) as usize; // extra room for output
         if mem_bytes < needed {
             let extra_pages = ((needed - mem_bytes) / 65536) + 1;
-            memory.grow(&mut store, extra_pages as u32)
+            memory
+                .grow(&mut store, extra_pages as u32)
                 .map_err(|e| WasmError::Runtime(format!("Memory grow failed: {}", e)))?;
         }
 
         // Write input bytes
-        memory.data_mut(&mut store)[input_offset as usize..(input_offset as usize + code_bytes.len())]
+        memory.data_mut(&mut store)
+            [input_offset as usize..(input_offset as usize + code_bytes.len())]
             .copy_from_slice(code_bytes);
 
         // Call parse function
-        let parse_fn = instance.get_typed_func::<(i32, i32), i32>(&store, "parse")
+        let parse_fn = instance
+            .get_typed_func::<(i32, i32), i32>(&store, "parse")
             .map_err(|e| WasmError::Runtime(format!("No 'parse' export: {}", e)))?;
 
-        let error_count = parse_fn.call(&mut store, (input_offset as i32, code_len as i32))
+        let error_count = parse_fn
+            .call(&mut store, (input_offset as i32, code_len as i32))
             .map_err(|e| WasmError::Runtime(format!("Parse execution failed: {}", e)))?;
 
         // Check if we ran out of fuel
-        let remaining_fuel = store.get_fuel()
+        let remaining_fuel = store
+            .get_fuel()
             .map_err(|e| WasmError::Runtime(e.to_string()))?;
         if remaining_fuel == 0 {
             return Err(WasmError::Timeout("WASM module exceeded fuel limit".into()));
@@ -155,13 +172,17 @@ impl WasmRuntime {
         let mut offset = 0;
 
         for _ in 0..count {
-            if offset + 4 > data.len() { break; }
+            if offset + 4 > data.len() {
+                break;
+            }
             let severity_byte = data[offset];
             let line = u16::from_le_bytes([data[offset + 1], data[offset + 2]]) as usize;
             let msg_len = data[offset + 3] as usize;
             offset += 4;
 
-            if offset + msg_len > data.len() { break; }
+            if offset + msg_len > data.len() {
+                break;
+            }
             let msg = String::from_utf8_lossy(&data[offset..offset + msg_len]).to_string();
             offset += msg_len;
 
@@ -254,10 +275,13 @@ pub fn create_wasm_parse_tool() -> Tool {
 
 /// Create the wasm_exec tool definition (general-purpose WASM execution).
 pub fn create_wasm_exec_tool() -> Tool {
-    Tool::new("wasm_exec", "Executes a WASM module in the sandbox. For advanced tool authoring.")
-        .with_parameters(r#"{"module": "string, module name", "input": "string, input data"}"#)
-        .with_category("system")
-        .with_example(r#"TOOL_CALL:wasm_exec({"module": "math_eval", "input": "2+2"})"#)
+    Tool::new(
+        "wasm_exec",
+        "Executes a WASM module in the sandbox. For advanced tool authoring.",
+    )
+    .with_parameters(r#"{"module": "string, module name", "input": "string, input data"}"#)
+    .with_category("system")
+    .with_example(r#"TOOL_CALL:wasm_exec({"module": "math_eval", "input": "2+2"})"#)
 }
 
 /// Create all WASM tool definitions.
@@ -286,7 +310,10 @@ pub fn execute_wasm_parse_with_runtime(call: &ToolCall, runtime: &WasmRuntime) -
     };
 
     // Try WASM module first
-    let module_path = runtime.config.module_dir.join(format!("{}_parser.wasm", lang));
+    let module_path = runtime
+        .config
+        .module_dir
+        .join(format!("{}_parser.wasm", lang));
     if module_path.exists() {
         match runtime.execute_parse(&module_path, &code) {
             Ok(result) => {
@@ -306,7 +333,12 @@ pub fn execute_wasm_parse_with_runtime(call: &ToolCall, runtime: &WasmRuntime) -
             }
             Err(e) => {
                 // WASM module failed — fall back to built-in check
-                tracing::warn!(event = "wasm_parse_failed_using_fallback", "WASM parse failed ({}), using fallback: {}", lang, e);
+                tracing::warn!(
+                    event = "wasm_parse_failed_using_fallback",
+                    "WASM parse failed ({}), using fallback: {}",
+                    lang,
+                    e
+                );
                 let diagnostics = crate::inference::lsp_tools::fallback_syntax_check(&code, &lang);
                 let loss = compiler_error_loss(&diagnostics);
                 let output = format!(
@@ -465,18 +497,23 @@ fn build_brace_checker_wasm() -> Vec<u8> {
     w.finish()
 }
 
-
 fn build_parse_body() -> Vec<u8> {
     // Locals: #0 = ptr (param), #1 = len (param), #2 = i, #3 = depth, #4 = errors, #5 = ch
     let mut b = Vec::new();
 
     // i = 0; depth = 0; errors = 0
-    b.push(0x41); b.push(0x00); // i32.const 0
-    b.push(0x21); b.push(0x02); // local.set 2 (i)
-    b.push(0x41); b.push(0x00); // i32.const 0
-    b.push(0x21); b.push(0x03); // local.set 3 (depth)
-    b.push(0x41); b.push(0x00); // i32.const 0
-    b.push(0x21); b.push(0x04); // local.set 4 (errors)
+    b.push(0x41);
+    b.push(0x00); // i32.const 0
+    b.push(0x21);
+    b.push(0x02); // local.set 2 (i)
+    b.push(0x41);
+    b.push(0x00); // i32.const 0
+    b.push(0x21);
+    b.push(0x03); // local.set 3 (depth)
+    b.push(0x41);
+    b.push(0x00); // i32.const 0
+    b.push(0x21);
+    b.push(0x04); // local.set 4 (errors)
 
     // Need a 6th local for ch
     // Already declared 3 locals above (indices 2,3,4) — ch will be local 5
@@ -487,22 +524,31 @@ fn build_parse_body() -> Vec<u8> {
     // Actually, let's restructure. We'll declare 4 locals: i, depth, errors, ch
 
     // block $break
-    b.push(0x02); b.push(0x40); // block void
+    b.push(0x02);
+    b.push(0x40); // block void
 
     // loop $loop
-    b.push(0x03); b.push(0x40); // loop void
+    b.push(0x03);
+    b.push(0x40); // loop void
 
     // br_if $break: i >= len
-    b.push(0x20); b.push(0x02); // local.get 2 (i)
-    b.push(0x20); b.push(0x01); // local.get 1 (len)
-    b.push(0x4e);               // i32.ge_u
-    b.push(0x0d); b.push(0x01); // br_if 1 ($break)
+    b.push(0x20);
+    b.push(0x02); // local.get 2 (i)
+    b.push(0x20);
+    b.push(0x01); // local.get 1 (len)
+    b.push(0x4e); // i32.ge_u
+    b.push(0x0d);
+    b.push(0x01); // br_if 1 ($break)
 
     // ch = mem[ptr + i]
-    b.push(0x20); b.push(0x00); // local.get 0 (ptr)
-    b.push(0x20); b.push(0x02); // local.get 2 (i)
-    b.push(0x6a);               // i32.add
-    b.push(0x2d); b.push(0x00); b.push(0x00); // i32.load8_u align=0 offset=0
+    b.push(0x20);
+    b.push(0x00); // local.get 0 (ptr)
+    b.push(0x20);
+    b.push(0x02); // local.get 2 (i)
+    b.push(0x6a); // i32.add
+    b.push(0x2d);
+    b.push(0x00);
+    b.push(0x00); // i32.load8_u align=0 offset=0
 
     // We need to duplicate this for multiple comparisons
     // Stack: ch
@@ -515,98 +561,148 @@ fn build_parse_body() -> Vec<u8> {
     // For now, let's use a different approach: duplicate the load and compare inline
 
     // Store ch -> local 5
-    b.push(0x21); b.push(0x05); // local.set 5 (ch)
+    b.push(0x21);
+    b.push(0x05); // local.set 5 (ch)
 
     // if ch == '{' (123): depth++
-    b.push(0x20); b.push(0x05); // local.get 5 (ch)
-    b.push(0x41); b.push(0xfb); b.push(0x00); // i32.const 123 (LEB128 signed) ('{')
-    b.push(0x46);               // i32.eq
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6a);               // i32.add
-    b.push(0x21); b.push(0x03); // local.set 3 (depth)
-    b.push(0x0b);               // end if
+    b.push(0x20);
+    b.push(0x05); // local.get 5 (ch)
+    b.push(0x41);
+    b.push(0xfb);
+    b.push(0x00); // i32.const 123 (LEB128 signed) ('{')
+    b.push(0x46); // i32.eq
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6a); // i32.add
+    b.push(0x21);
+    b.push(0x03); // local.set 3 (depth)
+    b.push(0x0b); // end if
 
     // if ch == '}' (125): depth--, if depth<0 then errors++
-    b.push(0x20); b.push(0x05); // local.get 5 (ch)
-    b.push(0x41); b.push(0xfd); b.push(0x00); // i32.const 125 (LEB128 signed) ('}')
-    b.push(0x46);               // i32.eq
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6b);               // i32.sub
-    b.push(0x21); b.push(0x03); // local.set 3 (depth)
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x00); // i32.const 0
-    b.push(0x48);               // i32.lt_s
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x04); // local.get 4 (errors)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6a);               // i32.add
-    b.push(0x21); b.push(0x04); // local.set 4 (errors)
-    b.push(0x0b);               // end if
-    b.push(0x0b);               // end if
+    b.push(0x20);
+    b.push(0x05); // local.get 5 (ch)
+    b.push(0x41);
+    b.push(0xfd);
+    b.push(0x00); // i32.const 125 (LEB128 signed) ('}')
+    b.push(0x46); // i32.eq
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6b); // i32.sub
+    b.push(0x21);
+    b.push(0x03); // local.set 3 (depth)
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x00); // i32.const 0
+    b.push(0x48); // i32.lt_s
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x04); // local.get 4 (errors)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6a); // i32.add
+    b.push(0x21);
+    b.push(0x04); // local.set 4 (errors)
+    b.push(0x0b); // end if
+    b.push(0x0b); // end if
 
     // if ch == '(' (40): depth++ (reuse same counter for parens)
-    b.push(0x20); b.push(0x05); // local.get 5 (ch)
-    b.push(0x41); b.push(0x28); // i32.const 40 ('(')
-    b.push(0x46);               // i32.eq
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6a);               // i32.add
-    b.push(0x21); b.push(0x03); // local.set 3 (depth)
-    b.push(0x0b);               // end if
+    b.push(0x20);
+    b.push(0x05); // local.get 5 (ch)
+    b.push(0x41);
+    b.push(0x28); // i32.const 40 ('(')
+    b.push(0x46); // i32.eq
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6a); // i32.add
+    b.push(0x21);
+    b.push(0x03); // local.set 3 (depth)
+    b.push(0x0b); // end if
 
     // if ch == ')' (41): depth--, if depth<0 then errors++
-    b.push(0x20); b.push(0x05); // local.get 5 (ch)
-    b.push(0x41); b.push(0x29); // i32.const 41 (')')
-    b.push(0x46);               // i32.eq
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6b);               // i32.sub
-    b.push(0x21); b.push(0x03); // local.set 3 (depth)
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x00); // i32.const 0
-    b.push(0x48);               // i32.lt_s
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x04); // local.get 4 (errors)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6a);               // i32.add
-    b.push(0x21); b.push(0x04); // local.set 4 (errors)
-    b.push(0x0b);               // end if
-    b.push(0x0b);               // end if
+    b.push(0x20);
+    b.push(0x05); // local.get 5 (ch)
+    b.push(0x41);
+    b.push(0x29); // i32.const 41 (')')
+    b.push(0x46); // i32.eq
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6b); // i32.sub
+    b.push(0x21);
+    b.push(0x03); // local.set 3 (depth)
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x00); // i32.const 0
+    b.push(0x48); // i32.lt_s
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x04); // local.get 4 (errors)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6a); // i32.add
+    b.push(0x21);
+    b.push(0x04); // local.set 4 (errors)
+    b.push(0x0b); // end if
+    b.push(0x0b); // end if
 
     // i++
-    b.push(0x20); b.push(0x02); // local.get 2 (i)
-    b.push(0x41); b.push(0x01); // i32.const 1
-    b.push(0x6a);               // i32.add
-    b.push(0x21); b.push(0x02); // local.set 2 (i)
+    b.push(0x20);
+    b.push(0x02); // local.get 2 (i)
+    b.push(0x41);
+    b.push(0x01); // i32.const 1
+    b.push(0x6a); // i32.add
+    b.push(0x21);
+    b.push(0x02); // local.set 2 (i)
 
     // br $loop
-    b.push(0x0c); b.push(0x00); // br 0 ($loop)
+    b.push(0x0c);
+    b.push(0x00); // br 0 ($loop)
 
     // end loop
-    b.push(0x0b);               // end
-    // end block
-    b.push(0x0b);               // end
+    b.push(0x0b); // end
+                  // end block
+    b.push(0x0b); // end
 
     // After loop: if depth > 0, add remaining depth to errors
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x41); b.push(0x00); // i32.const 0
-    b.push(0x4a);               // i32.gt_s
-    b.push(0x04); b.push(0x40); // if void
-    b.push(0x20); b.push(0x04); // local.get 4 (errors)
-    b.push(0x20); b.push(0x03); // local.get 3 (depth)
-    b.push(0x6a);               // i32.add
-    b.push(0x21); b.push(0x04); // local.set 4 (errors)
-    b.push(0x0b);               // end if
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x41);
+    b.push(0x00); // i32.const 0
+    b.push(0x4a); // i32.gt_s
+    b.push(0x04);
+    b.push(0x40); // if void
+    b.push(0x20);
+    b.push(0x04); // local.get 4 (errors)
+    b.push(0x20);
+    b.push(0x03); // local.get 3 (depth)
+    b.push(0x6a); // i32.add
+    b.push(0x21);
+    b.push(0x04); // local.set 4 (errors)
+    b.push(0x0b); // end if
 
     // return errors
-    b.push(0x20); b.push(0x04); // local.get 4 (errors)
-    b.push(0x0b);               // end func
+    b.push(0x20);
+    b.push(0x04); // local.get 4 (errors)
+    b.push(0x0b); // end func
 
     b
 }
@@ -757,9 +853,13 @@ fn leb128(mut val: u32) -> Vec<u8> {
     loop {
         let mut byte = (val & 0x7f) as u8;
         val >>= 7;
-        if val != 0 { byte |= 0x80; }
+        if val != 0 {
+            byte |= 0x80;
+        }
         out.push(byte);
-        if val == 0 { break; }
+        if val == 0 {
+            break;
+        }
     }
     out
 }
@@ -796,14 +896,19 @@ mod tests {
         let wasm = embedded_syntax_checker_wasm();
 
         // Balanced code
-        let result = runtime.execute_parse_from_bytes(&wasm, "fn main() { let x = (1 + 2); }")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "fn main() { let x = (1 + 2); }")
             .expect("parse should succeed");
         assert_eq!(result.error_count, 0, "Expected 0 errors for balanced code");
 
         // Balanced with nesting
-        let result = runtime.execute_parse_from_bytes(&wasm, "{ ( [ { } ] ) }")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "{ ( [ { } ] ) }")
             .expect("parse should succeed");
-        assert_eq!(result.error_count, 0, "Expected 0 errors for nested balanced");
+        assert_eq!(
+            result.error_count, 0,
+            "Expected 0 errors for nested balanced"
+        );
     }
 
     #[test]
@@ -812,14 +917,22 @@ mod tests {
         let wasm = embedded_syntax_checker_wasm();
 
         // Extra closing brace
-        let result = runtime.execute_parse_from_bytes(&wasm, "fn main() { } }")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "fn main() { } }")
             .expect("parse should succeed");
-        assert!(result.error_count > 0, "Expected errors for extra closing brace");
+        assert!(
+            result.error_count > 0,
+            "Expected errors for extra closing brace"
+        );
 
         // Extra closing paren
-        let result = runtime.execute_parse_from_bytes(&wasm, "foo())")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "foo())")
             .expect("parse should succeed");
-        assert!(result.error_count > 0, "Expected errors for extra closing paren");
+        assert!(
+            result.error_count > 0,
+            "Expected errors for extra closing paren"
+        );
     }
 
     #[test]
@@ -828,12 +941,17 @@ mod tests {
         let wasm = embedded_syntax_checker_wasm();
 
         // Missing closing brace
-        let result = runtime.execute_parse_from_bytes(&wasm, "fn main() { let x = 1;")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "fn main() { let x = 1;")
             .expect("parse should succeed");
-        assert!(result.error_count > 0, "Expected errors for missing closing brace");
+        assert!(
+            result.error_count > 0,
+            "Expected errors for missing closing brace"
+        );
 
         // Multiple unclosed
-        let result = runtime.execute_parse_from_bytes(&wasm, "{{{")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "{{{")
             .expect("parse should succeed");
         assert!(result.error_count >= 3, "Expected 3+ errors for {{{{  ");
     }
@@ -843,7 +961,8 @@ mod tests {
         let runtime = WasmRuntime::default_runtime();
         let wasm = embedded_syntax_checker_wasm();
 
-        let result = runtime.execute_parse_from_bytes(&wasm, "")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "")
             .expect("parse should succeed");
         assert_eq!(result.error_count, 0, "Expected 0 errors for empty input");
     }
@@ -853,7 +972,8 @@ mod tests {
         let runtime = WasmRuntime::default_runtime();
         let wasm = embedded_syntax_checker_wasm();
 
-        let result = runtime.execute_parse_from_bytes(&wasm, "let x = 1 + 2")
+        let result = runtime
+            .execute_parse_from_bytes(&wasm, "let x = 1 + 2")
             .expect("parse should succeed");
         assert_eq!(result.error_count, 0, "Expected 0 errors for plain text");
     }
@@ -880,13 +1000,25 @@ mod tests {
         let result = WasmParseResult {
             error_count: 2,
             diagnostics: vec![
-                Diagnostic { severity: DiagnosticSeverity::Error, message: "e1".into(), line: 1 },
-                Diagnostic { severity: DiagnosticSeverity::Warning, message: "w1".into(), line: 3 },
+                Diagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    message: "e1".into(),
+                    line: 1,
+                },
+                Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    message: "w1".into(),
+                    line: 3,
+                },
             ],
             fuel_consumed: 5000,
         };
         let loss = result.loss();
-        assert!((loss - 1.3).abs() < 0.001, "Expected loss 1.3, got {}", loss);
+        assert!(
+            (loss - 1.3).abs() < 0.001,
+            "Expected loss 1.3, got {}",
+            loss
+        );
     }
 
     #[test]

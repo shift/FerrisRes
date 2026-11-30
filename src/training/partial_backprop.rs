@@ -26,7 +26,10 @@ pub struct LayerId {
 
 impl LayerId {
     pub fn new(group: &str, index: usize) -> Self {
-        Self { group: group.to_string(), index }
+        Self {
+            group: group.to_string(),
+            index,
+        }
     }
 
     /// Parse from string like "encoder.3" or "layer-3".
@@ -34,13 +37,19 @@ impl LayerId {
         let parts: Vec<&str> = s.rsplitn(2, '.').collect();
         if parts.len() == 2 {
             if let Ok(idx) = parts[0].parse::<usize>() {
-                return Some(Self { group: parts[1].to_string(), index: idx });
+                return Some(Self {
+                    group: parts[1].to_string(),
+                    index: idx,
+                });
             }
         }
         // Try "layer-N" format
         if let Some(n) = s.strip_prefix("layer-") {
             if let Ok(idx) = n.parse::<usize>() {
-                return Some(Self { group: "default".to_string(), index: idx });
+                return Some(Self {
+                    group: "default".to_string(),
+                    index: idx,
+                });
             }
         }
         None
@@ -67,7 +76,9 @@ pub enum FreezePolicy {
     /// Freeze a range of layers [start, end).
     FrozenRange { start: usize, end: usize },
     /// Custom per-group freeze decisions.
-    Custom { frozen: HashMap<String, HashSet<usize>> },
+    Custom {
+        frozen: HashMap<String, HashSet<usize>>,
+    },
     /// Freeze all (inference only).
     AllFrozen,
     /// None frozen (full training).
@@ -98,21 +109,17 @@ impl FreezePolicy {
                 false // Simplified; use is_frozen_with_total instead
             }
             FreezePolicy::FrozenIndices { indices } => indices.contains(&layer.index),
-            FreezePolicy::FrozenRange { start, end } => {
-                layer.index >= *start && layer.index < *end
-            }
-            FreezePolicy::Custom { frozen } => {
-                frozen.get(&layer.group).map_or(false, |indices| indices.contains(&layer.index))
-            }
+            FreezePolicy::FrozenRange { start, end } => layer.index >= *start && layer.index < *end,
+            FreezePolicy::Custom { frozen } => frozen
+                .get(&layer.group)
+                .map_or(false, |indices| indices.contains(&layer.index)),
         }
     }
 
     /// Whether a layer should be frozen, given total layer count.
     pub fn is_frozen_with_total(&self, layer: &LayerId, total_layers: usize) -> bool {
         match self {
-            FreezePolicy::LastNUnfrozen { n } => {
-                layer.index < total_layers.saturating_sub(*n)
-            }
+            FreezePolicy::LastNUnfrozen { n } => layer.index < total_layers.saturating_sub(*n),
             _ => self.is_frozen(layer),
         }
     }
@@ -212,7 +219,9 @@ impl PartialBackpropConfig {
 
     /// Fraction of layers that are frozen.
     pub fn freeze_fraction(&self) -> f32 {
-        if self.total_layers == 0 { return 0.0; }
+        if self.total_layers == 0 {
+            return 0.0;
+        }
         self.frozen_layers().len() as f32 / self.total_layers as f32
     }
 
@@ -266,7 +275,9 @@ impl LayerStateTracker {
 
     /// Get the training state for a layer.
     pub fn state(&self, index: usize) -> &LayerTrainingState {
-        self.states.get(index).unwrap_or(&LayerTrainingState::Frozen)
+        self.states
+            .get(index)
+            .unwrap_or(&LayerTrainingState::Frozen)
     }
 
     /// Whether to skip activation checkpoint for this layer.
@@ -282,12 +293,18 @@ impl LayerStateTracker {
 
     /// Number of frozen layers.
     pub fn frozen_count(&self) -> usize {
-        self.states.iter().filter(|s| matches!(s, LayerTrainingState::Frozen)).count()
+        self.states
+            .iter()
+            .filter(|s| matches!(s, LayerTrainingState::Frozen))
+            .count()
     }
 
     /// Number of trainable layers.
     pub fn trainable_count(&self) -> usize {
-        self.states.iter().filter(|s| !matches!(s, LayerTrainingState::Frozen)).count()
+        self.states
+            .iter()
+            .filter(|s| !matches!(s, LayerTrainingState::Frozen))
+            .count()
     }
 
     /// Get the config.
@@ -324,7 +341,9 @@ impl LayerStateTracker {
     pub fn unfreeze_next_n(&mut self, n: usize) {
         let mut unfrozen = 0;
         for i in (0..self.states.len()).rev() {
-            if unfrozen >= n { break; }
+            if unfrozen >= n {
+                break;
+            }
             if matches!(self.states[i], LayerTrainingState::Frozen) {
                 self.unfreeze(i);
                 unfrozen += 1;

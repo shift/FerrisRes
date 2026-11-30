@@ -17,8 +17,8 @@ use wgpu::{Device, Queue};
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::compute::kernels::flash_decode::FlashDecodeOp;
-use crate::compute::kernels::rmsnorm::RmsNormOp;
 use crate::compute::kernels::prefill_attn::PrefillAttnOp;
+use crate::compute::kernels::rmsnorm::RmsNormOp;
 use crate::error::Result;
 use crate::model::linear::Linear;
 
@@ -156,7 +156,9 @@ impl FusionStrategy {
 
     /// Mid fusion at specific layers.
     pub fn mid(layers: Vec<usize>) -> Self {
-        Self::Mid { cross_attn_layers: layers }
+        Self::Mid {
+            cross_attn_layers: layers,
+        }
     }
 
     /// Late fusion with equal weights.
@@ -232,10 +234,34 @@ impl CrossModalAttentionLayer {
     ) -> Result<Self> {
         let head_dim = hidden_dim / num_heads;
 
-        let q_proj = Linear::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, hidden_dim, false)?;
-        let k_proj = Linear::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, hidden_dim, false)?;
-        let v_proj = Linear::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, hidden_dim, false)?;
-        let out_proj = Linear::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, hidden_dim, false)?;
+        let q_proj = Linear::new(
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            false,
+        )?;
+        let k_proj = Linear::new(
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            false,
+        )?;
+        let v_proj = Linear::new(
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            false,
+        )?;
+        let out_proj = Linear::new(
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            false,
+        )?;
 
         let q_norm = RmsNormOp::new(&device)?;
         let kv_norm = RmsNormOp::new(&device)?;
@@ -280,16 +306,52 @@ impl CrossModalAttentionLayer {
         let f32_size = std::mem::size_of::<f32>();
 
         // Norm text and cross
-        let normed_q = GpuBuffer::new(&self.device, seq_len as usize * hidden_dim * f32_size, Some("xattn_normed_q"))?;
-        self.q_norm.dispatch(&self.device, &self.queue, encoder, text_hidden, &normed_q, seq_len, hidden_dim as u32)?;
+        let normed_q = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("xattn_normed_q"),
+        )?;
+        self.q_norm.dispatch(
+            &self.device,
+            &self.queue,
+            encoder,
+            text_hidden,
+            &normed_q,
+            seq_len,
+            hidden_dim as u32,
+        )?;
 
-        let normed_kv = GpuBuffer::new(&self.device, cross_len as usize * hidden_dim * f32_size, Some("xattn_normed_kv"))?;
-        self.kv_norm.dispatch(&self.device, &self.queue, encoder, cross_hidden, &normed_kv, cross_len, hidden_dim as u32)?;
+        let normed_kv = GpuBuffer::new(
+            &self.device,
+            cross_len as usize * hidden_dim * f32_size,
+            Some("xattn_normed_kv"),
+        )?;
+        self.kv_norm.dispatch(
+            &self.device,
+            &self.queue,
+            encoder,
+            cross_hidden,
+            &normed_kv,
+            cross_len,
+            hidden_dim as u32,
+        )?;
 
         // Project Q, K, V
-        let q = GpuBuffer::new(&self.device, seq_len as usize * hidden_dim * f32_size, Some("xattn_q"))?;
-        let k = GpuBuffer::new(&self.device, cross_len as usize * hidden_dim * f32_size, Some("xattn_k"))?;
-        let v = GpuBuffer::new(&self.device, cross_len as usize * hidden_dim * f32_size, Some("xattn_v"))?;
+        let q = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("xattn_q"),
+        )?;
+        let k = GpuBuffer::new(
+            &self.device,
+            cross_len as usize * hidden_dim * f32_size,
+            Some("xattn_k"),
+        )?;
+        let v = GpuBuffer::new(
+            &self.device,
+            cross_len as usize * hidden_dim * f32_size,
+            Some("xattn_v"),
+        )?;
 
         self.q_proj.forward(encoder, &normed_q, &q, seq_len)?;
         self.k_proj.forward(encoder, &normed_kv, &k, cross_len)?;
@@ -297,15 +359,35 @@ impl CrossModalAttentionLayer {
 
         // Cross-attention: Q(text) × K(cross)^T × V(cross)
         // No causal mask needed for cross-attention (all cross tokens visible)
-        let attn_out = GpuBuffer::new(&self.device, seq_len as usize * hidden_dim * f32_size, Some("xattn_out"))?;
-        self.prefill_attn.dispatch(encoder, &q, &k, &v, &attn_out, seq_len, num_heads, head_dim)?;
+        let attn_out = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("xattn_out"),
+        )?;
+        self.prefill_attn
+            .dispatch(encoder, &q, &k, &v, &attn_out, seq_len, num_heads, head_dim)?;
 
         // Output projection + residual
-        let proj_out = GpuBuffer::new(&self.device, seq_len as usize * hidden_dim * f32_size, Some("xattn_proj"))?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, seq_len)?;
+        let proj_out = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("xattn_proj"),
+        )?;
+        self.out_proj
+            .forward(encoder, &attn_out, &proj_out, seq_len)?;
 
-        let residual = GpuBuffer::new(&self.device, seq_len as usize * hidden_dim * f32_size, Some("xattn_residual"))?;
-        self.elementwise.dispatch_add(encoder, text_hidden, &proj_out, &residual, seq_len * hidden_dim as u32)?;
+        let residual = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("xattn_residual"),
+        )?;
+        self.elementwise.dispatch_add(
+            encoder,
+            text_hidden,
+            &proj_out,
+            &residual,
+            seq_len * hidden_dim as u32,
+        )?;
 
         Ok(residual)
     }
@@ -324,8 +406,20 @@ impl CrossModalAttentionLayer {
         let f32_size = std::mem::size_of::<f32>();
 
         // Norm
-        let normed_q = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("xattn_decode_normed"))?;
-        self.q_norm.dispatch(&self.device, &self.queue, encoder, text_hidden, &normed_q, 1u32, hidden_dim as u32)?;
+        let normed_q = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("xattn_decode_normed"),
+        )?;
+        self.q_norm.dispatch(
+            &self.device,
+            &self.queue,
+            encoder,
+            text_hidden,
+            &normed_q,
+            1u32,
+            hidden_dim as u32,
+        )?;
 
         // Project Q only (K/V are precomputed from cross-modal encoder)
         let q = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("xattn_decode_q"))?;
@@ -333,18 +427,35 @@ impl CrossModalAttentionLayer {
 
         // Flash decode: single query against cross K/V
         let cross_len = cross_k.size() as u32 / (hidden_dim as u32 * f32_size as u32);
-        let attn_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("xattn_decode_out"))?;
+        let attn_out = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("xattn_decode_out"),
+        )?;
         self.flash_decode.dispatch(
-            encoder, &q, cross_k, cross_v, &attn_out,
-            cross_len, num_heads, head_dim,
+            encoder, &q, cross_k, cross_v, &attn_out, cross_len, num_heads, head_dim,
         )?;
 
         // Output projection + residual
-        let proj_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("xattn_decode_proj"))?;
+        let proj_out = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("xattn_decode_proj"),
+        )?;
         self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
 
-        let residual = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("xattn_decode_residual"))?;
-        self.elementwise.dispatch_add(encoder, text_hidden, &proj_out, &residual, hidden_dim as u32)?;
+        let residual = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("xattn_decode_residual"),
+        )?;
+        self.elementwise.dispatch_add(
+            encoder,
+            text_hidden,
+            &proj_out,
+            &residual,
+            hidden_dim as u32,
+        )?;
 
         Ok(residual)
     }
@@ -386,19 +497,21 @@ impl MultimodalFusion {
         num_heads: usize,
         strategy: FusionStrategy,
     ) -> Result<Self> {
-        let type_embeddings = ModalityTypeEmbedding::new(
-            Arc::clone(&device), Arc::clone(&queue), hidden_dim,
-        )?;
+        let type_embeddings =
+            ModalityTypeEmbedding::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim)?;
 
         let cross_attn_layers = match &strategy {
-            FusionStrategy::Mid { cross_attn_layers } => {
-                cross_attn_layers.iter().map(|_| {
+            FusionStrategy::Mid { cross_attn_layers } => cross_attn_layers
+                .iter()
+                .map(|_| {
                     CrossModalAttentionLayer::new(
-                        Arc::clone(&device), Arc::clone(&queue),
-                        hidden_dim, num_heads,
+                        Arc::clone(&device),
+                        Arc::clone(&queue),
+                        hidden_dim,
+                        num_heads,
                     )
-                }).collect::<Result<Vec<_>>>()?
-            }
+                })
+                .collect::<Result<Vec<_>>>()?,
             _ => Vec::new(),
         };
 
@@ -439,9 +552,7 @@ impl MultimodalFusion {
     /// Check if a transformer layer should apply cross-attention.
     pub fn should_cross_attend(&self, layer_idx: usize) -> bool {
         match &self.strategy {
-            FusionStrategy::Mid { cross_attn_layers } => {
-                cross_attn_layers.contains(&layer_idx)
-            }
+            FusionStrategy::Mid { cross_attn_layers } => cross_attn_layers.contains(&layer_idx),
             _ => false,
         }
     }
@@ -513,14 +624,19 @@ mod tests {
         let strategy = FusionStrategy::mid(vec![2, 5, 8]);
 
         // Verify the strategy logic without GPU
-        assert!(matches!(&strategy, FusionStrategy::Mid { cross_attn_layers } if cross_attn_layers == &vec![2, 5, 8]));
+        assert!(
+            matches!(&strategy, FusionStrategy::Mid { cross_attn_layers } if cross_attn_layers == &vec![2, 5, 8])
+        );
     }
 
     #[test]
     fn test_multimodal_fusion_early_strategy() {
         let s = FusionStrategy::early();
         match &s {
-            FusionStrategy::Early { max_vision_tokens, max_audio_tokens } => {
+            FusionStrategy::Early {
+                max_vision_tokens,
+                max_audio_tokens,
+            } => {
                 assert_eq!(*max_vision_tokens, 256);
                 assert_eq!(*max_audio_tokens, 128);
             }
@@ -532,7 +648,11 @@ mod tests {
     fn test_late_fusion_weights() {
         let s = FusionStrategy::late_equal();
         match &s {
-            FusionStrategy::Late { text_weight, vision_weight, audio_weight } => {
+            FusionStrategy::Late {
+                text_weight,
+                vision_weight,
+                audio_weight,
+            } => {
                 assert_eq!(*text_weight, 1.0);
                 assert_eq!(*vision_weight, 1.0);
                 assert_eq!(*audio_weight, 1.0);

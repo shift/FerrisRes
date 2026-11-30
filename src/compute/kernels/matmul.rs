@@ -1,7 +1,10 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 const SHADER: &str = r#"
 struct Params {
@@ -397,7 +400,10 @@ pub struct MatMulOp {
 
 impl MatMulOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
-        tracing::debug!(event = "creating_matmulop_compute_pipeline", "Creating MatMulOp compute pipeline");
+        tracing::debug!(
+            event = "creating_matmulop_compute_pipeline",
+            "Creating MatMulOp compute pipeline"
+        );
 
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul Tiled Shader"),
@@ -465,7 +471,10 @@ impl MatMulOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::debug!(event = "matmulop_pipeline_created_successfully", "MatMulOp pipeline created successfully");
+        tracing::debug!(
+            event = "matmulop_pipeline_created_successfully",
+            "MatMulOp pipeline created successfully"
+        );
 
         // The double-buffered kernel uses the same bind group layout (three
         // storage buffers and one uniform), so it shares `pipeline_layout`.
@@ -473,41 +482,44 @@ impl MatMulOp {
             label: Some("MatMul Double-Buffer Shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_DOUBLE_BUF.into()),
         });
-        let double_buf_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MatMul Double-Buffer Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &double_buf_shader_module,
-            entry_point: Some("matmul_double_buf"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let double_buf_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MatMul Double-Buffer Pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &double_buf_shader_module,
+                entry_point: Some("matmul_double_buf"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
         // === Backward pipelines ===
         let tb_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul TransposeB Shader"),
             source: wgpu::ShaderSource::Wgsl(MATMUL_TRANSPOSE_B_WGSL.into()),
         });
-        let backward_b_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MatMul TransposeB Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &tb_shader,
-            entry_point: Some("matmul_tb"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let backward_b_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MatMul TransposeB Pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &tb_shader,
+                entry_point: Some("matmul_tb"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
         let ta_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul TransposeA Shader"),
             source: wgpu::ShaderSource::Wgsl(MATMUL_TRANSPOSE_A_WGSL.into()),
         });
-        let backward_a_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MatMul TransposeA Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &ta_shader,
-            entry_point: Some("matmul_ta"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let backward_a_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MatMul TransposeA Pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &ta_shader,
+                entry_point: Some("matmul_ta"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
         Self {
             pipeline,
@@ -694,8 +706,7 @@ impl MatMulOp {
             buffer: c_buffer,
             offset: c_offset,
             size: Some(
-                std::num::NonZeroU64::new(c_size)
-                    .unwrap_or(std::num::NonZeroU64::new(1).unwrap()),
+                std::num::NonZeroU64::new(c_size).unwrap_or(std::num::NonZeroU64::new(1).unwrap()),
             ),
         });
 
@@ -745,16 +756,29 @@ impl MatMulOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MatMul Backward-A Bind Group"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: dc.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: da.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: dc.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: b.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: da.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -802,16 +826,29 @@ impl MatMulOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MatMul Backward-B Bind Group"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: a.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: dc.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: db.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: a.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dc.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: db.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -850,7 +887,10 @@ pub struct MatMulDoubleBufferOp {
 
 impl MatMulDoubleBufferOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
-        tracing::debug!(event = "creating_matmuldoublebufferop_compute_pipeline", "Creating MatMulDoubleBufferOp compute pipeline");
+        tracing::debug!(
+            event = "creating_matmuldoublebufferop_compute_pipeline",
+            "Creating MatMulDoubleBufferOp compute pipeline"
+        );
 
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul Double-Buffer Shader"),
@@ -878,23 +918,21 @@ impl MatMulDoubleBufferOp {
             count: None,
         };
 
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("MatMul Double-Buffer BGL"),
-                entries: &[
-                    make_storage(0, true),
-                    make_storage(1, true),
-                    make_storage(2, false),
-                    uniform_entry,
-                ],
-            });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MatMul Double-Buffer BGL"),
+            entries: &[
+                make_storage(0, true),
+                make_storage(1, true),
+                make_storage(2, false),
+                uniform_entry,
+            ],
+        });
 
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("MatMul Double-Buffer Pipeline Layout"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MatMul Double-Buffer Pipeline Layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
 
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("MatMul Double-Buffer Pipeline"),
@@ -905,7 +943,10 @@ impl MatMulDoubleBufferOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::debug!(event = "matmuldoublebufferop_pipeline_created", "MatMulDoubleBufferOp pipeline created");
+        tracing::debug!(
+            event = "matmuldoublebufferop_pipeline_created",
+            "MatMulDoubleBufferOp pipeline created"
+        );
 
         Self {
             pipeline,
@@ -944,16 +985,29 @@ impl MatMulDoubleBufferOp {
 
         tracing::debug!(
             "MatMulDoubleBufferOp dispatch: M={} K={} N={} workgroups=({},{},1)",
-            m, k, n, wg_x, wg_y
+            m,
+            k,
+            n,
+            wg_x,
+            wg_y
         );
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MatMul Double-Buffer Bind Group"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: a.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: c.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: a.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: b.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: c.buffer().as_entire_binding(),
+                },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: params_buffer.as_entire_binding(),
@@ -1042,7 +1096,13 @@ mod tests {
         let dc = a.clone();
         let da = matmul_backward_a_ref(&dc, &b, 2, 2, 2);
         for (i, (&got, &expected)) in da.iter().zip(a.iter()).enumerate() {
-            assert!((got - expected).abs() < 1e-5, "da[{}] = {} expected {}", i, got, expected);
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "da[{}] = {} expected {}",
+                i,
+                got,
+                expected
+            );
         }
     }
 
@@ -1052,7 +1112,13 @@ mod tests {
         let dc = vec![1.0f32, 2.0, 3.0, 4.0];
         let db = matmul_backward_b_ref(&a, &dc, 2, 2, 2);
         for (i, (&got, &expected)) in db.iter().zip(dc.iter()).enumerate() {
-            assert!((got - expected).abs() < 1e-5, "db[{}] = {} expected {}", i, got, expected);
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "db[{}] = {} expected {}",
+                i,
+                got,
+                expected
+            );
         }
     }
 
@@ -1067,8 +1133,12 @@ mod tests {
         assert_eq!(da.len(), 6);
         let db = matmul_backward_b_ref(&a, &dc, 2, 3, 2);
         assert_eq!(db.len(), 6);
-        for &g in &da { assert!(g.is_finite()); }
-        for &g in &db { assert!(g.is_finite()); }
+        for &g in &da {
+            assert!(g.is_finite());
+        }
+        for &g in &db {
+            assert!(g.is_finite());
+        }
         assert!(da.iter().sum::<f32>().abs() > 0.1);
         assert!(db.iter().sum::<f32>().abs() > 0.1);
     }

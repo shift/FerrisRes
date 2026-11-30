@@ -20,30 +20,129 @@ use std::collections::{HashMap, HashSet};
 
 /// Verilog keywords that cannot be used as identifiers.
 const VERILOG_KEYWORDS: &[&str] = &[
-    "always", "and", "assign", "automatic", "begin", "buf", "bufif0", "bufif1",
-    "case", "casex", "casez", "cmos", "deassign", "default", "defparam", "disable",
-    "edge", "else", "end", "endcase", "endfunction", "endgenerate", "endmodule",
-    "endprimitive", "endspecify", "endtable", "endtask", "event", "for", "force",
-    "forever", "fork", "function", "generate", "genvar", "highz0", "highz1",
-    "if", "ifnone", "initial", "inout", "input", "integer", "join", "large",
-    "localparam", "macromodule", "medium", "module", "nand", "negedge", "nmos",
-    "nor", "not", "notif0", "notif1", "or", "output", "parameter", "pmos",
-    "posedge", "primitive", "pull0", "pull1", "pulldown", "pullup", "rcmos",
-    "real", "realtime", "reg", "release", "repeat", "rnmos", "rpmos", "rtran",
-    "rtranif0", "rtranif1", "scalared", "small", "specify", "specparam",
-    "strength", "strong0", "strong1", "supply0", "supply1", "table", "task",
-    "time", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1", "triand",
-    "trior", "trireg", "vectored", "wait", "wand", "weak0", "weak1", "while",
-    "wire", "wor", "xnor", "xor",
+    "always",
+    "and",
+    "assign",
+    "automatic",
+    "begin",
+    "buf",
+    "bufif0",
+    "bufif1",
+    "case",
+    "casex",
+    "casez",
+    "cmos",
+    "deassign",
+    "default",
+    "defparam",
+    "disable",
+    "edge",
+    "else",
+    "end",
+    "endcase",
+    "endfunction",
+    "endgenerate",
+    "endmodule",
+    "endprimitive",
+    "endspecify",
+    "endtable",
+    "endtask",
+    "event",
+    "for",
+    "force",
+    "forever",
+    "fork",
+    "function",
+    "generate",
+    "genvar",
+    "highz0",
+    "highz1",
+    "if",
+    "ifnone",
+    "initial",
+    "inout",
+    "input",
+    "integer",
+    "join",
+    "large",
+    "localparam",
+    "macromodule",
+    "medium",
+    "module",
+    "nand",
+    "negedge",
+    "nmos",
+    "nor",
+    "not",
+    "notif0",
+    "notif1",
+    "or",
+    "output",
+    "parameter",
+    "pmos",
+    "posedge",
+    "primitive",
+    "pull0",
+    "pull1",
+    "pulldown",
+    "pullup",
+    "rcmos",
+    "real",
+    "realtime",
+    "reg",
+    "release",
+    "repeat",
+    "rnmos",
+    "rpmos",
+    "rtran",
+    "rtranif0",
+    "rtranif1",
+    "scalared",
+    "small",
+    "specify",
+    "specparam",
+    "strength",
+    "strong0",
+    "strong1",
+    "supply0",
+    "supply1",
+    "table",
+    "task",
+    "time",
+    "tran",
+    "tranif0",
+    "tranif1",
+    "tri",
+    "tri0",
+    "tri1",
+    "triand",
+    "trior",
+    "trireg",
+    "vectored",
+    "wait",
+    "wand",
+    "weak0",
+    "weak1",
+    "while",
+    "wire",
+    "wor",
+    "xnor",
+    "xor",
 ];
 
 /// Valid Verilog identifier pattern: starts with letter or _, followed by
 /// alphanumeric or _ or $.
 fn is_valid_verilog_ident(s: &str) -> bool {
-    if s.is_empty() { return false; }
+    if s.is_empty() {
+        return false;
+    }
     let chars: Vec<char> = s.chars().collect();
-    if !chars[0].is_ascii_alphabetic() && chars[0] != '_' { return false; }
-    chars.iter().all(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+    if !chars[0].is_ascii_alphabetic() && chars[0] != '_' {
+        return false;
+    }
+    chars
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
 }
 
 /// Verilog net/statement type for AST-like analysis.
@@ -162,7 +261,9 @@ impl HdlValidator {
             let line_num = i + 1;
 
             // Skip empty lines and comments
-            if trimmed.is_empty() || trimmed.starts_with("//") { continue; }
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
 
             // Strip inline comments
             let code = if let Some(pos) = trimmed.find("//") {
@@ -171,7 +272,9 @@ impl HdlValidator {
                 trimmed
             };
             let tokens: Vec<&str> = code.split_whitespace().collect();
-            if tokens.is_empty() { continue; }
+            if tokens.is_empty() {
+                continue;
+            }
 
             match tokens[0] {
                 "module" => {
@@ -240,7 +343,9 @@ impl HdlValidator {
                             let width = if tokens.len() > 1 && tokens[1].starts_with('[') {
                                 // Simplified: just note it's multi-bit
                                 1 // TODO: parse actual width
-                            } else { 1 };
+                            } else {
+                                1
+                            };
                             if self.keywords.contains(name.as_str()) {
                                 errors.push(HdlError {
                                     line: line_num,
@@ -249,13 +354,23 @@ impl HdlValidator {
                                 });
                             }
                             net_declarations.insert(name.clone(), net_type.clone());
-                            ports.push(HdlPort { name, direction: net_type.clone(), width });
+                            ports.push(HdlPort {
+                                name,
+                                direction: net_type.clone(),
+                                width,
+                            });
                         }
                     }
                 }
                 "wire" | "reg" => {
-                    if !in_module { continue; }
-                    let net_type = if tokens[0] == "wire" { HdlNetType::Wire } else { HdlNetType::Reg };
+                    if !in_module {
+                        continue;
+                    }
+                    let net_type = if tokens[0] == "wire" {
+                        HdlNetType::Wire
+                    } else {
+                        HdlNetType::Reg
+                    };
                     for &tok in &tokens[1..] {
                         let name = tok.trim_end_matches(',').trim_end_matches(';').to_string();
                         if !name.is_empty() && !name.starts_with('[') {
@@ -264,24 +379,37 @@ impl HdlValidator {
                     }
                 }
                 "assign" => {
-                    if !in_module { continue; }
+                    if !in_module {
+                        continue;
+                    }
                     // assign target = expr;
                     if tokens.len() >= 3 && tokens[2] == "=" {
                         let target = tokens[1].to_string();
-                        assignments.push(HdlAssignment { target, line: line_num });
+                        assignments.push(HdlAssignment {
+                            target,
+                            line: line_num,
+                        });
                     }
                 }
                 "always" | "initial" => {
-                    if !in_module { continue; }
+                    if !in_module {
+                        continue;
+                    }
                     // Track procedural block — we'll extract targets from assignments inside
-                    let block_type = if tokens[0] == "always" { HdlBlockType::Always } else { HdlBlockType::Initial };
+                    let block_type = if tokens[0] == "always" {
+                        HdlBlockType::Always
+                    } else {
+                        HdlBlockType::Initial
+                    };
                     procedural_blocks.push(HdlProceduralBlock {
                         targets: Vec::new(), // populated below
                         block_type,
                         line: line_num,
                     });
                 }
-                "begin" => { begin_depth += 1; }
+                "begin" => {
+                    begin_depth += 1;
+                }
                 "end" => {
                     begin_depth = begin_depth.saturating_sub(1);
                 }
@@ -294,7 +422,9 @@ impl HdlValidator {
                 if let Some(block) = last_block {
                     // Look for <= or = in the token stream
                     let arrow_idx = tokens.iter().position(|t| *t == "<=");
-                    let eq_idx = tokens.iter().position(|t| *t == "=" && !code.contains("assign"));
+                    let eq_idx = tokens
+                        .iter()
+                        .position(|t| *t == "=" && !code.contains("assign"));
                     if let Some(idx) = arrow_idx.or(eq_idx) {
                         if idx > 0 {
                             let target = tokens[idx - 1].to_string();
@@ -319,14 +449,16 @@ impl HdlValidator {
         // Multiple-driver detection: check if any net is driven by multiple sources
         let mut driver_map: HashMap<String, Vec<String>> = HashMap::new();
         for assign in &assignments {
-            driver_map.entry(assign.target.clone())
+            driver_map
+                .entry(assign.target.clone())
                 .or_default()
                 .push(format!("continuous assign (line {})", assign.line));
         }
         for block in &procedural_blocks {
             if block.block_type == HdlBlockType::Always {
                 for target in &block.targets {
-                    driver_map.entry(target.clone())
+                    driver_map
+                        .entry(target.clone())
                         .or_default()
                         .push(format!("always block (line {})", block.line));
                 }
@@ -370,9 +502,10 @@ impl HdlValidator {
     pub fn valid_tokens(&self) -> HashSet<&'static str> {
         let mut tokens: HashSet<&'static str> = VERILOG_KEYWORDS.iter().copied().collect();
         // Add operators and punctuation
-        for t in &["=", "<=", "==", "!=", "&&", "||", "&", "|", "^", "~",
-                   "+", "-", "*", "/", "%", "<<", ">>", "?", ":",
-                   "{", "}", "[", "]", "(", ")", ";", ",", "#", "@"] {
+        for t in &[
+            "=", "<=", "==", "!=", "&&", "||", "&", "|", "^", "~", "+", "-", "*", "/", "%", "<<",
+            ">>", "?", ":", "{", "}", "[", "]", "(", ")", ";", ",", "#", "@",
+        ] {
             tokens.insert(t);
         }
         tokens
@@ -389,15 +522,29 @@ pub enum GerberCommand {
     /// Set interpolation mode: linear, clockwise arc, counter-clockwise arc.
     Interpolation(GerberInterpolation),
     /// Move to point with light off.
-    Move { x: f64, y: f64 },
+    Move {
+        x: f64,
+        y: f64,
+    },
     /// Draw line to point with light on.
-    Line { x: f64, y: f64 },
+    Line {
+        x: f64,
+        y: f64,
+    },
     /// Flash aperture at point.
-    Flash { x: f64, y: f64 },
+    Flash {
+        x: f64,
+        y: f64,
+    },
     /// Define aperture.
-    ApertureDefine { code: i32, shape: ApertureShape },
+    ApertureDefine {
+        code: i32,
+        shape: ApertureShape,
+    },
     /// Select aperture.
-    ApertureSelect { code: i32 },
+    ApertureSelect {
+        code: i32,
+    },
     /// Set region mode on/off.
     RegionOn,
     RegionOff,
@@ -452,17 +599,17 @@ pub struct DrcWarning {
 /// Design Rule Check parameters.
 #[derive(Debug, Clone)]
 pub struct DrcParams {
-    pub min_trace_width: f64,      // mm
-    pub min_clearance: f64,         // mm
-    pub min_drill_size: f64,        // mm
+    pub min_trace_width: f64, // mm
+    pub min_clearance: f64,   // mm
+    pub min_drill_size: f64,  // mm
 }
 
 impl Default for DrcParams {
     fn default() -> Self {
         Self {
-            min_trace_width: 0.15,   // 150µm (6 mil)
-            min_clearance: 0.15,      // 150µm
-            min_drill_size: 0.3,      // 300µm (12 mil)
+            min_trace_width: 0.15, // 150µm (6 mil)
+            min_clearance: 0.15,   // 150µm
+            min_drill_size: 0.3,   // 300µm (12 mil)
         }
     }
 }
@@ -488,21 +635,23 @@ impl GerberGenerator {
 
     /// Define a circular aperture.
     pub fn define_circle(&mut self, code: i32, diameter: f64) {
-        self.apertures.insert(code, ApertureShape::Circle { diameter });
+        self.apertures
+            .insert(code, ApertureShape::Circle { diameter });
     }
 
     /// Define a rectangular aperture.
     pub fn define_rect(&mut self, code: i32, width: f64, height: f64) {
-        self.apertures.insert(code, ApertureShape::Rectangle { width, height });
+        self.apertures
+            .insert(code, ApertureShape::Rectangle { width, height });
     }
 
     /// Generate Gerber RS-274X output from a sequence of commands.
     pub fn generate(&self, commands: &[GerberCommand]) -> String {
         let mut output = String::new();
         output.push_str("%FSLAX26Y26*%\n"); // Format: absolute, 2.6 coordinate format
-        output.push_str("%MOIN*%\n");        // Mode: inches
-        output.push_str("%IPPOS*%\n");       // Image polarity: positive
-        output.push_str("%LPD*%\n");         // Layer polarity: dark
+        output.push_str("%MOIN*%\n"); // Mode: inches
+        output.push_str("%IPPOS*%\n"); // Image polarity: positive
+        output.push_str("%LPD*%\n"); // Layer polarity: dark
 
         // Emit aperture definitions
         for (code, shape) in &self.apertures {
@@ -534,39 +683,47 @@ impl GerberGenerator {
                     output.push_str("G03*\n");
                 }
                 GerberCommand::Move { x, y } => {
-                    output.push_str(&format!("X{}Y{}D02*\n",
+                    output.push_str(&format!(
+                        "X{}Y{}D02*\n",
                         (x * 1_000_000.0) as i64,
-                        (y * 1_000_000.0) as i64));
+                        (y * 1_000_000.0) as i64
+                    ));
                 }
                 GerberCommand::Line { x, y } => {
-                    output.push_str(&format!("X{}Y{}D01*\n",
+                    output.push_str(&format!(
+                        "X{}Y{}D01*\n",
                         (x * 1_000_000.0) as i64,
-                        (y * 1_000_000.0) as i64));
+                        (y * 1_000_000.0) as i64
+                    ));
                 }
                 GerberCommand::Flash { x, y } => {
-                    output.push_str(&format!("X{}Y{}D03*\n",
+                    output.push_str(&format!(
+                        "X{}Y{}D03*\n",
                         (x * 1_000_000.0) as i64,
-                        (y * 1_000_000.0) as i64));
+                        (y * 1_000_000.0) as i64
+                    ));
                 }
                 GerberCommand::ApertureSelect { code } => {
                     output.push_str(&format!("D{}*\n", code));
                 }
-                GerberCommand::RegionOn => { output.push_str("G36*\n"); }
-                GerberCommand::RegionOff => { output.push_str("G37*\n"); }
+                GerberCommand::RegionOn => {
+                    output.push_str("G36*\n");
+                }
+                GerberCommand::RegionOff => {
+                    output.push_str("G37*\n");
+                }
                 GerberCommand::Comment(text) => {
                     output.push_str(&format!("G04 {}*\n", text));
                 }
-                GerberCommand::ApertureDefine { code, shape } => {
-                    match shape {
-                        ApertureShape::Circle { diameter } => {
-                            output.push_str(&format!("%ADD{}C,{}*%\n", code, diameter));
-                        }
-                        ApertureShape::Rectangle { width, height } => {
-                            output.push_str(&format!("%ADD{}R,{}X{}*%\n", code, width, height));
-                        }
-                        _ => {}
+                GerberCommand::ApertureDefine { code, shape } => match shape {
+                    ApertureShape::Circle { diameter } => {
+                        output.push_str(&format!("%ADD{}C,{}*%\n", code, diameter));
                     }
-                }
+                    ApertureShape::Rectangle { width, height } => {
+                        output.push_str(&format!("%ADD{}R,{}X{}*%\n", code, width, height));
+                    }
+                    _ => {}
+                },
             }
         }
 
@@ -603,27 +760,28 @@ impl GerberGenerator {
                         }
                     }
                 }
-                GerberCommand::ApertureDefine { code, shape } => {
-                    match shape {
-                        ApertureShape::Circle { diameter } => {
-                            if *diameter < self.drc_params.min_drill_size {
-                                warnings.push(DrcWarning {
-                                    message: format!(
-                                        "Aperture D{} diameter {:.3}mm is below drill minimum {:.3}mm",
-                                        code, diameter, self.drc_params.min_drill_size
-                                    ),
-                                    location: None,
-                                });
-                            }
+                GerberCommand::ApertureDefine { code, shape } => match shape {
+                    ApertureShape::Circle { diameter } => {
+                        if *diameter < self.drc_params.min_drill_size {
+                            warnings.push(DrcWarning {
+                                message: format!(
+                                    "Aperture D{} diameter {:.3}mm is below drill minimum {:.3}mm",
+                                    code, diameter, self.drc_params.min_drill_size
+                                ),
+                                location: None,
+                            });
                         }
-                        _ => {}
                     }
-                }
+                    _ => {}
+                },
                 _ => {}
             }
         }
 
-        DrcResult { violations, warnings }
+        DrcResult {
+            violations,
+            warnings,
+        }
     }
 }
 
@@ -657,7 +815,10 @@ impl SpiceNetlistValidator {
     }
 
     pub fn with_supply_names(vdd: &str, vss: &str) -> Self {
-        Self { vdd_name: vdd.into(), vss_name: vss.into() }
+        Self {
+            vdd_name: vdd.into(),
+            vss_name: vss.into(),
+        }
     }
 
     /// Validate a SPICE netlist.
@@ -669,12 +830,20 @@ impl SpiceNetlistValidator {
 
         for line in netlist.lines() {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('*') { continue; }
-            if trimmed == ".END" || trimmed == ".end" { break; }
-            if trimmed.starts_with('.') { continue; } // model cards, subcircuits
+            if trimmed.is_empty() || trimmed.starts_with('*') {
+                continue;
+            }
+            if trimmed == ".END" || trimmed == ".end" {
+                break;
+            }
+            if trimmed.starts_with('.') {
+                continue;
+            } // model cards, subcircuits
 
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            if tokens.is_empty() { continue; }
+            if tokens.is_empty() {
+                continue;
+            }
 
             let first = tokens[0].chars().next().unwrap_or(' ');
             match first.to_ascii_uppercase() {
@@ -687,13 +856,18 @@ impl SpiceNetlistValidator {
                     // Nodes are tokens[1] and tokens[2]
                     let n1 = tokens[1].to_string();
                     let n2 = tokens[2].to_string();
-                    node_connections.entry(n1.clone())
-                        .or_default().push(tokens[0].to_string());
-                    node_connections.entry(n2.clone())
-                        .or_default().push(tokens[0].to_string());
+                    node_connections
+                        .entry(n1.clone())
+                        .or_default()
+                        .push(tokens[0].to_string());
+                    node_connections
+                        .entry(n2.clone())
+                        .or_default()
+                        .push(tokens[0].to_string());
                     // Check for short circuit
                     if (n1 == self.vdd_name && n2 == self.vss_name)
-                        || (n1 == self.vss_name && n2 == self.vdd_name) {
+                        || (n1 == self.vss_name && n2 == self.vdd_name)
+                    {
                         if first == 'R' || first == 'L' || first == 'C' {
                             let value = tokens.get(3).unwrap_or(&"0");
                             if value.starts_with("0") && !value.contains('.') {
@@ -712,18 +886,26 @@ impl SpiceNetlistValidator {
                     }
                     // Record node connections
                     for node in tokens.iter().skip(1).take(if first == 'M' { 4 } else { 3 }) {
-                        if !node.chars().all(|c| c.is_ascii_alphanumeric()) { break; }
-                        node_connections.entry(node.to_string())
-                            .or_default().push(tokens[0].to_string());
+                        if !node.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            break;
+                        }
+                        node_connections
+                            .entry(node.to_string())
+                            .or_default()
+                            .push(tokens[0].to_string());
                     }
                 }
                 'X' => {
                     // Subcircuit instance
                     component_count += 1;
                     for node in tokens.iter().skip(1) {
-                        if node.starts_with('=') || node.contains('=') { break; }
-                        node_connections.entry(node.to_string())
-                            .or_default().push(tokens[0].to_string());
+                        if node.starts_with('=') || node.contains('=') {
+                            break;
+                        }
+                        node_connections
+                            .entry(node.to_string())
+                            .or_default()
+                            .push(tokens[0].to_string());
                     }
                 }
                 _ => {
@@ -733,17 +915,26 @@ impl SpiceNetlistValidator {
         }
 
         // Check for floating nodes (only one connection)
-        let supply_nodes: HashSet<String> = [self.vdd_name.clone(), self.vss_name.clone(), "0".into()].into_iter().collect();
+        let supply_nodes: HashSet<String> =
+            [self.vdd_name.clone(), self.vss_name.clone(), "0".into()]
+                .into_iter()
+                .collect();
         for (node, connections) in &node_connections {
             if connections.len() == 1 && !supply_nodes.contains(node) {
                 warnings.push(format!(
-                    "Floating node '{}' connected only to {}", node, connections[0]
+                    "Floating node '{}' connected only to {}",
+                    node, connections[0]
                 ));
             }
         }
 
         let node_count = node_connections.len();
-        SpiceValidationResult { errors, warnings, node_count, component_count }
+        SpiceValidationResult {
+            errors,
+            warnings,
+            node_count,
+            component_count,
+        }
     }
 }
 
@@ -789,12 +980,16 @@ impl RfEncoder {
     pub fn push_bytes(&mut self, data: &[u8]) -> Vec<Vec<IqSample>> {
         let mut chunks = Vec::new();
         // Parse as interleaved f32 pairs
-        let floats: Vec<f32> = data.chunks_exact(4)
+        let floats: Vec<f32> = data
+            .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
 
         for pair in floats.chunks_exact(2) {
-            let sample = IqSample { i: pair[0], q: pair[1] };
+            let sample = IqSample {
+                i: pair[0],
+                q: pair[1],
+            };
             self.buffer[self.buffer_pos] = sample;
             self.buffer_pos += 1;
             if self.buffer_pos >= self.chunk_size {
@@ -809,7 +1004,10 @@ impl RfEncoder {
     /// In production, this would use the WGSL FFT kernel.
     pub fn iq_to_magnitude(&self, samples: &[IqSample]) -> Vec<f32> {
         // Simplified: compute instantaneous magnitude
-        samples.iter().map(|s| (s.i * s.i + s.q * s.q).sqrt()).collect()
+        samples
+            .iter()
+            .map(|s| (s.i * s.i + s.q * s.q).sqrt())
+            .collect()
     }
 
     /// Compute power spectral density estimate via DFT (for CPU fallback).
@@ -840,8 +1038,8 @@ impl RfEncoder {
 pub struct WaveformHead {
     pub hidden_dim: usize,
     pub sample_rate: f64,
-    pub voltage_range: (f32, f32),  // (min_V, max_V)
-    pub weights: Vec<f32>,          // hidden_dim × 1 projection
+    pub voltage_range: (f32, f32), // (min_V, max_V)
+    pub weights: Vec<f32>,         // hidden_dim × 1 projection
     pub bias: f32,
 }
 
@@ -890,7 +1088,9 @@ impl WaveformHead {
         // Interpolate hidden states to cover all samples
         let seq_len = hidden.len() / self.hidden_dim;
         let mut output = Vec::with_capacity(num_samples);
-        if seq_len == 0 { return output; }
+        if seq_len == 0 {
+            return output;
+        }
         let _samples_per_step = (num_samples as f64 / seq_len as f64).ceil() as usize;
         let raw = self.forward(hidden, seq_len);
         for i in 0..num_samples {
@@ -909,7 +1109,9 @@ pub fn rand_simple() -> f64 {
     }
     SEED.with(|s| {
         let mut seed = s.get();
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         s.set(seed);
         (seed >> 33) as f64 / (1u64 << 31) as f64
     })
@@ -922,9 +1124,9 @@ pub fn rand_simple() -> f64 {
 /// PWM phase output (one half-bridge leg).
 #[derive(Debug, Clone, Copy)]
 pub struct PwmPhase {
-    pub duty_cycle: f32,     // [0.0, 1.0]
-    pub frequency: f32,      // Hz
-    pub dead_time_ns: f32,   // nanoseconds
+    pub duty_cycle: f32,   // [0.0, 1.0]
+    pub frequency: f32,    // Hz
+    pub dead_time_ns: f32, // nanoseconds
 }
 
 /// PWM mode for different motor/power topologies.
@@ -1010,13 +1212,13 @@ impl PwmHead {
 /// PWM safety constraints.
 #[derive(Debug, Clone)]
 pub struct PwmSafetyConfig {
-    pub max_duty_cycle: f32,         // 0.0-1.0
-    pub min_dead_time_ns: f32,       // minimum dead time
-    pub max_frequency_hz: f32,       // maximum switching frequency
-    pub max_thermal_watts: f32,      // maximum I²R dissipation
-    pub on_resistance_ohms: f32,     // MOSFET Rds(on)
-    pub load_resistance_ohms: f32,   // load resistance
-    pub supply_voltage: f32,         // supply voltage
+    pub max_duty_cycle: f32,       // 0.0-1.0
+    pub min_dead_time_ns: f32,     // minimum dead time
+    pub max_frequency_hz: f32,     // maximum switching frequency
+    pub max_thermal_watts: f32,    // maximum I²R dissipation
+    pub on_resistance_ohms: f32,   // MOSFET Rds(on)
+    pub load_resistance_ohms: f32, // load resistance
+    pub supply_voltage: f32,       // supply voltage
 }
 
 impl Default for PwmSafetyConfig {
@@ -1047,7 +1249,7 @@ pub enum PwmViolationKind {
     DeadTimeTooShort,
     FrequencyExceeded,
     ThermalLimitExceeded,
-    ShootThrough,  // both high-side and low-side ON
+    ShootThrough, // both high-side and low-side ON
 }
 
 /// PWM safety checker.
@@ -1198,21 +1400,30 @@ endmodule
     fn test_hdl_keyword_as_module_name() {
         let v = HdlValidator::new();
         let result = v.validate("module wire(); endmodule");
-        assert!(result.errors.iter().any(|e| e.kind == HdlErrorKind::KeywordAsIdent));
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.kind == HdlErrorKind::KeywordAsIdent));
     }
 
     #[test]
     fn test_hdl_missing_endmodule() {
         let v = HdlValidator::new();
         let result = v.validate("module test(input clk);");
-        assert!(result.errors.iter().any(|e| e.kind == HdlErrorKind::MissingEndmodule));
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.kind == HdlErrorKind::MissingEndmodule));
     }
 
     #[test]
     fn test_hdl_endmodule_without_module() {
         let v = HdlValidator::new();
         let result = v.validate("endmodule");
-        assert!(result.errors.iter().any(|e| e.kind == HdlErrorKind::MissingModule));
+        assert!(result
+            .errors
+            .iter()
+            .any(|e| e.kind == HdlErrorKind::MissingModule));
     }
 
     #[test]
@@ -1225,8 +1436,14 @@ module test(input clk, output reg q);
 endmodule
 "#;
         let result = v.validate(src);
-        assert!(result.errors.iter().any(|e| e.kind == HdlErrorKind::MultipleDriver),
-            "Should detect multiple drivers: {:?}", result.errors);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.kind == HdlErrorKind::MultipleDriver),
+            "Should detect multiple drivers: {:?}",
+            result.errors
+        );
     }
 
     #[test]
@@ -1239,8 +1456,14 @@ module test(input clk, output reg a, output reg b);
 endmodule
 "#;
         let result = v.validate(src);
-        assert!(!result.errors.iter().any(|e| e.kind == HdlErrorKind::MultipleDriver),
-            "Different nets should not trigger multiple driver: {:?}", result.errors);
+        assert!(
+            !result
+                .errors
+                .iter()
+                .any(|e| e.kind == HdlErrorKind::MultipleDriver),
+            "Different nets should not trigger multiple driver: {:?}",
+            result.errors
+        );
     }
 
     #[test]
@@ -1287,9 +1510,7 @@ endmodule
     #[test]
     fn test_gerber_flash() {
         let gen = GerberGenerator::new(DrcParams::default());
-        let cmds = vec![
-            GerberCommand::Flash { x: 5.0, y: 3.0 },
-        ];
+        let cmds = vec![GerberCommand::Flash { x: 5.0, y: 3.0 }];
         let output = gen.generate(&cmds);
         assert!(output.contains("D03*"));
     }
@@ -1302,9 +1523,7 @@ endmodule
         });
         gen.define_circle(10, 0.2); // 0.2mm > 0.1mm min
         gen.current_aperture = Some(10);
-        let cmds = vec![
-            GerberCommand::Line { x: 1.0, y: 0.0 },
-        ];
+        let cmds = vec![GerberCommand::Line { x: 1.0, y: 0.0 }];
         let result = gen.drc_check(&cmds);
         assert_eq!(result.violations.len(), 0);
     }
@@ -1317,11 +1536,12 @@ endmodule
         });
         gen.define_circle(10, 0.15); // 0.15mm < 0.3mm min
         gen.current_aperture = Some(10);
-        let cmds = vec![
-            GerberCommand::Line { x: 1.0, y: 0.0 },
-        ];
+        let cmds = vec![GerberCommand::Line { x: 1.0, y: 0.0 }];
         let result = gen.drc_check(&cmds);
-        assert!(result.violations.iter().any(|v| v.kind == DrcViolationKind::TraceWidthTooSmall));
+        assert!(result
+            .violations
+            .iter()
+            .any(|v| v.kind == DrcViolationKind::TraceWidthTooSmall));
     }
 
     #[test]
@@ -1411,10 +1631,10 @@ R2 out GND 10k
         let mut enc = RfEncoder::new(2_400_000.0, 915_000_000.0, 4);
         // 8 bytes = 2 IQ samples
         let data: Vec<u8> = vec![
-            0, 0, 0x80, 0x3F,  // 1.0f32 LE
-            0, 0, 0, 0,        // 0.0f32
-            0, 0, 0, 0x3F,    // 0.5f32
-            0, 0, 0x80, 0x3F,  // 1.0f32
+            0, 0, 0x80, 0x3F, // 1.0f32 LE
+            0, 0, 0, 0, // 0.0f32
+            0, 0, 0, 0x3F, // 0.5f32
+            0, 0, 0x80, 0x3F, // 1.0f32
         ];
         let chunks = enc.push_bytes(&data);
         assert_eq!(chunks.len(), 0); // Only 2 samples, need 4 for a chunk
@@ -1424,8 +1644,8 @@ R2 out GND 10k
     fn test_rf_iq_to_magnitude() {
         let enc = RfEncoder::new(1_000_000.0, 0.0, 4);
         let samples = vec![
-            IqSample { i: 3.0, q: 4.0 },  // magnitude = 5.0
-            IqSample { i: 0.0, q: 0.0 },   // magnitude = 0.0
+            IqSample { i: 3.0, q: 4.0 }, // magnitude = 5.0
+            IqSample { i: 0.0, q: 0.0 }, // magnitude = 0.0
         ];
         let mag = enc.iq_to_magnitude(&samples);
         assert!((mag[0] - 5.0).abs() < 0.01);
@@ -1487,9 +1707,11 @@ R2 out GND 10k
     #[test]
     fn test_pwm_safety_ok() {
         let checker = PwmSafetyChecker::new(PwmSafetyConfig::default());
-        let phases = vec![
-            PwmPhase { duty_cycle: 0.5, frequency: 20_000.0, dead_time_ns: 200.0 },
-        ];
+        let phases = vec![PwmPhase {
+            duty_cycle: 0.5,
+            frequency: 20_000.0,
+            dead_time_ns: 200.0,
+        }];
         let violations = checker.check(&phases);
         assert_eq!(violations.len(), 0, "Violations: {:?}", violations);
     }
@@ -1500,11 +1722,15 @@ R2 out GND 10k
             max_duty_cycle: 0.9,
             ..Default::default()
         });
-        let phases = vec![
-            PwmPhase { duty_cycle: 0.95, frequency: 20_000.0, dead_time_ns: 200.0 },
-        ];
+        let phases = vec![PwmPhase {
+            duty_cycle: 0.95,
+            frequency: 20_000.0,
+            dead_time_ns: 200.0,
+        }];
         let violations = checker.check(&phases);
-        assert!(violations.iter().any(|v| v.kind == PwmViolationKind::DutyCycleExceeded));
+        assert!(violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::DutyCycleExceeded));
     }
 
     #[test]
@@ -1513,22 +1739,36 @@ R2 out GND 10k
             min_dead_time_ns: 100.0,
             ..Default::default()
         });
-        let phases = vec![
-            PwmPhase { duty_cycle: 0.5, frequency: 20_000.0, dead_time_ns: 30.0 },
-        ];
+        let phases = vec![PwmPhase {
+            duty_cycle: 0.5,
+            frequency: 20_000.0,
+            dead_time_ns: 30.0,
+        }];
         let violations = checker.check(&phases);
-        assert!(violations.iter().any(|v| v.kind == PwmViolationKind::DeadTimeTooShort));
+        assert!(violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::DeadTimeTooShort));
     }
 
     #[test]
     fn test_pwm_safety_shoot_through() {
         let checker = PwmSafetyChecker::new(PwmSafetyConfig::default());
         let phases = vec![
-            PwmPhase { duty_cycle: 0.8, frequency: 20_000.0, dead_time_ns: 200.0 },
-            PwmPhase { duty_cycle: 0.8, frequency: 20_000.0, dead_time_ns: 200.0 },
+            PwmPhase {
+                duty_cycle: 0.8,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
+            PwmPhase {
+                duty_cycle: 0.8,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
         ];
         let violations = checker.check(&phases);
-        assert!(violations.iter().any(|v| v.kind == PwmViolationKind::ShootThrough));
+        assert!(violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::ShootThrough));
     }
 
     #[test]
@@ -1540,11 +1780,15 @@ R2 out GND 10k
             supply_voltage: 12.0,
             ..Default::default()
         });
-        let phases = vec![
-            PwmPhase { duty_cycle: 0.9, frequency: 20_000.0, dead_time_ns: 200.0 },
-        ];
+        let phases = vec![PwmPhase {
+            duty_cycle: 0.9,
+            frequency: 20_000.0,
+            dead_time_ns: 200.0,
+        }];
         let violations = checker.check(&phases);
-        assert!(violations.iter().any(|v| v.kind == PwmViolationKind::ThermalLimitExceeded));
+        assert!(violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::ThermalLimitExceeded));
     }
 
     #[test]
@@ -1553,11 +1797,15 @@ R2 out GND 10k
             max_frequency_hz: 100_000.0,
             ..Default::default()
         });
-        let phases = vec![
-            PwmPhase { duty_cycle: 0.5, frequency: 200_000.0, dead_time_ns: 200.0 },
-        ];
+        let phases = vec![PwmPhase {
+            duty_cycle: 0.5,
+            frequency: 200_000.0,
+            dead_time_ns: 200.0,
+        }];
         let violations = checker.check(&phases);
-        assert!(violations.iter().any(|v| v.kind == PwmViolationKind::FrequencyExceeded));
+        assert!(violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::FrequencyExceeded));
     }
 
     #[test]
@@ -1568,9 +1816,11 @@ R2 out GND 10k
             max_frequency_hz: 100_000.0,
             ..Default::default()
         });
-        let mut phases = vec![
-            PwmPhase { duty_cycle: 1.5, frequency: 200_000.0, dead_time_ns: 10.0 },
-        ];
+        let mut phases = vec![PwmPhase {
+            duty_cycle: 1.5,
+            frequency: 200_000.0,
+            dead_time_ns: 10.0,
+        }];
         checker.clamp(&mut phases);
         assert!((phases[0].duty_cycle - 0.9).abs() < 0.001);
         assert!(phases[0].dead_time_ns >= 100.0);
@@ -1581,22 +1831,46 @@ R2 out GND 10k
     fn test_pwm_3phase_all_high() {
         let checker = PwmSafetyChecker::new(PwmSafetyConfig::default());
         let phases = vec![
-            PwmPhase { duty_cycle: 0.9, frequency: 20_000.0, dead_time_ns: 200.0 },
-            PwmPhase { duty_cycle: 0.9, frequency: 20_000.0, dead_time_ns: 200.0 },
-            PwmPhase { duty_cycle: 0.9, frequency: 20_000.0, dead_time_ns: 200.0 },
+            PwmPhase {
+                duty_cycle: 0.9,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
+            PwmPhase {
+                duty_cycle: 0.9,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
+            PwmPhase {
+                duty_cycle: 0.9,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
         ];
         let violations = checker.check(&phases);
-        assert!(violations.iter().any(|v| v.kind == PwmViolationKind::ShootThrough));
+        assert!(violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::ShootThrough));
     }
 
     #[test]
     fn test_pwm_hbridge_no_shoot_through() {
         let checker = PwmSafetyChecker::new(PwmSafetyConfig::default());
         let phases = vec![
-            PwmPhase { duty_cycle: 0.7, frequency: 20_000.0, dead_time_ns: 200.0 },
-            PwmPhase { duty_cycle: 0.3, frequency: 20_000.0, dead_time_ns: 200.0 },
+            PwmPhase {
+                duty_cycle: 0.7,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
+            PwmPhase {
+                duty_cycle: 0.3,
+                frequency: 20_000.0,
+                dead_time_ns: 200.0,
+            },
         ];
         let violations = checker.check(&phases);
-        assert!(!violations.iter().any(|v| v.kind == PwmViolationKind::ShootThrough));
+        assert!(!violations
+            .iter()
+            .any(|v| v.kind == PwmViolationKind::ShootThrough));
     }
 }

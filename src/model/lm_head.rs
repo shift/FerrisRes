@@ -1,8 +1,8 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
 use crate::model::Linear;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 pub struct LMHead {
     linear: Linear,

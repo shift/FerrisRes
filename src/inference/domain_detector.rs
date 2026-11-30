@@ -7,8 +7,8 @@
 //!
 //! Provides per-domain retrieval bias for tools, concepts, and episodes.
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -137,9 +137,28 @@ impl DomainDetector {
             (
                 "programming",
                 vec![
-                    "function", "class", "compile", "debug", "api", "code", "rust", "python",
-                    "javascript", "variable", "loop", "array", "struct", "impl", "module",
-                    "import", "export", "async", "thread", "memory", "pointer", "refactor",
+                    "function",
+                    "class",
+                    "compile",
+                    "debug",
+                    "api",
+                    "code",
+                    "rust",
+                    "python",
+                    "javascript",
+                    "variable",
+                    "loop",
+                    "array",
+                    "struct",
+                    "impl",
+                    "module",
+                    "import",
+                    "export",
+                    "async",
+                    "thread",
+                    "memory",
+                    "pointer",
+                    "refactor",
                 ],
                 vec!["code_run", "wasm_parse", "file_read", "file_write"],
                 vec!["code", "algorithm", "pattern"],
@@ -147,9 +166,23 @@ impl DomainDetector {
             (
                 "mathematics",
                 vec![
-                    "equation", "integral", "derivative", "proof", "theorem", "matrix",
-                    "vector", "polynomial", "calculus", "algebra", "geometry", "probability",
-                    "statistics", "optimization", "linear", "eigenvalue", "fourier",
+                    "equation",
+                    "integral",
+                    "derivative",
+                    "proof",
+                    "theorem",
+                    "matrix",
+                    "vector",
+                    "polynomial",
+                    "calculus",
+                    "algebra",
+                    "geometry",
+                    "probability",
+                    "statistics",
+                    "optimization",
+                    "linear",
+                    "eigenvalue",
+                    "fourier",
                 ],
                 vec!["math_eval", "compute_stats"],
                 vec!["formula", "theorem", "proof"],
@@ -157,9 +190,23 @@ impl DomainDetector {
             (
                 "science",
                 vec![
-                    "experiment", "hypothesis", "molecule", "reaction", "force", "energy",
-                    "atom", "cell", "dna", "protein", "gravity", "photon", "electron",
-                    "entropy", "quantum", "relativity", "evolution",
+                    "experiment",
+                    "hypothesis",
+                    "molecule",
+                    "reaction",
+                    "force",
+                    "energy",
+                    "atom",
+                    "cell",
+                    "dna",
+                    "protein",
+                    "gravity",
+                    "photon",
+                    "electron",
+                    "entropy",
+                    "quantum",
+                    "relativity",
+                    "evolution",
                 ],
                 vec!["web_fetch", "compute_stats"],
                 vec!["fact", "theory", "experiment"],
@@ -167,9 +214,21 @@ impl DomainDetector {
             (
                 "medicine",
                 vec![
-                    "patient", "diagnosis", "symptom", "treatment", "drug", "clinical",
-                    "disease", "therapy", "surgery", "prescription", "dosage", "prognosis",
-                    "pathology", "radiology", "pharmacology",
+                    "patient",
+                    "diagnosis",
+                    "symptom",
+                    "treatment",
+                    "drug",
+                    "clinical",
+                    "disease",
+                    "therapy",
+                    "surgery",
+                    "prescription",
+                    "dosage",
+                    "prognosis",
+                    "pathology",
+                    "radiology",
+                    "pharmacology",
                 ],
                 vec!["web_fetch", "search"],
                 vec!["diagnosis", "treatment", "drug"],
@@ -177,9 +236,24 @@ impl DomainDetector {
             (
                 "finance",
                 vec![
-                    "stock", "portfolio", "risk", "option", "bond", "trading", "investment",
-                    "market", "dividend", "volatility", "hedging", "derivative", "futures",
-                    "currency", "exchange", "interest", "capital", "asset",
+                    "stock",
+                    "portfolio",
+                    "risk",
+                    "option",
+                    "bond",
+                    "trading",
+                    "investment",
+                    "market",
+                    "dividend",
+                    "volatility",
+                    "hedging",
+                    "derivative",
+                    "futures",
+                    "currency",
+                    "exchange",
+                    "interest",
+                    "capital",
+                    "asset",
                 ],
                 vec!["web_fetch", "math_eval", "compute_stats"],
                 vec!["market", "strategy", "risk"],
@@ -187,9 +261,22 @@ impl DomainDetector {
             (
                 "law",
                 vec![
-                    "contract", "statute", "liability", "compliance", "regulation",
-                    "attorney", "court", "lawsuit", "jurisdiction", "intellectual property",
-                    "patent", "copyright", "trademark", "legal", "clause", "verdict",
+                    "contract",
+                    "statute",
+                    "liability",
+                    "compliance",
+                    "regulation",
+                    "attorney",
+                    "court",
+                    "lawsuit",
+                    "jurisdiction",
+                    "intellectual property",
+                    "patent",
+                    "copyright",
+                    "trademark",
+                    "legal",
+                    "clause",
+                    "verdict",
                 ],
                 vec!["web_fetch", "search", "file_read"],
                 vec!["statute", "case", "contract"],
@@ -276,7 +363,10 @@ impl DomainDetector {
         }
 
         let secondary = if second_score > 0.0 && second_domain != "unknown" {
-            Some((second_domain, second_score / (best_score + second_score + 0.01)))
+            Some((
+                second_domain,
+                second_score / (best_score + second_score + 0.01),
+            ))
         } else {
             None
         };
@@ -400,7 +490,10 @@ impl DomainDetector {
         profile.avg_quality = alpha * quality + (1.0 - alpha) * profile.avg_quality;
 
         // Update tool preference
-        let tool_quality = profile.preferred_tools.entry(tool.to_string()).or_insert(0.5);
+        let tool_quality = profile
+            .preferred_tools
+            .entry(tool.to_string())
+            .or_insert(0.5);
         *tool_quality = alpha * quality + (1.0 - alpha) * *tool_quality;
     }
 
@@ -447,13 +540,16 @@ impl DomainDetector {
     /// Record a cross-domain concept transfer.
     pub fn record_transfer(&mut self, source: &str, target: &str, quality: f32) {
         let key = (source.to_string(), target.to_string());
-        let entry = self.transfers.entry(key).or_insert_with(|| TransferCandidate {
-            source_domain: source.to_string(),
-            target_domain: target.to_string(),
-            concepts_transferred: 0,
-            avg_transfer_quality: 0.5,
-            validated: false,
-        });
+        let entry = self
+            .transfers
+            .entry(key)
+            .or_insert_with(|| TransferCandidate {
+                source_domain: source.to_string(),
+                target_domain: target.to_string(),
+                concepts_transferred: 0,
+                avg_transfer_quality: 0.5,
+                validated: false,
+            });
 
         entry.concepts_transferred += 1;
         let alpha = 0.2;
@@ -548,7 +644,8 @@ mod tests {
     #[test]
     fn test_llm_tag_parsing() {
         let det = DomainDetector::with_defaults();
-        let result = det.detect_from_tag("[domain: programming]\n[plan]\nStep 1: code_run(x)\n[/plan]");
+        let result =
+            det.detect_from_tag("[domain: programming]\n[plan]\nStep 1: code_run(x)\n[/plan]");
         assert_eq!(result.domain, "programming");
         assert_eq!(result.method, DetectionMethod::LlmTagged);
         assert!(result.confidence > 0.8);
@@ -573,10 +670,7 @@ mod tests {
     #[test]
     fn test_behavioral_detection() {
         let det = DomainDetector::with_defaults();
-        let result = det.detect_from_tools(&[
-            "code_run".into(),
-            "wasm_parse".into(),
-        ]);
+        let result = det.detect_from_tools(&["code_run".into(), "wasm_parse".into()]);
         assert_eq!(result.domain, "programming");
         assert!(matches!(result.method, DetectionMethod::Behavioral { .. }));
     }

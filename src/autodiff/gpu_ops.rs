@@ -682,25 +682,144 @@ impl TrainOps {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
         let d = device.as_ref();
         Self {
-            rmsnorm_fwd: kernel(d, "rmsnorm_no_scale_fwd", RMSNORM_FWD, "main", &[true, false], true),
-            rmsnorm_bwd: kernel(d, "rmsnorm_no_scale_bwd", RMSNORM_BWD, "main", &[true, true, false], true),
-            mul_bcast_fwd: kernel(d, "mul_bcast_fwd", MUL_BCAST_FWD, "main", &[true, true, false], true),
-            mul_bcast_grad_a: kernel(d, "mul_bcast_grad_a", MUL_BCAST_GRAD_A, "main", &[true, true, false], true),
-            mul_bcast_grad_w: kernel(d, "mul_bcast_grad_w", MUL_BCAST_GRAD_W, "main", &[true, true, false], true),
-            silu_mul_fwd: kernel(d, "silu_mul_fwd", SILU_MUL_FWD, "main", &[true, true, false], true),
-            silu_mul_bwd: kernel(d, "silu_mul_bwd", SILU_MUL_BWD, "main", &[true, true, true, false, false], true),
+            rmsnorm_fwd: kernel(
+                d,
+                "rmsnorm_no_scale_fwd",
+                RMSNORM_FWD,
+                "main",
+                &[true, false],
+                true,
+            ),
+            rmsnorm_bwd: kernel(
+                d,
+                "rmsnorm_no_scale_bwd",
+                RMSNORM_BWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            mul_bcast_fwd: kernel(
+                d,
+                "mul_bcast_fwd",
+                MUL_BCAST_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            mul_bcast_grad_a: kernel(
+                d,
+                "mul_bcast_grad_a",
+                MUL_BCAST_GRAD_A,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            mul_bcast_grad_w: kernel(
+                d,
+                "mul_bcast_grad_w",
+                MUL_BCAST_GRAD_W,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            silu_mul_fwd: kernel(
+                d,
+                "silu_mul_fwd",
+                SILU_MUL_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            silu_mul_bwd: kernel(
+                d,
+                "silu_mul_bwd",
+                SILU_MUL_BWD,
+                "main",
+                &[true, true, true, false, false],
+                true,
+            ),
             rope_fwd: kernel(d, "rope_fwd", ROPE_FWD, "main", &[true, false], true),
             rope_bwd: kernel(d, "rope_bwd", ROPE_BWD, "main", &[true, false], true),
-            gqa_fwd: kernel(d, "gqa_expand_fwd", GQA_EXPAND_FWD, "main", &[true, false], true),
-            gqa_bwd: kernel(d, "gqa_expand_bwd", GQA_EXPAND_BWD, "main", &[true, false], true),
-            attention_fwd: kernel(d, "attention_fwd", ATTENTION_FWD, "main", &[true, true, true, false], true),
-            attention_bwd_a: kernel(d, "attention_bwd_a", ATTENTION_BWD_A, "main", &[true, true, true, true, false, false, false], true),
-            attention_bwd_b: kernel(d, "attention_bwd_b", ATTENTION_BWD_B, "main", &[true, true, true, true, false, false], true),
-            embedding_fwd: kernel(d, "embedding_fwd", EMBEDDING_FWD, "main", &[true, true, false], true),
-            embedding_bwd: kernel(d, "embedding_bwd", EMBEDDING_BWD, "main", &[true, true, false], true),
-            layer_scale_fwd: kernel(d, "layer_scale_fwd", LAYER_SCALE_FWD, "main", &[true, true, false], true),
-            layer_scale_bwd_x: kernel(d, "layer_scale_bwd_x", LAYER_SCALE_BWD_X, "main", &[true, true, false], true),
-            layer_scale_bwd_s: kernel(d, "layer_scale_bwd_s", LAYER_SCALE_BWD_S, "main", &[true, true, false], true),
+            gqa_fwd: kernel(
+                d,
+                "gqa_expand_fwd",
+                GQA_EXPAND_FWD,
+                "main",
+                &[true, false],
+                true,
+            ),
+            gqa_bwd: kernel(
+                d,
+                "gqa_expand_bwd",
+                GQA_EXPAND_BWD,
+                "main",
+                &[true, false],
+                true,
+            ),
+            attention_fwd: kernel(
+                d,
+                "attention_fwd",
+                ATTENTION_FWD,
+                "main",
+                &[true, true, true, false],
+                true,
+            ),
+            attention_bwd_a: kernel(
+                d,
+                "attention_bwd_a",
+                ATTENTION_BWD_A,
+                "main",
+                &[true, true, true, true, false, false, false],
+                true,
+            ),
+            attention_bwd_b: kernel(
+                d,
+                "attention_bwd_b",
+                ATTENTION_BWD_B,
+                "main",
+                &[true, true, true, true, false, false],
+                true,
+            ),
+            embedding_fwd: kernel(
+                d,
+                "embedding_fwd",
+                EMBEDDING_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            embedding_bwd: kernel(
+                d,
+                "embedding_bwd",
+                EMBEDDING_BWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            layer_scale_fwd: kernel(
+                d,
+                "layer_scale_fwd",
+                LAYER_SCALE_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            layer_scale_bwd_x: kernel(
+                d,
+                "layer_scale_bwd_x",
+                LAYER_SCALE_BWD_X,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            layer_scale_bwd_s: kernel(
+                d,
+                "layer_scale_bwd_s",
+                LAYER_SCALE_BWD_S,
+                "main",
+                &[true, true, false],
+                true,
+            ),
             device,
             queue,
         }
@@ -783,7 +902,14 @@ impl TrainOps {
         eps: f32,
     ) -> Result<()> {
         let p = params_rms(dim, rows, eps);
-        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (rows, 1, 1))
+        self.dispatch(
+            &self.rmsnorm_fwd,
+            enc,
+            &[x, y],
+            &p,
+            rows * dim,
+            (rows, 1, 1),
+        )
     }
 
     pub fn rmsnorm_backward(
@@ -797,7 +923,14 @@ impl TrainOps {
         eps: f32,
     ) -> Result<()> {
         let p = params_rms(dim, rows, eps);
-        self.dispatch(&self.rmsnorm_bwd, enc, &[dy, x, dx], &p, rows * dim, (rows, 1, 1))
+        self.dispatch(
+            &self.rmsnorm_bwd,
+            enc,
+            &[dy, x, dx],
+            &p,
+            rows * dim,
+            (rows, 1, 1),
+        )
     }
 
     pub fn mul_broadcast_forward(
@@ -813,7 +946,14 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_mul(numel, cols, rows, gx);
-        self.dispatch(&self.mul_bcast_fwd, enc, &[a, w, out], &p, numel, (gx, gy, 1))
+        self.dispatch(
+            &self.mul_bcast_fwd,
+            enc,
+            &[a, w, out],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
     }
 
     pub fn mul_broadcast_backward(
@@ -831,11 +971,25 @@ impl TrainOps {
         let g_a = groups(numel, 256);
         let (gx_a, gy_a) = grid(g_a);
         let p_a = params_mul(numel, cols, rows, gx_a);
-        self.dispatch(&self.mul_bcast_grad_a, enc, &[dout, w, da], &p_a, numel, (gx_a, gy_a, 1))?;
+        self.dispatch(
+            &self.mul_bcast_grad_a,
+            enc,
+            &[dout, w, da],
+            &p_a,
+            numel,
+            (gx_a, gy_a, 1),
+        )?;
         let g_w = groups(cols, 256);
         let (gx_w, gy_w) = grid(g_w);
         let p_w = params_mul(numel, cols, rows, gx_w);
-        self.dispatch(&self.mul_bcast_grad_w, enc, &[dout, a, dw], &p_w, cols, (gx_w, gy_w, 1))
+        self.dispatch(
+            &self.mul_bcast_grad_w,
+            enc,
+            &[dout, a, dw],
+            &p_w,
+            cols,
+            (gx_w, gy_w, 1),
+        )
     }
 
     pub fn silu_mul_forward(
@@ -849,7 +1003,14 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_n(numel, gx);
-        self.dispatch(&self.silu_mul_fwd, enc, &[gate, up, out], &p, numel, (gx, gy, 1))
+        self.dispatch(
+            &self.silu_mul_fwd,
+            enc,
+            &[gate, up, out],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
     }
 
     pub fn silu_mul_backward(
@@ -964,7 +1125,14 @@ impl TrainOps {
         }
         let p = params_attn(seq, heads, head_dim, scale);
         let elements = seq * heads * head_dim;
-        self.dispatch(&self.attention_fwd, enc, &[q, k, v, out], &p, elements, (seq, heads, 1))
+        self.dispatch(
+            &self.attention_fwd,
+            enc,
+            &[q, k, v, out],
+            &p,
+            elements,
+            (seq, heads, 1),
+        )
     }
 
     /// Backward over pre-expanded K/V. `probs` and `ds` are scratch buffers of
@@ -999,8 +1167,22 @@ impl TrainOps {
         }
         let p = params_attn(seq, heads, head_dim, scale);
         let elements = seq * heads * head_dim;
-        self.dispatch(&self.attention_bwd_a, enc, &[dout, q, k, v, dq, probs, ds], &p, elements, (seq, heads, 1))?;
-        self.dispatch(&self.attention_bwd_b, enc, &[q, dout, probs, ds, dk, dv], &p, elements, (seq, heads, 1))
+        self.dispatch(
+            &self.attention_bwd_a,
+            enc,
+            &[dout, q, k, v, dq, probs, ds],
+            &p,
+            elements,
+            (seq, heads, 1),
+        )?;
+        self.dispatch(
+            &self.attention_bwd_b,
+            enc,
+            &[q, dout, probs, ds, dk, dv],
+            &p,
+            elements,
+            (seq, heads, 1),
+        )
     }
 
     pub fn embedding_forward(
@@ -1017,7 +1199,14 @@ impl TrainOps {
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_emb(seq, vocab, hidden, gx);
-        self.dispatch(&self.embedding_fwd, enc, &[ids, table, out], &p, total, (gx, gy, 1))
+        self.dispatch(
+            &self.embedding_fwd,
+            enc,
+            &[ids, table, out],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
     }
 
     pub fn embedding_backward(
@@ -1034,7 +1223,14 @@ impl TrainOps {
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_emb(seq, vocab, hidden, gx);
-        self.dispatch(&self.embedding_bwd, enc, &[ids, dout, dtable], &p, total, (gx, gy, 1))
+        self.dispatch(
+            &self.embedding_bwd,
+            enc,
+            &[ids, dout, dtable],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
     }
 
     pub fn layer_scale_forward(
@@ -1048,7 +1244,14 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_n(numel, gx);
-        self.dispatch(&self.layer_scale_fwd, enc, &[x, scalar, out], &p, numel, (gx, gy, 1))
+        self.dispatch(
+            &self.layer_scale_fwd,
+            enc,
+            &[x, scalar, out],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
     }
 
     pub fn layer_scale_backward(
@@ -1064,9 +1267,23 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_n(numel, gx);
-        self.dispatch(&self.layer_scale_bwd_x, enc, &[dout, scalar, dx], &p, numel, (gx, gy, 1))?;
+        self.dispatch(
+            &self.layer_scale_bwd_x,
+            enc,
+            &[dout, scalar, dx],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )?;
         let p_s = params_n(numel, 1);
-        self.dispatch(&self.layer_scale_bwd_s, enc, &[dout, x, dscalar], &p_s, numel, (1, 1, 1))
+        self.dispatch(
+            &self.layer_scale_bwd_s,
+            enc,
+            &[dout, x, dscalar],
+            &p_s,
+            numel,
+            (1, 1, 1),
+        )
     }
 }
 

@@ -22,7 +22,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages};
+use wgpu::{BufferDescriptor, BufferUsages, Device, Queue};
 
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
@@ -116,7 +116,14 @@ impl GgmlType {
     /// Block size (number of values per quantization block).
     pub fn block_size(&self) -> usize {
         match self {
-            Self::F32 | Self::F16 | Self::Bf16 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::F64 => 1,
+            Self::F32
+            | Self::F16
+            | Self::Bf16
+            | Self::I8
+            | Self::I16
+            | Self::I32
+            | Self::I64
+            | Self::F64 => 1,
             Self::Q4_0 | Self::Q4_1 => 32,
             Self::Q5_0 | Self::Q5_1 => 32,
             Self::Q8_0 => 32,
@@ -171,10 +178,20 @@ impl GgmlType {
 
     /// Whether this is a quantized type requiring dequantization.
     pub fn is_quantized(&self) -> bool {
-        matches!(self,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 |
-            Self::Q8_0 | Self::Q8_1 |
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K
+        matches!(
+            self,
+            Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q8_0
+                | Self::Q8_1
+                | Self::Q2K
+                | Self::Q3K
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+                | Self::Q8K
         )
     }
 }
@@ -313,7 +330,8 @@ fn read_value(r: &mut impl Read, vtype: u32) -> Result<GgufValue> {
             Ok(GgufValue::Array(items))
         }
         other => Err(FerrisResError::Unsupported(format!(
-            "Unsupported GGUF value type: {}", other
+            "Unsupported GGUF value type: {}",
+            other
         ))),
     }
 }
@@ -618,10 +636,18 @@ fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
             for l in 0..32 {
                 let is_idx = l / 16;
 
-                let q1 = (((raw[ql_start + ql_off + l] & 0x0F) as i32) | (((raw[qh_start + qh_off + l] >> 0) & 3) as i32) << 4) - 32;
-                let q2 = (((raw[ql_start + ql_off + l + 32] & 0x0F) as i32) | (((raw[qh_start + qh_off + l] >> 2) & 3) as i32) << 4) - 32;
-                let q3 = (((raw[ql_start + ql_off + l] >> 4) as i32) | (((raw[qh_start + qh_off + l] >> 4) & 3) as i32) << 4) - 32;
-                let q4 = (((raw[ql_start + ql_off + l + 32] >> 4) as i32) | (((raw[qh_start + qh_off + l] >> 6) & 3) as i32) << 4) - 32;
+                let q1 = (((raw[ql_start + ql_off + l] & 0x0F) as i32)
+                    | (((raw[qh_start + qh_off + l] >> 0) & 3) as i32) << 4)
+                    - 32;
+                let q2 = (((raw[ql_start + ql_off + l + 32] & 0x0F) as i32)
+                    | (((raw[qh_start + qh_off + l] >> 2) & 3) as i32) << 4)
+                    - 32;
+                let q3 = (((raw[ql_start + ql_off + l] >> 4) as i32)
+                    | (((raw[qh_start + qh_off + l] >> 4) & 3) as i32) << 4)
+                    - 32;
+                let q4 = (((raw[ql_start + ql_off + l + 32] >> 4) as i32)
+                    | (((raw[qh_start + qh_off + l] >> 6) & 3) as i32) << 4)
+                    - 32;
 
                 let sc = &raw[sc_start..sc_start + 16];
                 out.push(d * sc[sc_off + is_idx + 0] as f32 * q1 as f32);
@@ -655,12 +681,20 @@ fn f16_to_f32(h: u16) -> f32 {
     }
     if exp == 31 {
         if mant == 0 {
-            return if sign == 1 { f32::NEG_INFINITY } else { f32::INFINITY };
+            return if sign == 1 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            };
         }
         return f32::NAN;
     }
     let val = (1.0 + (mant as f32) / 1024.0) * 2f32.powi(exp as i32 - 15);
-    if sign == 1 { -val } else { val }
+    if sign == 1 {
+        -val
+    } else {
+        val
+    }
 }
 
 fn bf16_to_f32(h: u16) -> f32 {
@@ -673,7 +707,9 @@ fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<
         GgmlType::F32 => {
             if raw.len() < n_elements * 4 {
                 return Err(FerrisResError::Shape(format!(
-                    "F32 tensor: need {} bytes, got {}", n_elements * 4, raw.len()
+                    "F32 tensor: need {} bytes, got {}",
+                    n_elements * 4,
+                    raw.len()
                 )));
             }
             Ok(bytemuck::cast_slice(raw).to_vec())
@@ -681,10 +717,13 @@ fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<
         GgmlType::F16 => {
             if raw.len() < n_elements * 2 {
                 return Err(FerrisResError::Shape(format!(
-                    "F16 tensor: need {} bytes, got {}", n_elements * 2, raw.len()
+                    "F16 tensor: need {} bytes, got {}",
+                    n_elements * 2,
+                    raw.len()
                 )));
             }
-            Ok(raw.chunks_exact(2)
+            Ok(raw
+                .chunks_exact(2)
                 .take(n_elements)
                 .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect())
@@ -692,10 +731,13 @@ fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<
         GgmlType::Bf16 => {
             if raw.len() < n_elements * 2 {
                 return Err(FerrisResError::Shape(format!(
-                    "BF16 tensor: need {} bytes, got {}", n_elements * 2, raw.len()
+                    "BF16 tensor: need {} bytes, got {}",
+                    n_elements * 2,
+                    raw.len()
                 )));
             }
-            Ok(raw.chunks_exact(2)
+            Ok(raw
+                .chunks_exact(2)
                 .take(n_elements)
                 .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect())
@@ -707,7 +749,8 @@ fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<
         GgmlType::Q5K => Ok(dequantize_q5_k(raw, n_elements)),
         GgmlType::Q6K => Ok(dequantize_q6_k(raw, n_elements)),
         other => Err(FerrisResError::Unsupported(format!(
-            "Cannot dequantize GGML type {:?}", other
+            "Cannot dequantize GGML type {:?}",
+            other
         ))),
     }
 }
@@ -726,14 +769,16 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
     reader.read_exact(&mut magic)?;
     if magic != GGUF_MAGIC {
         return Err(FerrisResError::Shape(format!(
-            "Invalid GGUF magic: expected {:?}, got {:?}", GGUF_MAGIC, magic
+            "Invalid GGUF magic: expected {:?}, got {:?}",
+            GGUF_MAGIC, magic
         )));
     }
 
     let version = read_u32(&mut reader)?;
     if version < 2 || version > 3 {
         return Err(FerrisResError::Unsupported(format!(
-            "Unsupported GGUF version: {} (only v2 and v3)", version
+            "Unsupported GGUF version: {} (only v2 and v3)",
+            version
         )));
     }
 
@@ -750,7 +795,8 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
     }
 
     // Parse alignment (default 32)
-    let alignment = metadata.get("general.alignment")
+    let alignment = metadata
+        .get("general.alignment")
         .and_then(|v| match v {
             GgufValue::UInt32(n) => Some(*n as u64),
             GgufValue::UInt64(n) => Some(*n),
@@ -771,13 +817,16 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
         let ggml_type = GgmlType::from_u32(ggml_type_raw);
         let offset = read_u64(&mut reader)?;
 
-        tensor_infos.insert(name.clone(), GgufTensorInfo {
-            name,
-            n_dimensions,
-            dimensions,
-            ggml_type,
-            offset,
-        });
+        tensor_infos.insert(
+            name.clone(),
+            GgufTensorInfo {
+                name,
+                n_dimensions,
+                dimensions,
+                ggml_type,
+                offset,
+            },
+        );
     }
 
     // Calculate data offset (aligned)
@@ -786,7 +835,10 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
 
     tracing::info!(
         "GGUF v{}: {} tensors, {} metadata keys, data at offset {}",
-        version, tensor_count, metadata.len(), data_offset
+        version,
+        tensor_count,
+        metadata.len(),
+        data_offset
     );
 
     Ok(GgufFile {
@@ -820,7 +872,8 @@ impl GgufFile {
 
     /// Get the model architecture name (e.g., "llama", "mistral").
     pub fn architecture(&self) -> &str {
-        self.metadata_string("general.architecture").unwrap_or("unknown")
+        self.metadata_string("general.architecture")
+            .unwrap_or("unknown")
     }
 
     /// Get the model name.
@@ -830,10 +883,9 @@ impl GgufFile {
 
     /// Load a specific tensor from the file.
     pub fn load_tensor(&self, name: &str) -> Result<LoadedGgufTensor> {
-        let info = self.tensor_infos.get(name)
-            .ok_or_else(|| FerrisResError::Shape(format!(
-                "Tensor '{}' not found in GGUF file", name
-            )))?;
+        let info = self.tensor_infos.get(name).ok_or_else(|| {
+            FerrisResError::Shape(format!("Tensor '{}' not found in GGUF file", name))
+        })?;
 
         let n_elements: usize = info.dimensions.iter().product::<u64>() as usize;
         let byte_size = if info.ggml_type == GgmlType::F32 {
@@ -952,47 +1004,114 @@ impl GgufFile {
         // Per-layer mapping (LLaMA/Mistral style)
         for i in 0..n_layers {
             let prefix = format!("blk.{}.", i);
-            map.insert(format!("{}attn_norm.weight", prefix), format!("layers.{}.attn_norm.weight", i));
-            map.insert(format!("{}attn_q.weight", prefix), format!("layers.{}.q_proj.weight", i));
-            map.insert(format!("{}attn_k.weight", prefix), format!("layers.{}.k_proj.weight", i));
-            map.insert(format!("{}attn_v.weight", prefix), format!("layers.{}.v_proj.weight", i));
-            map.insert(format!("{}attn_output.weight", prefix), format!("layers.{}.out_proj.weight", i));
-            map.insert(format!("{}ffn_norm.weight", prefix), format!("layers.{}.ff_norm.weight", i));
+            map.insert(
+                format!("{}attn_norm.weight", prefix),
+                format!("layers.{}.attn_norm.weight", i),
+            );
+            map.insert(
+                format!("{}attn_q.weight", prefix),
+                format!("layers.{}.q_proj.weight", i),
+            );
+            map.insert(
+                format!("{}attn_k.weight", prefix),
+                format!("layers.{}.k_proj.weight", i),
+            );
+            map.insert(
+                format!("{}attn_v.weight", prefix),
+                format!("layers.{}.v_proj.weight", i),
+            );
+            map.insert(
+                format!("{}attn_output.weight", prefix),
+                format!("layers.{}.out_proj.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_norm.weight", prefix),
+                format!("layers.{}.ff_norm.weight", i),
+            );
 
             // FFN: gate is used by most modern architectures (GeGLU, SwiGLU)
-            map.insert(format!("{}ffn_gate.weight", prefix), format!("layers.{}.ff_gate.weight", i));
-            map.insert(format!("{}ffn_up.weight", prefix), format!("layers.{}.ff_up.weight", i));
-            map.insert(format!("{}ffn_down.weight", prefix), format!("layers.{}.ff_down.weight", i));
+            map.insert(
+                format!("{}ffn_gate.weight", prefix),
+                format!("layers.{}.ff_gate.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_up.weight", prefix),
+                format!("layers.{}.ff_up.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_down.weight", prefix),
+                format!("layers.{}.ff_down.weight", i),
+            );
 
             // Gemma 4 extras
-            map.insert(format!("{}post_attention_norm.weight", prefix), format!("layers.{}.post_attn_norm.weight", i));
-            map.insert(format!("{}post_ffw_norm.weight", prefix), format!("layers.{}.post_ff_norm.weight", i));
-            map.insert(format!("{}pre_ffw_norm.weight", prefix), format!("layers.{}.pre_ff_norm.weight", i));
-            map.insert(format!("{}attn_q_norm.weight", prefix), format!("layers.{}.q_norm.weight", i));
-            map.insert(format!("{}attn_k_norm.weight", prefix), format!("layers.{}.k_norm.weight", i));
+            map.insert(
+                format!("{}post_attention_norm.weight", prefix),
+                format!("layers.{}.post_attn_norm.weight", i),
+            );
+            map.insert(
+                format!("{}post_ffw_norm.weight", prefix),
+                format!("layers.{}.post_ff_norm.weight", i),
+            );
+            map.insert(
+                format!("{}pre_ffw_norm.weight", prefix),
+                format!("layers.{}.pre_ff_norm.weight", i),
+            );
+            map.insert(
+                format!("{}attn_q_norm.weight", prefix),
+                format!("layers.{}.q_norm.weight", i),
+            );
+            map.insert(
+                format!("{}attn_k_norm.weight", prefix),
+                format!("layers.{}.k_norm.weight", i),
+            );
 
             // Gemma 4 PLE (Per-Layer Embeddings)
             // Actual GGUF names from unsloth conversion: inp_gate, proj, post_norm
-            map.insert(format!("{}inp_gate.weight", prefix), format!("model.layers.{}.per_layer_input_gate.weight", i));
-            map.insert(format!("{}proj.weight", prefix), format!("model.layers.{}.per_layer_projection.weight", i));
-            map.insert(format!("{}post_norm.weight", prefix), format!("model.layers.{}.post_per_layer_input_norm.weight", i));
+            map.insert(
+                format!("{}inp_gate.weight", prefix),
+                format!("model.layers.{}.per_layer_input_gate.weight", i),
+            );
+            map.insert(
+                format!("{}proj.weight", prefix),
+                format!("model.layers.{}.per_layer_projection.weight", i),
+            );
+            map.insert(
+                format!("{}post_norm.weight", prefix),
+                format!("model.layers.{}.post_per_layer_input_norm.weight", i),
+            );
             // Also map the HuggingFace-style names in case other converters use them
-            map.insert(format!("{}per_layer_input_gate.weight", prefix), format!("model.layers.{}.per_layer_input_gate.weight", i));
-            map.insert(format!("{}per_layer_projection.weight", prefix), format!("model.layers.{}.per_layer_projection.weight", i));
-            map.insert(format!("{}post_per_layer_input_norm.weight", prefix), format!("model.layers.{}.post_per_layer_input_norm.weight", i));
+            map.insert(
+                format!("{}per_layer_input_gate.weight", prefix),
+                format!("model.layers.{}.per_layer_input_gate.weight", i),
+            );
+            map.insert(
+                format!("{}per_layer_projection.weight", prefix),
+                format!("model.layers.{}.per_layer_projection.weight", i),
+            );
+            map.insert(
+                format!("{}post_per_layer_input_norm.weight", prefix),
+                format!("model.layers.{}.post_per_layer_input_norm.weight", i),
+            );
             // Layer scalar / output scale
-            map.insert(format!("{}layer_output_scale.weight", prefix), format!("model.layers.{}.layer_scalar", i));
+            map.insert(
+                format!("{}layer_output_scale.weight", prefix),
+                format!("model.layers.{}.layer_scalar", i),
+            );
         }
 
         // PLE embedding table (not present in GGUF — would need token_embd_per_layer.weight)
-        map.insert("token_embd_per_layer.weight".into(), "model.language_model.embed_tokens_per_layer.weight".into());
+        map.insert(
+            "token_embd_per_layer.weight".into(),
+            "model.language_model.embed_tokens_per_layer.weight".into(),
+        );
 
         map
     }
 
     /// Total parameter count across all tensors.
     pub fn total_parameters(&self) -> usize {
-        self.tensor_infos.values()
+        self.tensor_infos
+            .values()
             .map(|info| info.dimensions.iter().product::<u64>() as usize)
             .sum()
     }
@@ -1097,25 +1216,34 @@ mod tests {
     fn test_standard_name_map() {
         // Create a minimal GGUF file struct
         let mut tensor_infos = HashMap::new();
-        tensor_infos.insert("token_embd.weight".into(), GgufTensorInfo {
-            name: "token_embd.weight".into(),
-            n_dimensions: 2,
-            dimensions: vec![32000, 512],
-            ggml_type: GgmlType::F16,
-            offset: 0,
-        });
-        for i in 0..4 {
-            tensor_infos.insert(format!("blk.{}.attn_q.weight", i), GgufTensorInfo {
-                name: format!("blk.{}.attn_q.weight", i),
+        tensor_infos.insert(
+            "token_embd.weight".into(),
+            GgufTensorInfo {
+                name: "token_embd.weight".into(),
                 n_dimensions: 2,
-                dimensions: vec![512, 512],
-                ggml_type: GgmlType::Q8_0,
+                dimensions: vec![32000, 512],
+                ggml_type: GgmlType::F16,
                 offset: 0,
-            });
+            },
+        );
+        for i in 0..4 {
+            tensor_infos.insert(
+                format!("blk.{}.attn_q.weight", i),
+                GgufTensorInfo {
+                    name: format!("blk.{}.attn_q.weight", i),
+                    n_dimensions: 2,
+                    dimensions: vec![512, 512],
+                    ggml_type: GgmlType::Q8_0,
+                    offset: 0,
+                },
+            );
         }
 
         let mut metadata = HashMap::new();
-        metadata.insert("general.architecture".into(), GgufValue::String("llama".into()));
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("llama".into()),
+        );
 
         let file = GgufFile {
             version: 3,
@@ -1137,8 +1265,14 @@ mod tests {
         assert_eq!(file.infer_vocab_size(), Some(512));
 
         let name_map = file.standard_name_map();
-        assert_eq!(name_map.get("token_embd.weight"), Some(&"embedding.weight".to_string()));
-        assert_eq!(name_map.get("blk.2.attn_q.weight"), Some(&"layers.2.q_proj.weight".to_string()));
+        assert_eq!(
+            name_map.get("token_embd.weight"),
+            Some(&"embedding.weight".to_string())
+        );
+        assert_eq!(
+            name_map.get("blk.2.attn_q.weight"),
+            Some(&"layers.2.q_proj.weight".to_string())
+        );
     }
 
     // Helper: convert f32 to f16 bits (simplified)
@@ -1148,9 +1282,15 @@ mod tests {
         let exp = ((bits >> 23) & 0xFF) as i32;
         let mant = bits & 0x7FFFFF;
 
-        if val == 0.0 { return (sign as u16) << 15; }
-        if val.is_infinite() { return ((sign as u16) << 15) | 0x7C00; }
-        if val.is_nan() { return ((sign as u16) << 15) | 0x7E00; }
+        if val == 0.0 {
+            return (sign as u16) << 15;
+        }
+        if val.is_infinite() {
+            return ((sign as u16) << 15) | 0x7C00;
+        }
+        if val.is_nan() {
+            return ((sign as u16) << 15) | 0x7E00;
+        }
 
         let new_exp = exp - 127 + 15;
         if new_exp <= 0 {

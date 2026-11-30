@@ -95,7 +95,8 @@ impl GpuCapabilities {
         let immediates = features.contains(wgpu::Features::IMMEDIATES);
         let shader_f16 = features.contains(wgpu::Features::SHADER_F16);
         let shader_f64 = features.contains(wgpu::Features::SHADER_F64);
-        let storage_resource_binding_array = features.contains(wgpu::Features::BUFFER_BINDING_ARRAY);
+        let storage_resource_binding_array =
+            features.contains(wgpu::Features::BUFFER_BINDING_ARRAY);
         let norm16 = features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
 
         let max_workgroup_invocations = limits.max_compute_invocations_per_workgroup;
@@ -109,7 +110,8 @@ impl GpuCapabilities {
         let max_bind_groups = limits.max_bind_groups;
 
         // Derived capabilities
-        let can_cooperative_matmul = cooperative_matrix && subgroups && max_workgroup_invocations >= 64;
+        let can_cooperative_matmul =
+            cooperative_matrix && subgroups && max_workgroup_invocations >= 64;
         let can_subgroup_flash_decode = subgroups && subgroup_size >= 8;
         let can_f16_matmul = shader_f16 && float16;
 
@@ -254,7 +256,10 @@ pub enum GpuVendor {
 impl GpuVendor {
     pub fn from_adapter_name(name: &str) -> Self {
         let name_lower = name.to_lowercase();
-        if name_lower.contains("nvidia") || name_lower.contains("geforce") || name_lower.contains("rtx") {
+        if name_lower.contains("nvidia")
+            || name_lower.contains("geforce")
+            || name_lower.contains("rtx")
+        {
             GpuVendor::Nvidia
         } else if name_lower.contains("amd") || name_lower.contains("radeon") {
             GpuVendor::Amd
@@ -310,7 +315,10 @@ impl Capability {
                 info!(event = "gpu_detected", vram_mb = vram, kind = ?kind, vendor = ?cap.vendor, method = "ash", "detected GPU via Vulkan");
             }
             None => {
-                warn!(event = "ash_vram_detection_failed_trying_sysfs", "ash VRAM detection failed, trying sysfs fallback");
+                warn!(
+                    event = "ash_vram_detection_failed_trying_sysfs",
+                    "ash VRAM detection failed, trying sysfs fallback"
+                );
                 match detect_vram_sysfs() {
                     Some((vram, name)) => {
                         cap.vram_mb = vram;
@@ -319,7 +327,10 @@ impl Capability {
                         info!(event = "gpu_detected", vram_mb = vram, vendor = ?cap.vendor, method = "sysfs", "detected GPU VRAM via sysfs");
                     }
                     None => {
-                        warn!(event = "no_gpu_vram_detected_via_any", "No GPU VRAM detected via any method");
+                        warn!(
+                            event = "no_gpu_vram_detected_via_any",
+                            "No GPU VRAM detected via any method"
+                        );
                     }
                 }
             }
@@ -332,8 +343,13 @@ impl Capability {
         cap
     }
 
-    pub fn with_adapter_limits(mut self, limits: &wgpu::Limits, adapter_info: &wgpu::AdapterInfo) -> Self {
-        self.max_compute_workgroup_size = limits.max_compute_workgroup_size_x
+    pub fn with_adapter_limits(
+        mut self,
+        limits: &wgpu::Limits,
+        adapter_info: &wgpu::AdapterInfo,
+    ) -> Self {
+        self.max_compute_workgroup_size = limits
+            .max_compute_workgroup_size_x
             .max(limits.max_compute_workgroup_size_y)
             .max(limits.max_compute_workgroup_size_z);
         self.max_compute_invocations_per_workgroup = limits.max_compute_invocations_per_workgroup;
@@ -353,7 +369,7 @@ impl Capability {
             _ => self.shared_ram_mb,
         }
     }
-    
+
     /// Get vendor-specific compute tuning hints
     pub fn vendor_tuning(&self) -> VendorTuning {
         match self.vendor {
@@ -430,7 +446,8 @@ fn detect_vram_ash() -> Option<(u64, String, GpuKind)> {
     let mut app_info = ash::vk::ApplicationInfo::default();
     app_info.api_version = ash::vk::API_VERSION_1_0;
 
-    let extension_names: Vec<*const std::os::raw::c_char> = vec![ash::ext::debug_utils::NAME.as_ptr()];
+    let extension_names: Vec<*const std::os::raw::c_char> =
+        vec![ash::ext::debug_utils::NAME.as_ptr()];
 
     let create_info = ash::vk::InstanceCreateInfo::default()
         .application_info(&app_info)
@@ -530,7 +547,9 @@ fn detect_vram_sysfs() -> Option<(u64, String)> {
             }
         }
 
-        if let Ok(vram_str) = std::fs::read_to_string("/sys/class/drm/card0/device/mem_info_vram_total") {
+        if let Ok(vram_str) =
+            std::fs::read_to_string("/sys/class/drm/card0/device/mem_info_vram_total")
+        {
             if let Ok(vram_kb) = vram_str.trim().parse::<u64>() {
                 return Some((vram_kb / 1024, "GPU (sysfs)".into()));
             }
@@ -556,18 +575,36 @@ mod tests {
         assert!(!caps.can_subgroup_flash_decode);
         assert!(!caps.can_f16_matmul);
         assert_eq!(caps.recommend_matmul_kernel(), MatmulKernelType::Basic);
-        assert_eq!(caps.recommend_flash_decode_kernel(), FlashDecodeKernelType::Basic);
+        assert_eq!(
+            caps.recommend_flash_decode_kernel(),
+            FlashDecodeKernelType::Basic
+        );
     }
 
     #[test]
     fn test_vendor_from_name() {
-        assert_eq!(GpuVendor::from_adapter_name("NVIDIA GeForce RTX 4090"), GpuVendor::Nvidia);
-        assert_eq!(GpuVendor::from_adapter_name("AMD Radeon RX 7900 XTX"), GpuVendor::Amd);
-        assert_eq!(GpuVendor::from_adapter_name("Intel(R) HD Graphics 530"), GpuVendor::Intel);
+        assert_eq!(
+            GpuVendor::from_adapter_name("NVIDIA GeForce RTX 4090"),
+            GpuVendor::Nvidia
+        );
+        assert_eq!(
+            GpuVendor::from_adapter_name("AMD Radeon RX 7900 XTX"),
+            GpuVendor::Amd
+        );
+        assert_eq!(
+            GpuVendor::from_adapter_name("Intel(R) HD Graphics 530"),
+            GpuVendor::Intel
+        );
         assert_eq!(GpuVendor::from_adapter_name("Apple M2"), GpuVendor::Apple);
-        assert_eq!(GpuVendor::from_adapter_name("Qualcomm Adreno 740"), GpuVendor::Qualcomm);
+        assert_eq!(
+            GpuVendor::from_adapter_name("Qualcomm Adreno 740"),
+            GpuVendor::Qualcomm
+        );
         assert_eq!(GpuVendor::from_adapter_name("Mesa Intel"), GpuVendor::Intel);
-        assert_eq!(GpuVendor::from_adapter_name("Unknown GPU"), GpuVendor::Unknown);
+        assert_eq!(
+            GpuVendor::from_adapter_name("Unknown GPU"),
+            GpuVendor::Unknown
+        );
     }
 
     #[test]
@@ -597,7 +634,10 @@ mod tests {
         };
 
         assert_eq!(caps.recommend_matmul_kernel(), MatmulKernelType::F16Tiled);
-        assert_eq!(caps.recommend_flash_decode_kernel(), FlashDecodeKernelType::SubgroupOptimized);
+        assert_eq!(
+            caps.recommend_flash_decode_kernel(),
+            FlashDecodeKernelType::SubgroupOptimized
+        );
     }
 
     #[test]
@@ -626,8 +666,14 @@ mod tests {
             adapter_name: "Intel Arc A770".to_string(),
         };
 
-        assert_eq!(caps.recommend_matmul_kernel(), MatmulKernelType::CooperativeMatrix);
-        assert_eq!(caps.recommend_flash_decode_kernel(), FlashDecodeKernelType::SubgroupOptimized);
+        assert_eq!(
+            caps.recommend_matmul_kernel(),
+            MatmulKernelType::CooperativeMatrix
+        );
+        assert_eq!(
+            caps.recommend_flash_decode_kernel(),
+            FlashDecodeKernelType::SubgroupOptimized
+        );
     }
 
     #[test]

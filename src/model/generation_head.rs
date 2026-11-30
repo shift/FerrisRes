@@ -29,7 +29,11 @@ pub struct VisionHeadConfig {
 
 impl VisionHeadConfig {
     pub fn new(hidden_dim: usize, codebook_size: usize, grid_size: usize) -> Self {
-        Self { hidden_dim, codebook_size, grid_size }
+        Self {
+            hidden_dim,
+            codebook_size,
+            grid_size,
+        }
     }
 
     /// Total tokens per image.
@@ -68,14 +72,22 @@ impl VisionHead {
             })
             .collect();
         let bias = vec![0.0; cs];
-        Self { config, weight, bias }
+        Self {
+            config,
+            weight,
+            bias,
+        }
     }
 
     /// Create with pre-trained weights.
     pub fn with_weights(config: VisionHeadConfig, weight: Vec<f32>, bias: Vec<f32>) -> Self {
         assert_eq!(weight.len(), config.hidden_dim * config.codebook_size);
         assert_eq!(bias.len(), config.codebook_size);
-        Self { config, weight, bias }
+        Self {
+            config,
+            weight,
+            bias,
+        }
     }
 
     /// Forward pass for a single position → [codebook_size] logits.
@@ -107,24 +119,34 @@ impl VisionHead {
     /// Progressive decode: yield rows of `grid_size` token indices.
     pub fn decode_progressive(&self, hiddens: &[Vec<f32>]) -> Vec<Vec<usize>> {
         let gs = self.config.grid_size;
-        hiddens.chunks(gs).map(|row| {
-            row.iter().map(|h| argmax(&self.forward(h))).collect()
-        }).collect()
+        hiddens
+            .chunks(gs)
+            .map(|row| row.iter().map(|h| argmax(&self.forward(h))).collect())
+            .collect()
     }
 
     /// Convert flat tokens → 2D grid.
     pub fn tokens_to_grid(&self, tokens: &[usize]) -> Vec<Vec<usize>> {
-        tokens.chunks(self.config.grid_size).map(|r| r.to_vec()).collect()
+        tokens
+            .chunks(self.config.grid_size)
+            .map(|r| r.to_vec())
+            .collect()
     }
 
     /// Config accessor.
-    pub fn config(&self) -> &VisionHeadConfig { &self.config }
+    pub fn config(&self) -> &VisionHeadConfig {
+        &self.config
+    }
 
     /// Weight accessor (for serialization).
-    pub fn weight(&self) -> &[f32] { &self.weight }
+    pub fn weight(&self) -> &[f32] {
+        &self.weight
+    }
 
     /// Bias accessor (for serialization).
-    pub fn bias(&self) -> &[f32] { &self.bias }
+    pub fn bias(&self) -> &[f32] {
+        &self.bias
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -144,7 +166,11 @@ pub struct SpeechHeadConfig {
 
 impl SpeechHeadConfig {
     pub fn new(hidden_dim: usize, num_codebooks: usize, codebook_size: usize) -> Self {
-        Self { hidden_dim, num_codebooks, codebook_size }
+        Self {
+            hidden_dim,
+            num_codebooks,
+            codebook_size,
+        }
     }
 
     /// Default EnCodec-compatible config.
@@ -183,10 +209,12 @@ impl SpeechHead {
                     .collect()
             })
             .collect();
-        let biases = (0..nc)
-            .map(|_| vec![0.0f32; cs])
-            .collect();
-        Self { config, weights, biases }
+        let biases = (0..nc).map(|_| vec![0.0f32; cs]).collect();
+        Self {
+            config,
+            weights,
+            biases,
+        }
     }
 
     /// Forward: predict all codebook logits for one frame.
@@ -196,15 +224,19 @@ impl SpeechHead {
         debug_assert_eq!(hidden.len(), self.config.hidden_dim);
         let hd = self.config.hidden_dim;
         let cs = self.config.codebook_size;
-        self.weights.iter().zip(self.biases.iter()).map(|(w, b)| {
-            let mut logits = b.clone();
-            for c in 0..cs {
-                for h in 0..hd {
-                    logits[c] += hidden[h] * w[h * cs + c];
+        self.weights
+            .iter()
+            .zip(self.biases.iter())
+            .map(|(w, b)| {
+                let mut logits = b.clone();
+                for c in 0..cs {
+                    for h in 0..hd {
+                        logits[c] += hidden[h] * w[h * cs + c];
+                    }
                 }
-            }
-            logits
-        }).collect()
+                logits
+            })
+            .collect()
     }
 
     /// Forward for a sequence of frames → [num_frames × num_codebooks × codebook_size].
@@ -214,19 +246,26 @@ impl SpeechHead {
 
     /// Greedy decode → [num_frames × num_codebooks] token indices.
     pub fn decode_greedy(&self, hiddens: &[Vec<f32>]) -> Vec<Vec<usize>> {
-        hiddens.iter().map(|h| {
-            self.forward(h).iter().map(|cb| argmax(cb)).collect()
-        }).collect()
+        hiddens
+            .iter()
+            .map(|h| self.forward(h).iter().map(|cb| argmax(cb)).collect())
+            .collect()
     }
 
     /// Config accessor.
-    pub fn config(&self) -> &SpeechHeadConfig { &self.config }
+    pub fn config(&self) -> &SpeechHeadConfig {
+        &self.config
+    }
 
     /// Number of codebooks.
-    pub fn num_codebooks(&self) -> usize { self.config.num_codebooks }
+    pub fn num_codebooks(&self) -> usize {
+        self.config.num_codebooks
+    }
 
     /// Codebook size.
-    pub fn codebook_size(&self) -> usize { self.config.codebook_size }
+    pub fn codebook_size(&self) -> usize {
+        self.config.codebook_size
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +320,14 @@ impl VideoHeadConfig {
         fps: f32,
         iframe_interval: usize,
     ) -> Self {
-        Self { hidden_dim, codebook_size, residual_codebook_size, grid_size, fps, iframe_interval }
+        Self {
+            hidden_dim,
+            codebook_size,
+            residual_codebook_size,
+            grid_size,
+            fps,
+            iframe_interval,
+        }
     }
 
     /// Default: 30 fps, I-frame every 30 frames (1 second).
@@ -341,40 +387,69 @@ impl VideoHead {
     }
 
     /// Generate a single frame's token sequence.
-    pub fn generate_frame(&mut self, hiddens: &[Vec<f32>], frame_idx: usize) -> GeneratedVideoFrame {
+    pub fn generate_frame(
+        &mut self,
+        hiddens: &[Vec<f32>],
+        frame_idx: usize,
+    ) -> GeneratedVideoFrame {
         let is_iframe = frame_idx % self.config.iframe_interval == 0;
-        let frame_type = if is_iframe { VideoFrameType::IFrame } else { VideoFrameType::PFrame };
+        let frame_type = if is_iframe {
+            VideoFrameType::IFrame
+        } else {
+            VideoFrameType::PFrame
+        };
         let timestamp = frame_idx as f32 / self.config.fps;
         let hd = self.config.hidden_dim;
 
         let tokens: Vec<usize> = if is_iframe {
             let cs = self.config.codebook_size;
-            hiddens.iter().map(|h| {
-                let best = (0..cs).map(|c| {
-                    let mut s = 0.0f32;
-                    for d in 0..hd { s += h[d] * self.iframe_proj[d * cs + c]; }
-                    (c, s)
-                }).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-                best.map(|(i, _)| i).unwrap_or(0)
-            }).collect()
+            hiddens
+                .iter()
+                .map(|h| {
+                    let best = (0..cs)
+                        .map(|c| {
+                            let mut s = 0.0f32;
+                            for d in 0..hd {
+                                s += h[d] * self.iframe_proj[d * cs + c];
+                            }
+                            (c, s)
+                        })
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                    best.map(|(i, _)| i).unwrap_or(0)
+                })
+                .collect()
         } else {
             let rcs = self.config.residual_codebook_size;
-            hiddens.iter().map(|h| {
-                let best = (0..rcs).map(|c| {
-                    let mut s = self.pframe_bias[c];
-                    for d in 0..hd { s += h[d] * self.pframe_proj[d * rcs + c]; }
-                    (c, s)
-                }).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-                best.map(|(i, _)| i).unwrap_or(0)
-            }).collect()
+            hiddens
+                .iter()
+                .map(|h| {
+                    let best = (0..rcs)
+                        .map(|c| {
+                            let mut s = self.pframe_bias[c];
+                            for d in 0..hd {
+                                s += h[d] * self.pframe_proj[d * rcs + c];
+                            }
+                            (c, s)
+                        })
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                    best.map(|(i, _)| i).unwrap_or(0)
+                })
+                .collect()
         };
 
         self.last_frame_tokens = Some(tokens.clone());
-        GeneratedVideoFrame { tokens, frame_type, frame_idx, timestamp }
+        GeneratedVideoFrame {
+            tokens,
+            frame_type,
+            frame_idx,
+            timestamp,
+        }
     }
 
     /// Config accessor.
-    pub fn config(&self) -> &VideoHeadConfig { &self.config }
+    pub fn config(&self) -> &VideoHeadConfig {
+        &self.config
+    }
 
     /// Last generated frame tokens.
     pub fn last_frame_tokens(&self) -> Option<&[usize]> {
@@ -411,12 +486,21 @@ impl VideoStreamReconstructor {
         grid_size: usize,
         embed_dim: usize,
     ) -> Self {
-        Self { iframe_codebook, pframe_codebook, grid_size, last_frame: None, embed_dim }
+        Self {
+            iframe_codebook,
+            pframe_codebook,
+            grid_size,
+            last_frame: None,
+            embed_dim,
+        }
     }
 
     /// Create with synthetic codebooks for testing.
     pub fn new_synthetic(
-        grid_size: usize, codebook_size: usize, residual_size: usize, embed_dim: usize,
+        grid_size: usize,
+        codebook_size: usize,
+        residual_size: usize,
+        embed_dim: usize,
     ) -> Self {
         let iframe_codebook: Vec<f32> = (0..codebook_size * embed_dim)
             .map(|i| (i as f32 * 0.1).sin() * 0.5)
@@ -445,10 +529,14 @@ impl VideoStreamReconstructor {
                 recon
             }
             VideoFrameType::PFrame => {
-                let mut recon = self.last_frame.clone()
+                let mut recon = self
+                    .last_frame
+                    .clone()
                     .unwrap_or_else(|| vec![0.0; gs2 * self.embed_dim]);
                 for (i, &token) in frame.tokens.iter().enumerate() {
-                    if i * self.embed_dim + self.embed_dim > recon.len() { break; }
+                    if i * self.embed_dim + self.embed_dim > recon.len() {
+                        break;
+                    }
                     let off = token * self.embed_dim;
                     for d in 0..self.embed_dim {
                         recon[i * self.embed_dim + d] +=
@@ -462,7 +550,9 @@ impl VideoStreamReconstructor {
     }
 
     /// Reset state (new video).
-    pub fn reset(&mut self) { self.last_frame = None; }
+    pub fn reset(&mut self) {
+        self.last_frame = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -471,7 +561,9 @@ impl VideoStreamReconstructor {
 
 /// Argmax: index of the maximum value.
 fn argmax(values: &[f32]) -> usize {
-    values.iter().enumerate()
+    values
+        .iter()
+        .enumerate()
         .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
         .unwrap_or(0)
@@ -485,7 +577,9 @@ fn argmax(values: &[f32]) -> usize {
 mod tests {
     use super::*;
 
-    fn make_hidden(dim: usize, value: f32) -> Vec<f32> { vec![value; dim] }
+    fn make_hidden(dim: usize, value: f32) -> Vec<f32> {
+        vec![value; dim]
+    }
 
     // -- VisionHead --
 
@@ -631,10 +725,22 @@ mod tests {
     fn test_video_head_iframe_interval() {
         let mut head = VideoHead::new(VideoHeadConfig::new(32, 64, 32, 4, 30.0, 5));
         let h: Vec<Vec<f32>> = (0..16).map(|_| make_hidden(32, 0.5)).collect();
-        assert_eq!(head.generate_frame(&h, 0).frame_type, VideoFrameType::IFrame);
-        assert_eq!(head.generate_frame(&h, 4).frame_type, VideoFrameType::PFrame);
-        assert_eq!(head.generate_frame(&h, 5).frame_type, VideoFrameType::IFrame);
-        assert_eq!(head.generate_frame(&h, 10).frame_type, VideoFrameType::IFrame);
+        assert_eq!(
+            head.generate_frame(&h, 0).frame_type,
+            VideoFrameType::IFrame
+        );
+        assert_eq!(
+            head.generate_frame(&h, 4).frame_type,
+            VideoFrameType::PFrame
+        );
+        assert_eq!(
+            head.generate_frame(&h, 5).frame_type,
+            VideoFrameType::IFrame
+        );
+        assert_eq!(
+            head.generate_frame(&h, 10).frame_type,
+            VideoFrameType::IFrame
+        );
     }
 
     // -- VideoStreamReconstructor --
@@ -645,7 +751,8 @@ mod tests {
         let frame = GeneratedVideoFrame {
             tokens: (0..16).collect(),
             frame_type: VideoFrameType::IFrame,
-            frame_idx: 0, timestamp: 0.0,
+            frame_idx: 0,
+            timestamp: 0.0,
         };
         let pixels = recon.reconstruct(&frame);
         assert_eq!(pixels.len(), 16 * 8);
@@ -656,12 +763,16 @@ mod tests {
         let mut recon = VideoStreamReconstructor::new_synthetic(4, 64, 32, 8);
         let iframe = GeneratedVideoFrame {
             tokens: (0..16).collect(),
-            frame_type: VideoFrameType::IFrame, frame_idx: 0, timestamp: 0.0,
+            frame_type: VideoFrameType::IFrame,
+            frame_idx: 0,
+            timestamp: 0.0,
         };
         let i_pixels = recon.reconstruct(&iframe);
         let pframe = GeneratedVideoFrame {
             tokens: vec![0; 16],
-            frame_type: VideoFrameType::PFrame, frame_idx: 1, timestamp: 1.0 / 30.0,
+            frame_type: VideoFrameType::PFrame,
+            frame_idx: 1,
+            timestamp: 1.0 / 30.0,
         };
         let p_pixels = recon.reconstruct(&pframe);
         // P-frame should differ (residual added)
@@ -674,7 +785,9 @@ mod tests {
         // P-frame without prior I-frame — should not panic
         let pframe = GeneratedVideoFrame {
             tokens: vec![0; 16],
-            frame_type: VideoFrameType::PFrame, frame_idx: 0, timestamp: 0.0,
+            frame_type: VideoFrameType::PFrame,
+            frame_idx: 0,
+            timestamp: 0.0,
         };
         let pixels = recon.reconstruct(&pframe);
         assert_eq!(pixels.len(), 16 * 8);
@@ -684,7 +797,10 @@ mod tests {
     fn test_reconstructor_reset() {
         let mut recon = VideoStreamReconstructor::new_synthetic(4, 64, 32, 8);
         let f = GeneratedVideoFrame {
-            tokens: vec![0; 16], frame_type: VideoFrameType::IFrame, frame_idx: 0, timestamp: 0.0,
+            tokens: vec![0; 16],
+            frame_type: VideoFrameType::IFrame,
+            frame_idx: 0,
+            timestamp: 0.0,
         };
         recon.reconstruct(&f);
         recon.reset();

@@ -1,22 +1,22 @@
-use std::cell::RefCell;
-use std::sync::Arc;
-use wgpu::{Device, Queue};
-use crate::compute::GpuBuffer;
-use crate::compute::kernels::matmul::MatMulOp;
-use crate::compute::kernels::rmsnorm::RmsNormOp;
-use crate::compute::kernels::softmax::SoftmaxOp;
-use crate::compute::kernels::elementwise::ElementWiseOp;
-use crate::compute::kernels::rope::RopeOp;
-use crate::compute::kernels::flash_decode::FlashDecodeOp;
 use crate::compute::kernels::causal_mask::CausalMaskOp;
-use crate::compute::kernels::prefill_attn::PrefillAttnOp;
+use crate::compute::kernels::elementwise::ElementWiseOp;
+use crate::compute::kernels::flash_decode::FlashDecodeOp;
 use crate::compute::kernels::inter_block::InterBlockAttentionOp;
+use crate::compute::kernels::matmul::MatMulOp;
+use crate::compute::kernels::prefill_attn::PrefillAttnOp;
+use crate::compute::kernels::rmsnorm::RmsNormOp;
+use crate::compute::kernels::rope::RopeOp;
+use crate::compute::kernels::softmax::SoftmaxOp;
+use crate::compute::GpuBuffer;
+use crate::error::Result;
+use crate::inference::kv_cache::LayerKVCache;
 use crate::model::config::BlockAttnResConfig;
 use crate::model::linear::Linear;
 use crate::model::moe_linear::MoELinear;
-use crate::inference::kv_cache::LayerKVCache;
 use crate::training::{CheckpointGranularity, CheckpointStore};
-use crate::error::Result;
+use std::cell::RefCell;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 const HEAD_WEIGHT_MUL_WGSL: &str = r#"
     struct Params {
@@ -120,7 +120,10 @@ impl HeadWeightMulOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        Self { pipeline, bind_group_layout }
+        Self {
+            pipeline,
+            bind_group_layout,
+        }
     }
 }
 
@@ -203,8 +206,11 @@ impl BlockAttnResLayer {
         layer_number: usize,
     ) -> Result<Self> {
         Self::new_with_params(
-            device, queue, config, layer_number,
-            1,      // num_kv_heads
+            device,
+            queue,
+            config,
+            layer_number,
+            1,                                          // num_kv_heads
             config.hidden_dim / config.attention_heads, // head_dim
             config.intermediate_dim,
             10000.0, // rope_theta
@@ -252,51 +258,79 @@ impl BlockAttnResLayer {
         let post_ffn_norm = RmsNormOp::new(&device)?;
 
         let q_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            config.hidden_dim, q_dim, false,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            config.hidden_dim,
+            q_dim,
+            false,
         )?;
         let k_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            config.hidden_dim, kv_dim, false,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            config.hidden_dim,
+            kv_dim,
+            false,
         )?;
         let v_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            config.hidden_dim, kv_dim, false,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            config.hidden_dim,
+            kv_dim,
+            false,
         )?;
         let out_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            q_dim, config.hidden_dim, false,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            q_dim,
+            config.hidden_dim,
+            false,
         )?;
 
         let (ff_up, ff_gate, ff_down, moe_linear) = if config.use_moe {
             let moe = MoELinear::new(
-                &device, &queue,
-                config.hidden_dim, intermediate_dim,
-                config.num_experts, config.top_k,
+                &device,
+                &queue,
+                config.hidden_dim,
+                intermediate_dim,
+                config.num_experts,
+                config.top_k,
             )?;
             (None, None, None, Some(RefCell::new(moe)))
         } else {
             let gate = Linear::new(
-                Arc::clone(&device), Arc::clone(&queue),
-                config.hidden_dim, intermediate_dim, false,
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                config.hidden_dim,
+                intermediate_dim,
+                false,
             )?;
             let up = Linear::new(
-                Arc::clone(&device), Arc::clone(&queue),
-                config.hidden_dim, intermediate_dim, false,
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                config.hidden_dim,
+                intermediate_dim,
+                false,
             )?;
             let down = Linear::new(
-                Arc::clone(&device), Arc::clone(&queue),
-                intermediate_dim, config.hidden_dim, false,
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                intermediate_dim,
+                config.hidden_dim,
+                false,
             )?;
             (Some(up), Some(gate), Some(down), None)
         };
 
         let pseudo_query_bytes = config.hidden_dim * std::mem::size_of::<f32>();
-        let pseudo_query = GpuBuffer::zeros(&device, &queue, pseudo_query_bytes, Some("Pseudo Query"))?;
+        let pseudo_query =
+            GpuBuffer::zeros(&device, &queue, pseudo_query_bytes, Some("Pseudo Query"))?;
 
         let attn_res_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            config.hidden_dim, 2 * config.hidden_dim, false,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            config.hidden_dim,
+            2 * config.hidden_dim,
+            false,
         )?;
 
         let elementwise = ElementWiseOp::new(&device, &queue);
@@ -311,7 +345,10 @@ impl BlockAttnResLayer {
 
         tracing::info!(
             "BlockAttnResLayer {} created: heads={} kv_heads={} head_dim={}",
-            layer_number, num_heads, num_kv_heads, head_dim
+            layer_number,
+            num_heads,
+            num_kv_heads,
+            head_dim
         );
 
         Ok(Self {
@@ -324,13 +361,20 @@ impl BlockAttnResLayer {
 
             // Attention
             attn_norm,
-            q_proj, k_proj, v_proj, out_proj,
-            q_norm, k_norm, v_norm,
+            q_proj,
+            k_proj,
+            v_proj,
+            out_proj,
+            q_norm,
+            k_norm,
+            v_norm,
             post_attn_norm,
 
             // FFN
             ff_norm,
-            ff_up, ff_gate, ff_down,
+            ff_up,
+            ff_gate,
+            ff_down,
             moe_linear,
             post_ffn_norm,
 
@@ -377,12 +421,7 @@ impl BlockAttnResLayer {
     }
 
     /// Set PLE weights (feature 6).
-    pub fn set_ple(
-        &mut self,
-        gate: Linear,
-        projection: Linear,
-        post_norm: RmsNormOp,
-    ) {
+    pub fn set_ple(&mut self, gate: Linear, projection: Linear, post_norm: RmsNormOp) {
         self.ple_input_gate = Some(gate);
         self.ple_projection = Some(projection);
         self.ple_post_norm = Some(post_norm);
@@ -452,12 +491,19 @@ impl BlockAttnResLayer {
     ) -> Result<()> {
         tracing::debug!(
             "BlockAttnResLayer::forward_intra_block layer={} batch={} heads={}",
-            self.layer_number, batch_size, self.num_heads
+            self.layer_number,
+            batch_size,
+            self.num_heads
         );
 
         if checkpoint_granularity == CheckpointGranularity::PerBlock {
             if let Some(store) = checkpoint_store {
-                store.save(encoder, self.layer_number, "hidden_states_input", hidden_states)?;
+                store.save(
+                    encoder,
+                    self.layer_number,
+                    "hidden_states_input",
+                    hidden_states,
+                )?;
             }
         }
 
@@ -474,8 +520,13 @@ impl BlockAttnResLayer {
             Some("intra_normed"),
         )?;
         self.attn_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            hidden_states, &normed, batch_size, hidden_dim,
+            &self.device,
+            &self.queue,
+            encoder,
+            hidden_states,
+            &normed,
+            batch_size,
+            hidden_dim,
         )?;
 
         // 2. Q, K, V projections (with per-layer dims)
@@ -502,26 +553,35 @@ impl BlockAttnResLayer {
         self.v_proj.forward(encoder, &normed, &v_buf, batch_size)?;
 
         // 3. Per-head Q/K/V RMSNorm (Gemma 4 features 3-4)
-        let q_normed = GpuBuffer::new(
-            &self.device, q_buf.size() as usize, Some("intra_q_normed"),
-        )?;
-        let k_normed = GpuBuffer::new(
-            &self.device, k_buf.size() as usize, Some("intra_k_normed"),
-        )?;
-        let v_normed = GpuBuffer::new(
-            &self.device, v_buf.size() as usize, Some("intra_v_normed"),
-        )?;
+        let q_normed = GpuBuffer::new(&self.device, q_buf.size() as usize, Some("intra_q_normed"))?;
+        let k_normed = GpuBuffer::new(&self.device, k_buf.size() as usize, Some("intra_k_normed"))?;
+        let v_normed = GpuBuffer::new(&self.device, v_buf.size() as usize, Some("intra_v_normed"))?;
         self.q_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &q_buf, &q_normed, batch_size, q_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &q_buf,
+            &q_normed,
+            batch_size,
+            q_dim as u32,
         )?;
         self.k_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &k_buf, &k_normed, batch_size, kv_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &k_buf,
+            &k_normed,
+            batch_size,
+            kv_dim as u32,
         )?;
         self.v_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &v_buf, &v_normed, batch_size, kv_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &v_buf,
+            &v_normed,
+            batch_size,
+            kv_dim as u32,
         )?;
 
         // 4. Scaled dot-product attention (seq_len=1 intra-block)
@@ -534,19 +594,31 @@ impl BlockAttnResLayer {
             Some("intra_attn_scores"),
         )?;
         self.matmul.dispatch(
-            encoder, &q_normed, &k_normed, &scores,
-            batch_size * num_heads, head_dim, 1u32,
+            encoder,
+            &q_normed,
+            &k_normed,
+            &scores,
+            batch_size * num_heads,
+            head_dim,
+            1u32,
         )?;
 
         let scale_factor = 1.0f32 / (self.head_dim as f32).sqrt();
-        self.elementwise.dispatch_scale(encoder, &scores, &scores, scale_factor, batch_size * num_heads)?;
+        self.elementwise.dispatch_scale(
+            encoder,
+            &scores,
+            &scores,
+            scale_factor,
+            batch_size * num_heads,
+        )?;
 
         let attn_weights = GpuBuffer::new(
             &self.device,
             batch_size as usize * self.num_heads * std::mem::size_of::<f32>(),
             Some("intra_attn_weights"),
         )?;
-        self.softmax.dispatch(encoder, &scores, &attn_weights, batch_size, num_heads)?;
+        self.softmax
+            .dispatch(encoder, &scores, &attn_weights, batch_size, num_heads)?;
 
         let attn_out = GpuBuffer::new(
             &self.device,
@@ -554,8 +626,13 @@ impl BlockAttnResLayer {
             Some("intra_attn_out"),
         )?;
         self.dispatch_head_weight_mul(
-            encoder, &attn_weights, &v_normed, &attn_out,
-            batch_size, num_heads, head_dim,
+            encoder,
+            &attn_weights,
+            &v_normed,
+            &attn_out,
+            batch_size,
+            num_heads,
+            head_dim,
         )?;
 
         // 5. Output projection
@@ -564,20 +641,35 @@ impl BlockAttnResLayer {
             numel as usize * std::mem::size_of::<f32>(),
             Some("intra_proj_out"),
         )?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, batch_size)?;
+        self.out_proj
+            .forward(encoder, &attn_out, &proj_out, batch_size)?;
 
         // 6. Post-attention RMSNorm + layer scalar + residual (features 1, 5)
         let post_attn = GpuBuffer::new(
-            &self.device, proj_out.size() as usize, Some("intra_post_attn"),
+            &self.device,
+            proj_out.size() as usize,
+            Some("intra_post_attn"),
         )?;
         self.post_attn_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &proj_out, &post_attn, batch_size, hidden_dim,
+            &self.device,
+            &self.queue,
+            encoder,
+            &proj_out,
+            &post_attn,
+            batch_size,
+            hidden_dim,
         )?;
         if (self.layer_scalar - 1.0).abs() > 1e-8 {
-            self.elementwise.dispatch_scale(encoder, &post_attn, &post_attn, self.layer_scalar, numel)?;
+            self.elementwise.dispatch_scale(
+                encoder,
+                &post_attn,
+                &post_attn,
+                self.layer_scalar,
+                numel,
+            )?;
         }
-        self.elementwise.dispatch_add(encoder, hidden_states, &post_attn, output, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, hidden_states, &post_attn, output, numel)?;
 
         // --- Feed-Forward Network ---
 
@@ -588,8 +680,13 @@ impl BlockAttnResLayer {
             Some("intra_ff_normed"),
         )?;
         self.ff_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            output, &ff_normed, batch_size, hidden_dim,
+            &self.device,
+            &self.queue,
+            encoder,
+            output,
+            &ff_normed,
+            batch_size,
+            hidden_dim,
         )?;
 
         // 8. FFN with gated activation (feature 10: GELU vs ReLU)
@@ -598,16 +695,30 @@ impl BlockAttnResLayer {
             let ff_out = moe_ref.forward(encoder, &ff_normed, batch_size as usize)?;
 
             let post_ffn = GpuBuffer::new(
-                &self.device, ff_out.size() as usize, Some("intra_post_ffn_moe"),
+                &self.device,
+                ff_out.size() as usize,
+                Some("intra_post_ffn_moe"),
             )?;
             self.post_ffn_norm.dispatch(
-                &self.device, &self.queue, encoder,
-                ff_out, &post_ffn, batch_size, hidden_dim,
+                &self.device,
+                &self.queue,
+                encoder,
+                ff_out,
+                &post_ffn,
+                batch_size,
+                hidden_dim,
             )?;
             if (self.layer_scalar - 1.0).abs() > 1e-8 {
-                self.elementwise.dispatch_scale(encoder, &post_ffn, &post_ffn, self.layer_scalar, numel)?;
+                self.elementwise.dispatch_scale(
+                    encoder,
+                    &post_ffn,
+                    &post_ffn,
+                    self.layer_scalar,
+                    numel,
+                )?;
             }
-            self.elementwise.dispatch_add(encoder, output, &post_ffn, output, numel)?;
+            self.elementwise
+                .dispatch_add(encoder, output, &post_ffn, output, numel)?;
         } else {
             let ff_gate_buf = GpuBuffer::new(
                 &self.device,
@@ -620,8 +731,16 @@ impl BlockAttnResLayer {
                 Some("intra_ff_up"),
             )?;
 
-            self.ff_gate.as_ref().unwrap().forward(encoder, &ff_normed, &ff_gate_buf, batch_size)?;
-            self.ff_up.as_ref().unwrap().forward(encoder, &ff_normed, &ff_up_buf, batch_size)?;
+            self.ff_gate.as_ref().unwrap().forward(
+                encoder,
+                &ff_normed,
+                &ff_gate_buf,
+                batch_size,
+            )?;
+            self.ff_up
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_normed, &ff_up_buf, batch_size)?;
 
             // Activation: act(up). Use a separate buffer: a read-only and a
             // read-write binding of the same buffer in one dispatch is invalid.
@@ -632,16 +751,26 @@ impl BlockAttnResLayer {
             )?;
             if self.use_gelu {
                 self.elementwise.dispatch_gelu(
-                    encoder, &ff_up_buf, &ff_act, batch_size * intermediate_dim,
+                    encoder,
+                    &ff_up_buf,
+                    &ff_act,
+                    batch_size * intermediate_dim,
                 )?;
             } else {
                 self.elementwise.dispatch_relu(
-                    encoder, &ff_up_buf, &ff_act, batch_size * intermediate_dim,
+                    encoder,
+                    &ff_up_buf,
+                    &ff_act,
+                    batch_size * intermediate_dim,
                 )?;
             }
             // Gated: gate * act(up), written back into ff_up_buf (not read here).
             self.elementwise.dispatch_mul(
-                encoder, &ff_gate_buf, &ff_act, &ff_up_buf, batch_size * intermediate_dim,
+                encoder,
+                &ff_gate_buf,
+                &ff_act,
+                &ff_up_buf,
+                batch_size * intermediate_dim,
             )?;
 
             let ff_out = GpuBuffer::new(
@@ -649,23 +778,38 @@ impl BlockAttnResLayer {
                 numel as usize * std::mem::size_of::<f32>(),
                 Some("intra_ff_out"),
             )?;
-            self.ff_down.as_ref().unwrap().forward(encoder, &ff_up_buf, &ff_out, batch_size)?;
+            self.ff_down
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_up_buf, &ff_out, batch_size)?;
 
             // Post-FFN RMSNorm + layer scalar + residual (features 2, 5)
-            let post_ffn = GpuBuffer::new(
-                &self.device, ff_out.size() as usize, Some("intra_post_ffn"),
-            )?;
+            let post_ffn =
+                GpuBuffer::new(&self.device, ff_out.size() as usize, Some("intra_post_ffn"))?;
             self.post_ffn_norm.dispatch(
-                &self.device, &self.queue, encoder,
-                &ff_out, &post_ffn, batch_size, hidden_dim,
+                &self.device,
+                &self.queue,
+                encoder,
+                &ff_out,
+                &post_ffn,
+                batch_size,
+                hidden_dim,
             )?;
             if (self.layer_scalar - 1.0).abs() > 1e-8 {
-                self.elementwise.dispatch_scale(encoder, &post_ffn, &post_ffn, self.layer_scalar, numel)?;
+                self.elementwise.dispatch_scale(
+                    encoder,
+                    &post_ffn,
+                    &post_ffn,
+                    self.layer_scalar,
+                    numel,
+                )?;
             }
-            self.elementwise.dispatch_add(encoder, output, &post_ffn, output, numel)?;
+            self.elementwise
+                .dispatch_add(encoder, output, &post_ffn, output, numel)?;
         }
 
-        self.elementwise.dispatch_add(encoder, partial_sum, output, partial_sum, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, partial_sum, output, partial_sum, numel)?;
 
         tracing::debug!(
             "BlockAttnResLayer::forward_intra_block layer={} complete",
@@ -701,11 +845,7 @@ impl BlockAttnResLayer {
         let intermediate_dim = self.intermediate_dim as u32;
         let f32_size = std::mem::size_of::<f32>();
 
-        let normed = GpuBuffer::new(
-            &self.device,
-            hidden_dim * f32_size,
-            Some("decode_normed"),
-        )?;
+        let normed = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_normed"))?;
         self.attn_norm.dispatch(
             &self.device,
             &self.queue,
@@ -727,12 +867,15 @@ impl BlockAttnResLayer {
 
         let rope_q = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_rope_q"))?;
         let rope_k = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_rope_k"))?;
-        self.rope.dispatch_with_offset(encoder, &q_buf, &rope_q, 1u32, num_heads, head_dim, pos)?;
-        self.rope.dispatch_with_offset(encoder, &k_buf, &rope_k, 1u32, num_heads, head_dim, pos)?;
+        self.rope
+            .dispatch_with_offset(encoder, &q_buf, &rope_q, 1u32, num_heads, head_dim, pos)?;
+        self.rope
+            .dispatch_with_offset(encoder, &k_buf, &rope_k, 1u32, num_heads, head_dim, pos)?;
 
         let new_len = kv_cache.update(encoder, &rope_k, &v_buf)?;
 
-        let attn_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_attn_out"))?;
+        let attn_out =
+            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_attn_out"))?;
         self.flash_decode.dispatch(
             encoder,
             &rope_q,
@@ -744,13 +887,28 @@ impl BlockAttnResLayer {
             head_dim,
         )?;
 
-        let proj_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_proj_out"))?;
+        let proj_out =
+            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_proj_out"))?;
         self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
 
-        let residual1 = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_residual1"))?;
-        self.elementwise.dispatch_add(encoder, hidden_states, &proj_out, &residual1, hidden_dim as u32)?;
+        let residual1 = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_residual1"),
+        )?;
+        self.elementwise.dispatch_add(
+            encoder,
+            hidden_states,
+            &proj_out,
+            &residual1,
+            hidden_dim as u32,
+        )?;
 
-        let ff_normed = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_ff_normed"))?;
+        let ff_normed = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_ff_normed"),
+        )?;
         self.ff_norm.dispatch(
             &self.device,
             &self.queue,
@@ -766,26 +924,46 @@ impl BlockAttnResLayer {
         if let Some(ref moe) = self.moe_linear {
             let mut moe_ref = moe.borrow_mut();
             let ff_out = moe_ref.forward(encoder, &ff_normed, 1)?;
-            self.elementwise.dispatch_add(encoder, &residual1, ff_out, &output, hidden_dim as u32)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &residual1,
+                ff_out,
+                &output,
+                hidden_dim as u32,
+            )?;
         } else {
             let ff_hidden = GpuBuffer::new(
                 &self.device,
                 self.intermediate_dim * f32_size,
                 Some("decode_ff_hidden"),
             )?;
-            self.ff_up.as_ref().unwrap().forward(encoder, &ff_normed, &ff_hidden, 1u32)?;
+            self.ff_up
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_normed, &ff_hidden, 1u32)?;
 
             let ff_relu = GpuBuffer::new(
                 &self.device,
                 self.intermediate_dim * f32_size,
                 Some("decode_ff_relu"),
             )?;
-            self.elementwise.dispatch_relu(encoder, &ff_hidden, &ff_relu, intermediate_dim)?;
+            self.elementwise
+                .dispatch_relu(encoder, &ff_hidden, &ff_relu, intermediate_dim)?;
 
-            let ff_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_ff_out"))?;
-            self.ff_down.as_ref().unwrap().forward(encoder, &ff_relu, &ff_out, 1u32)?;
+            let ff_out =
+                GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_ff_out"))?;
+            self.ff_down
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_relu, &ff_out, 1u32)?;
 
-            self.elementwise.dispatch_add(encoder, &residual1, &ff_out, &output, hidden_dim as u32)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &residual1,
+                &ff_out,
+                &output,
+                hidden_dim as u32,
+            )?;
         }
 
         Ok(output)
@@ -829,8 +1007,13 @@ impl BlockAttnResLayer {
             Some("decode_direct_normed"),
         )?;
         self.attn_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            hidden_states, &normed, 1u32, hidden_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            hidden_states,
+            &normed,
+            1u32,
+            hidden_dim as u32,
         )?;
 
         // Q projection → temp buffer
@@ -838,10 +1021,19 @@ impl BlockAttnResLayer {
         self.q_proj.forward(encoder, &normed, &q_buf, 1u32)?;
 
         // Per-head Q RMSNorm
-        let q_normed = GpuBuffer::new(&self.device, q_dim * f32_size, Some("decode_direct_q_normed"))?;
+        let q_normed = GpuBuffer::new(
+            &self.device,
+            q_dim * f32_size,
+            Some("decode_direct_q_normed"),
+        )?;
         self.q_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &q_buf, &q_normed, 1u32, q_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &q_buf,
+            &q_normed,
+            1u32,
+            q_dim as u32,
         )?;
 
         // K projection → temp buffer → K RMSNorm → cache slot
@@ -849,10 +1041,19 @@ impl BlockAttnResLayer {
         self.k_proj.forward(encoder, &normed, &k_buf, 1u32)?;
 
         // Per-head K RMSNorm
-        let k_normed = GpuBuffer::new(&self.device, kv_dim * f32_size, Some("decode_direct_k_normed"))?;
+        let k_normed = GpuBuffer::new(
+            &self.device,
+            kv_dim * f32_size,
+            Some("decode_direct_k_normed"),
+        )?;
         self.k_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &k_buf, &k_normed, 1u32, kv_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &k_buf,
+            &k_normed,
+            1u32,
+            kv_dim as u32,
         )?;
 
         // Copy K into cache slot then apply RoPE in-place
@@ -862,8 +1063,10 @@ impl BlockAttnResLayer {
         let kv_row_bytes = kv_dim as u64 * f32_size as u64;
 
         encoder.copy_buffer_to_buffer(
-            k_normed.buffer(), 0,
-            kv_cache.key_buffer().buffer(), slot_offset,
+            k_normed.buffer(),
+            0,
+            kv_cache.key_buffer().buffer(),
+            slot_offset,
             kv_row_bytes,
         );
 
@@ -883,22 +1086,31 @@ impl BlockAttnResLayer {
         let v_buf = GpuBuffer::new(&self.device, kv_dim * f32_size, Some("decode_direct_v"))?;
         self.v_proj.forward(encoder, &normed, &v_buf, 1u32)?;
 
-        let v_normed = GpuBuffer::new(&self.device, kv_dim * f32_size, Some("decode_direct_v_normed"))?;
+        let v_normed = GpuBuffer::new(
+            &self.device,
+            kv_dim * f32_size,
+            Some("decode_direct_v_normed"),
+        )?;
         self.v_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &v_buf, &v_normed, 1u32, kv_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &v_buf,
+            &v_normed,
+            1u32,
+            kv_dim as u32,
         )?;
 
         // RoPE on Q (needs its own buffer)
         let rope_q = GpuBuffer::new(&self.device, q_dim * f32_size, Some("decode_direct_rope_q"))?;
-        self.rope.dispatch_with_offset(
-            encoder, &q_normed, &rope_q, 1u32, num_heads, head_dim, pos,
-        )?;
+        self.rope
+            .dispatch_with_offset(encoder, &q_normed, &rope_q, 1u32, num_heads, head_dim, pos)?;
 
         // V: copy into cache (no RoPE needed for V)
         let v_slot_offset = kv_cache.current_len() as u64 * per_pos_bytes;
         encoder.copy_buffer_to_buffer(
-            v_normed.buffer(), 0,
+            v_normed.buffer(),
+            0,
             kv_cache.value_buffer().buffer(),
             v_slot_offset,
             (v_normed.size() as u64).min(per_pos_bytes),
@@ -907,79 +1119,200 @@ impl BlockAttnResLayer {
         let new_len = kv_cache.current_len();
 
         // Flash decode attention
-        let attn_out = GpuBuffer::new(&self.device, q_dim * f32_size, Some("decode_direct_attn_out"))?;
+        let attn_out = GpuBuffer::new(
+            &self.device,
+            q_dim * f32_size,
+            Some("decode_direct_attn_out"),
+        )?;
         self.flash_decode.dispatch(
-            encoder, &rope_q,
-            kv_cache.key_buffer(), kv_cache.value_buffer(),
-            &attn_out, new_len, num_heads, head_dim,
+            encoder,
+            &rope_q,
+            kv_cache.key_buffer(),
+            kv_cache.value_buffer(),
+            &attn_out,
+            new_len,
+            num_heads,
+            head_dim,
         )?;
 
         // Output projection
-        let proj_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_proj"))?;
+        let proj_out = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_direct_proj"),
+        )?;
         self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
 
         // Post-attention RMSNorm + layer scalar + residual
-        let post_attn = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_post_attn"))?;
+        let post_attn = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_direct_post_attn"),
+        )?;
         self.post_attn_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &proj_out, &post_attn, 1u32, hidden_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &proj_out,
+            &post_attn,
+            1u32,
+            hidden_dim as u32,
         )?;
         if (self.layer_scalar - 1.0).abs() > 1e-8 {
-            self.elementwise.dispatch_scale(encoder, &post_attn, &post_attn, self.layer_scalar, hidden_dim as u32)?;
+            self.elementwise.dispatch_scale(
+                encoder,
+                &post_attn,
+                &post_attn,
+                self.layer_scalar,
+                hidden_dim as u32,
+            )?;
         }
-        let residual1 = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_res1"))?;
-        self.elementwise.dispatch_add(encoder, hidden_states, &post_attn, &residual1, hidden_dim as u32)?;
-
-        // Pre-FFN RMSNorm
-        let ff_normed = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_ff_norm"))?;
-        self.ff_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &residual1, &ff_normed, 1u32, hidden_dim as u32,
+        let residual1 = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_direct_res1"),
+        )?;
+        self.elementwise.dispatch_add(
+            encoder,
+            hidden_states,
+            &post_attn,
+            &residual1,
+            hidden_dim as u32,
         )?;
 
-        let output = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_output"))?;
+        // Pre-FFN RMSNorm
+        let ff_normed = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_direct_ff_norm"),
+        )?;
+        self.ff_norm.dispatch(
+            &self.device,
+            &self.queue,
+            encoder,
+            &residual1,
+            &ff_normed,
+            1u32,
+            hidden_dim as u32,
+        )?;
+
+        let output = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("decode_direct_output"),
+        )?;
 
         // FFN: MoE or gated dense
         if let Some(ref moe) = self.moe_linear {
             let mut moe_ref = moe.borrow_mut();
             let ff_out = moe_ref.forward(encoder, &ff_normed, 1)?;
 
-            let post_ffn = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_post_ffn"))?;
+            let post_ffn = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("decode_direct_post_ffn"),
+            )?;
             self.post_ffn_norm.dispatch(
-                &self.device, &self.queue, encoder,
-                ff_out, &post_ffn, 1u32, hidden_dim as u32,
+                &self.device,
+                &self.queue,
+                encoder,
+                ff_out,
+                &post_ffn,
+                1u32,
+                hidden_dim as u32,
             )?;
             if (self.layer_scalar - 1.0).abs() > 1e-8 {
-                self.elementwise.dispatch_scale(encoder, &post_ffn, &post_ffn, self.layer_scalar, hidden_dim as u32)?;
+                self.elementwise.dispatch_scale(
+                    encoder,
+                    &post_ffn,
+                    &post_ffn,
+                    self.layer_scalar,
+                    hidden_dim as u32,
+                )?;
             }
-            self.elementwise.dispatch_add(encoder, &residual1, &post_ffn, &output, hidden_dim as u32)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &residual1,
+                &post_ffn,
+                &output,
+                hidden_dim as u32,
+            )?;
         } else {
-            let ff_gate = GpuBuffer::new(&self.device, self.intermediate_dim * f32_size, Some("decode_direct_ff_gate"))?;
-            let ff_up = GpuBuffer::new(&self.device, self.intermediate_dim * f32_size, Some("decode_direct_ff_up"))?;
+            let ff_gate = GpuBuffer::new(
+                &self.device,
+                self.intermediate_dim * f32_size,
+                Some("decode_direct_ff_gate"),
+            )?;
+            let ff_up = GpuBuffer::new(
+                &self.device,
+                self.intermediate_dim * f32_size,
+                Some("decode_direct_ff_up"),
+            )?;
 
-            self.ff_gate.as_ref().unwrap().forward(encoder, &ff_normed, &ff_gate, 1u32)?;
-            self.ff_up.as_ref().unwrap().forward(encoder, &ff_normed, &ff_up, 1u32)?;
+            self.ff_gate
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_normed, &ff_gate, 1u32)?;
+            self.ff_up
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_normed, &ff_up, 1u32)?;
 
-            let ff_act = GpuBuffer::new(&self.device, self.intermediate_dim * f32_size, Some("decode_direct_ff_act"))?;
+            let ff_act = GpuBuffer::new(
+                &self.device,
+                self.intermediate_dim * f32_size,
+                Some("decode_direct_ff_act"),
+            )?;
             if self.use_gelu {
-                self.elementwise.dispatch_gelu(encoder, &ff_up, &ff_act, intermediate_dim)?;
+                self.elementwise
+                    .dispatch_gelu(encoder, &ff_up, &ff_act, intermediate_dim)?;
             } else {
-                self.elementwise.dispatch_relu(encoder, &ff_up, &ff_act, intermediate_dim)?;
+                self.elementwise
+                    .dispatch_relu(encoder, &ff_up, &ff_act, intermediate_dim)?;
             }
-            self.elementwise.dispatch_mul(encoder, &ff_gate, &ff_act, &ff_up, intermediate_dim)?;
+            self.elementwise
+                .dispatch_mul(encoder, &ff_gate, &ff_act, &ff_up, intermediate_dim)?;
 
-            let ff_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_ff_out"))?;
-            self.ff_down.as_ref().unwrap().forward(encoder, &ff_up, &ff_out, 1u32)?;
+            let ff_out = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("decode_direct_ff_out"),
+            )?;
+            self.ff_down
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_up, &ff_out, 1u32)?;
 
-            let post_ffn = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_direct_post_ffn"))?;
+            let post_ffn = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("decode_direct_post_ffn"),
+            )?;
             self.post_ffn_norm.dispatch(
-                &self.device, &self.queue, encoder,
-                &ff_out, &post_ffn, 1u32, hidden_dim as u32,
+                &self.device,
+                &self.queue,
+                encoder,
+                &ff_out,
+                &post_ffn,
+                1u32,
+                hidden_dim as u32,
             )?;
             if (self.layer_scalar - 1.0).abs() > 1e-8 {
-                self.elementwise.dispatch_scale(encoder, &post_ffn, &post_ffn, self.layer_scalar, hidden_dim as u32)?;
+                self.elementwise.dispatch_scale(
+                    encoder,
+                    &post_ffn,
+                    &post_ffn,
+                    self.layer_scalar,
+                    hidden_dim as u32,
+                )?;
             }
-            self.elementwise.dispatch_add(encoder, &residual1, &post_ffn, &output, hidden_dim as u32)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &residual1,
+                &post_ffn,
+                &output,
+                hidden_dim as u32,
+            )?;
         }
 
         Ok(output)
@@ -1009,19 +1342,30 @@ impl BlockAttnResLayer {
             Some("prefill_normed"),
         )?;
         self.attn_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            hidden_states, &normed, seq_len, hidden_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            hidden_states,
+            &normed,
+            seq_len,
+            hidden_dim as u32,
         )?;
 
         // Q, K, V projections
         let q_buf = GpuBuffer::new(
-            &self.device, seq_len as usize * q_dim * f32_size, Some("prefill_q"),
+            &self.device,
+            seq_len as usize * q_dim * f32_size,
+            Some("prefill_q"),
         )?;
         let k_buf = GpuBuffer::new(
-            &self.device, seq_len as usize * kv_dim * f32_size, Some("prefill_k"),
+            &self.device,
+            seq_len as usize * kv_dim * f32_size,
+            Some("prefill_k"),
         )?;
         let v_buf = GpuBuffer::new(
-            &self.device, seq_len as usize * kv_dim * f32_size, Some("prefill_v"),
+            &self.device,
+            seq_len as usize * kv_dim * f32_size,
+            Some("prefill_v"),
         )?;
         self.q_proj.forward(encoder, &normed, &q_buf, seq_len)?;
         self.k_proj.forward(encoder, &normed, &k_buf, seq_len)?;
@@ -1029,40 +1373,71 @@ impl BlockAttnResLayer {
 
         // Per-head Q/K/V RMSNorm
         let q_normed = GpuBuffer::new(
-            &self.device, q_buf.size() as usize, Some("prefill_q_normed"),
+            &self.device,
+            q_buf.size() as usize,
+            Some("prefill_q_normed"),
         )?;
         let k_normed = GpuBuffer::new(
-            &self.device, k_buf.size() as usize, Some("prefill_k_normed"),
+            &self.device,
+            k_buf.size() as usize,
+            Some("prefill_k_normed"),
         )?;
         let v_normed = GpuBuffer::new(
-            &self.device, v_buf.size() as usize, Some("prefill_v_normed"),
+            &self.device,
+            v_buf.size() as usize,
+            Some("prefill_v_normed"),
         )?;
         self.q_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &q_buf, &q_normed, seq_len, q_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &q_buf,
+            &q_normed,
+            seq_len,
+            q_dim as u32,
         )?;
         self.k_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &k_buf, &k_normed, seq_len, kv_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &k_buf,
+            &k_normed,
+            seq_len,
+            kv_dim as u32,
         )?;
         self.v_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &v_buf, &v_normed, seq_len, kv_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &v_buf,
+            &v_normed,
+            seq_len,
+            kv_dim as u32,
         )?;
 
         // RoPE
         let pos = kv_cache.current_len();
         let rope_q = GpuBuffer::new(
-            &self.device, q_normed.size() as usize, Some("prefill_rope_q"),
+            &self.device,
+            q_normed.size() as usize,
+            Some("prefill_rope_q"),
         )?;
         let rope_k = GpuBuffer::new(
-            &self.device, k_normed.size() as usize, Some("prefill_rope_k"),
+            &self.device,
+            k_normed.size() as usize,
+            Some("prefill_rope_k"),
         )?;
         self.rope.dispatch_with_offset(
             encoder, &q_normed, &rope_q, seq_len, num_heads, head_dim, pos,
         )?;
         self.rope.dispatch_with_offset(
-            encoder, &k_normed, &rope_k, seq_len, num_kv_heads, head_dim, pos,
+            encoder,
+            &k_normed,
+            &rope_k,
+            seq_len,
+            num_kv_heads,
+            head_dim,
+            pos,
         )?;
 
         // KV cache update
@@ -1070,46 +1445,75 @@ impl BlockAttnResLayer {
 
         // Prefill attention (causal)
         let attn_out = GpuBuffer::new(
-            &self.device, seq_len as usize * q_dim * f32_size, Some("prefill_attn_out"),
+            &self.device,
+            seq_len as usize * q_dim * f32_size,
+            Some("prefill_attn_out"),
         )?;
         self.prefill_attn.dispatch(
-            encoder, &rope_q, &rope_k, &v_normed, &attn_out,
-            seq_len, num_heads, head_dim,
+            encoder, &rope_q, &rope_k, &v_normed, &attn_out, seq_len, num_heads, head_dim,
         )?;
 
         // Output projection
         let proj_out = GpuBuffer::new(
-            &self.device, seq_len as usize * hidden_dim * f32_size, Some("prefill_proj_out"),
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("prefill_proj_out"),
         )?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, seq_len)?;
+        self.out_proj
+            .forward(encoder, &attn_out, &proj_out, seq_len)?;
 
         // Post-attention RMSNorm + layer scalar + residual
         let post_attn = GpuBuffer::new(
-            &self.device, proj_out.size() as usize, Some("prefill_post_attn"),
+            &self.device,
+            proj_out.size() as usize,
+            Some("prefill_post_attn"),
         )?;
         self.post_attn_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &proj_out, &post_attn, seq_len, hidden_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &proj_out,
+            &post_attn,
+            seq_len,
+            hidden_dim as u32,
         )?;
         if (self.layer_scalar - 1.0).abs() > 1e-8 {
-            self.elementwise.dispatch_scale(encoder, &post_attn, &post_attn, self.layer_scalar, numel)?;
+            self.elementwise.dispatch_scale(
+                encoder,
+                &post_attn,
+                &post_attn,
+                self.layer_scalar,
+                numel,
+            )?;
         }
         let residual1 = GpuBuffer::new(
-            &self.device, seq_len as usize * hidden_dim * f32_size, Some("prefill_residual1"),
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("prefill_residual1"),
         )?;
-        self.elementwise.dispatch_add(encoder, hidden_states, &post_attn, &residual1, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, hidden_states, &post_attn, &residual1, numel)?;
 
         // Pre-FFN RMSNorm
         let ff_normed = GpuBuffer::new(
-            &self.device, seq_len as usize * hidden_dim * f32_size, Some("prefill_ff_normed"),
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("prefill_ff_normed"),
         )?;
         self.ff_norm.dispatch(
-            &self.device, &self.queue, encoder,
-            &residual1, &ff_normed, seq_len, hidden_dim as u32,
+            &self.device,
+            &self.queue,
+            encoder,
+            &residual1,
+            &ff_normed,
+            seq_len,
+            hidden_dim as u32,
         )?;
 
         let output = GpuBuffer::new(
-            &self.device, seq_len as usize * hidden_dim * f32_size, Some("prefill_output"),
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("prefill_output"),
         )?;
 
         // FFN
@@ -1118,16 +1522,30 @@ impl BlockAttnResLayer {
             let ff_out = moe_ref.forward(encoder, &ff_normed, seq_len as usize)?;
 
             let post_ffn = GpuBuffer::new(
-                &self.device, ff_out.size() as usize, Some("prefill_post_ffn_moe"),
+                &self.device,
+                ff_out.size() as usize,
+                Some("prefill_post_ffn_moe"),
             )?;
             self.post_ffn_norm.dispatch(
-                &self.device, &self.queue, encoder,
-                ff_out, &post_ffn, seq_len, hidden_dim as u32,
+                &self.device,
+                &self.queue,
+                encoder,
+                ff_out,
+                &post_ffn,
+                seq_len,
+                hidden_dim as u32,
             )?;
             if (self.layer_scalar - 1.0).abs() > 1e-8 {
-                self.elementwise.dispatch_scale(encoder, &post_ffn, &post_ffn, self.layer_scalar, numel)?;
+                self.elementwise.dispatch_scale(
+                    encoder,
+                    &post_ffn,
+                    &post_ffn,
+                    self.layer_scalar,
+                    numel,
+                )?;
             }
-            self.elementwise.dispatch_add(encoder, &residual1, &post_ffn, &output, numel)?;
+            self.elementwise
+                .dispatch_add(encoder, &residual1, &post_ffn, &output, numel)?;
         } else {
             let ff_gate = GpuBuffer::new(
                 &self.device,
@@ -1140,8 +1558,14 @@ impl BlockAttnResLayer {
                 Some("prefill_ff_up"),
             )?;
 
-            self.ff_gate.as_ref().unwrap().forward(encoder, &ff_normed, &ff_gate, seq_len)?;
-            self.ff_up.as_ref().unwrap().forward(encoder, &ff_normed, &ff_up, seq_len)?;
+            self.ff_gate
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_normed, &ff_gate, seq_len)?;
+            self.ff_up
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_normed, &ff_up, seq_len)?;
 
             let ff_act = GpuBuffer::new(
                 &self.device,
@@ -1149,28 +1573,63 @@ impl BlockAttnResLayer {
                 Some("prefill_ff_act"),
             )?;
             if self.use_gelu {
-                self.elementwise.dispatch_gelu(encoder, &ff_up, &ff_act, seq_len * intermediate_dim)?;
+                self.elementwise.dispatch_gelu(
+                    encoder,
+                    &ff_up,
+                    &ff_act,
+                    seq_len * intermediate_dim,
+                )?;
             } else {
-                self.elementwise.dispatch_relu(encoder, &ff_up, &ff_act, seq_len * intermediate_dim)?;
+                self.elementwise.dispatch_relu(
+                    encoder,
+                    &ff_up,
+                    &ff_act,
+                    seq_len * intermediate_dim,
+                )?;
             }
-            self.elementwise.dispatch_mul(encoder, &ff_gate, &ff_act, &ff_up, seq_len * intermediate_dim)?;
+            self.elementwise.dispatch_mul(
+                encoder,
+                &ff_gate,
+                &ff_act,
+                &ff_up,
+                seq_len * intermediate_dim,
+            )?;
 
             let ff_out = GpuBuffer::new(
-                &self.device, seq_len as usize * hidden_dim * f32_size, Some("prefill_ff_out"),
+                &self.device,
+                seq_len as usize * hidden_dim * f32_size,
+                Some("prefill_ff_out"),
             )?;
-            self.ff_down.as_ref().unwrap().forward(encoder, &ff_up, &ff_out, seq_len)?;
+            self.ff_down
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &ff_up, &ff_out, seq_len)?;
 
             let post_ffn = GpuBuffer::new(
-                &self.device, ff_out.size() as usize, Some("prefill_post_ffn"),
+                &self.device,
+                ff_out.size() as usize,
+                Some("prefill_post_ffn"),
             )?;
             self.post_ffn_norm.dispatch(
-                &self.device, &self.queue, encoder,
-                &ff_out, &post_ffn, seq_len, hidden_dim as u32,
+                &self.device,
+                &self.queue,
+                encoder,
+                &ff_out,
+                &post_ffn,
+                seq_len,
+                hidden_dim as u32,
             )?;
             if (self.layer_scalar - 1.0).abs() > 1e-8 {
-                self.elementwise.dispatch_scale(encoder, &post_ffn, &post_ffn, self.layer_scalar, numel)?;
+                self.elementwise.dispatch_scale(
+                    encoder,
+                    &post_ffn,
+                    &post_ffn,
+                    self.layer_scalar,
+                    numel,
+                )?;
             }
-            self.elementwise.dispatch_add(encoder, &residual1, &post_ffn, &output, numel)?;
+            self.elementwise
+                .dispatch_add(encoder, &residual1, &post_ffn, &output, numel)?;
         }
 
         Ok(output)
@@ -1257,7 +1716,9 @@ impl BlockAttnResLayer {
     ) -> Result<()> {
         tracing::debug!(
             "BlockAttnResLayer::forward_inter_block layer={} num_entries={} batch={}",
-            self.layer_number, num_entries, batch_size
+            self.layer_number,
+            num_entries,
+            batch_size
         );
 
         let hidden_dim = self.hidden_dim as u32;
@@ -1268,7 +1729,10 @@ impl BlockAttnResLayer {
         // Norm each (entry, position) row with attn_res_norm.
         let normed_keys = GpuBuffer::new(
             &self.device,
-            num_entries as usize * batch_size as usize * self.hidden_dim * std::mem::size_of::<f32>(),
+            num_entries as usize
+                * batch_size as usize
+                * self.hidden_dim
+                * std::mem::size_of::<f32>(),
             Some("inter_normed_keys"),
         )?;
         self.attn_res_norm.dispatch(

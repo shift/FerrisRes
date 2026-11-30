@@ -61,7 +61,10 @@ pub struct TokenizerSpec {
 
 impl Default for TokenizerSpec {
     fn default() -> Self {
-        Self { kind: default_tokenizer_kind(), path: None }
+        Self {
+            kind: default_tokenizer_kind(),
+            path: None,
+        }
     }
 }
 
@@ -201,8 +204,12 @@ impl Plan {
             );
         }
         if self.tokenizer.kind == "bpe" {
-            let path =
-                self.tokenizer.path.as_deref().map(str::trim).filter(|value| !value.is_empty());
+            let path = self
+                .tokenizer
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
             let Some(path) = path else {
                 bail!("plan tokenizer kind 'bpe' requires a path");
             };
@@ -237,7 +244,11 @@ impl Plan {
                 ),
             }
             if source.path.trim().is_empty() {
-                bail!("source '{}' ({}) is missing a path", source.id, source.kind.as_str());
+                bail!(
+                    "source '{}' ({}) is missing a path",
+                    source.id,
+                    source.kind.as_str()
+                );
             }
             if source.kind == SourceKind::Hf {
                 if source.files.is_empty() {
@@ -248,7 +259,10 @@ impl Plan {
                 }
                 for file in &source.files {
                     if file.path.trim().is_empty() {
-                        bail!("hf source '{}' contains a file with an empty path", source.id);
+                        bail!(
+                            "hf source '{}' contains a file with an empty path",
+                            source.id
+                        );
                     }
                     if !is_sha256_hex(&file.sha256) {
                         bail!(
@@ -303,7 +317,11 @@ fn first_u64(hash_hex: &str) -> u64 {
     let mut value = 0u64;
     for chunk in bytes.chunks(2).take(8) {
         let hi = hex_nibble(chunk[0]);
-        let lo = if chunk.len() > 1 { hex_nibble(chunk[1]) } else { 0 };
+        let lo = if chunk.len() > 1 {
+            hex_nibble(chunk[1])
+        } else {
+            0
+        };
         value = (value << 8) | ((hi << 4) | lo) as u64;
     }
     value

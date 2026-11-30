@@ -11,13 +11,13 @@
 //!
 //! Task: b3f74a12 — see papers_research/implicit_gemm_fused_patching_research.md
 
-use std::sync::Arc;
-use wgpu::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
-    Device, Queue, ShaderStages,
-};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 // ---------------------------------------------------------------------------
 // WGSL — tiled Implicit GEMM patch embedding
@@ -154,7 +154,10 @@ pub struct FusedPatchEmbedOp {
 
 impl FusedPatchEmbedOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
-        tracing::debug!(event = "creating_fusedpatchembedop_implicit_gemm_pipeline", "Creating FusedPatchEmbedOp (Implicit GEMM) pipeline");
+        tracing::debug!(
+            event = "creating_fusedpatchembedop_implicit_gemm_pipeline",
+            "Creating FusedPatchEmbedOp (Implicit GEMM) pipeline"
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Fused Patch Embed Shader"),
@@ -226,7 +229,10 @@ impl FusedPatchEmbedOp {
             mapped_at_creation: false,
         });
 
-        tracing::debug!(event = "fusedpatchembedop_pipeline_created", "FusedPatchEmbedOp pipeline created");
+        tracing::debug!(
+            event = "fusedpatchembedop_pipeline_created",
+            "FusedPatchEmbedOp pipeline created"
+        );
 
         Self {
             pipeline,
@@ -278,7 +284,8 @@ impl FusedPatchEmbedOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buf, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buf, 0, bytemuck::cast_slice(&params_data));
 
         let bias_resource = match bias {
             Some(b) => b.buffer().as_entire_binding(),
@@ -289,11 +296,26 @@ impl FusedPatchEmbedOp {
             label: Some("Fused Patch Embed Bind Group"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: img.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: weight.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: bias_resource },
-                wgpu::BindGroupEntry { binding: 3, resource: output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: img.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: weight.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bias_resource,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -313,7 +335,14 @@ impl FusedPatchEmbedOp {
         tracing::debug!(
             "FusedPatchEmbedOp dispatched: {}×{}×{} patch_size={} embed_dim={} \
              n_patches={} wg={}×{}",
-            height, width, channels, patch_size, embed_dim, n_patches, wg_n, wg_d
+            height,
+            width,
+            channels,
+            patch_size,
+            embed_dim,
+            n_patches,
+            wg_n,
+            wg_d
         );
 
         Ok(())

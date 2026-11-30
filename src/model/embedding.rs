@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 const EMBED_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read> weights: array<f32>;
@@ -45,17 +45,19 @@ pub struct TokenEmbedding {
 impl TokenEmbedding {
     pub fn new(
         device: Arc<Device>,
-    queue: Arc<Queue>,
+        queue: Arc<Queue>,
         vocab_size: usize,
         hidden_dim: usize,
     ) -> Result<Self> {
         tracing::info!(
             "Creating TokenEmbedding: vocab_size={} hidden_dim={}",
-            vocab_size, hidden_dim
+            vocab_size,
+            hidden_dim
         );
 
         let weight_bytes = vocab_size * hidden_dim * std::mem::size_of::<f32>();
-        let weight = GpuBuffer::zeros(&device, &queue, weight_bytes, Some("TokenEmbedding Weight"))?;
+        let weight =
+            GpuBuffer::zeros(&device, &queue, weight_bytes, Some("TokenEmbedding Weight"))?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("TokenEmbedding Shader"),
@@ -115,7 +117,10 @@ impl TokenEmbedding {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::debug!(event = "tokenembedding_pipeline_created_successfully", "TokenEmbedding pipeline created successfully");
+        tracing::debug!(
+            event = "tokenembedding_pipeline_created_successfully",
+            "TokenEmbedding pipeline created successfully"
+        );
 
         Ok(Self {
             weight,
@@ -139,7 +144,8 @@ impl TokenEmbedding {
 
         tracing::debug!(
             "TokenEmbedding::forward batch_size={} workgroups={}",
-            batch_size, workgroup_count
+            batch_size,
+            workgroup_count
         );
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

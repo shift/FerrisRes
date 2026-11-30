@@ -10,10 +10,13 @@
 //!   input:   [seq_len * cols] f32
 //!   output:  [seq_len * rows] f32
 
-use std::sync::Arc;
-use wgpu::{Device, Queue, CommandEncoder, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, CommandEncoder, Device, Queue,
+    ShaderStages,
+};
 
 const TERNARY_MATMUL_WGSL: &str = r#"
     struct Params {
@@ -194,11 +197,26 @@ impl TernaryMatMulOp {
             label: Some("Ternary MatMul Bind Group"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ternary.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: scales.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: input.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ternary.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scales.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: input.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -218,7 +236,10 @@ impl TernaryMatMulOp {
 
         tracing::debug!(
             "TernaryMatMul dispatched: seq={} cols={} rows={} packed={}",
-            seq_len, in_cols, out_rows, cols_packed
+            seq_len,
+            in_cols,
+            out_rows,
+            cols_packed
         );
 
         Ok(())
@@ -248,13 +269,15 @@ mod tests {
                     let word = packed[r * cols_packed + p];
                     for b in 0..16 {
                         let col = p * 16 + b;
-                        if col >= in_cols { break; }
+                        if col >= in_cols {
+                            break;
+                        }
                         let code = (word >> (b * 2)) & 3;
                         let x = input[s * in_cols + col];
                         match code {
-                            0 => sum -= x,  // -1
-                            2 => sum += x,  // +1
-                            _ => {}         // 0 (code 1 or 3)
+                            0 => sum -= x, // -1
+                            2 => sum += x, // +1
+                            _ => {}        // 0 (code 1 or 3)
                         }
                     }
                 }
@@ -275,13 +298,15 @@ mod tests {
                 let mut word = 0u32;
                 for b in 0..16 {
                     let col = p * 16 + b;
-                    if col >= in_cols { break; }
+                    if col >= in_cols {
+                        break;
+                    }
                     let val = values[r * in_cols + col];
                     let code = match val {
                         -1 => 0u32,
-                         0 => 1u32,
-                         1 => 2u32,
-                         _ => 3u32, // shouldn't happen
+                        0 => 1u32,
+                        1 => 2u32,
+                        _ => 3u32, // shouldn't happen
                     };
                     word |= code << (b * 2);
                 }
@@ -341,9 +366,9 @@ mod tests {
         let packed = pack_ternary(&values, 2);
         let scales = vec![1.0f32, 1.0f32];
         let input = vec![
-            1.0f32, 2.0f32,  // pos 0
-            3.0f32, 4.0f32,  // pos 1
-            5.0f32, 6.0f32,  // pos 2
+            1.0f32, 2.0f32, // pos 0
+            3.0f32, 4.0f32, // pos 1
+            5.0f32, 6.0f32, // pos 2
         ];
 
         let output = ternary_matmul_ref(&packed, &scales, &input, 3, 2, 2);
@@ -372,9 +397,9 @@ mod tests {
             let code = (packed[p] >> (b * 2)) & 3;
             let expected = match v {
                 -1 => 0u32,
-                 0 => 1u32,
-                 1 => 2u32,
-                 _ => 3u32,
+                0 => 1u32,
+                1 => 2u32,
+                _ => 3u32,
             };
             assert_eq!(code, expected, "value {} at index {} packed wrong", v, i);
         }

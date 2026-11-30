@@ -32,7 +32,8 @@ pub const ENCODER_STRIDE_1: usize = 2;
 
 /// Total stride = 320 × 2 × 2 = 1280 samples per frame.
 /// At 24 kHz: 24000 / 1280 = 18.75 Hz. With an additional stride-2: 75 Hz.
-pub const TOTAL_STRIDE: usize = ENCODER_STRIDE_0 * ENCODER_STRIDE_1 * ENCODER_STRIDE_1 * ENCODER_STRIDE_1;
+pub const TOTAL_STRIDE: usize =
+    ENCODER_STRIDE_0 * ENCODER_STRIDE_1 * ENCODER_STRIDE_1 * ENCODER_STRIDE_1;
 
 /// Frame rate in Hz.
 pub const FRAME_RATE: f32 = SAMPLE_RATE as f32 / TOTAL_STRIDE as f32;
@@ -49,7 +50,10 @@ pub struct AudioPreprocessor {
 
 impl AudioPreprocessor {
     pub fn new(target_sample_rate: u32, normalize: bool) -> Self {
-        Self { target_sample_rate, normalize }
+        Self {
+            target_sample_rate,
+            normalize,
+        }
     }
 
     /// Default preprocessor: 24 kHz, normalized.
@@ -144,7 +148,11 @@ impl Codebook {
             // Simple deterministic pseudo-random for initialization
             codes.push(0.01 * ((codes.len() as f32 * 0.618).sin()));
         }
-        Self { codes, codebook_size, dim }
+        Self {
+            codes,
+            codebook_size,
+            dim,
+        }
     }
 
     /// Find the nearest codebook entry (returns index).
@@ -203,7 +211,11 @@ impl ResidualVectorQuantizer {
         let codebooks = (0..num_codebooks)
             .map(|_| Codebook::with_random(codebook_size, dim))
             .collect();
-        Self { codebooks, dim, codebook_size }
+        Self {
+            codebooks,
+            dim,
+            codebook_size,
+        }
     }
 
     /// Encode a vector through all codebooks.
@@ -317,7 +329,11 @@ impl AudioEncoder {
         );
         let preprocessor = AudioPreprocessor::default_encodec();
 
-        Self { config, rvq, preprocessor }
+        Self {
+            config,
+            rvq,
+            preprocessor,
+        }
     }
 
     /// Encode raw audio samples into discrete tokens.
@@ -368,7 +384,9 @@ impl AudioEncoder {
         for (band_idx, emb) in embedding.iter_mut().enumerate() {
             let start = band_idx * band_size;
             let end = (start + band_size).min(n);
-            if start >= n { break; }
+            if start >= n {
+                break;
+            }
             let mut energy = 0.0f32;
             for i in start..end {
                 energy += frame[i] * frame[i];
@@ -387,7 +405,8 @@ impl AudioEncoder {
         let mut audio = vec![0.0f32; num_samples];
 
         for frame_idx in 0..num_frames {
-            let token_ids: Vec<usize> = tokens.iter()
+            let token_ids: Vec<usize> = tokens
+                .iter()
                 .filter_map(|cb| cb.get(frame_idx).copied())
                 .collect();
 
@@ -452,12 +471,21 @@ impl Conv1D {
         let bias = vec![0.0; out_channels];
 
         let padding = (kernel_size - 1) / 2;
-        Self { weights, bias, in_channels, out_channels, kernel_size, stride, padding }
+        Self {
+            weights,
+            bias,
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride,
+            padding,
+        }
     }
 
     /// Forward pass: input [channels, length] → output [out_channels, out_length].
     pub fn forward(&self, input: &[f32], input_length: usize) -> (Vec<f32>, usize) {
-        let out_length = (input_length + 2 * self.padding).saturating_sub(self.kernel_size) / self.stride + 1;
+        let out_length =
+            (input_length + 2 * self.padding).saturating_sub(self.kernel_size) / self.stride + 1;
         let mut output = vec![0.0f32; self.out_channels * out_length];
 
         for oc in 0..self.out_channels {
@@ -485,7 +513,12 @@ impl Conv1D {
     }
 
     /// Transposed convolution (upsampling decoder).
-    pub fn forward_transposed(&self, input: &[f32], input_length: usize, output_length: usize) -> Vec<f32> {
+    pub fn forward_transposed(
+        &self,
+        input: &[f32],
+        input_length: usize,
+        output_length: usize,
+    ) -> Vec<f32> {
         let mut output = vec![0.0f32; self.in_channels * output_length];
 
         for oc in 0..self.out_channels {
@@ -511,13 +544,21 @@ impl Conv1D {
         output
     }
 
-    pub fn out_channels(&self) -> usize { self.out_channels }
-    pub fn stride(&self) -> usize { self.stride }
+    pub fn out_channels(&self) -> usize {
+        self.out_channels
+    }
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
 }
 
 /// ELU activation.
 fn elu(x: f32, alpha: f32) -> f32 {
-    if x > 0.0 { x } else { alpha * (x.exp() - 1.0) }
+    if x > 0.0 {
+        x
+    } else {
+        alpha * (x.exp() - 1.0)
+    }
 }
 
 /// Apply ELU activation in-place to a [channels × length] tensor.
@@ -586,7 +627,14 @@ impl EnCodecConv {
         let rvq = ResidualVectorQuantizer::new(num_codebooks, codebook_size, dim);
         let total_stride = 4 * 4 * 4 * 2; // = 128
 
-        Self { encoder_convs, decoder_convs, rvq, channels: c, dim: d, total_stride }
+        Self {
+            encoder_convs,
+            decoder_convs,
+            rvq,
+            channels: c,
+            dim: d,
+            total_stride,
+        }
     }
 
     /// Encode audio to frame embeddings via conv stack.
@@ -644,9 +692,7 @@ impl EnCodecConv {
         // Reconstruct embeddings from RVQ
         let mut embeddings = vec![0.0; self.dim * num_frames];
         for f in 0..num_frames {
-            let token_ids: Vec<usize> = tokens.iter()
-                .filter_map(|cb| cb.get(f).copied())
-                .collect();
+            let token_ids: Vec<usize> = tokens.iter().filter_map(|cb| cb.get(f).copied()).collect();
             let reconstructed = self.rvq.decode(&token_ids);
             for (d, &v) in reconstructed.iter().enumerate() {
                 embeddings[d * num_frames + f] = v;
@@ -814,7 +860,7 @@ mod tests {
         let tokens = encoder.encode_audio(&samples, 24000);
 
         assert_eq!(tokens.len(), 8); // 8 codebooks
-        // Should have some frames
+                                     // Should have some frames
         let num_frames = encoder.config().num_frames(24000);
         assert!(num_frames > 0);
         for cb_tokens in &tokens {
@@ -825,12 +871,7 @@ mod tests {
     #[test]
     fn test_audio_encoder_decode() {
         let encoder = AudioEncoder::new(AudioEncoderConfig::default());
-        let tokens = vec![
-            vec![0, 1, 2],
-            vec![0, 1, 2],
-            vec![0, 1, 2],
-            vec![0, 1, 2],
-        ];
+        let tokens = vec![vec![0, 1, 2], vec![0, 1, 2], vec![0, 1, 2], vec![0, 1, 2]];
         let audio = encoder.decode_tokens(&tokens, TOTAL_STRIDE * 3);
         assert_eq!(audio.len(), TOTAL_STRIDE * 3);
     }

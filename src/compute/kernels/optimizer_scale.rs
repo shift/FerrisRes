@@ -9,10 +9,13 @@
 //! 2. scale_update: W -= lr * g / column_norms (column-wise scaling)
 //! 3. scale_momentum: m = β₁m + g_tilde (for output layers only)
 
-use std::sync::Arc;
-use wgpu::{Device, Queue, CommandEncoder, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, CommandEncoder, Device, Queue,
+    ShaderStages,
+};
 
 /// Compute column norms: for each column j, compute sqrt(Σ_i g_ij²).
 /// Input: gradient [rows × cols] f32
@@ -265,16 +268,28 @@ impl ScaleGpuOps {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("SCALE Column Norms BG"),
             layout: &self.column_norms_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: gradient.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: norms.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: gradient.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: norms.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -309,7 +324,10 @@ impl ScaleGpuOps {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let total = rows * cols;
@@ -317,10 +335,22 @@ impl ScaleGpuOps {
             label: Some("SCALE Update BG"),
             layout: &self.scale_update_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: weights.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: gradient.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: norms.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: weights.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gradient.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: norms.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -353,16 +383,28 @@ impl ScaleGpuOps {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("SCALE Momentum BG"),
             layout: &self.momentum_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: momentum.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: gradient.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: momentum.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gradient.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 

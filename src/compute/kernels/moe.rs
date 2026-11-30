@@ -1,7 +1,10 @@
-use std::sync::Arc;
-use wgpu::{Device, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    ShaderStages,
+};
 
 pub const MOE_GATING_WGSL: &str = r#"
 struct MoEParams {
@@ -343,17 +346,32 @@ impl MoEGatingOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MoE Gating BG"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: gate_logits.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: expert_weights.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: expert_indices.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: gate_logits.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: expert_weights.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: expert_indices.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -385,17 +403,32 @@ impl MoEGatingOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MoE Softmax BG"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: gate_logits.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: expert_weights.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: expert_weights.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: gate_logits.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: expert_weights.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: expert_weights.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -437,69 +470,245 @@ impl MoEExpertOp {
         let dispatch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MoE Dispatch BGL"),
             entries: &[
-                BindGroupLayoutEntry { binding: 0, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 1, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 2, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 3, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
         let gather_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MoE Gather BGL"),
             entries: &[
-                BindGroupLayoutEntry { binding: 0, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 1, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 2, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 3, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 4, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 5, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 6, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                BindGroupLayoutEntry { binding: 7, visibility: ShaderStages::COMPUTE, ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let dispatch_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("MoE Dispatch PL"), bind_group_layouts: &[Some(&dispatch_bgl)], immediate_size: 0 });
-        let gather_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("MoE Gather PL"), bind_group_layouts: &[Some(&gather_bgl)], immediate_size: 0 });
+        let dispatch_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MoE Dispatch PL"),
+            bind_group_layouts: &[Some(&dispatch_bgl)],
+            immediate_size: 0,
+        });
+        let gather_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MoE Gather PL"),
+            bind_group_layouts: &[Some(&gather_bgl)],
+            immediate_size: 0,
+        });
 
         let dispatch_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MoE Dispatch Pipeline"), layout: Some(&dispatch_pl), module: &dispatch_shader, entry_point: Some("compute_top_k_indices"), cache: None, compilation_options: wgpu::PipelineCompilationOptions::default(),
+            label: Some("MoE Dispatch Pipeline"),
+            layout: Some(&dispatch_pl),
+            module: &dispatch_shader,
+            entry_point: Some("compute_top_k_indices"),
+            cache: None,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
         let up_proj_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MoE Up-Proj Pipeline"), layout: Some(&gather_pipeline), module: &gather_shader, entry_point: Some("moe_up_proj"), cache: None, compilation_options: wgpu::PipelineCompilationOptions::default(),
+            label: Some("MoE Up-Proj Pipeline"),
+            layout: Some(&gather_pipeline),
+            module: &gather_shader,
+            entry_point: Some("moe_up_proj"),
+            cache: None,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
         let down_proj_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MoE Down-Proj Pipeline"), layout: Some(&gather_pipeline), module: &gather_shader, entry_point: Some("moe_down_proj"), cache: None, compilation_options: wgpu::PipelineCompilationOptions::default(),
+            label: Some("MoE Down-Proj Pipeline"),
+            layout: Some(&gather_pipeline),
+            module: &gather_shader,
+            entry_point: Some("moe_down_proj"),
+            cache: None,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        let accumulate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MoE Accumulate Pipeline"), layout: Some(&gather_pipeline), module: &gather_shader, entry_point: Some("moe_accumulate"), cache: None, compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let accumulate_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MoE Accumulate Pipeline"),
+                layout: Some(&gather_pipeline),
+                module: &gather_shader,
+                entry_point: Some("moe_accumulate"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
-        Ok(Self { dispatch_pipeline, up_proj_pipeline, down_proj_pipeline, accumulate_pipeline, dispatch_bgl, gather_bgl, device: Arc::clone(device) })
+        Ok(Self {
+            dispatch_pipeline,
+            up_proj_pipeline,
+            down_proj_pipeline,
+            accumulate_pipeline,
+            dispatch_bgl,
+            gather_bgl,
+            device: Arc::clone(device),
+        })
     }
 
     pub fn dispatch_top_k(
-        &self, encoder: &mut wgpu::CommandEncoder, gate_logits: &GpuBuffer, selected_experts: &GpuBuffer, expert_weights: &GpuBuffer,
-        batch_size: u32, num_experts: u32, top_k: u32, hidden_dim: u32,
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        gate_logits: &GpuBuffer,
+        selected_experts: &GpuBuffer,
+        expert_weights: &GpuBuffer,
+        batch_size: u32,
+        num_experts: u32,
+        top_k: u32,
+        hidden_dim: u32,
     ) -> Result<()> {
         let params: [u32; 4] = [num_experts, top_k, batch_size, hidden_dim];
-        let params_buf = self.device.create_buffer(&BufferDescriptor { label: Some("MoE Dispatch Params"), size: 16, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: true });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        let params_buf = self.device.create_buffer(&BufferDescriptor {
+            label: Some("MoE Dispatch Params"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("MoE Dispatch BG"), layout: &self.dispatch_bgl,
+            label: Some("MoE Dispatch BG"),
+            layout: &self.dispatch_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: gate_logits.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: selected_experts.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: expert_weights.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: gate_logits.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: selected_experts.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: expert_weights.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("MoE Dispatch Pass"), timestamp_writes: None });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("MoE Dispatch Pass"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.dispatch_pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(batch_size, 1, 1);
@@ -508,43 +717,95 @@ impl MoEExpertOp {
     }
 
     pub fn gather_expert_outputs(
-        &self, encoder: &mut wgpu::CommandEncoder,
-        input: &GpuBuffer, selected_experts: &GpuBuffer, expert_weights: &GpuBuffer,
-        expert_up: &GpuBuffer, expert_down: &GpuBuffer, output: &GpuBuffer, scratch: &GpuBuffer,
-        batch_size: u32, num_experts: u32, top_k: u32, hidden_dim: u32, intermediate_dim: u32,
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &GpuBuffer,
+        selected_experts: &GpuBuffer,
+        expert_weights: &GpuBuffer,
+        expert_up: &GpuBuffer,
+        expert_down: &GpuBuffer,
+        output: &GpuBuffer,
+        scratch: &GpuBuffer,
+        batch_size: u32,
+        num_experts: u32,
+        top_k: u32,
+        hidden_dim: u32,
+        intermediate_dim: u32,
     ) -> Result<()> {
         let params: [u32; 5] = [num_experts, top_k, batch_size, hidden_dim, intermediate_dim];
-        let params_buf = self.device.create_buffer(&BufferDescriptor { label: Some("MoE Gather Params"), size: 20, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: true });
-        params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+        let params_buf = self.device.create_buffer(&BufferDescriptor {
+            label: Some("MoE Gather Params"),
+            size: 20,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        params_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params));
         params_buf.unmap();
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("MoE Gather BG"), layout: &self.gather_bgl,
+            label: Some("MoE Gather BG"),
+            layout: &self.gather_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: input.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: selected_experts.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: expert_weights.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: expert_up.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: expert_down.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: scratch.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: selected_experts.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: expert_weights.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: expert_up.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: expert_down.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: scratch.buffer().as_entire_binding(),
+                },
             ],
         });
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("MoE Gather Up Pass"), timestamp_writes: None });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("MoE Gather Up Pass"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.up_proj_pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups((batch_size * top_k + 255) / 256, 1, 1);
         drop(pass);
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("MoE Gather Down Pass"), timestamp_writes: None });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("MoE Gather Down Pass"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.down_proj_pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups((batch_size * top_k + 255) / 256, 1, 1);
         drop(pass);
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("MoE Accumulate Pass"), timestamp_writes: None });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("MoE Accumulate Pass"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.accumulate_pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups((batch_size * hidden_dim + 255) / 256, 1, 1);

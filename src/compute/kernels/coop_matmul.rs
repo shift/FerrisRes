@@ -118,13 +118,7 @@ pub const COOP_MATMUL_WGSL: &str = r#"
 "#;
 
 /// CPU reference for tiled matmul (C = A × B).
-pub fn tiled_matmul_cpu(
-    a: &[f32],
-    b: &[f32],
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Vec<f32> {
+pub fn tiled_matmul_cpu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for row in 0..m {
         for col in 0..n {
@@ -139,13 +133,7 @@ pub fn tiled_matmul_cpu(
 }
 
 /// CPU reference: tiled matmul with 16×16 tiles (mimics GPU behavior).
-pub fn tiled_matmul_cpu_tiled(
-    a: &[f32],
-    b: &[f32],
-    m: usize,
-    n: usize,
-    k: usize,
-) -> Vec<f32> {
+pub fn tiled_matmul_cpu_tiled(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let tile_size = 16;
     let mut c = vec![0.0f32; m * n];
 
@@ -225,8 +213,13 @@ mod tests {
         let c1 = tiled_matmul_cpu(&a, &b, 2, 3, 2);
         let c2 = tiled_matmul_cpu_tiled(&a, &b, 2, 3, 2);
         for i in 0..c1.len() {
-            assert!((c1[i] - c2[i]).abs() < 1e-4,
-                "Mismatch at {}: {} vs {}", i, c1[i], c2[i]);
+            assert!(
+                (c1[i] - c2[i]).abs() < 1e-4,
+                "Mismatch at {}: {} vs {}",
+                i,
+                c1[i],
+                c2[i]
+            );
         }
     }
 
@@ -238,14 +231,22 @@ mod tests {
         let c1 = tiled_matmul_cpu(&a, &b, 32, 32, 32);
         let c2 = tiled_matmul_cpu_tiled(&a, &b, 32, 32, 32);
         for i in 0..c1.len() {
-            assert!((c1[i] - c2[i]).abs() < 1e-2,
-                "Mismatch at {}: {} vs {}", i, c1[i], c2[i]);
+            assert!(
+                (c1[i] - c2[i]).abs() < 1e-2,
+                "Mismatch at {}: {} vs {}",
+                i,
+                c1[i],
+                c2[i]
+            );
         }
     }
 
     #[test]
     fn test_variant_select() {
         assert_eq!(MatMulVariant::select(false), MatMulVariant::Tiled);
-        assert_eq!(MatMulVariant::select(true), MatMulVariant::CooperativeMatrix);
+        assert_eq!(
+            MatMulVariant::select(true),
+            MatMulVariant::CooperativeMatrix
+        );
     }
 }

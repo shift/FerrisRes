@@ -1,9 +1,9 @@
+use crate::compute::GpuBuffer;
+use crate::error::{FerrisResError, Result};
 use wgpu::{
     BindGroupLayout, BufferDescriptor, BufferUsages, ComputePipeline, Device,
     PipelineLayoutDescriptor, ShaderModuleDescriptor, ShaderSource,
 };
-use crate::compute::GpuBuffer;
-use crate::error::{FerrisResError, Result};
 
 const RMSNORM_WGSL: &str = r#"
 struct Params {
@@ -150,7 +150,10 @@ pub struct RmsNormOp {
 
 impl RmsNormOp {
     pub fn new(device: &Device) -> Result<Self> {
-        tracing::info!(event = "creating_rmsnormop_compute_pipeline", "Creating RmsNormOp compute pipeline");
+        tracing::info!(
+            event = "creating_rmsnormop_compute_pipeline",
+            "Creating RmsNormOp compute pipeline"
+        );
 
         // === Forward pipeline ===
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -455,7 +458,12 @@ mod tests {
             let y_hat: Vec<f32> = x_row.iter().map(|&x| x * inv_rms).collect();
 
             // Compute mean(dy * y_hat)
-            let mean_dy_y: f32 = dy_row.iter().zip(y_hat.iter()).map(|(&dy, &yh)| dy * yh).sum::<f32>() / hidden_dim as f32;
+            let mean_dy_y: f32 = dy_row
+                .iter()
+                .zip(y_hat.iter())
+                .map(|(&dy, &yh)| dy * yh)
+                .sum::<f32>()
+                / hidden_dim as f32;
 
             // dL/dx = inv_rms * (dy - mean(dy * y_hat) * y_hat)
             for (i, (&dy, &yh)) in dy_row.iter().zip(y_hat.iter()).enumerate() {
@@ -514,7 +522,11 @@ mod tests {
 
         // Verify gradient sums to a reasonable value (not all zero)
         let grad_sum: f32 = grad.iter().sum();
-        assert!(grad_sum.abs() > 0.1, "Expected non-trivial gradient, sum = {}", grad_sum);
+        assert!(
+            grad_sum.abs() > 0.1,
+            "Expected non-trivial gradient, sum = {}",
+            grad_sum
+        );
     }
 
     #[test]

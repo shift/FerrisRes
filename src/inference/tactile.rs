@@ -78,7 +78,11 @@ impl TactileHead {
             .collect();
         let biases = vec![0.0; config.num_actuators];
 
-        Self { config, weights, biases }
+        Self {
+            config,
+            weights,
+            biases,
+        }
     }
 
     /// Forward: predict intensities for all actuators from hidden state.
@@ -88,14 +92,18 @@ impl TactileHead {
         debug_assert_eq!(hidden.len(), self.config.hidden_dim);
         let hd = self.config.hidden_dim;
 
-        self.weights.iter().zip(self.biases.iter()).map(|(w, &b)| {
-            let mut sum = b;
-            for h in 0..hd {
-                sum += hidden[h] * w[h];
-            }
-            // Sigmoid squashing to [0, 1]
-            1.0 / (1.0 + (-sum).exp())
-        }).collect()
+        self.weights
+            .iter()
+            .zip(self.biases.iter())
+            .map(|(w, &b)| {
+                let mut sum = b;
+                for h in 0..hd {
+                    sum += hidden[h] * w[h];
+                }
+                // Sigmoid squashing to [0, 1]
+                1.0 / (1.0 + (-sum).exp())
+            })
+            .collect()
     }
 
     /// Forward a sequence of hidden states → haptic waveform.
@@ -111,7 +119,9 @@ impl TactileHead {
     }
 
     /// Config accessor.
-    pub fn config(&self) -> &TactileHeadConfig { &self.config }
+    pub fn config(&self) -> &TactileHeadConfig {
+        &self.config
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,22 +139,32 @@ pub struct HapticFrame {
 
 impl HapticFrame {
     pub fn new(intensities: Vec<f32>, timestamp: f32) -> Self {
-        Self { intensities, timestamp }
+        Self {
+            intensities,
+            timestamp,
+        }
     }
 
     /// All-zero frame.
     pub fn zeros(num_actuators: usize) -> Self {
-        Self { intensities: vec![0.0; num_actuators], timestamp: 0.0 }
+        Self {
+            intensities: vec![0.0; num_actuators],
+            timestamp: 0.0,
+        }
     }
 
     /// Check all intensities are in [0, 1].
     pub fn is_valid(&self) -> bool {
-        self.intensities.iter().all(|&v| v >= 0.0 && v <= 1.0 && v.is_finite())
+        self.intensities
+            .iter()
+            .all(|&v| v >= 0.0 && v <= 1.0 && v.is_finite())
     }
 
     /// RMS energy across all actuators.
     pub fn energy(&self) -> f32 {
-        if self.intensities.is_empty() { return 0.0; }
+        if self.intensities.is_empty() {
+            return 0.0;
+        }
         (self.intensities.iter().map(|v| v * v).sum::<f32>() / self.intensities.len() as f32).sqrt()
     }
 }
@@ -168,7 +188,10 @@ pub struct VisualTactileBridge {
 impl VisualTactileBridge {
     /// Create with given embedding dimension.
     pub fn new(embed_dim: usize) -> Self {
-        Self { textures: Vec::new(), embed_dim }
+        Self {
+            textures: Vec::new(),
+            embed_dim,
+        }
     }
 
     /// Register a texture prototype.
@@ -178,7 +201,8 @@ impl VisualTactileBridge {
         visual_embedding: Vec<f32>,
         haptic_pattern: Vec<f32>,
     ) {
-        self.textures.push((name.to_string(), visual_embedding, haptic_pattern));
+        self.textures
+            .push((name.to_string(), visual_embedding, haptic_pattern));
     }
 
     /// Translate a visual embedding to a haptic pattern.
@@ -206,7 +230,8 @@ impl VisualTactileBridge {
         }
 
         // Scale pattern by similarity
-        let intensities: Vec<f32> = best_pattern.iter()
+        let intensities: Vec<f32> = best_pattern
+            .iter()
             .map(|&v| (v * best_sim).clamp(0.0, 1.0))
             .collect();
 
@@ -229,7 +254,11 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
     let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na < 1e-8 || nb < 1e-8 { 0.0 } else { dot / (na * nb) }
+    if na < 1e-8 || nb < 1e-8 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -274,18 +303,23 @@ pub struct HapticDecodeStats {
 
 impl HapticDecodeStats {
     pub fn acceptance_rate(&self) -> f32 {
-        if self.total_drafts == 0 { 0.0 } else { self.accepted as f32 / self.total_drafts as f32 }
+        if self.total_drafts == 0 {
+            0.0
+        } else {
+            self.accepted as f32 / self.total_drafts as f32
+        }
     }
 }
 
 impl SpeculativeHapticDecoder {
     /// Create with main and draft heads.
-    pub fn new(
-        main_head: TactileHead,
-        draft_head: TactileHead,
-        accept_threshold: f32,
-    ) -> Self {
-        Self { main_head, draft_head, accept_threshold, stats: HapticDecodeStats::default() }
+    pub fn new(main_head: TactileHead, draft_head: TactileHead, accept_threshold: f32) -> Self {
+        Self {
+            main_head,
+            draft_head,
+            accept_threshold,
+            stats: HapticDecodeStats::default(),
+        }
     }
 
     /// Run one draft-verify cycle.
@@ -302,7 +336,8 @@ impl SpeculativeHapticDecoder {
         let main_pred = self.main_head.forward(hidden);
 
         // Draft model predictions for the horizon
-        let draft_preds: Vec<Vec<f32>> = draft_hiddens.iter()
+        let draft_preds: Vec<Vec<f32>> = draft_hiddens
+            .iter()
             .map(|h| self.draft_head.forward(h))
             .collect();
 
@@ -319,9 +354,11 @@ impl SpeculativeHapticDecoder {
         let dt = 1.0 / self.main_head.config().sample_rate as f32;
         let frames: Vec<HapticFrame> = if accepted {
             // Use draft predictions
-            draft_preds.iter().enumerate().map(|(i, intensities)| {
-                HapticFrame::new(intensities.clone(), i as f32 * dt)
-            }).collect()
+            draft_preds
+                .iter()
+                .enumerate()
+                .map(|(i, intensities)| HapticFrame::new(intensities.clone(), i as f32 * dt))
+                .collect()
         } else {
             // Fall back to main model (repeated single prediction)
             vec![HapticFrame::new(main_pred.clone(), 0.0)]
@@ -329,20 +366,31 @@ impl SpeculativeHapticDecoder {
 
         // Update stats
         self.stats.total_drafts += 1;
-        if accepted { self.stats.accepted += 1; }
-        else { self.stats.rejected += 1; }
+        if accepted {
+            self.stats.accepted += 1;
+        } else {
+            self.stats.rejected += 1;
+        }
         // Running average similarity
         let n = self.stats.total_drafts as f32;
         self.stats.avg_similarity = self.stats.avg_similarity * (n - 1.0) / n + similarity / n;
 
-        SpeculativeHapticResult { frames, accepted, similarity }
+        SpeculativeHapticResult {
+            frames,
+            accepted,
+            similarity,
+        }
     }
 
     /// Get the running statistics.
-    pub fn stats(&self) -> &HapticDecodeStats { &self.stats }
+    pub fn stats(&self) -> &HapticDecodeStats {
+        &self.stats
+    }
 
     /// Reset statistics.
-    pub fn reset(&mut self) { self.stats = HapticDecodeStats::default(); }
+    pub fn reset(&mut self) {
+        self.stats = HapticDecodeStats::default();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +422,10 @@ mod tests {
 
     #[test]
     fn test_tactile_head_forward_sequence() {
-        let head = TactileHead::new(TactileHeadConfig { hidden_dim: 64, ..Default::default() });
+        let head = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 64,
+            ..Default::default()
+        });
         let hiddens: Vec<Vec<f32>> = (0..10).map(|i| vec![i as f32 * 0.1; 64]).collect();
         let seq = head.forward_sequence(&hiddens);
         assert_eq!(seq.len(), 10);
@@ -456,8 +507,14 @@ mod tests {
 
     #[test]
     fn test_speculative_decoder() {
-        let main = TactileHead::new(TactileHeadConfig { hidden_dim: 32, ..Default::default() });
-        let draft = TactileHead::new(TactileHeadConfig { hidden_dim: 32, ..Default::default() });
+        let main = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 32,
+            ..Default::default()
+        });
+        let draft = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 32,
+            ..Default::default()
+        });
         let mut decoder = SpeculativeHapticDecoder::new(main, draft, 0.8);
 
         let hidden = vec![0.5f32; 32];
@@ -470,8 +527,14 @@ mod tests {
 
     #[test]
     fn test_speculative_decoder_stats() {
-        let main = TactileHead::new(TactileHeadConfig { hidden_dim: 16, ..Default::default() });
-        let draft = TactileHead::new(TactileHeadConfig { hidden_dim: 16, ..Default::default() });
+        let main = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 16,
+            ..Default::default()
+        });
+        let draft = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 16,
+            ..Default::default()
+        });
         let mut decoder = SpeculativeHapticDecoder::new(main, draft, 0.9);
 
         for i in 0..10 {
@@ -486,8 +549,14 @@ mod tests {
 
     #[test]
     fn test_speculative_decoder_reset() {
-        let main = TactileHead::new(TactileHeadConfig { hidden_dim: 16, ..Default::default() });
-        let draft = TactileHead::new(TactileHeadConfig { hidden_dim: 16, ..Default::default() });
+        let main = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 16,
+            ..Default::default()
+        });
+        let draft = TactileHead::new(TactileHeadConfig {
+            hidden_dim: 16,
+            ..Default::default()
+        });
         let mut decoder = SpeculativeHapticDecoder::new(main, draft, 0.8);
 
         let hidden = vec![0.5f32; 16];

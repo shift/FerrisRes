@@ -86,7 +86,12 @@ pub struct Measurement {
 
 impl Measurement {
     /// Create a new measurement.
-    pub fn new(category: EmergenceCategory, metric: impl Into<String>, baseline: f32, augmented: f32) -> Self {
+    pub fn new(
+        category: EmergenceCategory,
+        metric: impl Into<String>,
+        baseline: f32,
+        augmented: f32,
+    ) -> Self {
         let delta = augmented - baseline;
         Self {
             category,
@@ -284,10 +289,7 @@ impl EmergenceBenchmark {
     /// Record a measurement for a category.
     pub fn record_measurement(&mut self, measurement: Measurement) {
         let category = measurement.category;
-        self.history
-            .entry(category)
-            .or_default()
-            .push(measurement);
+        self.history.entry(category).or_default().push(measurement);
 
         // Trim per-category history
         if let Some(history) = self.history.get_mut(&category) {
@@ -302,7 +304,11 @@ impl EmergenceBenchmark {
     }
 
     /// Measure skill acquisition from snapshot data.
-    pub fn measure_skill_acquisition(&mut self, baseline_improvement: f32, augmented_improvement: f32) -> &EmergenceScore {
+    pub fn measure_skill_acquisition(
+        &mut self,
+        baseline_improvement: f32,
+        augmented_improvement: f32,
+    ) -> &EmergenceScore {
         let m = Measurement::new(
             EmergenceCategory::SkillAcquisition,
             "improvement_rate",
@@ -310,11 +316,17 @@ impl EmergenceBenchmark {
             augmented_improvement,
         );
         self.record_measurement(m);
-        self.scores.get(&EmergenceCategory::SkillAcquisition).unwrap()
+        self.scores
+            .get(&EmergenceCategory::SkillAcquisition)
+            .unwrap()
     }
 
     /// Measure self-correction capability.
-    pub fn measure_self_correction(&mut self, error_recurrence_rate: f32, mirror_pass_rate: f32) -> &EmergenceScore {
+    pub fn measure_self_correction(
+        &mut self,
+        error_recurrence_rate: f32,
+        mirror_pass_rate: f32,
+    ) -> &EmergenceScore {
         // Baseline: no correction (recurrence = 1.0, pass rate depends)
         // Augmented: with correction loop
         let baseline_correction = 1.0 - 1.0; // No correction → rate = 0
@@ -326,16 +338,22 @@ impl EmergenceBenchmark {
             baseline_correction,
             augmented_correction,
         )
-            .with_context("mirror_pass_rate", mirror_pass_rate)
-            .with_context("error_recurrence", error_recurrence_rate);
+        .with_context("mirror_pass_rate", mirror_pass_rate)
+        .with_context("error_recurrence", error_recurrence_rate);
         self.record_measurement(m);
         self.scores.get(&EmergenceCategory::SelfCorrection).unwrap()
     }
 
     /// Measure self-extension (tool creation and reuse).
-    pub fn measure_self_extension(&mut self, tool_count: usize, avg_reuse: f32, max_depth: usize) -> &EmergenceScore {
+    pub fn measure_self_extension(
+        &mut self,
+        tool_count: usize,
+        avg_reuse: f32,
+        max_depth: usize,
+    ) -> &EmergenceScore {
         // Extension score = tool_count * avg_reuse * max_depth
-        let augmented = (tool_count as f32).max(0.0) * avg_reuse.max(0.0) * (max_depth as f32).max(1.0);
+        let augmented =
+            (tool_count as f32).max(0.0) * avg_reuse.max(0.0) * (max_depth as f32).max(1.0);
         let baseline = 0.0; // No self-created tools without cognitive pipeline
 
         let m = Measurement::new(
@@ -344,15 +362,19 @@ impl EmergenceBenchmark {
             baseline,
             augmented,
         )
-            .with_context("tool_count", tool_count as f32)
-            .with_context("avg_reuse", avg_reuse)
-            .with_context("max_depth", max_depth as f32);
+        .with_context("tool_count", tool_count as f32)
+        .with_context("avg_reuse", avg_reuse)
+        .with_context("max_depth", max_depth as f32);
         self.record_measurement(m);
         self.scores.get(&EmergenceCategory::SelfExtension).unwrap()
     }
 
     /// Measure cognitive scaffolding (concept count vs task diversity).
-    pub fn measure_scaffolding(&mut self, concept_count: usize, task_diversity: usize) -> &EmergenceScore {
+    pub fn measure_scaffolding(
+        &mut self,
+        concept_count: usize,
+        task_diversity: usize,
+    ) -> &EmergenceScore {
         let augmented = if concept_count > 0 && task_diversity > 0 {
             (concept_count as f32).ln() * (task_diversity as f32).ln()
         } else {
@@ -366,27 +388,38 @@ impl EmergenceBenchmark {
             baseline,
             augmented,
         )
-            .with_context("concept_count", concept_count as f32)
-            .with_context("task_diversity", task_diversity as f32);
+        .with_context("concept_count", concept_count as f32)
+        .with_context("task_diversity", task_diversity as f32);
         self.record_measurement(m);
-        self.scores.get(&EmergenceCategory::CognitiveScaffolding).unwrap()
+        self.scores
+            .get(&EmergenceCategory::CognitiveScaffolding)
+            .unwrap()
     }
 
     /// Measure planning capability.
-    pub fn measure_planning(&mut self, baseline_success: f32, augmented_success: f32, avg_depth: f32) -> &EmergenceScore {
+    pub fn measure_planning(
+        &mut self,
+        baseline_success: f32,
+        augmented_success: f32,
+        avg_depth: f32,
+    ) -> &EmergenceScore {
         let m = Measurement::new(
             EmergenceCategory::Planning,
             "plan_success_rate",
             baseline_success,
             augmented_success,
         )
-            .with_context("avg_depth", avg_depth);
+        .with_context("avg_depth", avg_depth);
         self.record_measurement(m);
         self.scores.get(&EmergenceCategory::Planning).unwrap()
     }
 
     /// Measure abstraction capability.
-    pub fn measure_abstraction(&mut self, compression_ratio: f32, levels_reached: usize) -> &EmergenceScore {
+    pub fn measure_abstraction(
+        &mut self,
+        compression_ratio: f32,
+        levels_reached: usize,
+    ) -> &EmergenceScore {
         let baseline = 1.0; // No compression without abstraction
         let augmented = compression_ratio * (levels_reached as f32).max(1.0);
 
@@ -396,8 +429,8 @@ impl EmergenceBenchmark {
             baseline,
             augmented,
         )
-            .with_context("compression_ratio", compression_ratio)
-            .with_context("levels", levels_reached as f32);
+        .with_context("compression_ratio", compression_ratio)
+        .with_context("levels", levels_reached as f32);
         self.record_measurement(m);
         self.scores.get(&EmergenceCategory::Abstraction).unwrap()
     }
@@ -405,16 +438,10 @@ impl EmergenceBenchmark {
     /// Run a full measurement pass from a snapshot.
     pub fn measure_from_snapshot(&mut self, baseline_quality: f32, snapshot: &SystemSnapshot) {
         // Skill Acquisition
-        self.measure_skill_acquisition(
-            baseline_quality,
-            snapshot.augmented_quality,
-        );
+        self.measure_skill_acquisition(baseline_quality, snapshot.augmented_quality);
 
         // Self-Correction
-        self.measure_self_correction(
-            snapshot.error_recurrence_rate,
-            snapshot.mirror_pass_rate,
-        );
+        self.measure_self_correction(snapshot.error_recurrence_rate, snapshot.mirror_pass_rate);
 
         // Self-Extension
         self.measure_self_extension(
@@ -424,10 +451,7 @@ impl EmergenceBenchmark {
         );
 
         // Cognitive Scaffolding
-        self.measure_scaffolding(
-            snapshot.concept_count,
-            snapshot.task_diversity,
-        );
+        self.measure_scaffolding(snapshot.concept_count, snapshot.task_diversity);
 
         // Planning
         self.measure_planning(
@@ -437,10 +461,7 @@ impl EmergenceBenchmark {
         );
 
         // Abstraction
-        self.measure_abstraction(
-            snapshot.compression_ratio,
-            snapshot.abstraction_levels,
-        );
+        self.measure_abstraction(snapshot.compression_ratio, snapshot.abstraction_levels);
 
         self.record_snapshot(snapshot.clone());
     }
@@ -448,7 +469,11 @@ impl EmergenceBenchmark {
     // ---- Scoring ----
 
     fn recompute_score(&mut self, category: EmergenceCategory) {
-        let measurements = self.history.get(&category).map(|v| v.as_slice()).unwrap_or(&[]);
+        let measurements = self
+            .history
+            .get(&category)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         let samples = measurements.len();
 
         if samples == 0 {
@@ -457,10 +482,15 @@ impl EmergenceBenchmark {
         }
 
         let avg_delta = measurements.iter().map(|m| m.delta).sum::<f32>() / samples as f32;
-        let valid_ratios: Vec<f32> = measurements.iter()
+        let valid_ratios: Vec<f32> = measurements
+            .iter()
             .filter_map(|m| {
                 let r = m.emergence_ratio();
-                if r.is_finite() { Some(r) } else { None }
+                if r.is_finite() {
+                    Some(r)
+                } else {
+                    None
+                }
             })
             .collect();
         let avg_ratio = if valid_ratios.is_empty() {
@@ -469,21 +499,29 @@ impl EmergenceBenchmark {
             valid_ratios.iter().sum::<f32>() / valid_ratios.len() as f32
         };
 
-        let threshold = self.config.emergence_thresholds.get(&category).copied().unwrap_or(0.1);
+        let threshold = self
+            .config
+            .emergence_thresholds
+            .get(&category)
+            .copied()
+            .unwrap_or(0.1);
         let emerged = avg_delta > threshold;
 
         // Confidence increases with sample count (logarithmic)
         let confidence = (1.0 + samples as f32).ln() / (1.0 + self.config.min_samples as f32).ln();
         let confidence = confidence.min(1.0);
 
-        self.scores.insert(category, EmergenceScore {
+        self.scores.insert(
             category,
-            samples,
-            avg_delta,
-            avg_ratio,
-            emerged,
-            confidence,
-        });
+            EmergenceScore {
+                category,
+                samples,
+                avg_delta,
+                avg_ratio,
+                emerged,
+                confidence,
+            },
+        );
     }
 
     /// Get the emergence score for a category.
@@ -493,7 +531,8 @@ impl EmergenceBenchmark {
 
     /// Get all emergence scores.
     pub fn all_scores(&self) -> Vec<&EmergenceScore> {
-        EmergenceCategory::all().iter()
+        EmergenceCategory::all()
+            .iter()
             .filter_map(|&cat| self.scores.get(&cat))
             .collect()
     }
@@ -515,7 +554,8 @@ impl EmergenceBenchmark {
             return 0.0;
         }
 
-        let weighted_sum: f32 = scores.iter()
+        let weighted_sum: f32 = scores
+            .iter()
             .filter(|s| s.confidence >= 0.5) // Only confident measurements
             .map(|s| {
                 let weight = s.confidence;
@@ -524,7 +564,8 @@ impl EmergenceBenchmark {
             })
             .sum();
 
-        let total_weight: f32 = scores.iter()
+        let total_weight: f32 = scores
+            .iter()
             .filter(|s| s.confidence >= 0.5)
             .map(|s| s.confidence)
             .sum();
@@ -538,7 +579,11 @@ impl EmergenceBenchmark {
 
     /// Get trend analysis: is emergence increasing, stable, or decreasing?
     pub fn trend(&self, category: EmergenceCategory) -> EmergenceTrend {
-        let measurements = self.history.get(&category).map(|v| v.as_slice()).unwrap_or(&[]);
+        let measurements = self
+            .history
+            .get(&category)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         if measurements.len() < 3 {
             return EmergenceTrend::InsufficientData;
         }
@@ -565,7 +610,8 @@ impl EmergenceBenchmark {
 
     /// Generate a human-readable emergence report.
     pub fn report(&self) -> EmergenceReport {
-        let scores = EmergenceCategory::all().iter()
+        let scores = EmergenceCategory::all()
+            .iter()
             .filter_map(|&cat| self.score(cat).cloned())
             .collect();
 
@@ -588,7 +634,8 @@ impl EmergenceBenchmark {
             history: self.history.clone(),
             snapshots: self.snapshots.clone(),
         };
-        let json = serde_json::to_string_pretty(&data).map_err(|e| format!("Serialize error: {}", e))?;
+        let json =
+            serde_json::to_string_pretty(&data).map_err(|e| format!("Serialize error: {}", e))?;
 
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -604,17 +651,15 @@ impl EmergenceBenchmark {
     /// Load benchmark state from JSON.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let json = std::fs::read_to_string(path).map_err(|e| format!("Read error: {}", e))?;
-        let data: BenchmarkState = serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {}", e))?;
+        let data: BenchmarkState =
+            serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {}", e))?;
 
         let mut benchmark = Self::new(data.config);
         // Replay measurements to rebuild scores
         for measurements in data.history.values() {
             for m in measurements {
                 let cat = m.category;
-                benchmark.history
-                    .entry(cat)
-                    .or_default()
-                    .push(m.clone());
+                benchmark.history.entry(cat).or_default().push(m.clone());
             }
         }
         benchmark.snapshots = data.snapshots;
@@ -739,10 +784,16 @@ mod tests {
 
     #[test]
     fn test_category_names() {
-        assert_eq!(EmergenceCategory::SkillAcquisition.name(), "Skill Acquisition");
+        assert_eq!(
+            EmergenceCategory::SkillAcquisition.name(),
+            "Skill Acquisition"
+        );
         assert_eq!(EmergenceCategory::SelfCorrection.name(), "Self-Correction");
         assert_eq!(EmergenceCategory::SelfExtension.name(), "Self-Extension");
-        assert_eq!(EmergenceCategory::CognitiveScaffolding.name(), "Cognitive Scaffolding");
+        assert_eq!(
+            EmergenceCategory::CognitiveScaffolding.name(),
+            "Cognitive Scaffolding"
+        );
         assert_eq!(EmergenceCategory::Planning.name(), "Planning");
         assert_eq!(EmergenceCategory::Abstraction.name(), "Abstraction");
     }
@@ -943,11 +994,14 @@ mod tests {
         let mut bench = EmergenceBenchmark::default_benchmark();
         bench.measure_skill_acquisition(0.2, 0.7);
         bench.measure_self_correction(0.3, 0.8);
-        bench.measure_from_snapshot(0.3, &SystemSnapshot {
-            concept_count: 20,
-            created_tool_count: 3,
-            ..Default::default()
-        });
+        bench.measure_from_snapshot(
+            0.3,
+            &SystemSnapshot {
+                concept_count: 20,
+                created_tool_count: 3,
+                ..Default::default()
+            },
+        );
 
         bench.save(&path).unwrap();
 
@@ -963,12 +1017,18 @@ mod tests {
         let mut bench = EmergenceBenchmark::default_benchmark();
 
         bench.measure_skill_acquisition(0.2, 0.6);
-        let c1 = bench.score(EmergenceCategory::SkillAcquisition).unwrap().confidence;
+        let c1 = bench
+            .score(EmergenceCategory::SkillAcquisition)
+            .unwrap()
+            .confidence;
 
         for _ in 0..10 {
             bench.measure_skill_acquisition(0.2, 0.6);
         }
-        let c2 = bench.score(EmergenceCategory::SkillAcquisition).unwrap().confidence;
+        let c2 = bench
+            .score(EmergenceCategory::SkillAcquisition)
+            .unwrap()
+            .confidence;
 
         assert!(c2 > c1);
     }

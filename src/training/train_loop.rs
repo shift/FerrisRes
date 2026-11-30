@@ -88,9 +88,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
     let cfg = options.config;
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
-    ternary_config
-        .validate()
-        .map_err(FerrisResError::Shape)?;
+    ternary_config.validate().map_err(FerrisResError::Shape)?;
 
     let (mut model, mut adam, start_step) = match &options.resume {
         Some(path) => {
@@ -154,8 +152,8 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         // runs on the shipping-precision copy. Gradients computed there are
         // applied to the master unchanged, which is the STE.
         let compute_model = forward_model.as_ref().unwrap_or(&model);
-        let should_log = options.log_every > 0
-            && (step % options.log_every == 0 || step == total_step);
+        let should_log =
+            options.log_every > 0 && (step % options.log_every == 0 || step == total_step);
         let mut layer_output_norms: Vec<f32> = Vec::new();
 
         for b in 0..options.batch_size {
@@ -198,7 +196,14 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         final_loss = mean_loss;
 
         let t = std::time::Instant::now();
-        adam.step(&mut model, &grads, options.learning_rate, ADAM_BETA1, ADAM_BETA2, ADAM_EPS);
+        adam.step(
+            &mut model,
+            &grads,
+            options.learning_rate,
+            ADAM_BETA1,
+            ADAM_BETA2,
+            ADAM_EPS,
+        );
         ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
         // Refresh the quantised copy from the updated master so the next
         // forward pass sees the optimizer's result (STE, not post-hoc
@@ -258,7 +263,13 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         }
     }
 
-    save_checkpoint(&options.output, &model, &adam, total_step, options.precision)?;
+    save_checkpoint(
+        &options.output,
+        &model,
+        &adam,
+        total_step,
+        options.precision,
+    )?;
 
     let report = TrainReport {
         initial_loss,
@@ -327,11 +338,7 @@ fn params_fingerprint(model: &F32Model) -> u64 {
 
 /// Copy `model` and replace every eligible tensor with its forward-only
 /// shipping-precision value. The original (master) model is not touched.
-fn precision_copy(
-    model: &F32Model,
-    precision: Precision,
-    config: TernaryConfig,
-) -> F32Model {
+fn precision_copy(model: &F32Model, precision: Precision, config: TernaryConfig) -> F32Model {
     let mut copy = model.clone();
     for (name, values) in copy.tensors_mut() {
         if let Some(transformed) = ternary::forward_weight(&name, values, precision, config) {
@@ -391,11 +398,7 @@ fn log_ternary_stats(
 
 /// Refuse to resume a checkpoint trained at a different precision. Named
 /// error rather than silently mixing a ternary master with an f32 run.
-fn ensure_precision(
-    path: &Path,
-    checkpoint: Precision,
-    requested: Precision,
-) -> Result<()> {
+fn ensure_precision(path: &Path, checkpoint: Precision, requested: Precision) -> Result<()> {
     if checkpoint != requested {
         return Err(FerrisResError::PrecisionMismatch(format!(
             "checkpoint {} was trained with --precision {} but this run uses --precision {}; refusing to mix precisions",

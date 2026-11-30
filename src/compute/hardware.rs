@@ -37,7 +37,13 @@ pub struct WorkerNode {
 }
 
 impl WorkerNode {
-    pub fn new(id: &str, endpoint: &str, gpu_type: &str, gpu_count: usize, memory_gb: usize) -> Self {
+    pub fn new(
+        id: &str,
+        endpoint: &str,
+        gpu_type: &str,
+        gpu_count: usize,
+        memory_gb: usize,
+    ) -> Self {
         Self {
             id: id.to_string(),
             endpoint: endpoint.to_string(),
@@ -63,7 +69,10 @@ impl WorkerNode {
 
     /// Whether this worker is healthy.
     pub fn is_healthy(&self) -> bool {
-        !matches!(self.status, WorkerStatus::Failed | WorkerStatus::ShuttingDown)
+        !matches!(
+            self.status,
+            WorkerStatus::Failed | WorkerStatus::ShuttingDown
+        )
     }
 }
 
@@ -132,7 +141,9 @@ impl CloudTrainingOrchestrator {
 
     /// Assign model shards to available workers.
     pub fn assign_shards(&mut self, num_shards: usize) {
-        let available: Vec<String> = self.workers.iter()
+        let available: Vec<String> = self
+            .workers
+            .iter()
             .filter(|(_, w)| w.is_available())
             .map(|(id, _)| id.clone())
             .collect();
@@ -163,7 +174,9 @@ impl CloudTrainingOrchestrator {
 
     /// Whether all gradient shards have been received.
     pub fn gradients_complete(&self) -> bool {
-        let active_workers = self.workers.values()
+        let active_workers = self
+            .workers
+            .values()
             .filter(|w| w.assigned_shard.is_some())
             .count();
         active_workers > 0 && self.shards_received >= active_workers
@@ -179,7 +192,9 @@ impl CloudTrainingOrchestrator {
 
     /// Detect failed workers (heartbeat timeout).
     pub fn detect_failures(&mut self) -> Vec<String> {
-        let failed: Vec<String> = self.workers.iter()
+        let failed: Vec<String> = self
+            .workers
+            .iter()
             .filter(|(_, w)| !w.is_healthy())
             .map(|(id, _)| id.clone())
             .collect();
@@ -194,7 +209,9 @@ impl CloudTrainingOrchestrator {
 
     /// Redistribute work from failed workers.
     pub fn redistribute_failed(&mut self) {
-        let failed_shards: Vec<usize> = self.workers.iter()
+        let failed_shards: Vec<usize> = self
+            .workers
+            .iter()
             .filter(|(_, w)| matches!(w.status, WorkerStatus::Failed))
             .filter_map(|(_, w)| w.assigned_shard)
             .collect();
@@ -207,7 +224,9 @@ impl CloudTrainingOrchestrator {
         }
 
         // Reassign to healthy workers
-        let healthy: Vec<String> = self.workers.iter()
+        let healthy: Vec<String> = self
+            .workers
+            .iter()
             .filter(|(_, w)| w.is_available())
             .map(|(id, _)| id.clone())
             .collect();
@@ -224,9 +243,8 @@ impl CloudTrainingOrchestrator {
 
     /// Get cost-optimal workers for a given budget.
     pub fn cost_optimal_workers(&self, budget_per_hour: f32) -> Vec<&WorkerNode> {
-        let mut workers: Vec<&WorkerNode> = self.workers.values()
-            .filter(|w| w.is_healthy())
-            .collect();
+        let mut workers: Vec<&WorkerNode> =
+            self.workers.values().filter(|w| w.is_healthy()).collect();
 
         // Prefer spot instances if configured
         if self.config.prefer_spot {
@@ -241,10 +259,13 @@ impl CloudTrainingOrchestrator {
 
         // Select workers within budget
         let mut total_cost = 0.0;
-        workers.into_iter().take_while(|w| {
-            total_cost += w.cost_per_hour;
-            total_cost <= budget_per_hour
-        }).collect()
+        workers
+            .into_iter()
+            .take_while(|w| {
+                total_cost += w.cost_per_hour;
+                total_cost <= budget_per_hour
+            })
+            .collect()
     }
 
     /// Number of active workers.
@@ -372,7 +393,10 @@ pub struct OpPlacer {
 }
 
 impl OpPlacer {
-    pub fn new(gpu_caps: AcceleratorCapabilities, ane_caps: Option<AcceleratorCapabilities>) -> Self {
+    pub fn new(
+        gpu_caps: AcceleratorCapabilities,
+        ane_caps: Option<AcceleratorCapabilities>,
+    ) -> Self {
         Self { gpu_caps, ane_caps }
     }
 
@@ -409,13 +433,13 @@ impl OpPlacer {
         let ops = [
             HardwareOp::Embedding,
             HardwareOp::LayerNorm,
-            HardwareOp::MatMul,  // QKV projection
+            HardwareOp::MatMul, // QKV projection
             HardwareOp::Attention,
-            HardwareOp::MatMul,  // Output projection
+            HardwareOp::MatMul, // Output projection
             HardwareOp::LayerNorm,
-            HardwareOp::MatMul,  // FFN up
+            HardwareOp::MatMul, // FFN up
             HardwareOp::Activation,
-            HardwareOp::MatMul,  // FFN down
+            HardwareOp::MatMul, // FFN down
         ];
         ops.iter().map(|&op| (op, self.place(op))).collect()
     }
@@ -517,14 +541,17 @@ impl ExecutionBackend for GpuBackend {
     fn execute_activation(&self, input: &[f32], kind: ActivationKind) -> Vec<f32> {
         match kind {
             ActivationKind::ReLU => input.iter().map(|&x| x.max(0.0)).collect(),
-            ActivationKind::GELU => input.iter().map(|&x| {
-                0.5 * x * (1.0 + (x * 0.7978845608).tanh())
-            }).collect(),
+            ActivationKind::GELU => input
+                .iter()
+                .map(|&x| 0.5 * x * (1.0 + (x * 0.7978845608).tanh()))
+                .collect(),
             ActivationKind::SiLU => input.iter().map(|&x| x / (1.0 + (-x).exp())).collect(),
         }
     }
 
-    fn name(&self) -> &str { "wgpu" }
+    fn name(&self) -> &str {
+        "wgpu"
+    }
 }
 
 /// ANE execution backend (Apple Neural Engine).
@@ -542,10 +569,14 @@ impl AneBackend {
 
     /// Create with explicit ANE availability.
     pub fn with_ane(available: bool) -> Self {
-        Self { is_real_ane: available }
+        Self {
+            is_real_ane: available,
+        }
     }
 
-    pub fn is_available(&self) -> bool { self.is_real_ane }
+    pub fn is_available(&self) -> bool {
+        self.is_real_ane
+    }
 }
 
 impl ExecutionBackend for AneBackend {
@@ -582,7 +613,11 @@ impl ExecutionBackend for AneBackend {
     }
 
     fn name(&self) -> &str {
-        if self.is_real_ane { "coreml_ane" } else { "cpu_ane_fallback" }
+        if self.is_real_ane {
+            "coreml_ane"
+        } else {
+            "cpu_ane_fallback"
+        }
     }
 }
 
@@ -860,7 +895,9 @@ impl RdmaChannel {
 
     /// Send data to a remote node.
     pub fn send(&mut self, node_id: &str, data: &[f32], _offset: usize) -> Result<usize, String> {
-        let node = self.remote_nodes.get(node_id)
+        let node = self
+            .remote_nodes
+            .get(node_id)
             .ok_or_else(|| format!("Unknown node: {}", node_id))?;
 
         if !node.connected {
@@ -1067,7 +1104,10 @@ mod tests {
         assert_eq!(plan.len(), 9); // 9 ops in a transformer layer
 
         // Check that attention ops go to GPU
-        let attn_ops: Vec<_> = plan.iter().filter(|(op, _)| *op == HardwareOp::Attention).collect();
+        let attn_ops: Vec<_> = plan
+            .iter()
+            .filter(|(op, _)| *op == HardwareOp::Attention)
+            .collect();
         assert!(attn_ops.iter().all(|(_, d)| *d == PlacementDecision::GPU));
     }
 
@@ -1117,7 +1157,12 @@ mod tests {
         let mut channel = RdmaChannel::new(config, "node0".to_string());
         assert_eq!(channel.local_node(), "node0");
 
-        channel.add_remote(RemoteNode::new("node1", "10.0.0.2", 8080, TransportType::TCP));
+        channel.add_remote(RemoteNode::new(
+            "node1",
+            "10.0.0.2",
+            8080,
+            TransportType::TCP,
+        ));
         assert!(channel.connect("node1"));
         assert_eq!(channel.connected_count(), 1);
     }
@@ -1126,7 +1171,12 @@ mod tests {
     fn test_rdma_send_receive() {
         let config = RdmaConfig::tcp_fallback();
         let mut channel = RdmaChannel::new(config, "node0".to_string());
-        channel.add_remote(RemoteNode::new("node1", "10.0.0.2", 8080, TransportType::TCP));
+        channel.add_remote(RemoteNode::new(
+            "node1",
+            "10.0.0.2",
+            8080,
+            TransportType::TCP,
+        ));
         channel.connect("node1");
 
         let data = vec![1.0, 2.0, 3.0];
@@ -1142,7 +1192,12 @@ mod tests {
     fn test_rdma_send_not_connected() {
         let config = RdmaConfig::tcp_fallback();
         let mut channel = RdmaChannel::new(config, "node0".to_string());
-        channel.add_remote(RemoteNode::new("node1", "10.0.0.2", 8080, TransportType::TCP));
+        channel.add_remote(RemoteNode::new(
+            "node1",
+            "10.0.0.2",
+            8080,
+            TransportType::TCP,
+        ));
 
         let result = channel.send("node1", &[1.0], 0);
         assert!(result.is_err());
@@ -1152,7 +1207,12 @@ mod tests {
     fn test_rdma_all_reduce() {
         let config = RdmaConfig::nvlink();
         let mut channel = RdmaChannel::new(config, "node0".to_string());
-        channel.add_remote(RemoteNode::new("node1", "addr", 8080, TransportType::NVLink));
+        channel.add_remote(RemoteNode::new(
+            "node1",
+            "addr",
+            8080,
+            TransportType::NVLink,
+        ));
         channel.connect("node1");
 
         let mut data = vec![4.0, 8.0];
@@ -1251,8 +1311,8 @@ mod tests {
         let input = vec![1.0, 0.0, 0.0, 1.0];
         let weight = vec![1.0, 0.0, 0.0, 1.0];
         let bias = vec![0.0, 0.0];
-        let out = dispatcher.dispatch_matmul(
-            PlacementDecision::GPU, &input, &weight, &bias, 2, 2, 2);
+        let out =
+            dispatcher.dispatch_matmul(PlacementDecision::GPU, &input, &weight, &bias, 2, 2, 2);
         assert_eq!(out.len(), 4);
     }
 
@@ -1264,8 +1324,8 @@ mod tests {
         let input = vec![1.0, 2.0, 3.0];
         let gamma = vec![1.0, 1.0, 1.0];
         let beta = vec![0.0, 0.0, 0.0];
-        let out = dispatcher.dispatch_layer_norm(
-            PlacementDecision::ANE, &input, &gamma, &beta, 3, 1e-5);
+        let out =
+            dispatcher.dispatch_layer_norm(PlacementDecision::ANE, &input, &gamma, &beta, 3, 1e-5);
         assert_eq!(out.len(), 3);
     }
 

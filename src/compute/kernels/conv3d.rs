@@ -34,7 +34,11 @@ pub struct Conv3DConfig {
 }
 
 impl Conv3DConfig {
-    pub fn new(in_channels: usize, out_channels: usize, kernel_size: (usize, usize, usize)) -> Self {
+    pub fn new(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: (usize, usize, usize),
+    ) -> Self {
         Self {
             in_channels,
             out_channels,
@@ -88,7 +92,9 @@ impl Conv3DConfig {
     pub fn savings_ratio(&self, input_shape: (usize, usize, usize)) -> f32 {
         let full = self.flops_full(input_shape);
         let factored = self.flops_factored(input_shape);
-        if factored == 0 { return 1.0; }
+        if factored == 0 {
+            return 1.0;
+        }
         full as f32 / factored as f32
     }
 }
@@ -209,7 +215,12 @@ impl FactoredConv3D {
     }
 
     /// Forward per-frame 2D baseline (processes each frame independently).
-    pub fn forward_per_frame(&self, frames: &[&[f32]], frame_h: usize, frame_w: usize) -> Vec<Vec<f32>> {
+    pub fn forward_per_frame(
+        &self,
+        frames: &[&[f32]],
+        frame_h: usize,
+        frame_w: usize,
+    ) -> Vec<Vec<f32>> {
         let kh = self.config.kernel_size.1;
         let kw = self.config.kernel_size.2;
         let co = self.config.out_channels;
@@ -217,30 +228,33 @@ impl FactoredConv3D {
         let h_out = frame_h.saturating_sub(kh - 1);
         let w_out = frame_w.saturating_sub(kw - 1);
 
-        frames.iter().map(|frame| {
-            let mut out = vec![0.0f32; h_out * w_out * co];
-            for oy in 0..h_out {
-                for ox in 0..w_out {
-                    for o in 0..co {
-                        let mut sum = self.spatial_bias[o];
-                        for ky in 0..kh {
-                            for kx in 0..kw {
-                                for m in 0..mid {
-                                    let iy = oy + ky;
-                                    let ix = ox + kx;
-                                    let in_idx = (iy * frame_w + ix) * mid + m;
-                                    let w_idx = ((o * mid + m) * kh + ky) * kw + kx;
-                                    sum += frame[in_idx] * self.spatial_weights[w_idx];
+        frames
+            .iter()
+            .map(|frame| {
+                let mut out = vec![0.0f32; h_out * w_out * co];
+                for oy in 0..h_out {
+                    for ox in 0..w_out {
+                        for o in 0..co {
+                            let mut sum = self.spatial_bias[o];
+                            for ky in 0..kh {
+                                for kx in 0..kw {
+                                    for m in 0..mid {
+                                        let iy = oy + ky;
+                                        let ix = ox + kx;
+                                        let in_idx = (iy * frame_w + ix) * mid + m;
+                                        let w_idx = ((o * mid + m) * kh + ky) * kw + kx;
+                                        sum += frame[in_idx] * self.spatial_weights[w_idx];
+                                    }
                                 }
                             }
+                            let out_idx = (oy * w_out + ox) * co + o;
+                            out[out_idx] = sum;
                         }
-                        let out_idx = (oy * w_out + ox) * co + o;
-                        out[out_idx] = sum;
                     }
                 }
-            }
-            out
-        }).collect()
+                out
+            })
+            .collect()
     }
 
     /// Get the config.
@@ -381,16 +395,24 @@ impl Conv3DGpuOp {
     }
 
     /// Get the temporal conv WGSL source.
-    pub fn temporal_shader(&self) -> &str { TEMPORAL_CONV_WGSL }
+    pub fn temporal_shader(&self) -> &str {
+        TEMPORAL_CONV_WGSL
+    }
 
     /// Get the spatial conv WGSL source.
-    pub fn spatial_shader(&self) -> &str { SPATIAL_CONV_WGSL }
+    pub fn spatial_shader(&self) -> &str {
+        SPATIAL_CONV_WGSL
+    }
 
     /// Temporal dispatch entry point.
-    pub fn temporal_entry_point(&self) -> &str { "temporal_conv" }
+    pub fn temporal_entry_point(&self) -> &str {
+        "temporal_conv"
+    }
 
     /// Spatial dispatch entry point.
-    pub fn spatial_entry_point(&self) -> &str { "spatial_conv" }
+    pub fn spatial_entry_point(&self) -> &str {
+        "spatial_conv"
+    }
 
     /// Temporal workgroup count.
     pub fn temporal_workgroup(&self, batch: u32, time_out: u32) -> (u32, u32, u32) {
@@ -415,7 +437,9 @@ impl Conv3DGpuOp {
     }
 
     /// Get config reference.
-    pub fn config(&self) -> &Conv3DConfig { &self.config }
+    pub fn config(&self) -> &Conv3DConfig {
+        &self.config
+    }
 }
 
 // ---------------------------------------------------------------------------

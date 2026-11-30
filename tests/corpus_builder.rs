@@ -43,7 +43,10 @@ fn write(path: &Path, content: &str) {
 }
 
 fn write_plan(path: &Path, plan: &serde_json::Value) {
-    write(path, &serde_json::to_string_pretty(plan).expect("plan json"));
+    write(
+        path,
+        &serde_json::to_string_pretty(plan).expect("plan json"),
+    );
 }
 
 fn source(id: &str, path: &Path) -> serde_json::Value {
@@ -71,7 +74,10 @@ fn find_content_for_split(target: Split, seq_len: usize) -> (String, String) {
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn read_shard_slice(dir: &Path, file: &str, start: u64, end: u64) -> Vec<u8> {
@@ -224,11 +230,17 @@ fn heldout_never_in_train() {
 fn licence_missing_is_refused() {
     let temp = TempDir::new("licence");
     let source_dir = temp.path().join("source");
-    write(&source_dir.join("doc.txt"), "some licensed text long enough to tokenize\n");
+    write(
+        &source_dir.join("doc.txt"),
+        "some licensed text long enough to tokenize\n",
+    );
     let out = temp.path().join("out");
 
     let mut without_licence = source("no-licence", &source_dir);
-    without_licence.as_object_mut().expect("object").remove("licence");
+    without_licence
+        .as_object_mut()
+        .expect("object")
+        .remove("licence");
     let plan = serde_json::json!({
         "name": "licence",
         "version": "0.1.0",
@@ -242,11 +254,20 @@ fn licence_missing_is_refused() {
     write_plan(&plan_path, &plan);
     let error = build(&plan_path, &out, false).expect_err("missing licence must fail");
     let message = format!("{error:#}");
-    assert!(message.contains("licence"), "error must name the licence gate: {message}");
-    assert!(message.contains("no-licence"), "error must name the source: {message}");
+    assert!(
+        message.contains("licence"),
+        "error must name the licence gate: {message}"
+    );
+    assert!(
+        message.contains("no-licence"),
+        "error must name the source: {message}"
+    );
 
     let mut without_revision = source("no-revision", &source_dir);
-    without_revision.as_object_mut().expect("object").remove("revision");
+    without_revision
+        .as_object_mut()
+        .expect("object")
+        .remove("revision");
     let plan = serde_json::json!({
         "name": "revision",
         "version": "0.1.0",
@@ -259,8 +280,14 @@ fn licence_missing_is_refused() {
     write_plan(&plan_path, &plan);
     let error = build(&plan_path, &out, false).expect_err("missing revision must fail");
     let message = format!("{error:#}");
-    assert!(message.contains("revision"), "error must name the revision gate: {message}");
-    assert!(message.contains("no-revision"), "error must name the source: {message}");
+    assert!(
+        message.contains("revision"),
+        "error must name the revision gate: {message}"
+    );
+    assert!(
+        message.contains("no-revision"),
+        "error must name the source: {message}"
+    );
 }
 
 #[test]
@@ -330,7 +357,11 @@ fn verify_detects_tamper() {
     let summary = build(&plan_path, &out, false).expect("build");
     verify(&out).expect("untampered build verifies");
 
-    let shard = summary.shards.iter().find(|shard| shard.tokens > 0).expect("a non-empty shard");
+    let shard = summary
+        .shards
+        .iter()
+        .find(|shard| shard.tokens > 0)
+        .expect("a non-empty shard");
     let path = out.join(&shard.file);
     let mut bytes = fs::read(&path).expect("read shard");
     bytes[0] ^= 0xff;
@@ -342,7 +373,10 @@ fn verify_detects_tamper() {
         message.contains(shard.file.split('/').next_back().unwrap_or(&shard.file)),
         "error must name the tampered shard: {message}"
     );
-    assert!(message.contains("mismatch"), "error must name the mismatch: {message}");
+    assert!(
+        message.contains("mismatch"),
+        "error must name the mismatch: {message}"
+    );
 }
 
 #[test]

@@ -42,10 +42,23 @@ impl Stats {
             splits.insert(
                 split.to_string(),
                 SplitStats {
-                    documents: manifest.counts.documents_by_split.get(split).copied().unwrap_or(0),
-                    tokens: manifest.counts.tokens_by_split.get(split).copied().unwrap_or(0),
-                    shards: manifest.shards.iter().filter(|s| s.split.as_str() == split).count()
-                        as u64,
+                    documents: manifest
+                        .counts
+                        .documents_by_split
+                        .get(split)
+                        .copied()
+                        .unwrap_or(0),
+                    tokens: manifest
+                        .counts
+                        .tokens_by_split
+                        .get(split)
+                        .copied()
+                        .unwrap_or(0),
+                    shards: manifest
+                        .shards
+                        .iter()
+                        .filter(|s| s.split.as_str() == split)
+                        .count() as u64,
                 },
             );
         }

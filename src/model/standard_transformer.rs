@@ -13,11 +13,11 @@ use std::sync::Arc;
 use wgpu::{Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
-use crate::compute::kernels::rope::RopeOp;
-use crate::compute::kernels::flash_decode::FlashDecodeOp;
-use crate::compute::kernels::rmsnorm::RmsNormOp;
 use crate::compute::kernels::elementwise::ElementWiseOp;
+use crate::compute::kernels::flash_decode::FlashDecodeOp;
 use crate::compute::kernels::prefill_attn::PrefillAttnOp;
+use crate::compute::kernels::rmsnorm::RmsNormOp;
+use crate::compute::kernels::rope::RopeOp;
 use crate::error::Result;
 use crate::inference::kv_cache::LayerKVCache;
 use crate::model::linear::Linear;
@@ -76,7 +76,12 @@ impl StandardTransformerConfig {
     }
 
     /// Create config from loaded weight metadata.
-    pub fn from_inferred(hidden_dim: usize, num_heads: usize, num_layers: usize, vocab_size: usize) -> Self {
+    pub fn from_inferred(
+        hidden_dim: usize,
+        num_heads: usize,
+        num_layers: usize,
+        vocab_size: usize,
+    ) -> Self {
         let head_dim = hidden_dim / num_heads;
         Self {
             hidden_dim,
@@ -147,33 +152,54 @@ impl StandardTransformerLayer {
         let intermediate_dim = config.intermediate_dim;
 
         let q_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            hidden_dim, hidden_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            config.use_bias,
         )?;
         let k_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            hidden_dim, hidden_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            config.use_bias,
         )?;
         let v_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            hidden_dim, hidden_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            config.use_bias,
         )?;
         let out_proj = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            hidden_dim, hidden_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            hidden_dim,
+            config.use_bias,
         )?;
 
         let ff_gate = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            hidden_dim, intermediate_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            intermediate_dim,
+            config.use_bias,
         )?;
         let ff_up = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            hidden_dim, intermediate_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            hidden_dim,
+            intermediate_dim,
+            config.use_bias,
         )?;
         let ff_down = Linear::new(
-            Arc::clone(&device), Arc::clone(&queue),
-            intermediate_dim, hidden_dim, config.use_bias,
+            Arc::clone(&device),
+            Arc::clone(&queue),
+            intermediate_dim,
+            hidden_dim,
+            config.use_bias,
         )?;
 
         let attn_norm = RmsNormOp::new(&device)?;
@@ -240,18 +266,40 @@ impl StandardTransformerLayer {
         )?;
 
         // Q/K/V projections
-        let q_buf = GpuBuffer::new(&self.device, numel as usize * f32_size, Some("std_prefill_q"))?;
-        let k_buf = GpuBuffer::new(&self.device, numel as usize * f32_size, Some("std_prefill_k"))?;
-        let v_buf = GpuBuffer::new(&self.device, numel as usize * f32_size, Some("std_prefill_v"))?;
+        let q_buf = GpuBuffer::new(
+            &self.device,
+            numel as usize * f32_size,
+            Some("std_prefill_q"),
+        )?;
+        let k_buf = GpuBuffer::new(
+            &self.device,
+            numel as usize * f32_size,
+            Some("std_prefill_k"),
+        )?;
+        let v_buf = GpuBuffer::new(
+            &self.device,
+            numel as usize * f32_size,
+            Some("std_prefill_v"),
+        )?;
         self.q_proj.forward(encoder, &normed, &q_buf, seq_len)?;
         self.k_proj.forward(encoder, &normed, &k_buf, seq_len)?;
         self.v_proj.forward(encoder, &normed, &v_buf, seq_len)?;
 
         // RoPE on Q and K (start_pos=0 for prefill)
-        let rope_q = GpuBuffer::new(&self.device, numel as usize * f32_size, Some("std_prefill_rope_q"))?;
-        let rope_k = GpuBuffer::new(&self.device, numel as usize * f32_size, Some("std_prefill_rope_k"))?;
-        self.rope.dispatch_with_offset(encoder, &q_buf, &rope_q, seq_len, num_heads, head_dim, 0)?;
-        self.rope.dispatch_with_offset(encoder, &k_buf, &rope_k, seq_len, num_heads, head_dim, 0)?;
+        let rope_q = GpuBuffer::new(
+            &self.device,
+            numel as usize * f32_size,
+            Some("std_prefill_rope_q"),
+        )?;
+        let rope_k = GpuBuffer::new(
+            &self.device,
+            numel as usize * f32_size,
+            Some("std_prefill_rope_k"),
+        )?;
+        self.rope
+            .dispatch_with_offset(encoder, &q_buf, &rope_q, seq_len, num_heads, head_dim, 0)?;
+        self.rope
+            .dispatch_with_offset(encoder, &k_buf, &rope_k, seq_len, num_heads, head_dim, 0)?;
 
         // Update KV cache with all prefill K/V
         let _ = kv_cache.update_batch(encoder, &rope_k, &v_buf, seq_len)?;
@@ -282,7 +330,8 @@ impl StandardTransformerLayer {
             seq_len as usize * hidden_dim * f32_size,
             Some("std_prefill_proj"),
         )?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, seq_len)?;
+        self.out_proj
+            .forward(encoder, &attn_out, &proj_out, seq_len)?;
 
         // Residual add
         let residual1 = GpuBuffer::new(
@@ -290,7 +339,8 @@ impl StandardTransformerLayer {
             seq_len as usize * hidden_dim * f32_size,
             Some("std_prefill_res1"),
         )?;
-        self.elementwise.dispatch_add(encoder, hidden_states, &proj_out, &residual1, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, hidden_states, &proj_out, &residual1, numel)?;
 
         // FFN
         let ff_normed = GpuBuffer::new(
@@ -318,12 +368,24 @@ impl StandardTransformerLayer {
             seq_len as usize * self.intermediate_dim * f32_size,
             Some("std_prefill_up"),
         )?;
-        self.ff_gate.forward(encoder, &ff_normed, &ff_gate, seq_len)?;
+        self.ff_gate
+            .forward(encoder, &ff_normed, &ff_gate, seq_len)?;
         self.ff_up.forward(encoder, &ff_normed, &ff_up, seq_len)?;
 
         // FFN activation: ReLU(gate) then elementwise multiply with up
-        self.elementwise.dispatch_relu(encoder, &ff_gate, &ff_gate, seq_len * self.intermediate_dim as u32)?;
-        self.elementwise.dispatch_add(encoder, &ff_gate, &ff_up, &ff_gate, seq_len * self.intermediate_dim as u32)?;
+        self.elementwise.dispatch_relu(
+            encoder,
+            &ff_gate,
+            &ff_gate,
+            seq_len * self.intermediate_dim as u32,
+        )?;
+        self.elementwise.dispatch_add(
+            encoder,
+            &ff_gate,
+            &ff_up,
+            &ff_gate,
+            seq_len * self.intermediate_dim as u32,
+        )?;
 
         let ff_down = GpuBuffer::new(
             &self.device,
@@ -338,7 +400,8 @@ impl StandardTransformerLayer {
             seq_len as usize * hidden_dim * f32_size,
             Some("std_prefill_output"),
         )?;
-        self.elementwise.dispatch_add(encoder, &residual1, &ff_down, &output, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, &residual1, &ff_down, &output, numel)?;
 
         Ok(output)
     }
@@ -408,16 +471,27 @@ impl StandardTransformerLayer {
 
         // RoPE on Q and K
         let pos = effective_pos.unwrap_or_else(|| kv_cache.current_len());
-        let rope_q = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_rope_q"))?;
-        let rope_k = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_rope_k"))?;
-        self.rope.dispatch_with_offset(encoder, &q_buf, &rope_q, 1u32, num_heads, head_dim, pos)?;
-        self.rope.dispatch_with_offset(encoder, &k_buf, &rope_k, 1u32, num_heads, head_dim, pos)?;
+        let rope_q = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("std_decode_rope_q"),
+        )?;
+        let rope_k = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("std_decode_rope_k"),
+        )?;
+        self.rope
+            .dispatch_with_offset(encoder, &q_buf, &rope_q, 1u32, num_heads, head_dim, pos)?;
+        self.rope
+            .dispatch_with_offset(encoder, &k_buf, &rope_k, 1u32, num_heads, head_dim, pos)?;
 
         // Update KV cache (K+V)
         let _new_len = kv_cache.update(encoder, &rope_k, &v_buf)?;
 
         // Flash decode attention (single-query)
-        let attn_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_attn"))?;
+        let attn_out =
+            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_attn"))?;
         self.flash_decode.dispatch(
             encoder,
             &rope_q,
@@ -430,14 +504,26 @@ impl StandardTransformerLayer {
         )?;
 
         // Output projection + residual
-        let proj_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_proj"))?;
+        let proj_out =
+            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_proj"))?;
         self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
 
-        let residual1 = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_res1"))?;
-        self.elementwise.dispatch_add(encoder, hidden_states, &proj_out, &residual1, hidden_dim as u32)?;
+        let residual1 =
+            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_res1"))?;
+        self.elementwise.dispatch_add(
+            encoder,
+            hidden_states,
+            &proj_out,
+            &residual1,
+            hidden_dim as u32,
+        )?;
 
         // FFN
-        let ff_normed = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_ff_norm"))?;
+        let ff_normed = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("std_decode_ff_norm"),
+        )?;
         self.ff_norm.dispatch(
             &self.device,
             &self.queue,
@@ -461,14 +547,21 @@ impl StandardTransformerLayer {
         self.ff_gate.forward(encoder, &ff_normed, &ff_gate, 1u32)?;
         self.ff_up.forward(encoder, &ff_normed, &ff_up, 1u32)?;
 
-        self.elementwise.dispatch_relu(encoder, &ff_gate, &ff_gate, intermediate_dim)?;
-        self.elementwise.dispatch_add(encoder, &ff_gate, &ff_up, &ff_gate, intermediate_dim)?;
+        self.elementwise
+            .dispatch_relu(encoder, &ff_gate, &ff_gate, intermediate_dim)?;
+        self.elementwise
+            .dispatch_add(encoder, &ff_gate, &ff_up, &ff_gate, intermediate_dim)?;
 
         let ff_down = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_down"))?;
         self.ff_down.forward(encoder, &ff_gate, &ff_down, 1u32)?;
 
-        let output = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_output"))?;
-        self.elementwise.dispatch_add(encoder, &residual1, &ff_down, &output, hidden_dim as u32)?;
+        let output = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("std_decode_output"),
+        )?;
+        self.elementwise
+            .dispatch_add(encoder, &residual1, &ff_down, &output, hidden_dim as u32)?;
 
         Ok(output)
     }

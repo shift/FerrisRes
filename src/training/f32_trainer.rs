@@ -109,7 +109,10 @@ impl F32Config {
         assert!(self.hidden > 0, "hidden must be > 0");
         assert!(self.num_heads > 0, "num_heads must be > 0");
         assert!(self.num_kv_heads > 0, "num_kv_heads must be > 0");
-        assert!(self.head_dim > 0 && self.head_dim % 2 == 0, "head_dim must be even");
+        assert!(
+            self.head_dim > 0 && self.head_dim % 2 == 0,
+            "head_dim must be even"
+        );
         assert!(
             self.num_heads % self.num_kv_heads == 0,
             "num_heads ({}) must be a multiple of num_kv_heads ({})",
@@ -223,10 +226,10 @@ pub struct LayerParams {
 pub struct F32Model {
     pub config: F32Config,
     pub block_config: F32BlockConfig,
-    pub embed: Vec<f32>,         // [vocab, hidden]
+    pub embed: Vec<f32>, // [vocab, hidden]
     pub layers: Vec<LayerParams>,
-    pub final_norm_w: Vec<f32>,  // [hidden]
-    pub lm_head: Vec<f32>,       // [hidden, vocab]
+    pub final_norm_w: Vec<f32>, // [hidden]
+    pub lm_head: Vec<f32>,      // [hidden, vocab]
     /// Inter-block attention norm, trainable even in the plain config (where
     /// it is unused and receives zero gradient).
     pub attn_res_norm: Vec<f32>, // [hidden]
@@ -411,7 +414,10 @@ impl F32Model {
         }
         out.push(("final_norm".to_string(), self.final_norm_w.as_mut_slice()));
         out.push(("lm_head".to_string(), self.lm_head.as_mut_slice()));
-        out.push(("attn_res_norm".to_string(), self.attn_res_norm.as_mut_slice()));
+        out.push((
+            "attn_res_norm".to_string(),
+            self.attn_res_norm.as_mut_slice(),
+        ));
         out
     }
 
@@ -441,7 +447,9 @@ impl F32Model {
             let pos = t as f64;
             for i in 0..half {
                 // Same convention as model::gemma_mapper::apply_rope.
-                let freq = 1.0 / (self.config.rope_theta as f64).powf((2 * i) as f64 / self.config.head_dim as f64);
+                let freq = 1.0
+                    / (self.config.rope_theta as f64)
+                        .powf((2 * i) as f64 / self.config.head_dim as f64);
                 let angle = pos * freq;
                 cos[t * half + i] = angle.cos() as f32;
                 sin[t * half + i] = angle.sin() as f32;
@@ -456,9 +464,19 @@ impl F32Model {
         let cfg = &self.config;
         let seq = tokens.len();
         assert!(seq > 0, "need at least one token");
-        assert!(seq <= cfg.max_seq, "seq {} exceeds max_seq {}", seq, cfg.max_seq);
+        assert!(
+            seq <= cfg.max_seq,
+            "seq {} exceeds max_seq {}",
+            seq,
+            cfg.max_seq
+        );
         for &tok in tokens {
-            assert!((tok as usize) < cfg.vocab, "token {} outside vocab {}", tok, cfg.vocab);
+            assert!(
+                (tok as usize) < cfg.vocab,
+                "token {} outside vocab {}",
+                tok,
+                cfg.vocab
+            );
         }
 
         let h = cfg.hidden;
@@ -531,13 +549,28 @@ impl F32Model {
             let mut attn_probs = vec![0.0; heads * seq * seq];
             let mut attn_concat = vec![0.0; seq * q_dim];
             attention_fwd(
-                &q, &k, &v, seq, heads, kv_heads, head_dim, &mut attn_probs, &mut attn_concat,
+                &q,
+                &k,
+                &v,
+                seq,
+                heads,
+                kv_heads,
+                head_dim,
+                &mut attn_probs,
+                &mut attn_concat,
             );
 
             let mut attn_out = vec![0.0; seq * h];
             matmul(&attn_concat, &lp.o, seq, q_dim, h, &mut attn_out);
             let mut post_attn_normed = vec![0.0; seq * h];
-            rmsnorm_fwd(&attn_out, &lp.post_attn_norm_w, eps, seq, h, &mut post_attn_normed);
+            rmsnorm_fwd(
+                &attn_out,
+                &lp.post_attn_norm_w,
+                eps,
+                seq,
+                h,
+                &mut post_attn_normed,
+            );
 
             let mut x_mid = vec![0.0; seq * h];
             for i in 0..seq * h {
@@ -561,7 +594,14 @@ impl F32Model {
             let mut ffn_out = vec![0.0; seq * h];
             matmul(&act, &lp.down, seq, inter, h, &mut ffn_out);
             let mut post_ffn_normed = vec![0.0; seq * h];
-            rmsnorm_fwd(&ffn_out, &lp.post_ffn_norm_w, eps, seq, h, &mut post_ffn_normed);
+            rmsnorm_fwd(
+                &ffn_out,
+                &lp.post_ffn_norm_w,
+                eps,
+                seq,
+                h,
+                &mut post_ffn_normed,
+            );
 
             // `layer_scalar` multiplies the whole layer output once, matching
             // the inference model (which scales the full hidden state after the
@@ -664,7 +704,12 @@ impl F32Model {
         for t in 0..seq - 1 {
             let row = &logits[t * vocab..(t + 1) * vocab];
             let target = tokens[t + 1] as usize;
-            assert!(target < vocab, "target token {} outside vocab {}", target, vocab);
+            assert!(
+                target < vocab,
+                "target token {} outside vocab {}",
+                target,
+                vocab
+            );
 
             let mut max = f32::NEG_INFINITY;
             for &z in row {
@@ -738,10 +783,8 @@ impl F32Model {
         // per-position gradient of entry e's mean; `d_layer_extra[l]` receives
         // the suffix-summed result and is added to `dx` at layer `l`.
         let num_entries = cache.block_prefix.len();
-        let mut d_block_means: Vec<Vec<f32>> =
-            vec![vec![0.0f32; seq * h]; num_entries];
-        let mut d_layer_extra: Vec<Vec<f32>> =
-            vec![vec![0.0f32; seq * h]; cfg.num_layers];
+        let mut d_block_means: Vec<Vec<f32>> = vec![vec![0.0f32; seq * h]; num_entries];
+        let mut d_layer_extra: Vec<Vec<f32>> = vec![vec![0.0f32; seq * h]; cfg.num_layers];
         let lpb = self.block_config.layers_per_block.max(1);
 
         // --- layers, last to first -------------------------------------------
@@ -1008,26 +1051,26 @@ impl F32Model {
 /// Everything the backward pass needs from one layer.
 #[derive(Debug, Clone)]
 pub struct LayerCache {
-    pub x_in: Vec<f32>,              // [seq, hidden] layer input
-    pub h_attn: Vec<f32>,            // [seq, hidden] rmsnorm(x, attn_norm)
-    pub q_proj: Vec<f32>,            // [seq, q_dim] before per-head norm
-    pub k_proj: Vec<f32>,            // [seq, kv_dim] before per-head norm
-    pub q: Vec<f32>,                 // [seq, q_dim] after norm + rope
-    pub k: Vec<f32>,                 // [seq, kv_dim] after norm + rope
-    pub v_raw: Vec<f32>,             // [seq, kv_dim] before per-head V norm
-    pub v: Vec<f32>,                 // [seq, kv_dim] after per-head V norm
-    pub attn_probs: Vec<f32>,        // [heads, seq, seq], causal, rows sum to 1
-    pub attn_concat: Vec<f32>,       // [seq, q_dim] attention output
-    pub attn_out: Vec<f32>,          // [seq, hidden] attn_concat @ Wo
-    pub post_attn_normed: Vec<f32>,  // [seq, hidden] rmsnorm(attn_out)
-    pub x_mid: Vec<f32>,             // [seq, hidden] after attention residual
-    pub h_ffn: Vec<f32>,             // [seq, hidden] rmsnorm(x_mid, pre_ffn_norm)
-    pub gate_pre: Vec<f32>,          // [seq, intermediate] h_ffn @ Wg
-    pub up: Vec<f32>,                // [seq, intermediate] h_ffn @ Wu
-    pub act: Vec<f32>,               // [seq, intermediate] silu(gate) * up
-    pub ffn_out: Vec<f32>,           // [seq, hidden] act @ Wd
-    pub post_ffn_normed: Vec<f32>,   // [seq, hidden] rmsnorm(ffn_out)
-    pub x_out: Vec<f32>,             // [seq, hidden] layer output
+    pub x_in: Vec<f32>,             // [seq, hidden] layer input
+    pub h_attn: Vec<f32>,           // [seq, hidden] rmsnorm(x, attn_norm)
+    pub q_proj: Vec<f32>,           // [seq, q_dim] before per-head norm
+    pub k_proj: Vec<f32>,           // [seq, kv_dim] before per-head norm
+    pub q: Vec<f32>,                // [seq, q_dim] after norm + rope
+    pub k: Vec<f32>,                // [seq, kv_dim] after norm + rope
+    pub v_raw: Vec<f32>,            // [seq, kv_dim] before per-head V norm
+    pub v: Vec<f32>,                // [seq, kv_dim] after per-head V norm
+    pub attn_probs: Vec<f32>,       // [heads, seq, seq], causal, rows sum to 1
+    pub attn_concat: Vec<f32>,      // [seq, q_dim] attention output
+    pub attn_out: Vec<f32>,         // [seq, hidden] attn_concat @ Wo
+    pub post_attn_normed: Vec<f32>, // [seq, hidden] rmsnorm(attn_out)
+    pub x_mid: Vec<f32>,            // [seq, hidden] after attention residual
+    pub h_ffn: Vec<f32>,            // [seq, hidden] rmsnorm(x_mid, pre_ffn_norm)
+    pub gate_pre: Vec<f32>,         // [seq, intermediate] h_ffn @ Wg
+    pub up: Vec<f32>,               // [seq, intermediate] h_ffn @ Wu
+    pub act: Vec<f32>,              // [seq, intermediate] silu(gate) * up
+    pub ffn_out: Vec<f32>,          // [seq, hidden] act @ Wd
+    pub post_ffn_normed: Vec<f32>,  // [seq, hidden] rmsnorm(ffn_out)
+    pub x_out: Vec<f32>,            // [seq, hidden] layer output
 }
 
 /// One inter-block attention site, cached for the backward pass.
@@ -1048,17 +1091,17 @@ pub struct BoundaryCache {
 #[derive(Debug, Clone)]
 pub struct ForwardCache {
     pub seq: usize,
-    pub x_embed: Vec<f32>,     // [seq, hidden] embed[token] * sqrt(hidden)
+    pub x_embed: Vec<f32>, // [seq, hidden] embed[token] * sqrt(hidden)
     pub layers: Vec<LayerCache>,
     /// Raw causal prefix sums, `[num_entries][seq, hidden]`. Entry 0 is the
     /// initial embedding; entry `b + 1` is block `b`'s layer outputs.
     pub block_prefix: Vec<Vec<f32>>,
     /// One entry per block boundary, in forward order.
     pub boundaries: Vec<BoundaryCache>,
-    pub x_final_in: Vec<f32>,  // [seq, hidden] input to final norm
-    pub h_final: Vec<f32>,     // [seq, hidden] after final norm
-    pub cos: Vec<f32>,         // [seq, head_dim/2]
-    pub sin: Vec<f32>,         // [seq, head_dim/2]
+    pub x_final_in: Vec<f32>, // [seq, hidden] input to final norm
+    pub h_final: Vec<f32>,    // [seq, hidden] after final norm
+    pub cos: Vec<f32>,        // [seq, head_dim/2]
+    pub sin: Vec<f32>,        // [seq, head_dim/2]
     /// Token ids of the batch, kept so backward can scatter into `embed`.
     pub tokens: Vec<u32>,
 }
@@ -1143,7 +1186,11 @@ impl Gradients {
         }
 
         add(&mut self.embed, &other.embed, scale);
-        assert_eq!(self.layers.len(), other.layers.len(), "gradient layer count mismatch");
+        assert_eq!(
+            self.layers.len(),
+            other.layers.len(),
+            "gradient layer count mismatch"
+        );
         for (dst, src) in self.layers.iter_mut().zip(other.layers.iter()) {
             add(&mut dst.attn_norm_w, &src.attn_norm_w, scale);
             add(&mut dst.q, &src.q, scale);
@@ -1240,7 +1287,12 @@ impl Adam {
 
         for ((name, p), (gname, g)) in params.into_iter().zip(grad_tensors.into_iter()) {
             assert_eq!(name, gname, "parameter/gradient order mismatch");
-            assert_eq!(p.len(), g.len(), "parameter/gradient length mismatch for {}", name);
+            assert_eq!(
+                p.len(),
+                g.len(),
+                "parameter/gradient length mismatch for {}",
+                name
+            );
             for i in 0..p.len() {
                 let gi = g[i];
                 let mi = &mut self.m[off + i];
@@ -1429,14 +1481,7 @@ fn rmsnorm_no_scale_fwd(x: &[f32], eps: f32, rows: usize, dim: usize, out: &mut 
 }
 
 /// Backward of [`rmsnorm_no_scale_fwd`]. `dx` is overwritten.
-fn rmsnorm_no_scale_bwd(
-    x: &[f32],
-    dy: &[f32],
-    dx: &mut [f32],
-    rows: usize,
-    dim: usize,
-    eps: f32,
-) {
+fn rmsnorm_no_scale_bwd(x: &[f32], dy: &[f32], dx: &mut [f32], rows: usize, dim: usize, eps: f32) {
     debug_assert_eq!(x.len(), rows * dim);
     debug_assert_eq!(dy.len(), rows * dim);
     debug_assert_eq!(dx.len(), rows * dim);
@@ -1548,14 +1593,14 @@ fn inter_block_attention_fwd(
 /// added the later contributions.
 #[allow(clippy::too_many_arguments)]
 fn inter_block_attention_bwd(
-    hidden: &[f32],             // queries, [seq, hidden]
-    block_means: &[Vec<f32>],   // [n][seq, hidden], inputs to the RMSNorm
-    normed_reps: &[Vec<f32>],   // [n][seq, hidden]
-    weights: &[f32],            // [seq, n]
-    d_out: &[f32],              // [seq, hidden]
+    hidden: &[f32],           // queries, [seq, hidden]
+    block_means: &[Vec<f32>], // [n][seq, hidden], inputs to the RMSNorm
+    normed_reps: &[Vec<f32>], // [n][seq, hidden]
+    weights: &[f32],          // [seq, n]
+    d_out: &[f32],            // [seq, hidden]
     attn_res_norm: &[f32],
     d_attn_res_norm: &mut [f32],
-    d_query: &mut [f32],        // [seq, hidden]
+    d_query: &mut [f32],            // [seq, hidden]
     d_block_means: &mut [Vec<f32>], // [n][seq, hidden]
     seq: usize,
     hd: usize,
@@ -1628,7 +1673,6 @@ fn propagate_mean_grad(d_mean: &[f32], seq: usize, hd: usize, divisor: f32, out:
         }
     }
 }
-
 
 /// RoPE forward, half-split layout: pair `(d, d + half)` rotates by
 /// `pos * theta^(-2d/head_dim)`.
@@ -1928,7 +1972,10 @@ mod tests {
             tokens.len(),
             block_config.boundary_layers
         );
-        println!("{:<26} {:>5} {:>12} {:>12}", "tensor", "n", "max_abs_err", "max_rel_err");
+        println!(
+            "{:<26} {:>5} {:>12} {:>12}",
+            "tensor", "n", "max_abs_err", "max_rel_err"
+        );
 
         for (ti, ((name, params), (_, g))) in
             param_tensors.iter().zip(grad_tensors.iter()).enumerate()
@@ -2126,7 +2173,9 @@ mod tests {
         model.embed.copy_from_slice(&cpu.embed_tokens);
         model.lm_head.copy_from_slice(&cpu.lm_head);
         model.final_norm_w.copy_from_slice(&cpu.final_norm);
-        model.attn_res_norm.copy_from_slice(&cpu.block_config.attn_res_norm);
+        model
+            .attn_res_norm
+            .copy_from_slice(&cpu.block_config.attn_res_norm);
 
         assert_eq!(model.layers.len(), cpu.layers.len());
         for (ml, cl) in model.layers.iter_mut().zip(cpu.layers.iter()) {
@@ -2137,24 +2186,23 @@ mod tests {
             ml.q_norm_w.copy_from_slice(cl.q_norm.weight());
             ml.k_norm_w.copy_from_slice(cl.k_norm.weight());
             ml.o.copy_from_slice(&cpu_to_f32(&cl.out_proj.weight(), q_dim, h));
-            ml.post_attn_norm_w.copy_from_slice(cl.post_attn_norm.weight());
+            ml.post_attn_norm_w
+                .copy_from_slice(cl.post_attn_norm.weight());
             ml.pre_ffn_norm_w.copy_from_slice(cl.pre_ffn_norm.weight());
             ml.gate.copy_from_slice(&cpu_to_f32(
                 &cl.ffn_gate.as_ref().unwrap().weight(),
                 h,
                 inter,
             ));
-            ml.up.copy_from_slice(&cpu_to_f32(
-                &cl.ffn_up.as_ref().unwrap().weight(),
-                h,
-                inter,
-            ));
+            ml.up
+                .copy_from_slice(&cpu_to_f32(&cl.ffn_up.as_ref().unwrap().weight(), h, inter));
             ml.down.copy_from_slice(&cpu_to_f32(
                 &cl.ffn_down.as_ref().unwrap().weight(),
                 inter,
                 h,
             ));
-            ml.post_ffn_norm_w.copy_from_slice(cl.post_ffn_norm.weight());
+            ml.post_ffn_norm_w
+                .copy_from_slice(cl.post_ffn_norm.weight());
             ml.layer_scalar = cl.layer_scalar;
         }
 
@@ -2174,7 +2222,11 @@ mod tests {
         let cpu_logits = cpu.forward(&tokens);
         let (f32_logits, cache) = model.forward(&tokens);
         assert_eq!(cpu_logits.len(), f32_logits.len());
-        assert_eq!(cache.block_prefix.len(), 3, "initial embedding + one per boundary");
+        assert_eq!(
+            cache.block_prefix.len(),
+            3,
+            "initial embedding + one per boundary"
+        );
         assert_eq!(cache.boundaries.len(), 2);
 
         let mut max_abs = 0.0f32;
@@ -2211,10 +2263,7 @@ mod tests {
     fn ref_rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
         let mean_sq: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
         let inv = 1.0 / (mean_sq + eps).sqrt();
-        x.iter()
-            .zip(w.iter())
-            .map(|(&v, &g)| v * inv * g)
-            .collect()
+        x.iter().zip(w.iter()).map(|(&v, &g)| v * inv * g).collect()
     }
 
     /// The gate: with blocks configured, perturbing the token at position `t`
@@ -2291,9 +2340,7 @@ mod tests {
         let inv = 1.0 / (w0 + w1);
         let (w0, w1) = (w0 * inv, w1 * inv);
 
-        let expected: Vec<f32> = (0..hd)
-            .map(|d| w0 * k0[d] + w1 * k1[d])
-            .collect();
+        let expected: Vec<f32> = (0..hd).map(|d| w0 * k0[d] + w1 * k1[d]).collect();
 
         let mut max_diff = 0.0f32;
         for d in 0..hd {
@@ -2414,7 +2461,10 @@ mod tests {
 
         let first: f32 = losses[..10].iter().sum::<f32>() / 10.0;
         let last: f32 = losses[290..].iter().sum::<f32>() / 10.0;
-        println!("loss first-10 mean = {:.6}, last-10 mean = {:.6}", first, last);
+        println!(
+            "loss first-10 mean = {:.6}, last-10 mean = {:.6}",
+            first, last
+        );
         assert!(last.is_finite());
         assert!(
             last < 0.5 * first,
@@ -2637,9 +2687,15 @@ mod tests {
             logits[t * vocab + tokens[t + 1] as usize] = 10.0;
         }
         let (loss, _) = F32Model::cross_entropy(&logits, &tokens, vocab);
-        assert!(loss < 0.01, "unshifted window must be nearly free, got {loss}");
+        assert!(
+            loss < 0.01,
+            "unshifted window must be nearly free, got {loss}"
+        );
         let shifted_logits = &logits[..(tokens.len() - 1) * vocab];
         let (wrong, _) = F32Model::cross_entropy(shifted_logits, &tokens[1..], vocab);
-        assert!(wrong > 1.0, "a pre-shifted window double-shifts, got {wrong}");
+        assert!(
+            wrong > 1.0,
+            "a pre-shifted window double-shifts, got {wrong}"
+        );
     }
 }

@@ -151,7 +151,9 @@ impl QaTokenizer {
         // (pair) → (weighted_freq, quality_sum, count)
 
         for segment in segments {
-            let bytes: Vec<String> = segment.text.bytes()
+            let bytes: Vec<String> = segment
+                .text
+                .bytes()
                 .map(|b| format!("{}", b as char))
                 .collect();
 
@@ -170,18 +172,27 @@ impl QaTokenizer {
         // Sort by quality-weighted score
         let mut sorted_pairs: Vec<_> = pair_scores.into_iter().collect();
         sorted_pairs.sort_by(|a, b| {
-            b.1.0.partial_cmp(&a.1.0).unwrap_or(std::cmp::Ordering::Equal)
+            b.1 .0
+                .partial_cmp(&a.1 .0)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
 
         // Learn merges
         let num_merges = self.config.max_merges.min(sorted_pairs.len());
-        for ((left, right), (score, quality_sum, count)) in sorted_pairs.into_iter().take(num_merges) {
-            let avg_quality = if count > 0 { quality_sum / count as f32 } else { 0.5 };
+        for ((left, right), (score, quality_sum, count)) in
+            sorted_pairs.into_iter().take(num_merges)
+        {
+            let avg_quality = if count > 0 {
+                quality_sum / count as f32
+            } else {
+                0.5
+            };
             let is_high_quality = avg_quality >= self.config.high_quality_threshold;
 
             let merged = format!("{}{}", left, right);
             if !self.token_to_id.contains_key(&merged) {
-                self.token_to_id.insert(merged.clone(), self.vocab.len() as u32);
+                self.token_to_id
+                    .insert(merged.clone(), self.vocab.len() as u32);
                 self.vocab.push(merged);
 
                 let threshold = if is_high_quality {
@@ -212,13 +223,15 @@ impl QaTokenizer {
     /// Encode text to token IDs.
     /// `quality_hint` controls which merges are applied (0.0 = conservative, 1.0 = aggressive).
     pub fn encode_with_quality(&self, text: &str, quality_hint: f32) -> Vec<u32> {
-        let mut tokens: Vec<String> = text.bytes()
-            .map(|b| format!("{}", b as char))
-            .collect();
+        let mut tokens: Vec<String> = text.bytes().map(|b| format!("{}", b as char)).collect();
 
         // Apply merges based on quality hint
         for (merge_idx, merge) in self.merges.iter().enumerate() {
-            let threshold = self.merge_quality_thresholds.get(merge_idx).copied().unwrap_or(0.0);
+            let threshold = self
+                .merge_quality_thresholds
+                .get(merge_idx)
+                .copied()
+                .unwrap_or(0.0);
 
             // Skip merges that require higher quality than we have
             if quality_hint < threshold {
@@ -228,9 +241,7 @@ impl QaTokenizer {
             let mut next = Vec::new();
             let mut i = 0;
             while i < tokens.len() {
-                if i + 1 < tokens.len()
-                    && tokens[i] == merge.left
-                    && tokens[i + 1] == merge.right {
+                if i + 1 < tokens.len() && tokens[i] == merge.left && tokens[i + 1] == merge.right {
                     next.push(format!("{}{}", merge.left, merge.right));
                     i += 2;
                 } else {
@@ -242,7 +253,8 @@ impl QaTokenizer {
         }
 
         // Convert to IDs
-        tokens.iter()
+        tokens
+            .iter()
             .map(|t| self.token_to_id.get(t).copied().unwrap_or(0))
             .collect()
     }
@@ -308,7 +320,8 @@ impl QaTokenizer {
             // Linear interpolation between penalty and boost
             let t = (quality - self.config.low_quality_threshold)
                 / (self.config.high_quality_threshold - self.config.low_quality_threshold);
-            self.config.quality_penalty + t * (self.config.quality_boost - self.config.quality_penalty)
+            self.config.quality_penalty
+                + t * (self.config.quality_boost - self.config.quality_penalty)
         }
     }
 }
@@ -351,9 +364,10 @@ mod tests {
             ..Default::default()
         });
 
-        tokenizer.train(&vec![
-            QualitySegment::new("the the the the", QualityScore::high()),
-        ]);
+        tokenizer.train(&vec![QualitySegment::new(
+            "the the the the",
+            QualityScore::high(),
+        )]);
 
         let ids = tokenizer.encode("the");
         assert!(!ids.is_empty());
@@ -403,7 +417,11 @@ mod tests {
         ]);
 
         let ratio = tokenizer.compression_ratio(text);
-        assert!(ratio >= 1.0, "Compression ratio should be >= 1.0, got {}", ratio);
+        assert!(
+            ratio >= 1.0,
+            "Compression ratio should be >= 1.0, got {}",
+            ratio
+        );
     }
 
     #[test]
@@ -435,8 +453,7 @@ mod tests {
 
     #[test]
     fn test_segment_with_domain() {
-        let seg = QualitySegment::new("ATCG", QualityScore::high())
-            .with_domain("genomics");
+        let seg = QualitySegment::new("ATCG", QualityScore::high()).with_domain("genomics");
         assert_eq!(seg.domain.as_deref(), Some("genomics"));
     }
 

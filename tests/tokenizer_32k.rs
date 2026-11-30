@@ -141,8 +141,18 @@ fn tokenizer_round_trips_and_is_deterministic() {
     let corpus = write_fixture("determinism");
     let root = corpus.parent().unwrap().to_path_buf();
 
-    let first = train(&TrainConfig::new(&corpus, FIXTURE_VOCAB, root.join("out-a"))).unwrap();
-    let second = train(&TrainConfig::new(&corpus, FIXTURE_VOCAB, root.join("out-b"))).unwrap();
+    let first = train(&TrainConfig::new(
+        &corpus,
+        FIXTURE_VOCAB,
+        root.join("out-a"),
+    ))
+    .unwrap();
+    let second = train(&TrainConfig::new(
+        &corpus,
+        FIXTURE_VOCAB,
+        root.join("out-b"),
+    ))
+    .unwrap();
 
     assert_eq!(
         first.tokenizer_sha256, second.tokenizer_sha256,
@@ -190,14 +200,21 @@ fn tokenizer_32k_writes_the_artefacts_and_the_sample_manifest() {
 
     let report = train(&TrainConfig::new(&corpus, FIXTURE_VOCAB, &out)).unwrap();
 
-    for name in ["tokenizer.json", "special_tokens.json", "sample-manifest.jsonl", "SHA256SUMS"] {
+    for name in [
+        "tokenizer.json",
+        "special_tokens.json",
+        "sample-manifest.jsonl",
+        "SHA256SUMS",
+    ] {
         assert!(out.join(name).is_file(), "missing artefact {name}");
     }
 
     // Every fixture file is in the manifest, with its own hash, in path order.
     let manifest = std::fs::read_to_string(out.join("sample-manifest.jsonl")).unwrap();
-    let lines: Vec<serde_json::Value> =
-        manifest.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<serde_json::Value> = manifest
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(lines.len(), FIXTURE_FILES.len());
 
     let mut paths: Vec<&str> = lines.iter().map(|v| v["path"].as_str().unwrap()).collect();
@@ -229,7 +246,11 @@ fn tokenizer_32k_writes_the_artefacts_and_the_sample_manifest() {
     }
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), SPECIAL_TOKENS.len(), "special ids must be unique");
+    assert_eq!(
+        ids.len(),
+        SPECIAL_TOKENS.len(),
+        "special ids must be unique"
+    );
 
     // Inspect reports the same hash training reported, and the SHA256SUMS file
     // agrees with the actual bytes.
@@ -237,10 +258,15 @@ fn tokenizer_32k_writes_the_artefacts_and_the_sample_manifest() {
     assert_eq!(inspected.sha256, report.tokenizer_sha256);
     assert!(inspected.vocab_size >= 256 + SPECIAL_TOKENS.len());
     let sums = std::fs::read_to_string(out.join("SHA256SUMS")).unwrap();
-    for name in ["sample-manifest.jsonl", "special_tokens.json", "tokenizer.json"] {
+    for name in [
+        "sample-manifest.jsonl",
+        "special_tokens.json",
+        "tokenizer.json",
+    ] {
         let expected = sha256_hex(&std::fs::read(out.join(name)).unwrap());
         assert!(
-            sums.lines().any(|line| line == format!("{expected}  {name}")),
+            sums.lines()
+                .any(|line| line == format!("{expected}  {name}")),
             "SHA256SUMS is missing {name}"
         );
     }
@@ -254,14 +280,20 @@ fn tokenizer_32k_licence_map_labels_the_manifest() {
 
     let mut config = TrainConfig::new(&corpus, FIXTURE_VOCAB, &out);
     config.default_licence = "MIT".to_string();
-    config.licence_map.insert("src/".to_string(), "MIT OR Apache-2.0".to_string());
+    config
+        .licence_map
+        .insert("src/".to_string(), "MIT OR Apache-2.0".to_string());
     train(&config).unwrap();
 
     let manifest = std::fs::read_to_string(out.join("sample-manifest.jsonl")).unwrap();
     for line in manifest.lines() {
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
         let path = value["path"].as_str().unwrap();
-        let expected = if path.starts_with("src/") { "MIT OR Apache-2.0" } else { "MIT" };
+        let expected = if path.starts_with("src/") {
+            "MIT OR Apache-2.0"
+        } else {
+            "MIT"
+        };
         assert_eq!(value["licence"].as_str().unwrap(), expected, "{path}");
     }
 }
@@ -282,7 +314,11 @@ fn tokenizer_32k_cli_trains_inspects_and_measures_fertility() {
         .arg(&out)
         .output()
         .unwrap();
-    assert!(trained.status.success(), "train failed: {}", String::from_utf8_lossy(&trained.stderr));
+    assert!(
+        trained.status.success(),
+        "train failed: {}",
+        String::from_utf8_lossy(&trained.stderr)
+    );
     let stdout = String::from_utf8_lossy(&trained.stdout);
     assert!(stdout.contains("sha256="), "stdout was {stdout}");
 
@@ -297,7 +333,11 @@ fn tokenizer_32k_cli_trains_inspects_and_measures_fertility() {
     assert!(stdout.contains("sha256"), "stdout was {stdout}");
 
     let sample = root.join("cli-text.txt");
-    std::fs::write(&sample, "The build is slow because four crates compile twice.\n").unwrap();
+    std::fs::write(
+        &sample,
+        "The build is slow because four crates compile twice.\n",
+    )
+    .unwrap();
     let measured = Command::new(bin)
         .args(["tokenizer", "fertility", "--tokenizer"])
         .arg(out.join("tokenizer.json"))
@@ -365,10 +405,15 @@ fn tokenizer_32k_committed_artefact_is_frozen_and_round_trips() {
 
     // SHA256SUMS must describe the committed bytes.
     let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
-    for name in ["sample-manifest.jsonl", "special_tokens.json", "tokenizer.json"] {
+    for name in [
+        "sample-manifest.jsonl",
+        "special_tokens.json",
+        "tokenizer.json",
+    ] {
         let expected = sha256_hex(&std::fs::read(dir.join(name)).unwrap());
         assert!(
-            sums.lines().any(|line| line == format!("{expected}  {name}")),
+            sums.lines()
+                .any(|line| line == format!("{expected}  {name}")),
             "SHA256SUMS is missing {name}"
         );
     }

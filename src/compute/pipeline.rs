@@ -1,6 +1,6 @@
-use wgpu::{Adapter, Device, Queue, ShaderModule, ComputePipeline};
+use crate::device::{Capability, DeviceProfile};
 use crate::error::{FerrisResError, Result};
-use crate::device::{DeviceProfile, Capability};
+use wgpu::{Adapter, ComputePipeline, Device, Queue, ShaderModule};
 
 /// The backends `devices` and adapter selection enumerate.
 ///
@@ -8,10 +8,7 @@ use crate::device::{DeviceProfile, Capability};
 /// so an index printed by `ferrisres devices` always refers to the same list
 /// a worker sees.
 pub fn device_backends() -> wgpu::Backends {
-    wgpu::Backends::VULKAN
-        | wgpu::Backends::METAL
-        | wgpu::Backends::DX12
-        | wgpu::Backends::GL
+    wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12 | wgpu::Backends::GL
 }
 
 fn new_instance() -> wgpu::Instance {
@@ -104,10 +101,7 @@ fn sorted_adapters(adapters: Vec<Adapter>) -> Vec<Adapter> {
     let backends: Vec<String> = infos.iter().map(|i| format!("{:?}", i.backend)).collect();
     let order = sort_order(&names, &bus_ids, &backends);
     let mut slots: Vec<Option<Adapter>> = adapters.into_iter().map(Some).collect();
-    order
-        .into_iter()
-        .filter_map(|i| slots[i].take())
-        .collect()
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// Enumerate every adapter on the configured backends, sorted by name.
@@ -279,9 +273,7 @@ impl WgpuCompute {
                     compatible_surface: None,
                 })
                 .await
-                .map_err(|e| {
-                    FerrisResError::Device(format!("Failed to find adapter: {}", e))
-                })?,
+                .map_err(|e| FerrisResError::Device(format!("Failed to find adapter: {}", e)))?,
         };
 
         let required_features = if adapter.features().contains(wgpu::Features::IMMEDIATES) {
@@ -291,16 +283,14 @@ impl WgpuCompute {
         };
 
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("FerrisRes Device"),
-                    required_features,
-                    required_limits: device_limits(&adapter.limits(), required_features),
-                    memory_hints: wgpu::MemoryHints::default(),
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                },
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("FerrisRes Device"),
+                required_features,
+                required_limits: device_limits(&adapter.limits(), required_features),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            })
             .await
             .map_err(|e| FerrisResError::Device(format!("Failed to request device: {}", e)))?;
 
@@ -335,22 +325,17 @@ impl WgpuCompute {
     pub fn detect_capability(&self) -> Capability {
         let limits = self.adapter_limits();
         let info = self.adapter_info();
-        Capability::detect()
-            .with_adapter_limits(&limits, &info)
+        Capability::detect().with_adapter_limits(&limits, &info)
     }
-    
+
     /// Get optimized compute parameters based on detected hardware
     pub fn get_optimal_params(&self) -> ComputeParams {
         let capability = self.detect_capability();
-        let profile = DeviceProfile::from_vram_and_kind(
-            capability.vram_mb, 
-            capability.gpu_kind
-        );
-        
+        let profile = DeviceProfile::from_vram_and_kind(capability.vram_mb, capability.gpu_kind);
+
         ComputeParams {
-            workgroup_size: profile.recommended_workgroup_size(
-                capability.max_compute_invocations_per_workgroup
-            ),
+            workgroup_size: profile
+                .recommended_workgroup_size(capability.max_compute_invocations_per_workgroup),
             tile_size: profile.recommended_tile_size(),
             batch_size: profile.recommended_batch_size(),
             use_async: matches!(profile, DeviceProfile::HighEnd | DeviceProfile::MidRange),
@@ -372,22 +357,39 @@ impl WgpuCompute {
 
         // Emit startup summary log.
         let adapter_info = self.adapter_info();
-        tracing::info!(event = "ferrisres_device_profile", "=== FerrisRes Device Profile ===");
+        tracing::info!(
+            event = "ferrisres_device_profile",
+            "=== FerrisRes Device Profile ==="
+        );
         tracing::info!(event = "gpu", "  GPU: {}", adapter_info.name);
         tracing::info!(event = "profile", "  Profile: {:?}", profile);
-        tracing::info!(event = "compute_mode", "  Compute mode: {:?}", profile.compute_mode());
-        tracing::info!(event = "batch_size", "  Batch size: {}", profile.recommended_batch_size());
-        tracing::info!(event = "cache_size_mb", "  Cache size: {} MB", profile.cache_size() / (1024 * 1024));
+        tracing::info!(
+            event = "compute_mode",
+            "  Compute mode: {:?}",
+            profile.compute_mode()
+        );
+        tracing::info!(
+            event = "batch_size",
+            "  Batch size: {}",
+            profile.recommended_batch_size()
+        );
+        tracing::info!(
+            event = "cache_size_mb",
+            "  Cache size: {} MB",
+            profile.cache_size() / (1024 * 1024)
+        );
         tracing::info!(event = "", "================================");
 
         profile
     }
 
     pub fn create_shader_module(&self, wgsl: &str) -> Result<ShaderModule> {
-        Ok(self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("FerrisRes Shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        }))
+        Ok(self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("FerrisRes Shader"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            }))
     }
 
     pub fn create_compute_pipeline(
@@ -513,8 +515,14 @@ mod tests {
         let err = pick_adapter(&names, &kinds, 2, false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("2 usable adapter"), "missing count: {msg}");
-        assert!(msg.contains("GPU A") && msg.contains("GPU B"), "missing names: {msg}");
-        assert!(!msg.contains("llvmpipe"), "software must not be listed: {msg}");
+        assert!(
+            msg.contains("GPU A") && msg.contains("GPU B"),
+            "missing names: {msg}"
+        );
+        assert!(
+            !msg.contains("llvmpipe"),
+            "software must not be listed: {msg}"
+        );
     }
 
     /// Exercises `ferrisres devices` on this host with the Intel ICD:

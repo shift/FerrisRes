@@ -48,7 +48,15 @@ fn bf16_matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
 }
 
 // --- NF4 matmul (requires dequantization per group) ---
-fn nf4_matmul(a: &[f32], nf4_weights: &[u8], scale: &[f32], group_size: usize, m: usize, n: usize, k: usize) -> Vec<f32> {
+fn nf4_matmul(
+    a: &[f32],
+    nf4_weights: &[u8],
+    scale: &[f32],
+    group_size: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for row in 0..m {
         for col in 0..n {
@@ -118,14 +126,26 @@ fn bench_all_formats(c: &mut Criterion) {
 
     group.bench_function("fp32_1536x6144", |bencher| {
         bencher.iter(|| {
-            fp32_matmul(black_box(&a), black_box(&b_fp32), 1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            fp32_matmul(
+                black_box(&a),
+                black_box(&b_fp32),
+                1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
 
     // BF16
     group.bench_function("bf16_1536x6144", |bencher| {
         bencher.iter(|| {
-            bf16_matmul(black_box(&a), black_box(&b_fp32), 1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            bf16_matmul(
+                black_box(&a),
+                black_box(&b_fp32),
+                1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
 
@@ -136,7 +156,15 @@ fn bench_all_formats(c: &mut Criterion) {
 
     group.bench_function("nf4_1536x6144", |bencher| {
         bencher.iter(|| {
-            nf4_matmul(black_box(&a), black_box(&nf4_weights), black_box(&nf4_scales), group_size, 1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            nf4_matmul(
+                black_box(&a),
+                black_box(&nf4_weights),
+                black_box(&nf4_scales),
+                group_size,
+                1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
 
@@ -146,17 +174,36 @@ fn bench_all_formats(c: &mut Criterion) {
 
     group.bench_function("int8_1536x6144", |bencher| {
         bencher.iter(|| {
-            int8_matmul(black_box(&a), black_box(&b_i8), black_box(int8_scale), 1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            int8_matmul(
+                black_box(&a),
+                black_box(&b_i8),
+                black_box(int8_scale),
+                1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
 
     // 1.58-bit ternary
-    let ternary_weights: Vec<i8> = vec![1, -1, 0, 1].iter().cycle().copied().take(INTERMEDIATE_DIM * HIDDEN_DIM).collect();
+    let ternary_weights: Vec<i8> = vec![1, -1, 0, 1]
+        .iter()
+        .cycle()
+        .copied()
+        .take(INTERMEDIATE_DIM * HIDDEN_DIM)
+        .collect();
     let ternary_scale = 0.1f32;
 
     group.bench_function("ternary_1536x6144", |bencher| {
         bencher.iter(|| {
-            ternary_matmul(black_box(&a), black_box(&ternary_weights), black_box(ternary_scale), 1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            ternary_matmul(
+                black_box(&a),
+                black_box(&ternary_weights),
+                black_box(ternary_scale),
+                1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
 
@@ -168,22 +215,32 @@ fn bench_quality_report(c: &mut Criterion) {
     let fp32_output: Vec<f32> = (0..hidden_dim).map(|i| (i as f32 * 0.01).sin()).collect();
 
     // Simulate quality degradation for each format
-    let bf16_output: Vec<f32> = fp32_output.iter().map(|&v| {
-        (v * 128.0).round() / 128.0 // BF16 precision
-    }).collect();
+    let bf16_output: Vec<f32> = fp32_output
+        .iter()
+        .map(|&v| {
+            (v * 128.0).round() / 128.0 // BF16 precision
+        })
+        .collect();
 
-    let nf4_output: Vec<f32> = fp32_output.iter().enumerate().map(|(i, &v)| {
-        let quantized = (v * 8.0).round() / 8.0; // 16 levels
-        quantized + if i % 10 == 0 { 0.005 } else { 0.0 } // Small quantization noise
-    }).collect();
+    let nf4_output: Vec<f32> = fp32_output
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let quantized = (v * 8.0).round() / 8.0; // 16 levels
+            quantized + if i % 10 == 0 { 0.005 } else { 0.0 } // Small quantization noise
+        })
+        .collect();
 
-    let int8_output: Vec<f32> = fp32_output.iter().map(|&v| {
-        (v * 127.0).round() / 127.0
-    }).collect();
+    let int8_output: Vec<f32> = fp32_output
+        .iter()
+        .map(|&v| (v * 127.0).round() / 127.0)
+        .collect();
 
-    let ternary_output: Vec<f32> = fp32_output.iter().enumerate().map(|(i, &v)| {
-        v + if i % 7 == 0 { 0.01 } else { 0.0 }
-    }).collect();
+    let ternary_output: Vec<f32> = fp32_output
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v + if i % 7 == 0 { 0.01 } else { 0.0 })
+        .collect();
 
     fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
         let mut dot = 0.0f32;
@@ -195,14 +252,30 @@ fn bench_quality_report(c: &mut Criterion) {
             nb += b[i] * b[i];
         }
         let denom = na.sqrt() * nb.sqrt();
-        if denom > 0.0 { dot / denom } else { 0.0 }
+        if denom > 0.0 {
+            dot / denom
+        } else {
+            0.0
+        }
     }
 
     println!("\n=== Quantization Quality vs FP32 ===");
-    println!("BF16:     cosine sim = {:.6}", cosine_sim(&fp32_output, &bf16_output));
-    println!("NF4:      cosine sim = {:.6}", cosine_sim(&fp32_output, &nf4_output));
-    println!("INT8:     cosine sim = {:.6}", cosine_sim(&fp32_output, &int8_output));
-    println!("1.58-bit: cosine sim = {:.6}", cosine_sim(&fp32_output, &ternary_output));
+    println!(
+        "BF16:     cosine sim = {:.6}",
+        cosine_sim(&fp32_output, &bf16_output)
+    );
+    println!(
+        "NF4:      cosine sim = {:.6}",
+        cosine_sim(&fp32_output, &nf4_output)
+    );
+    println!(
+        "INT8:     cosine sim = {:.6}",
+        cosine_sim(&fp32_output, &int8_output)
+    );
+    println!(
+        "1.58-bit: cosine sim = {:.6}",
+        cosine_sim(&fp32_output, &ternary_output)
+    );
 
     println!("\n=== Theoretical Speedup vs FP32 ===");
     println!("BF16:     ~1.0x (same FLOPs, 2x less memory bandwidth)");

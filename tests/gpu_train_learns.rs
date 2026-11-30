@@ -37,7 +37,9 @@ fn loss_falls_below_half_and_parameters_change() {
         rope_theta: 10_000.0,
         eps: 1e-6,
     };
-    let tokens: Vec<u32> = (0..cfg.max_seq).map(|i| (i * 7 + 3) as u32 % cfg.vocab as u32).collect();
+    let tokens: Vec<u32> = (0..cfg.max_seq)
+        .map(|i| (i * 7 + 3) as u32 % cfg.vocab as u32)
+        .collect();
 
     let mut model = GpuModel::new(Arc::clone(&device), Arc::clone(&queue), cfg, 42).expect("model");
     let before = model.read_param("embed").expect("embed");
@@ -64,17 +66,17 @@ fn loss_falls_below_half_and_parameters_change() {
     }
 
     let after = model.read_param("embed").expect("embed");
-    let changed = before
-        .iter()
-        .zip(after.iter())
-        .any(|(a, b)| a != b);
+    let changed = before.iter().zip(after.iter()).any(|(a, b)| a != b);
 
     eprintln!(
         "LEARN initial={initial:.6} final={final_loss:.6} ratio={:.3} params_changed={changed}",
         final_loss / initial
     );
     assert!(initial.is_finite() && final_loss.is_finite());
-    assert!(final_loss < 0.5 * initial, "loss {final_loss} not < 0.5 * {initial}");
+    assert!(
+        final_loss < 0.5 * initial,
+        "loss {final_loss} not < 0.5 * {initial}"
+    );
     assert!(changed, "no parameter changed");
 }
 

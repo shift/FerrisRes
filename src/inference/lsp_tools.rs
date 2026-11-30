@@ -6,7 +6,7 @@
 //!
 //! Supports any LSP-compliant server: rust-analyzer, pyright, clangd, gopls, etc.
 
-use std::io::{BufRead, Write, Read};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
@@ -35,7 +35,9 @@ struct LspStdoutReader {
 
 impl LspStdoutReader {
     fn new(stdout: std::process::ChildStdout) -> Self {
-        Self { reader: std::io::BufReader::new(stdout) }
+        Self {
+            reader: std::io::BufReader::new(stdout),
+        }
     }
 
     fn read_response(&mut self) -> Result<serde_json::Value, String> {
@@ -52,7 +54,9 @@ impl LspStdoutReader {
                         break; // End of headers
                     }
                     if let Some(cl) = trimmed.strip_prefix("Content-Length:") {
-                        content_length = cl.trim().parse::<usize>()
+                        content_length = cl
+                            .trim()
+                            .parse::<usize>()
                             .map_err(|e| format!("Invalid Content-Length: {}", e))?;
                     }
                 }
@@ -66,24 +70,19 @@ impl LspStdoutReader {
 
         // Read body
         let mut body = vec![0u8; content_length];
-        self.reader.read_exact(&mut body)
+        self.reader
+            .read_exact(&mut body)
             .map_err(|e| format!("LSP body read error: {}", e))?;
 
-        let text = String::from_utf8(body)
-            .map_err(|e| format!("LSP non-UTF8 body: {}", e))?;
+        let text = String::from_utf8(body).map_err(|e| format!("LSP non-UTF8 body: {}", e))?;
 
-        serde_json::from_str(&text)
-            .map_err(|e| format!("LSP JSON parse error: {}", e))
+        serde_json::from_str(&text).map_err(|e| format!("LSP JSON parse error: {}", e))
     }
 }
 
 impl LspClient {
     /// Start an LSP server and perform initialization handshake.
-    pub fn start(
-        command: &str,
-        args: &[&str],
-        root_path: &Path,
-    ) -> Result<Self, String> {
+    pub fn start(command: &str, args: &[&str], root_path: &Path) -> Result<Self, String> {
         let root_uri = format!("file://{}", root_path.display());
 
         let mut child = Command::new(command)
@@ -94,10 +93,8 @@ impl LspClient {
             .spawn()
             .map_err(|e| format!("Failed to start LSP server '{}': {}", command, e))?;
 
-        let stdin = child.stdin.take()
-            .ok_or_else(|| "No stdin".to_string())?;
-        let stdout = child.stdout.take()
-            .ok_or_else(|| "No stdout".to_string())?;
+        let stdin = child.stdin.take().ok_or_else(|| "No stdin".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "No stdout".to_string())?;
 
         let mut client = Self {
             process: child,
@@ -109,12 +106,15 @@ impl LspClient {
         };
 
         // Initialize
-        client.send_request("initialize", serde_json::json!({
-            "processId": std::process::id(),
-            "rootUri": root_uri,
-            "rootPath": root_path.to_string_lossy(),
-            "capabilities": {},
-        }))?;
+        client.send_request(
+            "initialize",
+            serde_json::json!({
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "rootPath": root_path.to_string_lossy(),
+                "capabilities": {},
+            }),
+        )?;
 
         // Send initialized notification
         client.send_notification("initialized", serde_json::json!({}))?;
@@ -129,7 +129,11 @@ impl LspClient {
         *id
     }
 
-    fn send_request(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let id = self.next_id();
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -164,40 +168,59 @@ impl LspClient {
     }
 
     fn send_message(&mut self, message: &serde_json::Value) -> Result<(), String> {
-        let body = serde_json::to_string(message)
-            .map_err(|e| format!("JSON serialize error: {}", e))?;
+        let body =
+            serde_json::to_string(message).map_err(|e| format!("JSON serialize error: {}", e))?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        self.stdin.write_all(header.as_bytes())
+        self.stdin
+            .write_all(header.as_bytes())
             .map_err(|e| format!("LSP write error: {}", e))?;
-        self.stdin.write_all(body.as_bytes())
+        self.stdin
+            .write_all(body.as_bytes())
             .map_err(|e| format!("LSP write body error: {}", e))?;
-        self.stdin.flush()
+        self.stdin
+            .flush()
             .map_err(|e| format!("LSP flush error: {}", e))?;
         Ok(())
     }
 
     /// Send a didOpen notification to the LSP server.
-    pub fn open_document(&mut self, uri: &str, language_id: &str, text: &str) -> Result<(), String> {
-        self.send_notification("textDocument/didOpen", serde_json::json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": language_id,
-                "version": 1,
-                "text": text,
-            }
-        }))
+    pub fn open_document(
+        &mut self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        self.send_notification(
+            "textDocument/didOpen",
+            serde_json::json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        )
     }
 
     /// Pull diagnostics using textDocument/diagnostic (LSP 3.17+).
     /// Falls back to returning empty if the server doesn't support it.
-    pub fn check_syntax(&mut self, uri: &str, language_id: &str, code: &str) -> Result<Vec<Diagnostic>, String> {
+    pub fn check_syntax(
+        &mut self,
+        uri: &str,
+        language_id: &str,
+        code: &str,
+    ) -> Result<Vec<Diagnostic>, String> {
         // Open the document
         self.open_document(uri, language_id, code)?;
 
         // Try pull diagnostics
-        let result = self.send_request("textDocument/diagnostic", serde_json::json!({
-            "textDocument": { "uri": uri }
-        }));
+        let result = self.send_request(
+            "textDocument/diagnostic",
+            serde_json::json!({
+                "textDocument": { "uri": uri }
+            }),
+        );
 
         match result {
             Ok(response) => {
@@ -237,22 +260,33 @@ impl Drop for LspClient {
 fn parse_diagnostics_val(val: &serde_json::Value) -> Vec<Diagnostic> {
     val.as_array()
         .map(|arr| {
-            arr.iter().filter_map(|d| {
-                let severity = d.get("severity").and_then(|s| s.as_u64()).unwrap_or(1);
-                let msg = d.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                let line = d.get("range")
-                    .and_then(|r| r.get("start"))
-                    .and_then(|s| s.get("line"))
-                    .and_then(|l| l.as_u64())
-                    .unwrap_or(0);
-                Some(Diagnostic {
-                    severity: if severity <= 1 { DiagnosticSeverity::Error }
-                              else if severity == 2 { DiagnosticSeverity::Warning }
-                              else { DiagnosticSeverity::Info },
-                    message: msg,
-                    line: line as usize,
+            arr.iter()
+                .filter_map(|d| {
+                    let severity = d.get("severity").and_then(|s| s.as_u64()).unwrap_or(1);
+                    let msg = d
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let line = d
+                        .get("range")
+                        .and_then(|r| r.get("start"))
+                        .and_then(|s| s.get("line"))
+                        .and_then(|l| l.as_u64())
+                        .unwrap_or(0);
+                    Some(Diagnostic {
+                        severity: if severity <= 1 {
+                            DiagnosticSeverity::Error
+                        } else if severity == 2 {
+                            DiagnosticSeverity::Warning
+                        } else {
+                            DiagnosticSeverity::Info
+                        },
+                        message: msg,
+                        line: line as usize,
+                    })
                 })
-            }).collect()
+                .collect()
         })
         .unwrap_or_default()
 }
@@ -290,10 +324,15 @@ pub fn create_lsp_check_tool() -> Tool {
 
 /// Create the lsp_typecheck tool definition.
 pub fn create_lsp_typecheck_tool() -> Tool {
-    Tool::new("lsp_typecheck", "Runs full type-checking on code via LSP. Returns type errors and inferred types.")
-        .with_parameters(r#"{"code": "string", "language": "string", "uri": "optional URI"}"#)
-        .with_category("development")
-        .with_example(r#"TOOL:lsp_typecheck({"code": "def foo(x: int) -> str: return x", "language": "python"})"#)
+    Tool::new(
+        "lsp_typecheck",
+        "Runs full type-checking on code via LSP. Returns type errors and inferred types.",
+    )
+    .with_parameters(r#"{"code": "string", "language": "string", "uri": "optional URI"}"#)
+    .with_category("development")
+    .with_example(
+        r#"TOOL:lsp_typecheck({"code": "def foo(x: int) -> str: return x", "language": "python"})"#,
+    )
 }
 
 /// Create all LSP tool definitions.
@@ -327,14 +366,19 @@ pub fn execute_lsp_check(call: &ToolCall) -> ToolResult {
     };
     let language = match extract_json_string(&call.arguments, "language") {
         Some(l) => l,
-        None => return ToolResult::error(&call.call_id, "lsp_check", "Missing 'language' parameter"),
+        None => {
+            return ToolResult::error(&call.call_id, "lsp_check", "Missing 'language' parameter")
+        }
     };
 
     let (cmd, args) = language_to_lsp(&language);
 
     if cmd.is_empty() {
-        return ToolResult::error(&call.call_id, "lsp_check",
-            &format!("Unsupported language: {}", language));
+        return ToolResult::error(
+            &call.call_id,
+            "lsp_check",
+            &format!("Unsupported language: {}", language),
+        );
     }
 
     // Try to start the LSP server
@@ -343,13 +387,18 @@ pub fn execute_lsp_check(call: &ToolCall) -> ToolResult {
 
     match LspClient::start(cmd, &args, &tmp_dir) {
         Ok(mut client) => {
-            let uri = format!("file:///tmp/ferrisres_lsp/source.{}", language_ext(&language));
+            let uri = format!(
+                "file:///tmp/ferrisres_lsp/source.{}",
+                language_ext(&language)
+            );
             match client.check_syntax(&uri, &language, &code) {
                 Ok(diagnostics) => {
                     let output = format_diagnostics(&diagnostics);
                     ToolResult::success(&call.call_id, "lsp_check", &output)
                 }
-                Err(e) => ToolResult::error(&call.call_id, "lsp_check", &format!("LSP error: {}", e)),
+                Err(e) => {
+                    ToolResult::error(&call.call_id, "lsp_check", &format!("LSP error: {}", e))
+                }
             }
         }
         Err(_) => {
@@ -393,11 +442,20 @@ fn format_diagnostics(diagnostics: &[Diagnostic]) -> String {
     }
 
     let mut out = String::new();
-    let errors = diagnostics.iter().filter(|d| d.severity == DiagnosticSeverity::Error).count();
-    let warnings = diagnostics.iter().filter(|d| d.severity == DiagnosticSeverity::Warning).count();
+    let errors = diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .count();
+    let warnings = diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Warning)
+        .count();
     let infos = diagnostics.len() - errors - warnings;
 
-    out.push_str(&format!("Found {} error(s), {} warning(s), {} info.\n", errors, warnings, infos));
+    out.push_str(&format!(
+        "Found {} error(s), {} warning(s), {} info.\n",
+        errors, warnings, infos
+    ));
 
     for d in diagnostics {
         let sev = match d.severity {
@@ -526,8 +584,10 @@ fn check_rust_basics(code: &str, diagnostics: &mut Vec<Diagnostic>) {
     // Check for common Rust issues
     for (_line_num, line) in code.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("let ") && !trimmed.contains('=')
-            && !trimmed.ends_with('{') && !trimmed.ends_with('(')
+        if trimmed.starts_with("let ")
+            && !trimmed.contains('=')
+            && !trimmed.ends_with('{')
+            && !trimmed.ends_with('(')
             && !trimmed.contains(';')
             && !trimmed.starts_with("//")
         {
@@ -708,9 +768,21 @@ mod tests {
     #[test]
     fn test_compiler_error_loss() {
         let diags = vec![
-            Diagnostic { severity: DiagnosticSeverity::Error, message: "type mismatch".into(), line: 3 },
-            Diagnostic { severity: DiagnosticSeverity::Warning, message: "unused var".into(), line: 5 },
-            Diagnostic { severity: DiagnosticSeverity::Error, message: "missing semicolon".into(), line: 7 },
+            Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: "type mismatch".into(),
+                line: 3,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: "unused var".into(),
+                line: 5,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: "missing semicolon".into(),
+                line: 7,
+            },
         ];
         let loss = compiler_error_loss(&diags);
         // 2 errors (1.0 each) + 1 warning (0.3) = 2.3
@@ -720,9 +792,21 @@ mod tests {
     #[test]
     fn test_per_line_loss() {
         let diags = vec![
-            Diagnostic { severity: DiagnosticSeverity::Error, message: "err1".into(), line: 3 },
-            Diagnostic { severity: DiagnosticSeverity::Warning, message: "warn".into(), line: 3 },
-            Diagnostic { severity: DiagnosticSeverity::Error, message: "err2".into(), line: 7 },
+            Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: "err1".into(),
+                line: 3,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: "warn".into(),
+                line: 3,
+            },
+            Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: "err2".into(),
+                line: 7,
+            },
         ];
         let losses = per_line_loss(&diags);
         assert_eq!(losses.len(), 2);
@@ -735,16 +819,24 @@ mod tests {
     #[test]
     fn test_extract_json_string() {
         let args = r#"{"code": "fn main() {}", "language": "rust"}"#;
-        assert_eq!(extract_json_string(args, "code"), Some("fn main() {}".to_string()));
-        assert_eq!(extract_json_string(args, "language"), Some("rust".to_string()));
+        assert_eq!(
+            extract_json_string(args, "code"),
+            Some("fn main() {}".to_string())
+        );
+        assert_eq!(
+            extract_json_string(args, "language"),
+            Some("rust".to_string())
+        );
         assert_eq!(extract_json_string(args, "missing"), None);
     }
 
     #[test]
     fn test_format_diagnostics() {
-        let diags = vec![
-            Diagnostic { severity: DiagnosticSeverity::Error, message: "test error".into(), line: 2 },
-        ];
+        let diags = vec![Diagnostic {
+            severity: DiagnosticSeverity::Error,
+            message: "test error".into(),
+            line: 2,
+        }];
         let out = format_diagnostics(&diags);
         assert!(out.contains("1 error(s)"));
         assert!(out.contains("test error"));

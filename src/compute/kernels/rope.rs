@@ -1,7 +1,10 @@
-use std::sync::Arc;
-use wgpu::{Device, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    ShaderStages,
+};
 
 const ROPE_WGSL: &str = r#"
 struct Params {
@@ -678,7 +681,10 @@ impl RopeOp {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer,
                         offset: byte_offset,
-                        size: Some(std::num::NonZeroU64::new(byte_size).unwrap_or(std::num::NonZeroU64::new(1).unwrap())),
+                        size: Some(
+                            std::num::NonZeroU64::new(byte_size)
+                                .unwrap_or(std::num::NonZeroU64::new(1).unwrap()),
+                        ),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -704,7 +710,10 @@ impl RopeOp {
 
         tracing::debug!(
             "RopeOp in-place dispatched: seq_len={} num_heads={} head_dim={} start_pos={}",
-            seq_len, num_heads, head_dim, start_pos
+            seq_len,
+            num_heads,
+            head_dim,
+            start_pos
         );
 
         Ok(())
@@ -803,7 +812,11 @@ impl RopeOp {
 
         tracing::debug!(
             "YaRN RoPE dispatched: seq_len={} heads={} dim={} pos={} scale={}",
-            seq_len, num_heads, head_dim, start_pos, scale_factor
+            seq_len,
+            num_heads,
+            head_dim,
+            start_pos,
+            scale_factor
         );
 
         Ok(())
@@ -884,7 +897,10 @@ impl RopeOp {
 
         tracing::debug!(
             "RoPE backward dispatched: seq_len={} heads={} dim={} pos={}",
-            seq_len, num_heads, head_dim, start_pos
+            seq_len,
+            num_heads,
+            head_dim,
+            start_pos
         );
 
         Ok(())
@@ -897,7 +913,14 @@ mod tests {
     use super::*;
 
     /// CPU reference: apply RoPE forward to a pair (x0, x1) at given position/dim.
-    fn rope_forward_pair(x0: f32, x1: f32, pos: usize, pair_idx: usize, head_dim: usize, theta: f64) -> (f32, f32) {
+    fn rope_forward_pair(
+        x0: f32,
+        x1: f32,
+        pos: usize,
+        pair_idx: usize,
+        head_dim: usize,
+        theta: f64,
+    ) -> (f32, f32) {
         let freq = 1.0 / theta.powf((2 * pair_idx) as f64 / head_dim as f64);
         let angle = pos as f64 * freq;
         let cos_a = angle.cos() as f32;
@@ -906,7 +929,14 @@ mod tests {
     }
 
     /// CPU reference: RoPE backward (transposed rotation).
-    fn rope_backward_pair(dy0: f32, dy1: f32, pos: usize, pair_idx: usize, head_dim: usize, theta: f64) -> (f32, f32) {
+    fn rope_backward_pair(
+        dy0: f32,
+        dy1: f32,
+        pos: usize,
+        pair_idx: usize,
+        head_dim: usize,
+        theta: f64,
+    ) -> (f32, f32) {
         let freq = 1.0 / theta.powf((2 * pair_idx) as f64 / head_dim as f64);
         let angle = pos as f64 * freq;
         let cos_a = angle.cos() as f32;
@@ -945,7 +975,12 @@ mod tests {
         let norm_sq_in = dy0 * dy0 + dy1 * dy1;
         let (dx0, dx1) = rope_backward_pair(dy0, dy1, 500, 5, 128, 10000.0);
         let norm_sq_out = dx0 * dx0 + dx1 * dx1;
-        assert!((norm_sq_out - norm_sq_in).abs() < 1e-4, "norm changed: {} -> {}", norm_sq_in, norm_sq_out);
+        assert!(
+            (norm_sq_out - norm_sq_in).abs() < 1e-4,
+            "norm changed: {} -> {}",
+            norm_sq_in,
+            norm_sq_out
+        );
     }
 
     #[test]

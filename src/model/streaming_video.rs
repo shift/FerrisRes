@@ -35,7 +35,10 @@ impl VideoMetadata {
     pub fn new(width: usize, height: usize, fps: f32, duration_seconds: f32) -> Self {
         let num_frames = (fps * duration_seconds) as usize;
         Self {
-            width, height, fps, duration_seconds,
+            width,
+            height,
+            fps,
+            duration_seconds,
             codec: VideoCodec::RawRGB,
             num_frames,
         }
@@ -72,8 +75,20 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    pub fn new(pixels: Vec<u8>, width: usize, height: usize, frame_idx: usize, timestamp: f32) -> Self {
-        Self { pixels, width, height, frame_idx, timestamp }
+    pub fn new(
+        pixels: Vec<u8>,
+        width: usize,
+        height: usize,
+        frame_idx: usize,
+        timestamp: f32,
+    ) -> Self {
+        Self {
+            pixels,
+            width,
+            height,
+            frame_idx,
+            timestamp,
+        }
     }
 
     /// Create a synthetic test frame.
@@ -370,7 +385,10 @@ pub struct TemporalFrameBuffer {
 
 impl TemporalFrameBuffer {
     pub fn new(max_frames: usize) -> Self {
-        Self { max_frames, frames: Vec::new() }
+        Self {
+            max_frames,
+            frames: Vec::new(),
+        }
     }
 
     /// Add a frame, evicting the oldest if at capacity.
@@ -487,7 +505,7 @@ mod tests {
         let frame = VideoFrame::synthetic(0, 2, 2, 255);
         let normed = frame.normalize_imagenet();
         assert_eq!(normed.len(), 12); // 2×2×3
-        // 255/255=1.0, normalized = (1.0 - 0.485) / 0.229 ≈ 2.25
+                                      // 255/255=1.0, normalized = (1.0 - 0.485) / 0.229 ≈ 2.25
         assert!(normed[0] > 1.0);
     }
 

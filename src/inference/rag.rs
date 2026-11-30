@@ -224,7 +224,9 @@ impl RagStore {
 
     /// Dense retrieval using cosine similarity.
     pub fn dense_search(&self, query_embedding: &[f32], top_k: usize) -> Vec<RetrievedDocument> {
-        let mut results: Vec<RetrievedDocument> = self.documents.values()
+        let mut results: Vec<RetrievedDocument> = self
+            .documents
+            .values()
             .filter_map(|doc| {
                 doc.embedding.as_ref().map(|emb| {
                     let score = cosine_similarity(query_embedding, emb);
@@ -238,7 +240,11 @@ impl RagStore {
             .filter(|r| r.score >= self.config.min_score)
             .collect();
 
-        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         results.truncate(top_k);
         results
     }
@@ -247,7 +253,8 @@ impl RagStore {
     pub fn sparse_search(&self, query: &str, top_k: usize) -> Vec<RetrievedDocument> {
         let sparse_results = self.sparse_index.search(query, top_k);
 
-        sparse_results.into_iter()
+        sparse_results
+            .into_iter()
             .filter_map(|(doc_id, score)| {
                 self.documents.get(&doc_id).map(|doc| RetrievedDocument {
                     document: doc.clone(),
@@ -270,24 +277,37 @@ impl RagStore {
         let sparse = self.sparse_search(query, top_k * 2);
 
         // Normalize scores
-        let max_dense = dense.iter().map(|r| r.score).fold(0.0f32, f32::max).max(0.001);
-        let max_sparse = sparse.iter().map(|r| r.score).fold(0.0f32, f32::max).max(0.001);
+        let max_dense = dense
+            .iter()
+            .map(|r| r.score)
+            .fold(0.0f32, f32::max)
+            .max(0.001);
+        let max_sparse = sparse
+            .iter()
+            .map(|r| r.score)
+            .fold(0.0f32, f32::max)
+            .max(0.001);
 
         let mut combined: HashMap<String, (f32, Document)> = HashMap::new();
 
         for r in dense {
             let normalized = r.score / max_dense;
-            let entry = combined.entry(r.document.id.clone()).or_insert_with(|| (0.0, r.document.clone()));
+            let entry = combined
+                .entry(r.document.id.clone())
+                .or_insert_with(|| (0.0, r.document.clone()));
             entry.0 += normalized * self.config.dense_weight;
         }
 
         for r in sparse {
             let normalized = r.score / max_sparse;
-            let entry = combined.entry(r.document.id.clone()).or_insert_with(|| (0.0, r.document.clone()));
+            let entry = combined
+                .entry(r.document.id.clone())
+                .or_insert_with(|| (0.0, r.document.clone()));
             entry.0 += normalized * self.config.sparse_weight;
         }
 
-        let mut results: Vec<RetrievedDocument> = combined.into_iter()
+        let mut results: Vec<RetrievedDocument> = combined
+            .into_iter()
             .map(|(_, (score, doc))| RetrievedDocument {
                 document: doc,
                 score,
@@ -296,7 +316,11 @@ impl RagStore {
             .filter(|r| r.score >= self.config.min_score)
             .collect();
 
-        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         results.truncate(top_k);
         results
     }
@@ -305,7 +329,12 @@ impl RagStore {
     pub fn format_context(&self, retrieved: &[RetrievedDocument]) -> String {
         let mut context = String::from("Retrieved context:\n\n");
         for (i, r) in retrieved.iter().enumerate() {
-            context.push_str(&format!("[{}] (score: {:.3}) {}\n\n", i + 1, r.score, r.document.content));
+            context.push_str(&format!(
+                "[{}] (score: {:.3}) {}\n\n",
+                i + 1,
+                r.score,
+                r.document.content
+            ));
         }
         context
     }
@@ -337,10 +366,7 @@ impl RagStore {
             let end = (start + chunk_size).min(content.len());
             let chunk_content = content[start..end].to_string();
 
-            let mut chunk = Document::new(
-                format!("{}:chunk:{}", doc.id, chunk_idx),
-                chunk_content,
-            );
+            let mut chunk = Document::new(format!("{}:chunk:{}", doc.id, chunk_idx), chunk_content);
             chunk.metadata = doc.metadata.clone();
             chunk.embedding = doc.embedding.clone(); // Share embedding (could be improved)
 
@@ -420,9 +446,9 @@ impl EmbedProfile {
     pub fn query_dim(&self, d_max: usize) -> usize {
         let dim = match self {
             EmbedProfile::Integrated => 64,
-            EmbedProfile::LowEnd     => 128,
-            EmbedProfile::MidRange   => 256,
-            EmbedProfile::HighEnd    => d_max,
+            EmbedProfile::LowEnd => 128,
+            EmbedProfile::MidRange => 256,
+            EmbedProfile::HighEnd => d_max,
         };
         dim.min(d_max)
     }
@@ -457,15 +483,13 @@ impl ElasticRagStore {
     /// * `matryoshka_dims`  – Supported nesting sizes, e.g. `[32, 64, 128, 256, 768]`.
     ///   Must all be ≤ `d_max`.  Used for documentation and profile validation.
     /// * `profile`          – Hardware profile; determines the default `query_dim`.
-    pub fn new(
-        d_max: usize,
-        matryoshka_dims: Vec<usize>,
-        profile: EmbedProfile,
-    ) -> Self {
+    pub fn new(d_max: usize, matryoshka_dims: Vec<usize>, profile: EmbedProfile) -> Self {
         let query_dim = profile.query_dim(d_max);
         tracing::debug!(
             "ElasticRagStore: d_max={} query_dim={} profile={:?}",
-            d_max, query_dim, profile
+            d_max,
+            query_dim,
+            profile
         );
         Self {
             embeddings: Vec::new(),
@@ -481,8 +505,11 @@ impl ElasticRagStore {
     /// The embedding slice must have exactly `d_max` elements.
     pub fn add(&mut self, doc: Document, embedding: Vec<f32>) {
         debug_assert_eq!(
-            embedding.len(), self.d_max,
-            "Embedding length {} != d_max {}", embedding.len(), self.d_max
+            embedding.len(),
+            self.d_max,
+            "Embedding length {} != d_max {}",
+            embedding.len(),
+            self.d_max
         );
         self.documents.push(doc);
         self.embeddings.push(embedding);
@@ -492,9 +519,18 @@ impl ElasticRagStore {
     ///
     /// Must be ≤ `d_max`.
     pub fn set_query_dim(&mut self, dim: usize) {
-        assert!(dim <= self.d_max, "query_dim {} > d_max {}", dim, self.d_max);
+        assert!(
+            dim <= self.d_max,
+            "query_dim {} > d_max {}",
+            dim,
+            self.d_max
+        );
         self.query_dim = dim;
-        tracing::debug!(event = "elasticragstore_query_dim_set_to", "ElasticRagStore: query_dim set to {}", dim);
+        tracing::debug!(
+            event = "elasticragstore_query_dim_set_to",
+            "ElasticRagStore: query_dim set to {}",
+            dim
+        );
     }
 
     /// Apply a hardware profile, updating `query_dim` accordingly.
@@ -502,7 +538,8 @@ impl ElasticRagStore {
         self.query_dim = profile.query_dim(self.d_max);
         tracing::debug!(
             "ElasticRagStore: profile {:?} → query_dim={}",
-            profile, self.query_dim
+            profile,
+            self.query_dim
         );
     }
 
@@ -536,7 +573,8 @@ impl ElasticRagStore {
         assert!(
             query.len() >= self.query_dim,
             "query len {} < query_dim {}",
-            query.len(), self.query_dim
+            query.len(),
+            self.query_dim
         );
         if self.documents.is_empty() {
             return Vec::new();
@@ -585,11 +623,15 @@ impl ElasticRagStore {
     ) -> Vec<RetrievedDocument> {
         assert!(
             coarse_dim <= self.d_max,
-            "coarse_dim {} > d_max {}", coarse_dim, self.d_max
+            "coarse_dim {} > d_max {}",
+            coarse_dim,
+            self.d_max
         );
         assert!(
             query.len() >= self.d_max,
-            "query len {} < d_max {}", query.len(), self.d_max
+            "query len {} < d_max {}",
+            query.len(),
+            self.d_max
         );
         if self.documents.is_empty() {
             return Vec::new();
@@ -601,9 +643,7 @@ impl ElasticRagStore {
             .embeddings
             .iter()
             .enumerate()
-            .map(|(i, emb)| {
-                (i, cosine_similarity(q_coarse, &emb[..coarse_dim]))
-            })
+            .map(|(i, emb)| (i, cosine_similarity(q_coarse, &emb[..coarse_dim])))
             .collect();
         scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(coarse_k);
@@ -612,9 +652,7 @@ impl ElasticRagStore {
         let q_full = &query[..self.d_max];
         let mut fine: Vec<(usize, f32)> = scored
             .iter()
-            .map(|(idx, _)| {
-                (*idx, cosine_similarity(q_full, &self.embeddings[*idx]))
-            })
+            .map(|(idx, _)| (*idx, cosine_similarity(q_full, &self.embeddings[*idx])))
             .collect();
         fine.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         fine.truncate(fine_k);
@@ -659,14 +697,23 @@ impl InContextLearner {
 
         let mut prompt = String::from("Examples:\n\n");
         for (i, (input, output)) in self.examples.iter().enumerate() {
-            prompt.push_str(&format!("Example {}:\nInput: {}\nOutput: {}\n\n", i + 1, input, output));
+            prompt.push_str(&format!(
+                "Example {}:\nInput: {}\nOutput: {}\n\n",
+                i + 1,
+                input,
+                output
+            ));
         }
         prompt
     }
 
     /// Build a full prompt with examples and the current query.
     pub fn build_prompt(&self, query: &str) -> String {
-        format!("{}Now answer:\nInput: {}\nOutput:", self.format_examples(), query)
+        format!(
+            "{}Now answer:\nInput: {}\nOutput:",
+            self.format_examples(),
+            query
+        )
     }
 
     /// Get example count.
@@ -723,7 +770,9 @@ mod tests {
         let results = store.sparse_search("Rust programming", 2);
         assert!(!results.is_empty());
         // Should find docs about Rust
-        assert!(results.iter().any(|r| r.document.id == "1" || r.document.id == "3"));
+        assert!(results
+            .iter()
+            .any(|r| r.document.id == "1" || r.document.id == "3"));
     }
 
     #[test]
@@ -741,13 +790,11 @@ mod tests {
     #[test]
     fn test_rag_prompt() {
         let store = RagStore::default_store();
-        let retrieved = vec![
-            RetrievedDocument {
-                document: Document::new("1", "The answer is 42."),
-                score: 0.95,
-                retrieval_method: RetrievalMethod::Dense,
-            },
-        ];
+        let retrieved = vec![RetrievedDocument {
+            document: Document::new("1", "The answer is 42."),
+            score: 0.95,
+            retrieval_method: RetrievalMethod::Dense,
+        }];
 
         let prompt = store.build_rag_prompt("What is the answer?", &retrieved);
         assert!(prompt.contains("The answer is 42."));
@@ -761,7 +808,10 @@ mod tests {
             chunk_overlap: 5,
             ..Default::default()
         });
-        let doc = Document::new("1", "This is a long document that should be split into chunks.");
+        let doc = Document::new(
+            "1",
+            "This is a long document that should be split into chunks.",
+        );
         let chunks = store.chunk_document(&doc);
 
         assert!(chunks.len() > 1);

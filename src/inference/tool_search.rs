@@ -103,10 +103,13 @@ impl ToolCall {
         Self {
             tool_name: tool_name.into(),
             arguments: arguments.into(),
-            call_id: format!("call_{}", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()),
+            call_id: format!(
+                "call_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ),
         }
     }
 }
@@ -121,7 +124,11 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
-    pub fn success(call_id: impl Into<String>, tool_name: impl Into<String>, output: impl Into<String>) -> Self {
+    pub fn success(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        output: impl Into<String>,
+    ) -> Self {
         Self {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
@@ -130,7 +137,11 @@ impl ToolResult {
         }
     }
 
-    pub fn error(call_id: impl Into<String>, tool_name: impl Into<String>, error: impl Into<String>) -> Self {
+    pub fn error(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
         Self {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
@@ -156,10 +167,7 @@ impl KeywordIndex {
     fn add_tool(&mut self, name: &str, description: &str) {
         let terms = Self::tokenize(description);
         for term in terms {
-            self.index
-                .entry(term)
-                .or_default()
-                .push(name.to_string());
+            self.index.entry(term).or_default().push(name.to_string());
         }
     }
 
@@ -247,11 +255,14 @@ impl ToolRegistry {
 
     /// Search for relevant tools using embedding similarity.
     pub fn search_by_embedding(&self, query_embedding: &[f32], top_k: usize) -> Vec<SelectedTool> {
-        let mut results: Vec<SelectedTool> = self.tools.values()
+        let mut results: Vec<SelectedTool> = self
+            .tools
+            .values()
             .filter_map(|tool| {
                 // Apply category filter
                 if !self.config.category_filter.is_empty()
-                    && !self.config.category_filter.contains(&tool.category) {
+                    && !self.config.category_filter.contains(&tool.category)
+                {
                     return None;
                 }
 
@@ -267,7 +278,11 @@ impl ToolRegistry {
             .filter(|s| s.relevance_score >= self.config.min_relevance)
             .collect();
 
-        results.sort_by(|a, b| b.relevance_score.partial_cmp(&a.relevance_score).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| {
+            b.relevance_score
+                .partial_cmp(&a.relevance_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         results.truncate(top_k.min(self.config.max_tools));
 
         for (i, r) in results.iter_mut().enumerate() {
@@ -281,12 +296,14 @@ impl ToolRegistry {
     pub fn search_by_keywords(&self, query: &str, top_k: usize) -> Vec<SelectedTool> {
         let keyword_results = self.keyword_index.search(query, top_k * 2);
 
-        let mut results: Vec<SelectedTool> = keyword_results.into_iter()
+        let mut results: Vec<SelectedTool> = keyword_results
+            .into_iter()
             .filter_map(|(name, score)| {
                 let tool = self.tools.get(&name)?;
                 // Apply category filter
                 if !self.config.category_filter.is_empty()
-                    && !self.config.category_filter.contains(&tool.category) {
+                    && !self.config.category_filter.contains(&tool.category)
+                {
                     return None;
                 }
                 Some(SelectedTool {
@@ -308,36 +325,43 @@ impl ToolRegistry {
     }
 
     /// Hybrid search: combine embedding and keyword search.
-    pub fn search(
-        &self,
-        query: &str,
-        query_embedding: Option<&[f32]>,
-    ) -> Vec<SelectedTool> {
+    pub fn search(&self, query: &str, query_embedding: Option<&[f32]>) -> Vec<SelectedTool> {
         let top_k = self.config.max_tools;
 
         let mut combined: HashMap<String, (f32, Tool)> = HashMap::new();
 
         // Keyword search
         let keyword_results = self.search_by_keywords(query, top_k);
-        let max_kw = keyword_results.iter().map(|r| r.relevance_score).fold(0.001, f32::max);
+        let max_kw = keyword_results
+            .iter()
+            .map(|r| r.relevance_score)
+            .fold(0.001, f32::max);
         for r in keyword_results {
             let normalized = r.relevance_score / max_kw;
-            let entry = combined.entry(r.tool.name.clone()).or_insert_with(|| (0.0, r.tool.clone()));
+            let entry = combined
+                .entry(r.tool.name.clone())
+                .or_insert_with(|| (0.0, r.tool.clone()));
             entry.0 += normalized * 0.3;
         }
 
         // Embedding search
         if let Some(emb) = query_embedding {
             let emb_results = self.search_by_embedding(emb, top_k);
-            let max_emb = emb_results.iter().map(|r| r.relevance_score).fold(0.001, f32::max);
+            let max_emb = emb_results
+                .iter()
+                .map(|r| r.relevance_score)
+                .fold(0.001, f32::max);
             for r in emb_results {
                 let normalized = r.relevance_score / max_emb;
-                let entry = combined.entry(r.tool.name.clone()).or_insert_with(|| (0.0, r.tool.clone()));
+                let entry = combined
+                    .entry(r.tool.name.clone())
+                    .or_insert_with(|| (0.0, r.tool.clone()));
                 entry.0 += normalized * 0.7;
             }
         }
 
-        let mut results: Vec<SelectedTool> = combined.into_iter()
+        let mut results: Vec<SelectedTool> = combined
+            .into_iter()
             .map(|(_, (score, tool))| SelectedTool {
                 tool,
                 relevance_score: score,
@@ -346,7 +370,11 @@ impl ToolRegistry {
             .filter(|s| s.relevance_score >= self.config.min_relevance)
             .collect();
 
-        results.sort_by(|a, b| b.relevance_score.partial_cmp(&a.relevance_score).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| {
+            b.relevance_score
+                .partial_cmp(&a.relevance_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         results.truncate(top_k);
 
         for (i, r) in results.iter_mut().enumerate() {
@@ -367,7 +395,10 @@ impl ToolRegistry {
             ));
 
             if !selected.tool.parameters_schema.is_empty() {
-                prompt.push_str(&format!("Parameters: {}\n", selected.tool.parameters_schema));
+                prompt.push_str(&format!(
+                    "Parameters: {}\n",
+                    selected.tool.parameters_schema
+                ));
             }
 
             if self.config.include_examples {
@@ -406,9 +437,15 @@ impl ToolRegistry {
     /// Format a tool result for inclusion in the conversation.
     pub fn format_tool_result(&self, result: &ToolResult) -> String {
         if result.success {
-            format!("TOOL_RESULT:{}:{}:{}", result.call_id, result.tool_name, result.output)
+            format!(
+                "TOOL_RESULT:{}:{}:{}",
+                result.call_id, result.tool_name, result.output
+            )
         } else {
-            format!("TOOL_ERROR:{}:{}:{}", result.call_id, result.tool_name, result.output)
+            format!(
+                "TOOL_ERROR:{}:{}:{}",
+                result.call_id, result.tool_name, result.output
+            )
         }
     }
 
@@ -419,9 +456,7 @@ impl ToolRegistry {
 
     /// List all categories.
     pub fn categories(&self) -> Vec<&str> {
-        let mut cats: Vec<&str> = self.tools.values()
-            .map(|t| t.category.as_str())
-            .collect();
+        let mut cats: Vec<&str> = self.tools.values().map(|t| t.category.as_str()).collect();
         cats.sort();
         cats.dedup();
         cats
@@ -442,7 +477,11 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         norm_b += b[i] * b[i];
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom == 0.0 { 0.0 } else { dot / denom }
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
 }
 
 #[cfg(test)]
@@ -477,7 +516,11 @@ mod tests {
     #[test]
     fn test_embedding_search() {
         let mut registry = ToolRegistry::default_registry();
-        registry.register(make_tool("weather", "Get weather forecasts", vec![1.0, 0.0]));
+        registry.register(make_tool(
+            "weather",
+            "Get weather forecasts",
+            vec![1.0, 0.0],
+        ));
         registry.register(make_tool("calculator", "Math operations", vec![0.0, 1.0]));
         registry.register(make_tool("news", "Get weather news", vec![0.9, 0.1]));
 
@@ -490,7 +533,11 @@ mod tests {
     #[test]
     fn test_hybrid_search() {
         let mut registry = ToolRegistry::default_registry();
-        registry.register(make_tool("weather", "Get weather forecasts", vec![1.0, 0.0]));
+        registry.register(make_tool(
+            "weather",
+            "Get weather forecasts",
+            vec![1.0, 0.0],
+        ));
         registry.register(make_tool("calculator", "Math operations", vec![0.0, 1.0]));
 
         let query_emb = vec![1.0, 0.0];
@@ -523,7 +570,10 @@ mod tests {
         };
         let mut registry = ToolRegistry::new(config);
         for i in 0..10 {
-            registry.register(Tool::new(format!("tool_{}", i), format!("Tool number {}", i)));
+            registry.register(Tool::new(
+                format!("tool_{}", i),
+                format!("Tool number {}", i),
+            ));
         }
 
         let results = registry.search_by_keywords("tool", 10);
@@ -533,13 +583,11 @@ mod tests {
     #[test]
     fn test_format_tools_prompt() {
         let registry = ToolRegistry::default_registry();
-        let tools = vec![
-            SelectedTool {
-                tool: Tool::new("calc", "Calculator").with_parameters("{\"expr\": \"string\"}"),
-                relevance_score: 0.95,
-                rank: 1,
-            },
-        ];
+        let tools = vec![SelectedTool {
+            tool: Tool::new("calc", "Calculator").with_parameters("{\"expr\": \"string\"}"),
+            relevance_score: 0.95,
+            rank: 1,
+        }];
         let prompt = registry.format_tools_prompt(&tools);
         assert!(prompt.contains("calc"));
         assert!(prompt.contains("Calculator"));
@@ -592,8 +640,8 @@ mod tests {
 
     #[test]
     fn test_tool_with_example() {
-        let tool = Tool::new("calc", "Math")
-            .with_example("TOOL_CALL:calc({\"expr\": \"2+2\"}) → 4");
+        let tool =
+            Tool::new("calc", "Math").with_example("TOOL_CALL:calc({\"expr\": \"2+2\"}) → 4");
         assert!(tool.example_usage.is_some());
     }
 }

@@ -1,8 +1,6 @@
-use std::sync::Arc;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use ferrisres::compute::{
-    WgpuCompute, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp, ElementWiseOp,
-};
+use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp, WgpuCompute};
+use std::sync::Arc;
 
 fn bench_matmul(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -22,10 +20,13 @@ fn bench_matmul(c: &mut Criterion) {
 
             group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
                 b.to_async(&rt).iter(|| async {
-                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("bench_matmul"),
-                    });
-                    matmul_op.dispatch(&mut encoder, &a_buf, &b_buf, &c_buf, size, size, size).unwrap();
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("bench_matmul"),
+                        });
+                    matmul_op
+                        .dispatch(&mut encoder, &a_buf, &b_buf, &c_buf, size, size, size)
+                        .unwrap();
                     queue.submit(std::iter::once(encoder.finish()));
                     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 });
@@ -50,16 +51,23 @@ fn bench_rmsnorm(c: &mut Criterion) {
             let input = GpuBuffer::new(&device, bytes, Some("bench_rmsnorm_in")).unwrap();
             let output = GpuBuffer::new(&device, bytes, Some("bench_rmsnorm_out")).unwrap();
 
-            group.bench_with_input(BenchmarkId::from_parameter(hidden_dim), &hidden_dim, |b, &hd| {
-                b.to_async(&rt).iter(|| async {
-                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("bench_rmsnorm"),
+            group.bench_with_input(
+                BenchmarkId::from_parameter(hidden_dim),
+                &hidden_dim,
+                |b, &hd| {
+                    b.to_async(&rt).iter(|| async {
+                        let mut encoder =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bench_rmsnorm"),
+                            });
+                        rmsnorm_op
+                            .dispatch(&device, &queue, &mut encoder, &input, &output, rows, hd)
+                            .unwrap();
+                        queue.submit(std::iter::once(encoder.finish()));
+                        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                     });
-                    rmsnorm_op.dispatch(&device, &queue, &mut encoder, &input, &output, rows, hd).unwrap();
-                    queue.submit(std::iter::once(encoder.finish()));
-                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-                });
-            });
+                },
+            );
         }
         group.finish();
     });
@@ -81,16 +89,23 @@ fn bench_softmax(c: &mut Criterion) {
             let output = GpuBuffer::new(&device, bytes, Some("bench_softmax_out")).unwrap();
 
             let param_str = format!("{}_{}", rows, cols);
-            group.bench_with_input(BenchmarkId::new("rows_cols", &param_str), &(rows, cols), |b, &(r, cl)| {
-                b.to_async(&rt).iter(|| async {
-                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("bench_softmax"),
+            group.bench_with_input(
+                BenchmarkId::new("rows_cols", &param_str),
+                &(rows, cols),
+                |b, &(r, cl)| {
+                    b.to_async(&rt).iter(|| async {
+                        let mut encoder =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bench_softmax"),
+                            });
+                        softmax_op
+                            .dispatch(&mut encoder, &input, &output, r, cl)
+                            .unwrap();
+                        queue.submit(std::iter::once(encoder.finish()));
+                        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                     });
-                    softmax_op.dispatch(&mut encoder, &input, &output, r, cl).unwrap();
-                    queue.submit(std::iter::once(encoder.finish()));
-                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-                });
-            });
+                },
+            );
         }
         group.finish();
     });
@@ -117,7 +132,9 @@ fn bench_elementwise(c: &mut Criterion) {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("bench_ew_add"),
                 });
-                ew_op.dispatch_add(&mut encoder, &a_buf, &b_buf, &c_buf, numel).unwrap();
+                ew_op
+                    .dispatch_add(&mut encoder, &a_buf, &b_buf, &c_buf, numel)
+                    .unwrap();
                 queue.submit(std::iter::once(encoder.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             });
@@ -128,7 +145,9 @@ fn bench_elementwise(c: &mut Criterion) {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("bench_ew_scale"),
                 });
-                ew_op.dispatch_scale(&mut encoder, &a_buf, &c_buf, 0.5f32, numel).unwrap();
+                ew_op
+                    .dispatch_scale(&mut encoder, &a_buf, &c_buf, 0.5f32, numel)
+                    .unwrap();
                 queue.submit(std::iter::once(encoder.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             });
@@ -139,7 +158,9 @@ fn bench_elementwise(c: &mut Criterion) {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("bench_ew_relu"),
                 });
-                ew_op.dispatch_relu(&mut encoder, &a_buf, &c_buf, numel).unwrap();
+                ew_op
+                    .dispatch_relu(&mut encoder, &a_buf, &c_buf, numel)
+                    .unwrap();
                 queue.submit(std::iter::once(encoder.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             });
@@ -149,5 +170,11 @@ fn bench_elementwise(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_matmul, bench_rmsnorm, bench_softmax, bench_elementwise);
+criterion_group!(
+    benches,
+    bench_matmul,
+    bench_rmsnorm,
+    bench_softmax,
+    bench_elementwise
+);
 criterion_main!(benches);

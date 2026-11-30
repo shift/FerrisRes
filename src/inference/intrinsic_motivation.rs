@@ -46,11 +46,18 @@ impl UncertaintyEstimate {
     }
 
     /// Update with a new observation.
-    pub fn update(&mut self, entropy: f32, mirror_quality: f32, retrieval_distance: f32, timestamp: u64) {
+    pub fn update(
+        &mut self,
+        entropy: f32,
+        mirror_quality: f32,
+        retrieval_distance: f32,
+        timestamp: u64,
+    ) {
         let alpha = 0.1; // EMA decay
         self.entropy_avg = (1.0 - alpha) * self.entropy_avg + alpha * entropy;
         self.mirror_test_avg = (1.0 - alpha) * self.mirror_test_avg + alpha * mirror_quality;
-        self.retrieval_distance = (1.0 - alpha) * self.retrieval_distance + alpha * retrieval_distance;
+        self.retrieval_distance =
+            (1.0 - alpha) * self.retrieval_distance + alpha * retrieval_distance;
         self.sample_count += 1;
         self.last_updated = timestamp;
     }
@@ -374,7 +381,9 @@ impl IntrinsicMotivation {
 
     /// Find concepts in the Zone of Proximal Development.
     pub fn zpd_concepts(&self) -> Vec<(String, f32)> {
-        let mut in_zpd: Vec<(String, f32)> = self.uncertainties.iter()
+        let mut in_zpd: Vec<(String, f32)> = self
+            .uncertainties
+            .iter()
             .filter(|(id, _)| !self.mastered.contains(*id))
             .filter_map(|(id, est)| {
                 let u = est.uncertainty();
@@ -388,8 +397,16 @@ impl IntrinsicMotivation {
 
         // Sort by learning progress (highest first — most room for improvement)
         in_zpd.sort_by(|a, b| {
-            let pa = self.learning_progress.get(&a.0).map(|p| p.progress_rate).unwrap_or(0.0);
-            let pb = self.learning_progress.get(&b.0).map(|p| p.progress_rate).unwrap_or(0.0);
+            let pa = self
+                .learning_progress
+                .get(&a.0)
+                .map(|p| p.progress_rate)
+                .unwrap_or(0.0);
+            let pb = self
+                .learning_progress
+                .get(&b.0)
+                .map(|p| p.progress_rate)
+                .unwrap_or(0.0);
             pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
         });
 
@@ -427,7 +444,9 @@ impl IntrinsicMotivation {
         }
 
         // Priority 2: High uncertainty concepts
-        let high_uncertainty: Vec<_> = self.uncertainties.iter()
+        let high_uncertainty: Vec<_> = self
+            .uncertainties
+            .iter()
             .filter(|(id, _)| !self.mastered.contains(*id))
             .filter(|(_, est)| est.uncertainty() >= self.config.min_uncertainty_for_goal)
             .collect();
@@ -453,12 +472,7 @@ impl IntrinsicMotivation {
     }
 
     /// Record the outcome of a goal attempt.
-    pub fn record_goal_outcome(
-        &mut self,
-        goal_id: &str,
-        outcome: GoalOutcome,
-        duration_ms: u64,
-    ) {
+    pub fn record_goal_outcome(&mut self, goal_id: &str, outcome: GoalOutcome, duration_ms: u64) {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -508,7 +522,9 @@ impl IntrinsicMotivation {
 
     /// Get concepts with highest uncertainty.
     pub fn most_uncertain(&self, top_k: usize) -> Vec<(String, f32)> {
-        let mut results: Vec<_> = self.uncertainties.iter()
+        let mut results: Vec<_> = self
+            .uncertainties
+            .iter()
             .filter(|(id, _)| !self.mastered.contains(*id))
             .map(|(id, est)| (id.clone(), est.uncertainty()))
             .collect();
@@ -524,17 +540,21 @@ impl IntrinsicMotivation {
         let avg_uncertainty = if self.uncertainties.is_empty() {
             0.0
         } else {
-            self.uncertainties.values()
+            self.uncertainties
+                .values()
                 .map(|e| e.uncertainty())
-                .sum::<f32>() / self.uncertainties.len() as f32
+                .sum::<f32>()
+                / self.uncertainties.len() as f32
         };
 
         let success_rate = if self.goal_history.is_empty() {
             0.0
         } else {
-            self.goal_history.iter()
+            self.goal_history
+                .iter()
                 .filter(|a| matches!(a.outcome, GoalOutcome::Success))
-                .count() as f32 / self.goal_history.len() as f32
+                .count() as f32
+                / self.goal_history.len() as f32
         };
 
         MotivationStats {
@@ -810,7 +830,11 @@ impl IntrinsicMotivation {
             }
         }
 
-        goals.sort_by(|a, b| b.priority.partial_cmp(&a.priority).unwrap_or(std::cmp::Ordering::Equal));
+        goals.sort_by(|a, b| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         goals.truncate(3);
 
         tracing::debug!(

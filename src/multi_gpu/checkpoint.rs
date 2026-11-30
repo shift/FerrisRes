@@ -38,10 +38,7 @@ impl RunParallelism {
 }
 
 /// Compare a checkpoint's recorded world size with the requested one.
-pub fn check_resume_world_size(
-    recorded: usize,
-    requested: usize,
-) -> Result<(), MultiGpuError> {
+pub fn check_resume_world_size(recorded: usize, requested: usize) -> Result<(), MultiGpuError> {
     if recorded == requested {
         Ok(())
     } else {
@@ -79,8 +76,14 @@ mod tests {
             other => panic!("wrong refusal: {other}"),
         }
         let text = recorded.check_resume(4).unwrap_err().to_string();
-        assert!(text.contains("world_size=2"), "must name the record: {text}");
-        assert!(text.contains("world_size=4"), "must name the request: {text}");
+        assert!(
+            text.contains("world_size=2"),
+            "must name the record: {text}"
+        );
+        assert!(
+            text.contains("world_size=4"),
+            "must name the request: {text}"
+        );
         assert!(text.contains("refusing"), "must say it refused: {text}");
     }
 

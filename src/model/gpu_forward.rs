@@ -15,14 +15,14 @@
 //! Handles GQA (Grouped Query Attention) where num_kv_heads < num_heads.
 
 use std::sync::Arc;
-use wgpu::{Device, Queue, CommandEncoderDescriptor};
+use wgpu::{CommandEncoderDescriptor, Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::matmul::MatMulOp;
 use crate::device::profile::DeviceProfile;
 use crate::error::Result;
 
-use super::gemma_mapper::{MappedGemma4Model, Gemma4FfnWeights};
+use super::gemma_mapper::{Gemma4FfnWeights, MappedGemma4Model};
 
 // ---------------------------------------------------------------------------
 // Persistent GPU weight cache (resident mode)
@@ -43,8 +43,13 @@ pub struct ResidentLayerWeights {
 impl ResidentLayerWeights {
     pub fn total_bytes(&self) -> u64 {
         let bufs: [&GpuBuffer; 7] = [
-            &self.q_proj, &self.k_proj, &self.v_proj, &self.o_proj,
-            &self.gate_proj, &self.up_proj, &self.down_proj,
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.o_proj,
+            &self.gate_proj,
+            &self.up_proj,
+            &self.down_proj,
         ];
         bufs.iter().map(|b| b.size() as u64).sum()
     }
@@ -116,15 +121,21 @@ pub struct GpuMatmulAccelerator {
 
 impl GpuMatmulAccelerator {
     /// Get the transformer pipeline reference
-    pub fn transformer_pipeline(&self) -> Option<&crate::compute::kernels::gpu_transformer::GpuTransformerPipeline> {
+    pub fn transformer_pipeline(
+        &self,
+    ) -> Option<&crate::compute::kernels::gpu_transformer::GpuTransformerPipeline> {
         self.transformer_pipeline.as_ref()
     }
 
     /// Get the GPU device (for buffer allocation)
-    pub fn device(&self) -> &Arc<Device> { &self.device }
-    
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     /// Get the GPU queue (for buffer writes)
-    pub fn queue(&self) -> &Arc<Queue> { &self.queue }
+    pub fn queue(&self) -> &Arc<Queue> {
+        &self.queue
+    }
 
     /// Create a GPU buffer for attention (avoids repeated CPU→GPU copies)
     pub fn create_buffer(&self, size: usize, label: &str) -> Result<crate::compute::GpuBuffer> {
@@ -132,9 +143,16 @@ impl GpuMatmulAccelerator {
     }
 
     /// Create a GPU buffer with initial data
-    pub fn create_buffer_with_data(&self, data: &[f32], label: &str) -> Result<crate::compute::GpuBuffer> {
+    pub fn create_buffer_with_data(
+        &self,
+        data: &[f32],
+        label: &str,
+    ) -> Result<crate::compute::GpuBuffer> {
         crate::compute::GpuBuffer::new_device_local(
-            &self.device, &self.queue, bytemuck::cast_slice(data), Some(label),
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(data),
+            Some(label),
         )
     }
     /// Create a new accelerator using the default GPU device.
@@ -153,7 +171,8 @@ impl GpuMatmulAccelerator {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
             compatible_surface: None,
-        })).map_err(|e| crate::error::FerrisResError::Shape(format!("No GPU adapter: {:?}", e)))?;
+        }))
+        .map_err(|e| crate::error::FerrisResError::Shape(format!("No GPU adapter: {:?}", e)))?;
 
         let adapter_info = adapter.get_info();
         let limits = adapter.limits();
@@ -165,11 +184,14 @@ impl GpuMatmulAccelerator {
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        })).map_err(|e| crate::error::FerrisResError::Shape(format!("GPU device failed: {:?}", e)))?;
+        }))
+        .map_err(|e| crate::error::FerrisResError::Shape(format!("GPU device failed: {:?}", e)))?;
 
         let device = Arc::new(device);
         let queue = Arc::new(queue);
-        let max_buffer_bytes = limits.max_storage_buffer_binding_size.max(limits.max_buffer_size);
+        let max_buffer_bytes = limits
+            .max_storage_buffer_binding_size
+            .max(limits.max_buffer_size);
 
         // Detect profile
         let profile = DeviceProfile::from_env().unwrap_or_else(|| {
@@ -203,10 +225,14 @@ impl GpuMatmulAccelerator {
             profile.compute_mode(),
         );
 
-        let transformer_pipeline = crate::compute::kernels::gpu_transformer::GpuTransformerPipeline::new(&device).ok();
+        let transformer_pipeline =
+            crate::compute::kernels::gpu_transformer::GpuTransformerPipeline::new(&device).ok();
 
         Ok(Self {
-            device, queue, matmul, profile,
+            device,
+            queue,
+            matmul,
+            profile,
             reported_max_buffer_bytes: max_buffer_bytes,
             real_max_buffer_bytes: real_max,
             weights_ready: false,
@@ -216,15 +242,20 @@ impl GpuMatmulAccelerator {
 
     /// Create from an existing device/queue.
     pub fn from_device(device: Arc<Device>, queue: Arc<Queue>) -> Self {
-        let reported_max = device.limits().max_storage_buffer_binding_size
+        let reported_max = device
+            .limits()
+            .max_storage_buffer_binding_size
             .max(device.limits().max_buffer_size);
         let real_max = Self::probe_real_max_buffer(&device, reported_max, "unknown");
-        let profile = DeviceProfile::from_env()
-            .unwrap_or(DeviceProfile::MidRange);
+        let profile = DeviceProfile::from_env().unwrap_or(DeviceProfile::MidRange);
         let matmul = MatMulOp::new(&device, &queue);
-        let transformer_pipeline = crate::compute::kernels::gpu_transformer::GpuTransformerPipeline::new(&device).ok();
+        let transformer_pipeline =
+            crate::compute::kernels::gpu_transformer::GpuTransformerPipeline::new(&device).ok();
         Self {
-            device, queue, matmul, profile,
+            device,
+            queue,
+            matmul,
+            profile,
             reported_max_buffer_bytes: reported_max,
             real_max_buffer_bytes: real_max,
             weights_ready: false,
@@ -232,7 +263,9 @@ impl GpuMatmulAccelerator {
         }
     }
 
-    pub fn profile(&self) -> DeviceProfile { self.profile }
+    pub fn profile(&self) -> DeviceProfile {
+        self.profile
+    }
 
     /// Upload lm_head + final_norm to GPU and add to existing cache.
     /// Call after creating the cache, before forward_resident_gpu().
@@ -304,7 +337,9 @@ impl GpuMatmulAccelerator {
     }
 
     /// Empirically verified max single buffer size in bytes.
-    pub fn max_buffer_bytes(&self) -> u64 { self.real_max_buffer_bytes }
+    pub fn max_buffer_bytes(&self) -> u64 {
+        self.real_max_buffer_bytes
+    }
 
     /// Probe the real maximum buffer size.
     ///
@@ -322,8 +357,9 @@ impl GpuMatmulAccelerator {
         // Known misreporters: Intel Gen9/Gen11 iGPUs
         // These report max_buffer=2147MB (0x7FFFF000) but cap at 256MB.
         // Intel Arc (Xe HPG) and Xe integrated (Gen12+) are fine.
-        let is_intel_gen9_or_11 =
-            (name_lower.contains("intel") || name_lower.contains("hd graphics") || name_lower.contains("uhd graphics"))
+        let is_intel_gen9_or_11 = (name_lower.contains("intel")
+            || name_lower.contains("hd graphics")
+            || name_lower.contains("uhd graphics"))
             && !name_lower.contains("arc")
             && !name_lower.contains("xe")
             && !name_lower.contains("dg"); // discrete Intel Arc
@@ -331,7 +367,8 @@ impl GpuMatmulAccelerator {
         if is_intel_gen9_or_11 && reported > 256 * 1024 * 1024 {
             tracing::warn!(
                 "Intel Gen9/11 iGPU detected ('{}'): capping buffer from reported {:.0}MB to 256MB",
-                adapter_name, reported as f64 / 1e6,
+                adapter_name,
+                reported as f64 / 1e6,
             );
             return 256 * 1024 * 1024;
         }
@@ -348,7 +385,7 @@ impl GpuMatmulAccelerator {
         // For iGPUs, estimate from system RAM (typically 8-32GB shared)
         // For discrete GPUs, use max_buffer * 4 as proxy
         match self.profile {
-            DeviceProfile::Integrated => 8 * 1024 * 1024 * 1024,  // 8GB conservative
+            DeviceProfile::Integrated => 8 * 1024 * 1024 * 1024, // 8GB conservative
             DeviceProfile::LowEnd => self.real_max_buffer_bytes * 4,
             DeviceProfile::MidRange => self.real_max_buffer_bytes * 4,
             DeviceProfile::HighEnd => self.real_max_buffer_bytes * 4,
@@ -368,22 +405,28 @@ impl GpuMatmulAccelerator {
             return Err(crate::error::FerrisResError::Shape(format!(
                 "Largest weight matrix ({:.0}MB) exceeds GPU max buffer ({:.0}MB). Profile={:?}. \
                 Hint: On Intel iGPU, individual weight matrices may need chunking.",
-                max_weight_bytes as f64 / 1e6, self.real_max_buffer_bytes as f64 / 1e6, self.profile
+                max_weight_bytes as f64 / 1e6,
+                self.real_max_buffer_bytes as f64 / 1e6,
+                self.profile
             )));
         }
-        
+
         // Intel iGPU warning: max buffer ~256MB is too small for efficient GPU matmul
-        if self.real_max_buffer_bytes < 512 * 1024 * 1024 {  // < 512MB
+        if self.real_max_buffer_bytes < 512 * 1024 * 1024 {
+            // < 512MB
             tracing::warn!(
                 "Intel iGPU detected: max_buffer={:.0}MB is very small. \
                 GPU matmul may be unstable. Weight matrices will be automatically chunked.",
                 self.real_max_buffer_bytes as f64 / 1e6
             );
         }
-        
+
         tracing::info!(
             "Model validated for GPU: {} layers, max_weight={:.0}MB, limit={:.0}MB, profile={:?}",
-            config.num_layers, max_weight_bytes as f64 / 1e6, self.real_max_buffer_bytes as f64 / 1e6, self.profile
+            config.num_layers,
+            max_weight_bytes as f64 / 1e6,
+            self.real_max_buffer_bytes as f64 / 1e6,
+            self.profile
         );
         self.weights_ready = true;
         Ok(())
@@ -405,7 +448,9 @@ impl GpuMatmulAccelerator {
         let kv_dim = nkv * head_d;
 
         if !self.weights_ready {
-            return Err(crate::error::FerrisResError::Shape("Call validate_model() first".into()));
+            return Err(crate::error::FerrisResError::Shape(
+                "Call validate_model() first".into(),
+            ));
         }
 
         // 1. Embedding (CPU indexing)
@@ -445,7 +490,9 @@ impl GpuMatmulAccelerator {
             let o = self.gpu_matmul_cpu_b(&attn_out, &layer.attn.o_proj, seq, q_dim, hd)?;
 
             // Residual (CPU)
-            for i in 0..hidden.len() { hidden[i] = residual[i] + o[i]; }
+            for i in 0..hidden.len() {
+                hidden[i] = residual[i] + o[i];
+            }
 
             let residual2 = hidden.clone();
 
@@ -454,9 +501,15 @@ impl GpuMatmulAccelerator {
 
             // FFN (GPU matmuls)
             let (gate, up, down) = match &layer.ffn {
-                Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                    (gate_proj.as_slice(), up_proj.as_slice(), down_proj.as_slice())
-                }
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => (
+                    gate_proj.as_slice(),
+                    up_proj.as_slice(),
+                    down_proj.as_slice(),
+                ),
                 _ => (&[] as &[f32], &[] as &[f32], &[] as &[f32]),
             };
 
@@ -465,19 +518,27 @@ impl GpuMatmulAccelerator {
             let upped = self.gpu_matmul_cpu_b(&normed2, up, seq, hd, id)?;
 
             let mut combined = vec![0.0f32; seq * id];
-            for i in 0..combined.len() { combined[i] = gated_silu[i] * upped[i]; }
+            for i in 0..combined.len() {
+                combined[i] = gated_silu[i] * upped[i];
+            }
 
             let ffn_out = self.gpu_matmul_cpu_b(&combined, down, seq, id, hd)?;
 
             // Residual (CPU)
-            for i in 0..hidden.len() { hidden[i] = residual2[i] + ffn_out[i]; }
+            for i in 0..hidden.len() {
+                hidden[i] = residual2[i] + ffn_out[i];
+            }
         }
 
         // 3. Final RMSNorm (CPU)
         hidden = rms_norm_cpu(&hidden, &model.final_norm, hd, 1e-6);
 
         // 4. LM head (CPU chunked — vocab is always huge)
-        tracing::debug!(event = "lm_head_on_cpu_chunked_vocab", "LM head on CPU (chunked, vocab={})", vs);
+        tracing::debug!(
+            event = "lm_head_on_cpu_chunked_vocab",
+            "LM head on CPU (chunked, vocab={})",
+            vs
+        );
         let logits = cpu_lm_head(&hidden, &model.lm_head, seq, hd, vs);
 
         Ok(logits)
@@ -508,11 +569,16 @@ impl GpuMatmulAccelerator {
 
         let upload = |data: &[f32], label: &str| -> Result<GpuBuffer> {
             let buf = GpuBuffer::new(&self.device, data.len() * 4, Some(label))?;
-            self.queue.write_buffer(buf.buffer(), 0, bytemuck::cast_slice(data));
+            self.queue
+                .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(data));
             Ok(buf)
         };
 
-        tracing::info!(event = "uploading_resident_weights", layers = model.layers.len(), "Uploading per-layer weights to GPU (resident mode)...");
+        tracing::info!(
+            event = "uploading_resident_weights",
+            layers = model.layers.len(),
+            "Uploading per-layer weights to GPU (resident mode)..."
+        );
         let start = std::time::Instant::now();
 
         // NOTE: embed_tokens and lm_head stay on CPU. The bottleneck is
@@ -528,23 +594,32 @@ impl GpuMatmulAccelerator {
             let o_proj = upload(&layer.attn.o_proj, &format!("o_{}", i))?;
 
             let (gate_proj, up_proj, down_proj) = match &layer.ffn {
-                Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                    (upload(gate_proj, &format!("gate_{}", i))?,
-                     upload(up_proj, &format!("up_{}", i))?,
-                     upload(down_proj, &format!("down_{}", i))?)
-                }
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => (
+                    upload(gate_proj, &format!("gate_{}", i))?,
+                    upload(up_proj, &format!("up_{}", i))?,
+                    upload(down_proj, &format!("down_{}", i))?,
+                ),
                 Gemma4FfnWeights::Moe { .. } => {
                     // MoE layers upload expert 0 as placeholder for resident mode
                     // (full MoE residency is a future optimization)
                     return Err(crate::error::FerrisResError::Shape(
-                        "Resident mode not yet supported for MoE layers".into()
+                        "Resident mode not yet supported for MoE layers".into(),
                     ));
                 }
             };
 
             layer_weights.push(ResidentLayerWeights {
-                q_proj, k_proj, v_proj, o_proj,
-                gate_proj, up_proj, down_proj,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                gate_proj,
+                up_proj,
+                down_proj,
             });
         }
 
@@ -568,8 +643,16 @@ impl GpuMatmulAccelerator {
             lm_head_vocab_size: 0,
             lm_head_tile_cols: 0,
             final_norm_buf: None,
-            input_norms: model.layers.iter().map(|l| l.attn.input_norm.clone()).collect(),
-            post_attn_norms: model.layers.iter().map(|l| l.attn.post_attn_norm.clone()).collect(),
+            input_norms: model
+                .layers
+                .iter()
+                .map(|l| l.attn.input_norm.clone())
+                .collect(),
+            post_attn_norms: model
+                .layers
+                .iter()
+                .map(|l| l.attn.post_attn_norm.clone())
+                .collect(),
             hidden_dim: hd,
             num_heads: nh,
             num_kv_heads: nkv,
@@ -614,26 +697,71 @@ impl GpuMatmulAccelerator {
         let mut total_bytes: u64 = 0;
 
         for layer_idx in 0..config.num_layers {
-            let q_name = format!("model.language_model.layers.{}.self_attn.q_proj.weight", layer_idx);
-            let k_name = format!("model.language_model.layers.{}.self_attn.k_proj.weight", layer_idx);
-            let v_name = format!("model.language_model.layers.{}.self_attn.v_proj.weight", layer_idx);
-            let o_name = format!("model.language_model.layers.{}.self_attn.o_proj.weight", layer_idx);
-            let in_name = format!("model.language_model.layers.{}.input_layernorm.weight", layer_idx);
-            let pn_name = format!("model.language_model.layers.{}.post_attention_layernorm.weight", layer_idx);
-            let gate_name = format!("model.language_model.layers.{}.mlp.gate_proj.weight", layer_idx);
-            let up_name = format!("model.language_model.layers.{}.mlp.up_proj.weight", layer_idx);
-            let down_name = format!("model.language_model.layers.{}.mlp.down_proj.weight", layer_idx);
+            let q_name = format!(
+                "model.language_model.layers.{}.self_attn.q_proj.weight",
+                layer_idx
+            );
+            let k_name = format!(
+                "model.language_model.layers.{}.self_attn.k_proj.weight",
+                layer_idx
+            );
+            let v_name = format!(
+                "model.language_model.layers.{}.self_attn.v_proj.weight",
+                layer_idx
+            );
+            let o_name = format!(
+                "model.language_model.layers.{}.self_attn.o_proj.weight",
+                layer_idx
+            );
+            let in_name = format!(
+                "model.language_model.layers.{}.input_layernorm.weight",
+                layer_idx
+            );
+            let pn_name = format!(
+                "model.language_model.layers.{}.post_attention_layernorm.weight",
+                layer_idx
+            );
+            let gate_name = format!(
+                "model.language_model.layers.{}.mlp.gate_proj.weight",
+                layer_idx
+            );
+            let up_name = format!(
+                "model.language_model.layers.{}.mlp.up_proj.weight",
+                layer_idx
+            );
+            let down_name = format!(
+                "model.language_model.layers.{}.mlp.down_proj.weight",
+                layer_idx
+            );
 
             // Load one layer from mmap (peaks at ~141MB)
-            let q = file_st.get_tensor_f32(&q_name).map_err(|e| format!("Missing {}: {:?}", q_name, e))?;
-            let k = file_st.get_tensor_f32(&k_name).map_err(|e| format!("Missing {}: {:?}", k_name, e))?;
-            let v = file_st.get_tensor_f32(&v_name).map_err(|e| format!("Missing {}: {:?}", v_name, e))?;
-            let o = file_st.get_tensor_f32(&o_name).map_err(|e| format!("Missing {}: {:?}", o_name, e))?;
-            let inorm = file_st.get_tensor_f32(&in_name).map_err(|e| format!("Missing {}: {:?}", in_name, e))?;
-            let pnorm = file_st.get_tensor_f32(&pn_name).map_err(|e| format!("Missing {}: {:?}", pn_name, e))?;
-            let gate = file_st.get_tensor_f32(&gate_name).map_err(|e| format!("Missing {}: {:?}", gate_name, e))?;
-            let up = file_st.get_tensor_f32(&up_name).map_err(|e| format!("Missing {}: {:?}", up_name, e))?;
-            let down = file_st.get_tensor_f32(&down_name).map_err(|e| format!("Missing {}: {:?}", down_name, e))?;
+            let q = file_st
+                .get_tensor_f32(&q_name)
+                .map_err(|e| format!("Missing {}: {:?}", q_name, e))?;
+            let k = file_st
+                .get_tensor_f32(&k_name)
+                .map_err(|e| format!("Missing {}: {:?}", k_name, e))?;
+            let v = file_st
+                .get_tensor_f32(&v_name)
+                .map_err(|e| format!("Missing {}: {:?}", v_name, e))?;
+            let o = file_st
+                .get_tensor_f32(&o_name)
+                .map_err(|e| format!("Missing {}: {:?}", o_name, e))?;
+            let inorm = file_st
+                .get_tensor_f32(&in_name)
+                .map_err(|e| format!("Missing {}: {:?}", in_name, e))?;
+            let pnorm = file_st
+                .get_tensor_f32(&pn_name)
+                .map_err(|e| format!("Missing {}: {:?}", pn_name, e))?;
+            let gate = file_st
+                .get_tensor_f32(&gate_name)
+                .map_err(|e| format!("Missing {}: {:?}", gate_name, e))?;
+            let up = file_st
+                .get_tensor_f32(&up_name)
+                .map_err(|e| format!("Missing {}: {:?}", up_name, e))?;
+            let down = file_st
+                .get_tensor_f32(&down_name)
+                .map_err(|e| format!("Missing {}: {:?}", down_name, e))?;
 
             // Upload to GPU
             let q_proj = upload(&q, &format!("q_{}", layer_idx))?;
@@ -649,12 +777,22 @@ impl GpuMatmulAccelerator {
             post_attn_norms.push(pnorm);
 
             // Free CPU copies immediately
-            drop(q); drop(k); drop(v); drop(o);
-            drop(gate); drop(up); drop(down);
+            drop(q);
+            drop(k);
+            drop(v);
+            drop(o);
+            drop(gate);
+            drop(up);
+            drop(down);
 
             let lw = ResidentLayerWeights {
-                q_proj, k_proj, v_proj, o_proj,
-                gate_proj, up_proj, down_proj,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                gate_proj,
+                up_proj,
+                down_proj,
             };
             total_bytes += lw.total_bytes();
             layer_weights.push(lw);
@@ -679,12 +817,30 @@ impl GpuMatmulAccelerator {
         );
 
         // Upload norm weights to GPU too
-        let input_norms_bufs: Vec<GpuBuffer> = input_norms.iter().map(|n| {
-            GpuBuffer::new_device_local(&self.device, &self.queue, bytemuck::cast_slice(n), Some("inorm")).unwrap()
-        }).collect();
-        let post_attn_norms_bufs: Vec<GpuBuffer> = post_attn_norms.iter().map(|n| {
-            GpuBuffer::new_device_local(&self.device, &self.queue, bytemuck::cast_slice(n), Some("pnorm")).unwrap()
-        }).collect();
+        let input_norms_bufs: Vec<GpuBuffer> = input_norms
+            .iter()
+            .map(|n| {
+                GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(n),
+                    Some("inorm"),
+                )
+                .unwrap()
+            })
+            .collect();
+        let post_attn_norms_bufs: Vec<GpuBuffer> = post_attn_norms
+            .iter()
+            .map(|n| {
+                GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(n),
+                    Some("pnorm"),
+                )
+                .unwrap()
+            })
+            .collect();
 
         Ok(GpuWeightCache {
             layer_weights,
@@ -706,7 +862,12 @@ impl GpuMatmulAccelerator {
 
     /// Forward pass using resident GPU weights (no JIT uploads for layer projections).
     /// embed_tokens and lm_head are read from CPU (embedding is a gather, lm_head uses tiled path).
-    pub fn forward_resident(&self, cache: &GpuWeightCache, model: &MappedGemma4Model, token_ids: &[u32]) -> Result<Vec<f32>> {
+    pub fn forward_resident(
+        &self,
+        cache: &GpuWeightCache,
+        model: &MappedGemma4Model,
+        token_ids: &[u32],
+    ) -> Result<Vec<f32>> {
         let hd = cache.hidden_dim;
         let nh = cache.num_heads;
         let nkv = cache.num_kv_heads;
@@ -737,7 +898,9 @@ impl GpuMatmulAccelerator {
             let normed = rms_norm_cpu(&hidden, &cache.input_norms[layer_idx], hd, 1e-6);
 
             // Q/K/V projections — batched (1 sync instead of 3)
-            let (q, k, v) = self.batched_resident_matmul_3(&normed, &lw.q_proj, &lw.k_proj, &lw.v_proj, seq, hd, q_dim, kv_dim, kv_dim)?;
+            let (q, k, v) = self.batched_resident_matmul_3(
+                &normed, &lw.q_proj, &lw.k_proj, &lw.v_proj, seq, hd, q_dim, kv_dim, kv_dim,
+            )?;
 
             // RoPE (CPU)
             let mut q = q;
@@ -752,7 +915,9 @@ impl GpuMatmulAccelerator {
             let o = self.gpu_matmul_resident_a(&attn_out, &lw.o_proj, seq, q_dim, hd)?;
 
             // Residual
-            for i in 0..hidden.len() { hidden[i] = residual[i] + o[i]; }
+            for i in 0..hidden.len() {
+                hidden[i] = residual[i] + o[i];
+            }
 
             let residual2 = hidden.clone();
 
@@ -760,17 +925,29 @@ impl GpuMatmulAccelerator {
             let normed2 = rms_norm_cpu(&hidden, &cache.post_attn_norms[layer_idx], hd, 1e-6);
 
             // gate + up projections — batched (1 sync instead of 2)
-            let (gated, upped) = self.batched_resident_matmul_2(&normed2, &lw.gate_proj, &lw.up_proj, seq, hd, id, id)?;
+            let (gated, upped) = self.batched_resident_matmul_2(
+                &normed2,
+                &lw.gate_proj,
+                &lw.up_proj,
+                seq,
+                hd,
+                id,
+                id,
+            )?;
 
             let gated_silu: Vec<f32> = gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
 
             let mut combined = vec![0.0f32; seq * id];
-            for i in 0..combined.len() { combined[i] = gated_silu[i] * upped[i]; }
+            for i in 0..combined.len() {
+                combined[i] = gated_silu[i] * upped[i];
+            }
 
             let ffn_out = self.gpu_matmul_resident_a(&combined, &lw.down_proj, seq, id, hd)?;
 
             // Residual
-            for i in 0..hidden.len() { hidden[i] = residual2[i] + ffn_out[i]; }
+            for i in 0..hidden.len() {
+                hidden[i] = residual2[i] + ffn_out[i];
+            }
         }
 
         // 3. Final RMSNorm (CPU)
@@ -810,12 +987,19 @@ impl GpuMatmulAccelerator {
         for (t, &tid) in token_ids.iter().enumerate() {
             let idx = tid as usize;
             if idx * hd + hd <= model.embed_tokens.len() {
-                for d in 0..hd { hidden[t * hd + d] = model.embed_tokens[idx * hd + d] * scale; }
+                for d in 0..hd {
+                    hidden[t * hd + d] = model.embed_tokens[idx * hd + d] * scale;
+                }
             }
         }
 
         // Allocate persistent GPU buffers for the forward pass
-        let hidden_buf = GpuBuffer::new_device_local(&self.device, &self.queue, bytemuck::cast_slice(&hidden), Some("hidden"))?;
+        let hidden_buf = GpuBuffer::new_device_local(
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(&hidden),
+            Some("hidden"),
+        )?;
         let residual_buf = GpuBuffer::new(&self.device, hs * 4, Some("residual"))?;
         let normed_buf = GpuBuffer::new(&self.device, hs * 4, Some("normed"))?;
         let q_buf = GpuBuffer::new(&self.device, seq * q_dim * 4, Some("q"))?;
@@ -829,60 +1013,217 @@ impl GpuMatmulAccelerator {
         let ffn_buf = GpuBuffer::new(&self.device, hs * 4, Some("ffn"))?;
 
         // Single command encoder for entire forward pass
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("full_gpu") });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("full_gpu"),
+            });
 
         for (layer_idx, lw) in cache.layer_weights.iter().enumerate() {
             // Residual save
-            enc.copy_buffer_to_buffer(hidden_buf.buffer(), 0, residual_buf.buffer(), 0, (hs * 4) as u64);
+            enc.copy_buffer_to_buffer(
+                hidden_buf.buffer(),
+                0,
+                residual_buf.buffer(),
+                0,
+                (hs * 4) as u64,
+            );
 
             // RMSNorm
-            pipeline.dispatch_rmsnorm(&self.device, &self.queue, &mut enc, &hidden_buf, &normed_buf, &cache.input_norms_bufs[layer_idx], seq as u32, hd as u32)?;
+            pipeline.dispatch_rmsnorm(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &hidden_buf,
+                &normed_buf,
+                &cache.input_norms_bufs[layer_idx],
+                seq as u32,
+                hd as u32,
+            )?;
 
             // Q/K/V matmuls
-            self.matmul.dispatch(&mut enc, &normed_buf, &lw.q_proj, &q_buf, seq as u32, hd as u32, q_dim as u32)?;
-            self.matmul.dispatch(&mut enc, &normed_buf, &lw.k_proj, &k_buf, seq as u32, hd as u32, kv_dim as u32)?;
-            self.matmul.dispatch(&mut enc, &normed_buf, &lw.v_proj, &v_buf, seq as u32, hd as u32, kv_dim as u32)?;
+            self.matmul.dispatch(
+                &mut enc,
+                &normed_buf,
+                &lw.q_proj,
+                &q_buf,
+                seq as u32,
+                hd as u32,
+                q_dim as u32,
+            )?;
+            self.matmul.dispatch(
+                &mut enc,
+                &normed_buf,
+                &lw.k_proj,
+                &k_buf,
+                seq as u32,
+                hd as u32,
+                kv_dim as u32,
+            )?;
+            self.matmul.dispatch(
+                &mut enc,
+                &normed_buf,
+                &lw.v_proj,
+                &v_buf,
+                seq as u32,
+                hd as u32,
+                kv_dim as u32,
+            )?;
 
             // RoPE (in-place)
-            pipeline.dispatch_rope(&self.device, &self.queue, &mut enc, &q_buf, seq as u32, nh as u32, head_d as u32)?;
-            pipeline.dispatch_rope(&self.device, &self.queue, &mut enc, &k_buf, seq as u32, nkv as u32, head_d as u32)?;
+            pipeline.dispatch_rope(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &q_buf,
+                seq as u32,
+                nh as u32,
+                head_d as u32,
+            )?;
+            pipeline.dispatch_rope(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &k_buf,
+                seq as u32,
+                nkv as u32,
+                head_d as u32,
+            )?;
 
             // Causal attention with GQA
-            pipeline.dispatch_attention(&self.device, &self.queue, &mut enc, &q_buf, &k_buf, &v_buf, &attn_out_buf, seq as u32, nh as u32, nkv as u32, head_d as u32)?;
+            pipeline.dispatch_attention(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &q_buf,
+                &k_buf,
+                &v_buf,
+                &attn_out_buf,
+                seq as u32,
+                nh as u32,
+                nkv as u32,
+                head_d as u32,
+            )?;
 
             // O projection
-            self.matmul.dispatch(&mut enc, &attn_out_buf, &lw.o_proj, &o_buf, seq as u32, q_dim as u32, hd as u32)?;
+            self.matmul.dispatch(
+                &mut enc,
+                &attn_out_buf,
+                &lw.o_proj,
+                &o_buf,
+                seq as u32,
+                q_dim as u32,
+                hd as u32,
+            )?;
 
             // Residual: hidden = residual + o
-            pipeline.dispatch_residual_add(&self.device, &self.queue, &mut enc, &residual_buf, &o_buf, &hidden_buf, hs as u32)?;
+            pipeline.dispatch_residual_add(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &residual_buf,
+                &o_buf,
+                &hidden_buf,
+                hs as u32,
+            )?;
 
             // Residual2 save
-            enc.copy_buffer_to_buffer(hidden_buf.buffer(), 0, residual_buf.buffer(), 0, (hs * 4) as u64);
+            enc.copy_buffer_to_buffer(
+                hidden_buf.buffer(),
+                0,
+                residual_buf.buffer(),
+                0,
+                (hs * 4) as u64,
+            );
 
             // Post-attn RMSNorm
-            pipeline.dispatch_rmsnorm(&self.device, &self.queue, &mut enc, &hidden_buf, &normed_buf, &cache.post_attn_norms_bufs[layer_idx], seq as u32, hd as u32)?;
+            pipeline.dispatch_rmsnorm(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &hidden_buf,
+                &normed_buf,
+                &cache.post_attn_norms_bufs[layer_idx],
+                seq as u32,
+                hd as u32,
+            )?;
 
             // Gate + Up matmuls
-            self.matmul.dispatch(&mut enc, &normed_buf, &lw.gate_proj, &gate_buf, seq as u32, hd as u32, id as u32)?;
-            self.matmul.dispatch(&mut enc, &normed_buf, &lw.up_proj, &up_buf, seq as u32, hd as u32, id as u32)?;
+            self.matmul.dispatch(
+                &mut enc,
+                &normed_buf,
+                &lw.gate_proj,
+                &gate_buf,
+                seq as u32,
+                hd as u32,
+                id as u32,
+            )?;
+            self.matmul.dispatch(
+                &mut enc,
+                &normed_buf,
+                &lw.up_proj,
+                &up_buf,
+                seq as u32,
+                hd as u32,
+                id as u32,
+            )?;
 
             // SiLU(gate) * up → combined
-            pipeline.dispatch_silu_multiply(&self.device, &self.queue, &mut enc, &gate_buf, &up_buf, &combined_buf, (seq * id) as u32)?;
+            pipeline.dispatch_silu_multiply(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &gate_buf,
+                &up_buf,
+                &combined_buf,
+                (seq * id) as u32,
+            )?;
 
             // Down projection
-            self.matmul.dispatch(&mut enc, &combined_buf, &lw.down_proj, &ffn_buf, seq as u32, id as u32, hd as u32)?;
+            self.matmul.dispatch(
+                &mut enc,
+                &combined_buf,
+                &lw.down_proj,
+                &ffn_buf,
+                seq as u32,
+                id as u32,
+                hd as u32,
+            )?;
 
             // Residual: hidden = residual2 + ffn
-            pipeline.dispatch_residual_add(&self.device, &self.queue, &mut enc, &residual_buf, &ffn_buf, &hidden_buf, hs as u32)?;
+            pipeline.dispatch_residual_add(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &residual_buf,
+                &ffn_buf,
+                &hidden_buf,
+                hs as u32,
+            )?;
         }
 
         // Final RMSNorm (GPU, same encoder)
         let final_buf = GpuBuffer::new(&self.device, hs * 4, Some("final_hidden"))?;
         if let Some(ref final_norm_buf) = cache.final_norm_buf {
-            pipeline.dispatch_rmsnorm(&self.device, &self.queue, &mut enc, &hidden_buf, &final_buf, final_norm_buf, seq as u32, hd as u32)?;
+            pipeline.dispatch_rmsnorm(
+                &self.device,
+                &self.queue,
+                &mut enc,
+                &hidden_buf,
+                &final_buf,
+                final_norm_buf,
+                seq as u32,
+                hd as u32,
+            )?;
         } else {
             // No GPU norm — just copy hidden to final_buf
-            enc.copy_buffer_to_buffer(hidden_buf.buffer(), 0, final_buf.buffer(), 0, (hs * 4) as u64);
+            enc.copy_buffer_to_buffer(
+                hidden_buf.buffer(),
+                0,
+                final_buf.buffer(),
+                0,
+                (hs * 4) as u64,
+            );
         }
 
         // ONE SUBMIT, ONE SYNC for entire forward pass (layers + final norm)
@@ -891,10 +1232,22 @@ impl GpuMatmulAccelerator {
 
         // GPU tiled LM head
         let logits = if !cache.lm_head_tiles.is_empty() {
-            self.gpu_lm_head_tiled(&final_buf, &cache.lm_head_tiles, seq, hd, vs, cache.lm_head_tile_cols)?
+            self.gpu_lm_head_tiled(
+                &final_buf,
+                &cache.lm_head_tiles,
+                seq,
+                hd,
+                vs,
+                cache.lm_head_tile_cols,
+            )?
         } else {
             // CPU fallback
-            let hidden_final = crate::model::gpu_forward::read_back_f32(&self.device, &self.queue, &final_buf, hs)?;
+            let hidden_final = crate::model::gpu_forward::read_back_f32(
+                &self.device,
+                &self.queue,
+                &final_buf,
+                hs,
+            )?;
             let hidden_normed = rms_norm_cpu(&hidden_final, &model.final_norm, hd, 1e-6);
             cpu_lm_head(&hidden_normed, &model.lm_head, seq, hd, vs)
         };
@@ -917,16 +1270,30 @@ impl GpuMatmulAccelerator {
         let mut logits = vec![0.0f32; seq * vs];
 
         // Batch all tile matmuls in a single encoder
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("lm_head_tiled"),
-        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lm_head_tiled"),
+            });
 
         let mut result_bufs = Vec::with_capacity(lm_head_tiles.len());
         for (tile_idx, tile_buf) in lm_head_tiles.iter().enumerate() {
             let v_start = tile_idx * tile_cols;
             let cols = (tile_cols).min(vs - v_start);
-            let c_buf = GpuBuffer::new(&self.device, seq * cols * 4, Some(&format!("lm_tile_{}", tile_idx)))?;
-            self.matmul.dispatch(&mut enc, hidden_buf, tile_buf, &c_buf, seq as u32, hd as u32, cols as u32)?;
+            let c_buf = GpuBuffer::new(
+                &self.device,
+                seq * cols * 4,
+                Some(&format!("lm_tile_{}", tile_idx)),
+            )?;
+            self.matmul.dispatch(
+                &mut enc,
+                hidden_buf,
+                tile_buf,
+                &c_buf,
+                seq as u32,
+                hd as u32,
+                cols as u32,
+            )?;
             result_bufs.push((c_buf, v_start, cols));
         }
 
@@ -935,7 +1302,12 @@ impl GpuMatmulAccelerator {
 
         // Read back all tiles and stitch into full logits
         for (c_buf, v_start, cols) in &result_bufs {
-            let tile_logits = crate::model::gpu_forward::read_back_f32(&self.device, &self.queue, &c_buf, seq * cols)?;
+            let tile_logits = crate::model::gpu_forward::read_back_f32(
+                &self.device,
+                &self.queue,
+                &c_buf,
+                seq * cols,
+            )?;
             for t in 0..seq {
                 for v in 0..*cols {
                     logits[t * vs + v_start + v] = tile_logits[t * cols + v];
@@ -947,16 +1319,32 @@ impl GpuMatmulAccelerator {
     }
 
     /// GPU matmul where A is uploaded JIT but B is already resident on GPU.
-    fn gpu_matmul_resident_a(&self, a_data: &[f32], b_buf: &GpuBuffer, m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
-        if m == 0 || k == 0 || n == 0 { return Ok(vec![0.0f32; m * n]); }
+    fn gpu_matmul_resident_a(
+        &self,
+        a_data: &[f32],
+        b_buf: &GpuBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(vec![0.0f32; m * n]);
+        }
 
         let a_buf = GpuBuffer::new(&self.device, a_data.len() * 4, Some("a_res"))?;
-        self.queue.write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
+        self.queue
+            .write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
 
         let c_buf = GpuBuffer::new(&self.device, m * n * 4, Some("c_res"))?;
 
-        let mut enc = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("matmul_res") });
-        self.matmul.dispatch(&mut enc, &a_buf, b_buf, &c_buf, m as u32, k as u32, n as u32)?;
+        let mut enc = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("matmul_res"),
+            });
+        self.matmul.dispatch(
+            &mut enc, &a_buf, b_buf, &c_buf, m as u32, k as u32, n as u32,
+        )?;
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
@@ -966,21 +1354,35 @@ impl GpuMatmulAccelerator {
     /// Batched: 2 parallel matmuls with same A, different B's (resident).
     /// One encoder, one submit, one sync = 3x fewer round-trips.
     fn batched_resident_matmul_2(
-        &self, a_data: &[f32],
-        b1: &GpuBuffer, b2: &GpuBuffer,
-        m: usize, k: usize, n1: usize, n2: usize,
+        &self,
+        a_data: &[f32],
+        b1: &GpuBuffer,
+        b2: &GpuBuffer,
+        m: usize,
+        k: usize,
+        n1: usize,
+        n2: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        if m == 0 || k == 0 { return Ok((vec![], vec![])); }
+        if m == 0 || k == 0 {
+            return Ok((vec![], vec![]));
+        }
 
         let a_buf = GpuBuffer::new(&self.device, a_data.len() * 4, Some("a_batch"))?;
-        self.queue.write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
+        self.queue
+            .write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
 
         let c1 = GpuBuffer::new(&self.device, m * n1 * 4, Some("c1_batch"))?;
         let c2 = GpuBuffer::new(&self.device, m * n2 * 4, Some("c2_batch"))?;
 
-        let mut enc = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("batch2") });
-        self.matmul.dispatch(&mut enc, &a_buf, b1, &c1, m as u32, k as u32, n1 as u32)?;
-        self.matmul.dispatch(&mut enc, &a_buf, b2, &c2, m as u32, k as u32, n2 as u32)?;
+        let mut enc = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("batch2"),
+            });
+        self.matmul
+            .dispatch(&mut enc, &a_buf, b1, &c1, m as u32, k as u32, n1 as u32)?;
+        self.matmul
+            .dispatch(&mut enc, &a_buf, b2, &c2, m as u32, k as u32, n2 as u32)?;
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
@@ -991,23 +1393,40 @@ impl GpuMatmulAccelerator {
 
     /// Batched: 3 parallel matmuls with same A, different B's (resident).
     fn batched_resident_matmul_3(
-        &self, a_data: &[f32],
-        b1: &GpuBuffer, b2: &GpuBuffer, b3: &GpuBuffer,
-        m: usize, k: usize, n1: usize, n2: usize, n3: usize,
+        &self,
+        a_data: &[f32],
+        b1: &GpuBuffer,
+        b2: &GpuBuffer,
+        b3: &GpuBuffer,
+        m: usize,
+        k: usize,
+        n1: usize,
+        n2: usize,
+        n3: usize,
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        if m == 0 || k == 0 { return Ok((vec![], vec![], vec![])); }
+        if m == 0 || k == 0 {
+            return Ok((vec![], vec![], vec![]));
+        }
 
         let a_buf = GpuBuffer::new(&self.device, a_data.len() * 4, Some("a_batch3"))?;
-        self.queue.write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
+        self.queue
+            .write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
 
         let c1 = GpuBuffer::new(&self.device, m * n1 * 4, Some("c1_batch3"))?;
         let c2 = GpuBuffer::new(&self.device, m * n2 * 4, Some("c2_batch3"))?;
         let c3 = GpuBuffer::new(&self.device, m * n3 * 4, Some("c3_batch3"))?;
 
-        let mut enc = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("batch3") });
-        self.matmul.dispatch(&mut enc, &a_buf, b1, &c1, m as u32, k as u32, n1 as u32)?;
-        self.matmul.dispatch(&mut enc, &a_buf, b2, &c2, m as u32, k as u32, n2 as u32)?;
-        self.matmul.dispatch(&mut enc, &a_buf, b3, &c3, m as u32, k as u32, n3 as u32)?;
+        let mut enc = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("batch3"),
+            });
+        self.matmul
+            .dispatch(&mut enc, &a_buf, b1, &c1, m as u32, k as u32, n1 as u32)?;
+        self.matmul
+            .dispatch(&mut enc, &a_buf, b2, &c2, m as u32, k as u32, n2 as u32)?;
+        self.matmul
+            .dispatch(&mut enc, &a_buf, b3, &c3, m as u32, k as u32, n3 as u32)?;
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
@@ -1026,8 +1445,17 @@ impl GpuMatmulAccelerator {
     ///
     /// If B doesn't fit in a single GPU buffer, automatically tiles
     /// along the N dimension (column chunks of B).
-    pub fn gpu_matmul_cpu_b(&self, a_data: &[f32], b_data: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
-        if m == 0 || k == 0 || n == 0 { return Ok(vec![0.0f32; m * n]); }
+    pub fn gpu_matmul_cpu_b(
+        &self,
+        a_data: &[f32],
+        b_data: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(vec![0.0f32; m * n]);
+        }
 
         let b_bytes = b_data.len() * 4;
         let c_bytes = m * n * 4;
@@ -1062,17 +1490,32 @@ impl GpuMatmulAccelerator {
     }
 
     /// Single-shot GPU matmul (all buffers fit).
-    fn gpu_matmul_single(&self, a_data: &[f32], b_data: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+    fn gpu_matmul_single(
+        &self,
+        a_data: &[f32],
+        b_data: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
         let a_buf = GpuBuffer::new(&self.device, a_data.len() * 4, Some("a"))?;
-        self.queue.write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
+        self.queue
+            .write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
 
         let b_buf = GpuBuffer::new(&self.device, b_data.len() * 4, Some("b"))?;
-        self.queue.write_buffer(b_buf.buffer(), 0, bytemuck::cast_slice(b_data));
+        self.queue
+            .write_buffer(b_buf.buffer(), 0, bytemuck::cast_slice(b_data));
 
         let c_buf = GpuBuffer::new(&self.device, m * n * 4, Some("c"))?;
 
-        let mut enc = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("matmul") });
-        self.matmul.dispatch(&mut enc, &a_buf, &b_buf, &c_buf, m as u32, k as u32, n as u32)?;
+        let mut enc = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("matmul"),
+            });
+        self.matmul.dispatch(
+            &mut enc, &a_buf, &b_buf, &c_buf, m as u32, k as u32, n as u32,
+        )?;
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
@@ -1081,7 +1524,14 @@ impl GpuMatmulAccelerator {
 
     /// Tiled GPU matmul: chunks B into column tiles that each fit in max_buffer.
     /// C[m×n] = A[m×k] × B[k×n], processed as tiles of tile_n columns.
-    fn gpu_matmul_tiled(&self, a_data: &[f32], b_data: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+    fn gpu_matmul_tiled(
+        &self,
+        a_data: &[f32],
+        b_data: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>> {
         // Use half the max buffer for A and half for B-tile + C-tile
         let usable = (self.real_max_buffer_bytes as usize / 2).max(64 * 1024 * 1024); // at least 64MB
         let tile_n = (usable / (k * 4)).max(1).min(n);
@@ -1094,7 +1544,11 @@ impl GpuMatmulAccelerator {
         let num_tiles = (n + tile_n - 1) / tile_n;
         tracing::info!(
             event = "gpu_matmul_tiled",
-            m, k, n, tile_n, num_tiles,
+            m,
+            k,
+            n,
+            tile_n,
+            num_tiles,
             "Tiling GPU matmul: {num_tiles} tiles of {tile_n} columns"
         );
 
@@ -1102,7 +1556,8 @@ impl GpuMatmulAccelerator {
 
         // Upload A once (it's reused for every tile)
         let a_buf = GpuBuffer::new(&self.device, a_data.len() * 4, Some("a_tiled"))?;
-        self.queue.write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
+        self.queue
+            .write_buffer(a_buf.buffer(), 0, bytemuck::cast_slice(a_data));
 
         for tile_idx in 0..num_tiles {
             let col_start = tile_idx * tile_n;
@@ -1119,14 +1574,25 @@ impl GpuMatmulAccelerator {
 
             // Upload B tile and compute
             let b_buf = GpuBuffer::new(&self.device, b_tile.len() * 4, Some("b_tile"))?;
-            self.queue.write_buffer(b_buf.buffer(), 0, bytemuck::cast_slice(&b_tile));
+            self.queue
+                .write_buffer(b_buf.buffer(), 0, bytemuck::cast_slice(&b_tile));
 
             let c_buf = GpuBuffer::new(&self.device, m * cur_n * 4, Some("c_tile"))?;
 
-            let mut enc = self.device.create_command_encoder(
-                &CommandEncoderDescriptor { label: Some("matmul_tile") }
-            );
-            self.matmul.dispatch(&mut enc, &a_buf, &b_buf, &c_buf, m as u32, k as u32, cur_n as u32)?;
+            let mut enc = self
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("matmul_tile"),
+                });
+            self.matmul.dispatch(
+                &mut enc,
+                &a_buf,
+                &b_buf,
+                &c_buf,
+                m as u32,
+                k as u32,
+                cur_n as u32,
+            )?;
             self.queue.submit(std::iter::once(enc.finish()));
             self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
@@ -1153,9 +1619,9 @@ impl GpuMatmulAccelerator {
     /// Falls back to CPU if the GPU doesn't support it or buffers are too large.
     pub fn gpu_ternary_matmul(
         &self,
-        packed_weights: &[u32],     // Packed 2-bit ternary [rows × cols_packed]
-        scales: &[f32],             // Per-row scale [rows]
-        input: &[f32],              // Input [seq × cols]
+        packed_weights: &[u32], // Packed 2-bit ternary [rows × cols_packed]
+        scales: &[f32],         // Per-row scale [rows]
+        input: &[f32],          // Input [seq × cols]
         seq_len: usize,
         in_cols: usize,
         out_rows: usize,
@@ -1193,27 +1659,36 @@ impl GpuMatmulAccelerator {
         }
 
         let mut ternary_op = crate::compute::kernels::ternary_matmul::TernaryMatMulOp::new(
-            &self.device, &self.queue,
+            &self.device,
+            &self.queue,
         )?;
 
         let _ = &mut ternary_op; // Suppress unused warning for now
 
         // Upload data
         let ternary_buf = GpuBuffer::new(&self.device, weight_bytes, Some("ternary_weights"))?;
-        self.queue.write_buffer(ternary_buf.buffer(), 0, bytemuck::cast_slice(packed_weights));
+        self.queue.write_buffer(
+            ternary_buf.buffer(),
+            0,
+            bytemuck::cast_slice(packed_weights),
+        );
 
         let scales_buf = GpuBuffer::new(&self.device, scale_bytes, Some("ternary_scales"))?;
-        self.queue.write_buffer(scales_buf.buffer(), 0, bytemuck::cast_slice(scales));
+        self.queue
+            .write_buffer(scales_buf.buffer(), 0, bytemuck::cast_slice(scales));
 
         let input_buf = GpuBuffer::new(&self.device, input_bytes, Some("ternary_input"))?;
-        self.queue.write_buffer(input_buf.buffer(), 0, bytemuck::cast_slice(input));
+        self.queue
+            .write_buffer(input_buf.buffer(), 0, bytemuck::cast_slice(input));
 
         let output_buf = GpuBuffer::new(&self.device, output_bytes, Some("ternary_output"))?;
 
         // Dispatch
-        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Ternary MatMul"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Ternary MatMul"),
+            });
         ternary_op.dispatch(
             &mut encoder,
             &ternary_buf,
@@ -1230,7 +1705,8 @@ impl GpuMatmulAccelerator {
         // Read back
         let mut result_bytes = vec![0u8; output_bytes];
         output_buf.read(&self.device, &self.queue, &mut result_bytes)?;
-        let result: Vec<f32> = result_bytes.chunks_exact(4)
+        let result: Vec<f32> = result_bytes
+            .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         Ok(result)
@@ -1262,18 +1738,27 @@ impl GpuMatmulAccelerator {
         }
 
         let ternary_op = crate::compute::kernels::ternary_matmul::TernaryMatMulOp::new(
-            &self.device, &self.queue,
+            &self.device,
+            &self.queue,
         )?;
 
         // Upload only the input (weights already in VRAM)
-        let input_buf = crate::compute::GpuBuffer::new(&self.device, input_bytes, Some("ternary_input_vram"))?;
-        self.queue.write_buffer(input_buf.buffer(), 0, bytemuck::cast_slice(input));
+        let input_buf =
+            crate::compute::GpuBuffer::new(&self.device, input_bytes, Some("ternary_input_vram"))?;
+        self.queue
+            .write_buffer(input_buf.buffer(), 0, bytemuck::cast_slice(input));
 
-        let output_buf = crate::compute::GpuBuffer::new(&self.device, output_bytes, Some("ternary_output_vram"))?;
+        let output_buf = crate::compute::GpuBuffer::new(
+            &self.device,
+            output_bytes,
+            Some("ternary_output_vram"),
+        )?;
 
-        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Ternary MatMul VRAM"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Ternary MatMul VRAM"),
+            });
         ternary_op.dispatch(
             &mut encoder,
             weight_buf,
@@ -1290,7 +1775,8 @@ impl GpuMatmulAccelerator {
         // Read back
         let mut result_bytes = vec![0u8; output_bytes];
         output_buf.read(&self.device, &self.queue, &mut result_bytes)?;
-        let result: Vec<f32> = result_bytes.chunks_exact(4)
+        let result: Vec<f32> = result_bytes
+            .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect();
         Ok(result)
@@ -1298,8 +1784,8 @@ impl GpuMatmulAccelerator {
 
     pub fn gpu_sparse_ternary_matmul(
         &self,
-        _sparse_data: &[u32],       // 2:4 sparse packed data
-        _scale: f32,                 // Global scale
+        _sparse_data: &[u32], // 2:4 sparse packed data
+        _scale: f32,          // Global scale
         input: &[f32],
         seq_len: usize,
         _in_cols: usize,
@@ -1316,7 +1802,8 @@ impl GpuMatmulAccelerator {
 
         // Use the SparseTernaryMatMulOp kernel
         let mut sparse_op = crate::compute::kernels::sparse_ternary::SparseTernaryMatMulOp::new(
-            &self.device, &self.queue,
+            &self.device,
+            &self.queue,
         )?;
 
         let _ = &mut sparse_op; // Suppress unused warning for now
@@ -1349,9 +1836,15 @@ fn rms_norm_cpu(input: &[f32], weight: &[f32], dim: usize, eps: f32) -> Vec<f32>
 
 /// CPU GQA attention with causal mask.
 fn attention_gqa(
-    q: &[f32], k: &[f32], v: &[f32],
-    seq: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize,
-    q_dim: usize, kv_dim: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
 ) -> Vec<f32> {
     let heads_per_kv = num_heads / num_kv_heads;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -1365,18 +1858,21 @@ fn attention_gqa(
             for s in 0..=t {
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
-                    dot += q[t * q_dim + h * head_dim + d]
-                         * k[s * kv_dim + kv_h * head_dim + d];
+                    dot += q[t * q_dim + h * head_dim + d] * k[s * kv_dim + kv_h * head_dim + d];
                 }
                 scores[s] = dot * scale;
-                if scores[s] > max_score { max_score = scores[s]; }
+                if scores[s] > max_score {
+                    max_score = scores[s];
+                }
             }
             let mut sum_exp = 0.0f32;
             for s in 0..=t {
                 scores[s] = (scores[s] - max_score).exp();
                 sum_exp += scores[s];
             }
-            for s in 0..=t { scores[s] /= sum_exp; }
+            for s in 0..=t {
+                scores[s] /= sum_exp;
+            }
             for d in 0..head_dim {
                 let mut sum = 0.0f32;
                 for s in 0..=t {
@@ -1415,7 +1911,9 @@ fn cpu_lm_head(hidden: &[f32], lm_head: &[f32], seq: usize, hd: usize, vs: usize
 fn read_back_f32(device: &Device, queue: &Queue, buf: &GpuBuffer, len: usize) -> Result<Vec<f32>> {
     use wgpu::{BufferDescriptor, BufferUsages};
     let byte_len = len * std::mem::size_of::<f32>();
-    if byte_len == 0 { return Ok(vec![]); }
+    if byte_len == 0 {
+        return Ok(vec![]);
+    }
 
     let read_buf = device.create_buffer(&BufferDescriptor {
         label: Some("readback"),
@@ -1424,14 +1922,18 @@ fn read_back_f32(device: &Device, queue: &Queue, buf: &GpuBuffer, len: usize) ->
         mapped_at_creation: false,
     });
 
-    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("readback") });
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("readback"),
+    });
     enc.copy_buffer_to_buffer(buf.buffer(), 0, &read_buf, 0, byte_len as u64);
     queue.submit(std::iter::once(enc.finish()));
 
     let (tx, rx) = std::sync::mpsc::channel();
-    read_buf.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
+    read_buf
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
     device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
     if rx.recv().ok() == Some(Ok(())) {
@@ -1440,28 +1942,65 @@ fn read_back_f32(device: &Device, queue: &Queue, buf: &GpuBuffer, len: usize) ->
         drop(view);
         Ok(data)
     } else {
-        Err(crate::error::FerrisResError::Shape("GPU readback failed".into()))
+        Err(crate::error::FerrisResError::Shape(
+            "GPU readback failed".into(),
+        ))
     }
 }
 
 /// Rough VRAM estimate from adapter name (fallback when no ash/sysfs).
 fn estimate_vram_mb(name: &str) -> u64 {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("4090") || lower.contains("3090") { return 24576; }
-    if lower.contains("4080") { return 16384; }
-    if lower.contains("3080") { return 12288; }
-    if lower.contains("4070") || lower.contains("3070") { return 8192; }
-    if lower.contains("4060") || lower.contains("3060") { return 8192; }
-    if lower.contains("a100") || lower.contains("h100") { return 81920; }
-    if lower.contains("a6000") { return 49152; }
-    if lower.contains("a10") || lower.contains("t4") { return 16384; }
-    if lower.contains("l4") { return 24576; }
-    if lower.contains("v100") { return 16384; }
-    if lower.contains("7900") { return 24576; }
-    if lower.contains("6800") || lower.contains("6900") { return 16384; }
-    if lower.contains("apple") || lower.contains("m1") || lower.contains("m2") || lower.contains("m3") || lower.contains("m4") { return 8192; }
-    if lower.contains("arc a770") { return 16384; }
-    if lower.contains("arc") { return 8192; }
+    if lower.contains("4090") || lower.contains("3090") {
+        return 24576;
+    }
+    if lower.contains("4080") {
+        return 16384;
+    }
+    if lower.contains("3080") {
+        return 12288;
+    }
+    if lower.contains("4070") || lower.contains("3070") {
+        return 8192;
+    }
+    if lower.contains("4060") || lower.contains("3060") {
+        return 8192;
+    }
+    if lower.contains("a100") || lower.contains("h100") {
+        return 81920;
+    }
+    if lower.contains("a6000") {
+        return 49152;
+    }
+    if lower.contains("a10") || lower.contains("t4") {
+        return 16384;
+    }
+    if lower.contains("l4") {
+        return 24576;
+    }
+    if lower.contains("v100") {
+        return 16384;
+    }
+    if lower.contains("7900") {
+        return 24576;
+    }
+    if lower.contains("6800") || lower.contains("6900") {
+        return 16384;
+    }
+    if lower.contains("apple")
+        || lower.contains("m1")
+        || lower.contains("m2")
+        || lower.contains("m3")
+        || lower.contains("m4")
+    {
+        return 8192;
+    }
+    if lower.contains("arc a770") {
+        return 16384;
+    }
+    if lower.contains("arc") {
+        return 8192;
+    }
     4096
 }
 

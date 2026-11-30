@@ -19,8 +19,12 @@
 
 /// Standard multi-head attention (O(n²)) as ground truth comparison.
 pub fn standard_attention(
-    q: &[f32], k: &[f32], v: &[f32],
-    seq: usize, num_heads: usize, head_dim: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq: usize,
+    num_heads: usize,
+    head_dim: usize,
 ) -> Vec<f32> {
     let q_dim = num_heads * head_dim;
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -34,11 +38,12 @@ pub fn standard_attention(
             for s in 0..=t {
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
-                    dot += q[t * q_dim + h * head_dim + d]
-                         * k[s * q_dim + h * head_dim + d];
+                    dot += q[t * q_dim + h * head_dim + d] * k[s * q_dim + h * head_dim + d];
                 }
                 scores[s] = dot * scale;
-                if scores[s] > max_score { max_score = scores[s]; }
+                if scores[s] > max_score {
+                    max_score = scores[s];
+                }
             }
 
             let mut sum_exp = 0.0f32;
@@ -46,7 +51,9 @@ pub fn standard_attention(
                 scores[s] = (scores[s] - max_score).exp();
                 sum_exp += scores[s];
             }
-            for s in 0..=t { scores[s] /= sum_exp; }
+            for s in 0..=t {
+                scores[s] /= sum_exp;
+            }
 
             for d in 0..head_dim {
                 let mut sum = 0.0f32;
@@ -81,22 +88,29 @@ pub fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
     let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na < 1e-10 || nb < 1e-10 { return 0.0; }
+    if na < 1e-10 || nb < 1e-10 {
+        return 0.0;
+    }
     dot / (na * nb)
 }
 
 /// Mean squared error between two vectors.
 pub fn mse(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    if n == 0 { return 0.0; }
-    a.iter().zip(b.iter())
+    if n == 0 {
+        return 0.0;
+    }
+    a.iter()
+        .zip(b.iter())
         .map(|(&x, &y)| (x - y) * (x - y))
-        .sum::<f32>() / n as f32
+        .sum::<f32>()
+        / n as f32
 }
 
 /// Max absolute error between two vectors.
 pub fn max_error(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter())
+    a.iter()
+        .zip(b.iter())
         .map(|(&x, &y)| (x - y).abs())
         .fold(0.0f32, f32::max)
 }
@@ -113,31 +127,33 @@ pub fn uniform_input(seq: usize, dim: usize, value: f32) -> Vec<f32> {
 /// Generate random-ish input using a simple deterministic hash.
 pub fn random_input(seq: usize, dim: usize, seed: u64) -> Vec<f32> {
     let mut state = seed;
-    (0..seq * dim).map(|_| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        ((state as i64).abs() as f32 / u64::MAX as f32) * 2.0 - 1.0
-    }).collect()
+    (0..seq * dim)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state as i64).abs() as f32 / u64::MAX as f32) * 2.0 - 1.0
+        })
+        .collect()
 }
 
 /// Generate high-entropy input (alternating large values).
 pub fn high_entropy_input(seq: usize, dim: usize) -> Vec<f32> {
-    (0..seq * dim).map(|i| {
-        if i % 2 == 0 { 100.0 } else { -100.0 }
-    }).collect()
+    (0..seq * dim)
+        .map(|i| if i % 2 == 0 { 100.0 } else { -100.0 })
+        .collect()
 }
 
 /// Generate extreme value input (very large and very small).
 pub fn extreme_input(seq: usize, dim: usize) -> Vec<f32> {
-    (0..seq * dim).map(|i| {
-        match i % 4 {
+    (0..seq * dim)
+        .map(|i| match i % 4 {
             0 => 1e6,
             1 => -1e6,
             2 => 1e-6,
             _ => -1e-6,
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -161,9 +177,7 @@ impl AttentionQualityMetrics {
     /// Whether the metrics indicate acceptable quality.
     /// Thresholds: cosine > 0.95, MSE < 0.1, max_error < 1.0
     pub fn is_acceptable(&self) -> bool {
-        self.cosine_similarity > 0.95
-            && self.mse < 0.1
-            && self.max_error < 1.0
+        self.cosine_similarity > 0.95 && self.mse < 0.1 && self.max_error < 1.0
     }
 }
 
@@ -232,8 +246,12 @@ fn block_attn_res_attention(
 
         // Standard attention within block
         let block_out = standard_attention(
-            &block_input, &block_input, &block_input,
-            block_len, num_heads, head_dim,
+            &block_input,
+            &block_input,
+            &block_input,
+            block_len,
+            num_heads,
+            head_dim,
         );
         block_outputs.push((block_out, block_len));
     }
@@ -252,7 +270,9 @@ fn block_attn_res_attention(
 
     // Step 3: Inter-block attention (summaries attend to summaries)
     let inter_out = if num_blocks > 1 {
-        standard_attention(&summaries, &summaries, &summaries, num_blocks, num_heads, head_dim)
+        standard_attention(
+            &summaries, &summaries, &summaries, num_blocks, num_heads, head_dim,
+        )
     } else {
         summaries.clone()
     };
@@ -291,24 +311,33 @@ mod tests {
         let input = random_input(1, NUM_HEADS * HEAD_DIM, 42);
         let metrics = compare_attention_quality(&input, 1, NUM_HEADS, HEAD_DIM, "single_token");
         // Single token should be very close (no inter-block effects)
-        assert!(metrics.cosine_similarity > 0.8,
-            "Single token cosine too low: {:.4}", metrics.cosine_similarity);
+        assert!(
+            metrics.cosine_similarity > 0.8,
+            "Single token cosine too low: {:.4}",
+            metrics.cosine_similarity
+        );
     }
 
     #[test]
     fn test_short_sequence_2_tokens() {
         let input = random_input(2, NUM_HEADS * HEAD_DIM, 123);
         let metrics = compare_attention_quality(&input, 2, NUM_HEADS, HEAD_DIM, "two_tokens");
-        assert!(metrics.cosine_similarity > 0.8,
-            "Two token cosine too low: {:.4}", metrics.cosine_similarity);
+        assert!(
+            metrics.cosine_similarity > 0.8,
+            "Two token cosine too low: {:.4}",
+            metrics.cosine_similarity
+        );
     }
 
     #[test]
     fn test_medium_sequence_128_tokens() {
         let input = random_input(128, NUM_HEADS * HEAD_DIM, 456);
         let metrics = compare_attention_quality(&input, 128, NUM_HEADS, HEAD_DIM, "random_128");
-        assert!(metrics.cosine_similarity > 0.7,
-            "128-token cosine too low: {:.4}", metrics.cosine_similarity);
+        assert!(
+            metrics.cosine_similarity > 0.7,
+            "128-token cosine too low: {:.4}",
+            metrics.cosine_similarity
+        );
     }
 
     #[test]
@@ -316,8 +345,11 @@ mod tests {
         let input = uniform_input(32, NUM_HEADS * HEAD_DIM, 1.0);
         let metrics = compare_attention_quality(&input, 32, NUM_HEADS, HEAD_DIM, "uniform");
         // Uniform input → all attention weights are equal → should match well
-        assert!(metrics.cosine_similarity > 0.8,
-            "Uniform cosine too low: {:.4}", metrics.cosine_similarity);
+        assert!(
+            metrics.cosine_similarity > 0.8,
+            "Uniform cosine too low: {:.4}",
+            metrics.cosine_similarity
+        );
     }
 
     #[test]
@@ -325,8 +357,11 @@ mod tests {
         let input = high_entropy_input(32, NUM_HEADS * HEAD_DIM);
         let metrics = compare_attention_quality(&input, 32, NUM_HEADS, HEAD_DIM, "high_entropy");
         // High entropy is harder — relax threshold
-        assert!(metrics.mse < 100.0,
-            "High entropy MSE too high: {:.4}", metrics.mse);
+        assert!(
+            metrics.mse < 100.0,
+            "High entropy MSE too high: {:.4}",
+            metrics.mse
+        );
     }
 
     #[test]
@@ -343,8 +378,11 @@ mod tests {
         // Sequence length exactly = block_size * N
         let input = random_input(32, NUM_HEADS * HEAD_DIM, 789); // 32 = 8 * 4
         let metrics = compare_attention_quality(&input, 32, NUM_HEADS, HEAD_DIM, "block_boundary");
-        assert!(metrics.cosine_similarity > 0.7,
-            "Block boundary cosine too low: {:.4}", metrics.cosine_similarity);
+        assert!(
+            metrics.cosine_similarity > 0.7,
+            "Block boundary cosine too low: {:.4}",
+            metrics.cosine_similarity
+        );
     }
 
     #[test]
@@ -352,8 +390,11 @@ mod tests {
         // Sequence length not aligned to block_size
         let input = random_input(13, NUM_HEADS * HEAD_DIM, 321);
         let metrics = compare_attention_quality(&input, 13, NUM_HEADS, HEAD_DIM, "non_aligned");
-        assert!(metrics.cosine_similarity > 0.7,
-            "Non-aligned cosine too low: {:.4}", metrics.cosine_similarity);
+        assert!(
+            metrics.cosine_similarity > 0.7,
+            "Non-aligned cosine too low: {:.4}",
+            metrics.cosine_similarity
+        );
     }
 
     #[test]
@@ -398,8 +439,14 @@ mod tests {
         assert!(out[1].abs() < 0.01);
         // Token 1: attends to token 0 (score=0) and token 1 (score=0.707)
         // softmax([0, 0.707]) = [0.33, 0.67]  → output ≈ [0.33, 0.67]
-        assert!(out[2] > 0.0 && out[2] < 0.5, "Token 1 dim 0 should be ~0.33");
-        assert!(out[3] > 0.5 && out[3] < 1.0, "Token 1 dim 1 should be ~0.67");
+        assert!(
+            out[2] > 0.0 && out[2] < 0.5,
+            "Token 1 dim 0 should be ~0.33"
+        );
+        assert!(
+            out[3] > 0.5 && out[3] < 1.0,
+            "Token 1 dim 1 should be ~0.67"
+        );
     }
 
     #[test]
@@ -448,14 +495,30 @@ mod tests {
         // Quality should degrade gracefully as sequence length increases
         let dims = NUM_HEADS * HEAD_DIM;
         let metrics_16 = compare_attention_quality(
-            &random_input(16, dims, 100), 16, NUM_HEADS, HEAD_DIM, "scale_16");
+            &random_input(16, dims, 100),
+            16,
+            NUM_HEADS,
+            HEAD_DIM,
+            "scale_16",
+        );
         let metrics_64 = compare_attention_quality(
-            &random_input(64, dims, 200), 64, NUM_HEADS, HEAD_DIM, "scale_64");
+            &random_input(64, dims, 200),
+            64,
+            NUM_HEADS,
+            HEAD_DIM,
+            "scale_64",
+        );
 
         // Both should be reasonable, but shorter should be better or equal
-        assert!(metrics_16.cosine_similarity > 0.5,
-            "16-token quality too low: {:.4}", metrics_16.cosine_similarity);
-        assert!(metrics_64.cosine_similarity > 0.5,
-            "64-token quality too low: {:.4}", metrics_64.cosine_similarity);
+        assert!(
+            metrics_16.cosine_similarity > 0.5,
+            "16-token quality too low: {:.4}",
+            metrics_16.cosine_similarity
+        );
+        assert!(
+            metrics_64.cosine_similarity > 0.5,
+            "64-token quality too low: {:.4}",
+            metrics_64.cosine_similarity
+        );
     }
 }

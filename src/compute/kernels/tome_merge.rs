@@ -15,13 +15,13 @@
 //!
 //! Task: c9e2d541 — see papers_research/token_merging_tome_research.md
 
-use std::sync::Arc;
-use wgpu::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
-    Device, Queue, ShaderStages,
-};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 const TOME_MERGE_WGSL: &str = r#"
 struct Params {
@@ -76,7 +76,10 @@ pub struct TomeMergeOp {
 
 impl TomeMergeOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
-        tracing::debug!(event = "creating_tomemergeop_pipeline", "Creating TomeMergeOp pipeline");
+        tracing::debug!(
+            event = "creating_tomemergeop_pipeline",
+            "Creating TomeMergeOp pipeline"
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ToMe Merge Shader"),
@@ -142,7 +145,12 @@ impl TomeMergeOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        Self { pipeline, bgl, device: Arc::clone(device), queue: Arc::clone(queue) }
+        Self {
+            pipeline,
+            bgl,
+            device: Arc::clone(device),
+            queue: Arc::clone(queue),
+        }
     }
 
     /// Dispatch the ToMe merge kernel.
@@ -176,19 +184,41 @@ impl TomeMergeOp {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buf, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buf, 0, bytemuck::cast_slice(&params_data));
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ToMe Merge BG"),
             layout: &self.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: tokens.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: token_sizes.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: pair_a.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: pair_b.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: out_tokens.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: out_sizes.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: tokens.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: token_sizes.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: pair_a.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: pair_b.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out_tokens.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_sizes.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: params_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -202,7 +232,13 @@ impl TomeMergeOp {
         pass.dispatch_workgroups(wg, 1, 1);
         drop(pass);
 
-        tracing::debug!(event = "tomemergeop_dispatched_n_out_dim_wg", "TomeMergeOp dispatched: n_out={} dim={} wg={}", n_out, dim, wg);
+        tracing::debug!(
+            event = "tomemergeop_dispatched_n_out_dim_wg",
+            "TomeMergeOp dispatched: n_out={} dim={} wg={}",
+            n_out,
+            dim,
+            wg
+        );
         Ok(())
     }
 }
@@ -251,7 +287,9 @@ pub fn bipartite_match(keys: &[f32], n_tokens: usize, dim: usize, r: usize) -> T
         let a_idx = set_a[ia];
         let a_key = &keys[a_idx * dim..(a_idx + 1) * dim];
         let mut a_norm: f32 = 0.0;
-        for d in 0..dim { a_norm += a_key[d] * a_key[d]; }
+        for d in 0..dim {
+            a_norm += a_key[d] * a_key[d];
+        }
         a_norm = a_norm.sqrt().max(1e-8);
 
         for ib in 0..n_b {
@@ -281,9 +319,13 @@ pub fn bipartite_match(keys: &[f32], n_tokens: usize, dim: usize, r: usize) -> T
         let mut found = false;
 
         for ia in 0..n_a {
-            if a_used[ia] { continue; }
+            if a_used[ia] {
+                continue;
+            }
             for ib in 0..n_b {
-                if b_used[ib] { continue; }
+                if b_used[ib] {
+                    continue;
+                }
                 let s = sim[ia * n_b + ib];
                 if s > best_sim {
                     best_sim = s;
@@ -294,7 +336,9 @@ pub fn bipartite_match(keys: &[f32], n_tokens: usize, dim: usize, r: usize) -> T
             }
         }
 
-        if !found { break; }
+        if !found {
+            break;
+        }
         a_used[best_ia] = true;
         b_used[best_ib] = true;
         matched_pairs.push((best_ia, best_ib));
@@ -333,5 +377,9 @@ pub fn bipartite_match(keys: &[f32], n_tokens: usize, dim: usize, r: usize) -> T
         }
     }
 
-    TomeMatchResult { pair_a, pair_b, n_out }
+    TomeMatchResult {
+        pair_a,
+        pair_b,
+        n_out,
+    }
 }

@@ -76,7 +76,14 @@ impl GpuModel {
         config: F32Config,
         seed: u64,
     ) -> Result<Self> {
-        Self::new_with_precision(device, queue, config, seed, Precision::F32, TernaryConfig::default())
+        Self::new_with_precision(
+            device,
+            queue,
+            config,
+            seed,
+            Precision::F32,
+            TernaryConfig::default(),
+        )
     }
 
     /// As [`Self::new`], with an explicit training precision.
@@ -89,13 +96,7 @@ impl GpuModel {
         ternary_config: TernaryConfig,
     ) -> Result<Self> {
         let model = F32Model::new_random(config, seed);
-        Self::from_f32_model_with_precision(
-            device,
-            queue,
-            &model,
-            precision,
-            ternary_config,
-        )
+        Self::from_f32_model_with_precision(device, queue, &model, precision, ternary_config)
     }
 
     /// Upload a CPU model's parameters. Both paths therefore start from the
@@ -157,12 +158,8 @@ impl GpuModel {
                 bytemuck::cast_slice(values),
                 Some(&format!("param_master_{}", name)),
             )?;
-            let param_buf = match ternary::forward_weight(
-                &name,
-                values,
-                precision,
-                ternary_config,
-            ) {
+            let param_buf = match ternary::forward_weight(&name, values, precision, ternary_config)
+            {
                 Some(transformed) => {
                     let buf = GpuBuffer::new_device_local(
                         &device,
@@ -279,7 +276,9 @@ impl GpuModel {
     /// The buffer the forward pass must read for `name`: the shipping-precision
     /// copy when one exists, otherwise the f32 master.
     fn weight_buf(&self, name: &str) -> &GpuBuffer {
-        self.forward_weights.get(name).unwrap_or(&self.weights[name])
+        self.forward_weights
+            .get(name)
+            .unwrap_or(&self.weights[name])
     }
 
     fn param_id(&self, name: &str) -> NodeId {
@@ -328,7 +327,8 @@ impl GpuModel {
             n as u32,
         )?;
         let wid = self.param_id(weight);
-        self.graph.record_matmul(input, wid, out, m as u32, k as u32, n as u32)
+        self.graph
+            .record_matmul(input, wid, out, m as u32, k as u32, n as u32)
     }
 
     /// `out = rmsnorm(x) * weight`, recorded as the two ops the backward pass
@@ -344,15 +344,17 @@ impl GpuModel {
     ) -> Result<NodeId> {
         let eps = self.config.eps;
         let normed = self.alloc(rows * dim, label)?;
-        self.ops
-            .rmsnorm_forward(enc, &self.node_buf(x), &normed, rows as u32, dim as u32, eps)?;
-        let n = self.graph.record_rmsnorm_no_scale(
-            x,
-            normed,
+        self.ops.rmsnorm_forward(
+            enc,
+            &self.node_buf(x),
+            &normed,
             rows as u32,
             dim as u32,
             eps,
         )?;
+        let n = self
+            .graph
+            .record_rmsnorm_no_scale(x, normed, rows as u32, dim as u32, eps)?;
         let out = self.alloc(rows * dim, label)?;
         self.ops.mul_broadcast_forward(
             enc,
@@ -416,23 +418,27 @@ impl GpuModel {
             h as u32,
         )?;
         let embed_w = self.param_id("embed");
-        let emb = self.graph.record_embedding_gather(
-            ids,
-            embed_w,
-            emb,
-            cfg.vocab as u32,
-            h as u32,
-        )?;
+        let emb =
+            self.graph
+                .record_embedding_gather(ids, embed_w, emb, cfg.vocab as u32, h as u32)?;
         let sqrt_h = (h as f32).sqrt();
         let scaled = self.alloc(seq * h, "embed_scaled")?;
-        self.elementwise
-            .dispatch_scale(&mut enc, &self.node_buf(emb), &scaled, sqrt_h, (seq * h) as u32)?;
-        let mut x = self.graph.record_scale(emb, scaled, sqrt_h, (seq * h) as u32)?;
+        self.elementwise.dispatch_scale(
+            &mut enc,
+            &self.node_buf(emb),
+            &scaled,
+            sqrt_h,
+            (seq * h) as u32,
+        )?;
+        let mut x = self
+            .graph
+            .record_scale(emb, scaled, sqrt_h, (seq * h) as u32)?;
         self.trace.insert("embed_scaled".to_string(), x);
 
         for layer in 0..cfg.num_layers {
             let n = |suffix: &str| format!("layer{}.{}", layer, suffix);
-            let attn_norm = self.rmsnorm_weighted(&mut enc, x, seq, h, &n("attn_norm"), "h_attn")?;
+            let attn_norm =
+                self.rmsnorm_weighted(&mut enc, x, seq, h, &n("attn_norm"), "h_attn")?;
             self.trace.insert(format!("L{layer}.h_attn"), attn_norm);
             let q_proj = self.matmul(&mut enc, attn_norm, &n("q"), seq, h, q_dim, "q_proj")?;
             self.trace.insert(format!("L{layer}.q_proj"), q_proj);
@@ -585,13 +591,20 @@ impl GpuModel {
             self.trace.insert(format!("L{layer}.attn"), attn);
             let attn_out = self.matmul(&mut enc, attn, &n("o"), seq, q_dim, h, "attn_out")?;
             self.trace.insert(format!("L{layer}.attn_out"), attn_out);
-            let post_attn =
-                self.rmsnorm_weighted(&mut enc, attn_out, seq, h, &n("post_attn_norm"), "post_attn")?;
+            let post_attn = self.rmsnorm_weighted(
+                &mut enc,
+                attn_out,
+                seq,
+                h,
+                &n("post_attn_norm"),
+                "post_attn",
+            )?;
             self.trace.insert(format!("L{layer}.post_attn"), post_attn);
             let x_mid = self.add(&mut enc, x, post_attn, seq * h, "x_mid")?;
             self.trace.insert(format!("L{layer}.x_mid"), x_mid);
 
-            let h_ffn = self.rmsnorm_weighted(&mut enc, x_mid, seq, h, &n("pre_ffn_norm"), "h_ffn")?;
+            let h_ffn =
+                self.rmsnorm_weighted(&mut enc, x_mid, seq, h, &n("pre_ffn_norm"), "h_ffn")?;
             self.trace.insert(format!("L{layer}.h_ffn"), h_ffn);
             let gate = self.matmul(&mut enc, h_ffn, &n("gate"), seq, h, inter, "gate")?;
             let up = self.matmul(&mut enc, h_ffn, &n("up"), seq, h, inter, "up")?;
@@ -603,7 +616,9 @@ impl GpuModel {
                 &act,
                 (seq * inter) as u32,
             )?;
-            let act = self.graph.record_silu_mul(gate, up, act, (seq * inter) as u32)?;
+            let act = self
+                .graph
+                .record_silu_mul(gate, up, act, (seq * inter) as u32)?;
             self.trace.insert(format!("L{layer}.gate"), gate);
             self.trace.insert(format!("L{layer}.act"), act);
             let ffn_out = self.matmul(&mut enc, act, &n("down"), seq, inter, h, "ffn_out")?;
@@ -621,12 +636,9 @@ impl GpuModel {
                 &scaled,
                 (seq * h) as u32,
             )?;
-            x = self.graph.record_layer_scale(
-                summed,
-                scalar_id,
-                scaled,
-                (seq * h) as u32,
-            )?;
+            x = self
+                .graph
+                .record_layer_scale(summed, scalar_id, scaled, (seq * h) as u32)?;
             self.trace.insert(format!("L{layer}.x_out"), x);
         }
 
@@ -687,7 +699,8 @@ impl GpuModel {
         }
         for name in &self.param_order {
             let numel = self.param_numel(name);
-            self.grad_acc.insert(name.clone(), self.alloc(numel, "grad_acc")?);
+            self.grad_acc
+                .insert(name.clone(), self.alloc(numel, "grad_acc")?);
         }
         Ok(())
     }
@@ -701,7 +714,12 @@ impl GpuModel {
                 label: Some("gpu_train_accumulate"),
             });
         for name in &self.param_order {
-            let grad = self.graph.get_node(self.param_nodes[name]).unwrap().grad().clone();
+            let grad = self
+                .graph
+                .get_node(self.param_nodes[name])
+                .unwrap()
+                .grad()
+                .clone();
             let numel = self.param_numel(name);
             self.elementwise.dispatch_add(
                 &mut enc,
@@ -718,7 +736,8 @@ impl GpuModel {
 
     pub fn reset_accumulators(&mut self) -> Result<()> {
         for buf in self.grad_acc.values() {
-            let zeros = GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some("grad_acc_zero"))?;
+            let zeros =
+                GpuBuffer::zeros(&self.device, &self.queue, buf.size(), Some("grad_acc_zero"))?;
             let mut enc = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -743,8 +762,13 @@ impl GpuModel {
         let scale = 1.0 / windows.max(1) as f32;
         for name in &self.param_order {
             let numel = self.param_numel(name);
-            self.elementwise
-                .dispatch_scale(&mut enc, &self.grad_acc[name], &self.grad_acc[name], scale, numel as u32)?;
+            self.elementwise.dispatch_scale(
+                &mut enc,
+                &self.grad_acc[name],
+                &self.grad_acc[name],
+                scale,
+                numel as u32,
+            )?;
         }
         // Split the fields so the Adam borrow and the parameter/gradient
         // borrows do not overlap through `self`.
@@ -793,12 +817,9 @@ impl GpuModel {
         let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         for name in &self.param_order {
             let master = self.read_param(name)?;
-            let Some(transformed) = ternary::forward_weight(
-                name,
-                &master,
-                self.precision,
-                self.ternary_config,
-            ) else {
+            let Some(transformed) =
+                ternary::forward_weight(name, &master, self.precision, self.ternary_config)
+            else {
                 continue;
             };
             let buf = self.forward_weights.get_mut(name).ok_or_else(|| {
@@ -811,8 +832,7 @@ impl GpuModel {
                 .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(&transformed));
             if self.precision == Precision::Ternary {
                 if let Some(layer) = layer_index(name) {
-                    let quantised =
-                        ternary::TernaryTensor::quantise(&master, self.ternary_config);
+                    let quantised = ternary::TernaryTensor::quantise(&master, self.ternary_config);
                     let zeros = quantised.values.iter().filter(|&&v| v == 0).count();
                     let entry = layer_zeros.entry(layer).or_insert((0, 0));
                     entry.0 += zeros;
@@ -826,7 +846,11 @@ impl GpuModel {
             .map(|(layer, (zeros, total))| {
                 (
                     layer,
-                    if total == 0 { 0.0 } else { zeros as f32 / total as f32 },
+                    if total == 0 {
+                        0.0
+                    } else {
+                        zeros as f32 / total as f32
+                    },
                 )
             })
             .collect();
@@ -874,10 +898,7 @@ fn layer_index(name: &str) -> Option<usize> {
 
 /// Per-layer zero fraction of the ternary forward weights, computed from the
 /// CPU master at construction time.
-fn layer_zero_fractions_from_cpu(
-    model: &F32Model,
-    config: TernaryConfig,
-) -> BTreeMap<usize, f32> {
+fn layer_zero_fractions_from_cpu(model: &F32Model, config: TernaryConfig) -> BTreeMap<usize, f32> {
     let mut out = BTreeMap::new();
     for (layer, params) in model.layers.iter().enumerate() {
         let weights: [&[f32]; 7] = [
@@ -898,7 +919,11 @@ fn layer_zero_fractions_from_cpu(
         }
         out.insert(
             layer,
-            if total == 0 { 0.0 } else { zeros as f32 / total as f32 },
+            if total == 0 {
+                0.0
+            } else {
+                zeros as f32 / total as f32
+            },
         );
     }
     out

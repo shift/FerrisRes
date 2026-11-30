@@ -73,10 +73,7 @@ pub fn dequantize_ternary(ternary: &[i8], scale: f32) -> Vec<f32> {
 ///
 /// Returns (packed_ternary, scales_per_block).
 /// Number of scales = ceil(weights.len() / block_size).
-pub fn quantize_ternary_blocked(
-    weights: &[f32],
-    block_size: usize,
-) -> (Vec<i8>, Vec<f32>) {
+pub fn quantize_ternary_blocked(weights: &[f32], block_size: usize) -> (Vec<i8>, Vec<f32>) {
     let n = weights.len();
     if n == 0 {
         return (Vec::new(), Vec::new());
@@ -110,11 +107,7 @@ pub fn quantize_ternary_blocked(
 }
 
 /// Dequantize block-wise ternary back to FP32.
-pub fn dequantize_ternary_blocked(
-    ternary: &[i8],
-    scales: &[f32],
-    block_size: usize,
-) -> Vec<f32> {
+pub fn dequantize_ternary_blocked(ternary: &[i8], scales: &[f32], block_size: usize) -> Vec<f32> {
     let n = ternary.len();
     let mut result = Vec::with_capacity(n);
 
@@ -197,7 +190,11 @@ pub fn quantization_error(original: &[f32], reconstructed: &[f32]) -> (f32, f32,
         / n;
 
     // Cosine similarity
-    let dot: f32 = original.iter().zip(reconstructed.iter()).map(|(o, r)| o * r).sum();
+    let dot: f32 = original
+        .iter()
+        .zip(reconstructed.iter())
+        .map(|(o, r)| o * r)
+        .sum();
     let norm_o: f32 = original.iter().map(|x| x * x).sum::<f32>().sqrt();
     let norm_r: f32 = reconstructed.iter().map(|x| x * x).sum::<f32>().sqrt();
     let cos_sim = if norm_o > 0.0 && norm_r > 0.0 {
@@ -323,8 +320,8 @@ fn ternary_row_scalar(weight_row: &[i8], input_row: &[f32]) -> f32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ternary_row_avx2(weight_row: &[i8], input_row: &[f32]) -> f32 {
     use core::arch::x86_64::{
-        __m128i, _mm_loadl_epi64, _mm256_cvtepi32_ps, _mm256_cvtepi8_epi32, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+        __m128i, _mm256_cvtepi32_ps, _mm256_cvtepi8_epi32, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_setzero_ps, _mm256_storeu_ps, _mm_loadl_epi64,
     };
 
     let n = weight_row.len();
@@ -479,27 +476,33 @@ pub fn ternary_matmul_parallel(
         // Batch size: aim for ~32 tasks (e.g., 2048 rows / 32 = 64 rows per task).
         let mut output = vec![0.0f32; out_rows];
         let batch_size = (out_rows / 32).max(1);
-        output.par_chunks_mut(batch_size).enumerate().for_each(|(batch_idx, chunk)| {
-            let start_row = batch_idx * batch_size;
-            let input_row = &input[..in_cols];
-            for r in 0..chunk.len() {
-                let row = start_row + r;
-                let weight_row = &ternary[row * in_cols..(row + 1) * in_cols];
-                chunk[r] = scale * ternary_row_dot(weight_row, input_row);
-            }
-        });
+        output
+            .par_chunks_mut(batch_size)
+            .enumerate()
+            .for_each(|(batch_idx, chunk)| {
+                let start_row = batch_idx * batch_size;
+                let input_row = &input[..in_cols];
+                for r in 0..chunk.len() {
+                    let row = start_row + r;
+                    let weight_row = &ternary[row * in_cols..(row + 1) * in_cols];
+                    chunk[r] = scale * ternary_row_dot(weight_row, input_row);
+                }
+            });
         return output;
     }
 
     // Multi-token — parallelize across seq positions
     let mut output = vec![0.0f32; seq * out_rows];
-    output.par_chunks_mut(out_rows).enumerate().for_each(|(s, out_slice)| {
-        let input_row = &input[s * in_cols..(s + 1) * in_cols];
-        for r in 0..out_rows {
-            let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
-            out_slice[r] = scale * ternary_row_dot(weight_row, input_row);
-        }
-    });
+    output
+        .par_chunks_mut(out_rows)
+        .enumerate()
+        .for_each(|(s, out_slice)| {
+            let input_row = &input[s * in_cols..(s + 1) * in_cols];
+            for r in 0..out_rows {
+                let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
+                out_slice[r] = scale * ternary_row_dot(weight_row, input_row);
+            }
+        });
     output
 }
 
@@ -547,12 +550,7 @@ fn packed_code_at(packed: &[u8], flat: usize) -> usize {
 
 /// Portable fallback: one byte (up to four codes) per iteration, honouring the
 /// row's starting bit offset.
-fn packed_row_scalar(
-    packed: &[u8],
-    input: &[f32],
-    row_offset: usize,
-    in_cols: usize,
-) -> f32 {
+fn packed_row_scalar(packed: &[u8], input: &[f32], row_offset: usize, in_cols: usize) -> f32 {
     let mut sum = 0.0f32;
     if in_cols == 0 {
         return sum;
@@ -581,13 +579,8 @@ fn packed_row_scalar(
 /// BMI2 decode, scalar accumulate.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn packed_row_bmi2(
-    packed: &[u8],
-    input: &[f32],
-    row_offset: usize,
-    in_cols: usize,
-) -> f32 {
-    use core::arch::x86_64::{_pext_u64, _pdep_u64};
+unsafe fn packed_row_bmi2(packed: &[u8], input: &[f32], row_offset: usize, in_cols: usize) -> f32 {
+    use core::arch::x86_64::{_pdep_u64, _pext_u64};
 
     let mut sum = 0.0f32;
     let mut j = 0usize;
@@ -633,17 +626,11 @@ unsafe fn packed_row_bmi2(
 /// `_mm256_sub_ps` — no multiply.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
-unsafe fn packed_row_avx2(
-    packed: &[u8],
-    input: &[f32],
-    row_offset: usize,
-    in_cols: usize,
-) -> f32 {
+unsafe fn packed_row_avx2(packed: &[u8], input: &[f32], row_offset: usize, in_cols: usize) -> f32 {
     use core::arch::x86_64::{
-        __m128i, __m256, _mm256_add_ps, _mm256_and_ps, _mm256_castsi256_ps,
-        _mm256_cmpeq_epi32, _mm256_cvtepi8_epi32, _mm256_loadu_ps, _mm256_set1_epi32,
-        _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps, _mm_cvtsi64_si128, _pdep_u64,
-        _pext_u64,
+        __m128i, __m256, _mm256_add_ps, _mm256_and_ps, _mm256_castsi256_ps, _mm256_cmpeq_epi32,
+        _mm256_cvtepi8_epi32, _mm256_loadu_ps, _mm256_set1_epi32, _mm256_setzero_ps,
+        _mm256_storeu_ps, _mm256_sub_ps, _mm_cvtsi64_si128, _pdep_u64, _pext_u64,
     };
 
     #[inline]
@@ -711,13 +698,9 @@ fn packed_row_sum(
     match kernel {
         PackedKernel::Scalar => packed_row_scalar(packed, input, row_offset, in_cols),
         #[cfg(target_arch = "x86_64")]
-        PackedKernel::Bmi2 => {
-            unsafe { packed_row_bmi2(packed, input, row_offset, in_cols) }
-        }
+        PackedKernel::Bmi2 => unsafe { packed_row_bmi2(packed, input, row_offset, in_cols) },
         #[cfg(target_arch = "x86_64")]
-        PackedKernel::Avx2 => {
-            unsafe { packed_row_avx2(packed, input, row_offset, in_cols) }
-        }
+        PackedKernel::Avx2 => unsafe { packed_row_avx2(packed, input, row_offset, in_cols) },
         #[allow(unreachable_patterns)]
         _ => packed_row_scalar(packed, input, row_offset, in_cols),
     }
@@ -834,63 +817,66 @@ pub fn ternary_matmul_packed_parallel(
     let full_bytes = in_cols / 4;
     let remainder = in_cols % 4;
 
-    output.par_chunks_mut(batch_size).enumerate().for_each(|(batch_idx, chunk)| {
-        let start_row = batch_idx * batch_size;
-        let input_row = &input[..in_cols];
+    output
+        .par_chunks_mut(batch_size)
+        .enumerate()
+        .for_each(|(batch_idx, chunk)| {
+            let start_row = batch_idx * batch_size;
+            let input_row = &input[..in_cols];
 
-        for r in 0..chunk.len() {
-            let row = start_row + r;
-            // Each row is `bytes_per_row` bytes; slicing it lets the compiler
-            // drop the per-byte bounds checks.
-            let start = row * bytes_per_row;
-            let row_packed = &packed[start..start + bytes_per_row];
-            let mut acc = [0.0f32; 8];
-            let mut q = 0usize;
+            for r in 0..chunk.len() {
+                let row = start_row + r;
+                // Each row is `bytes_per_row` bytes; slicing it lets the compiler
+                // drop the per-byte bounds checks.
+                let start = row * bytes_per_row;
+                let row_packed = &packed[start..start + bytes_per_row];
+                let mut acc = [0.0f32; 8];
+                let mut q = 0usize;
 
-            // Two bytes (8 values) per iteration.
-            while q + 2 <= full_bytes {
-                let b0 = row_packed[q];
-                let b1 = row_packed[q + 1];
-                let base = q * 4;
-                let v = &input_row[base..base + 8];
-                acc[0] += ((b0 & 0b11) as f32 - 1.0) * v[0];
-                acc[1] += (((b0 >> 2) & 0b11) as f32 - 1.0) * v[1];
-                acc[2] += (((b0 >> 4) & 0b11) as f32 - 1.0) * v[2];
-                acc[3] += (((b0 >> 6) & 0b11) as f32 - 1.0) * v[3];
-                acc[4] += ((b1 & 0b11) as f32 - 1.0) * v[4];
-                acc[5] += (((b1 >> 2) & 0b11) as f32 - 1.0) * v[5];
-                acc[6] += (((b1 >> 4) & 0b11) as f32 - 1.0) * v[6];
-                acc[7] += (((b1 >> 6) & 0b11) as f32 - 1.0) * v[7];
-                q += 2;
-            }
-
-            // Odd trailing full byte (in_cols % 8 in {4, 5, 6, 7}).
-            if q < full_bytes {
-                let b = row_packed[q];
-                let base = q * 4;
-                let v = &input_row[base..base + 4];
-                acc[0] += ((b & 0b11) as f32 - 1.0) * v[0];
-                acc[1] += (((b >> 2) & 0b11) as f32 - 1.0) * v[1];
-                acc[2] += (((b >> 4) & 0b11) as f32 - 1.0) * v[2];
-                acc[3] += (((b >> 6) & 0b11) as f32 - 1.0) * v[3];
-            }
-
-            let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3]))
-                + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-
-            // Handle remainder (not a full quad)
-            if remainder > 0 {
-                let packed_byte = row_packed[full_bytes];
-                let base = full_bytes * 4;
-                for bit_pos in 0..remainder {
-                    let code = (packed_byte >> (bit_pos * 2)) & 0b11;
-                    sum += (code as f32 - 1.0) * input_row[base + bit_pos];
+                // Two bytes (8 values) per iteration.
+                while q + 2 <= full_bytes {
+                    let b0 = row_packed[q];
+                    let b1 = row_packed[q + 1];
+                    let base = q * 4;
+                    let v = &input_row[base..base + 8];
+                    acc[0] += ((b0 & 0b11) as f32 - 1.0) * v[0];
+                    acc[1] += (((b0 >> 2) & 0b11) as f32 - 1.0) * v[1];
+                    acc[2] += (((b0 >> 4) & 0b11) as f32 - 1.0) * v[2];
+                    acc[3] += (((b0 >> 6) & 0b11) as f32 - 1.0) * v[3];
+                    acc[4] += ((b1 & 0b11) as f32 - 1.0) * v[4];
+                    acc[5] += (((b1 >> 2) & 0b11) as f32 - 1.0) * v[5];
+                    acc[6] += (((b1 >> 4) & 0b11) as f32 - 1.0) * v[6];
+                    acc[7] += (((b1 >> 6) & 0b11) as f32 - 1.0) * v[7];
+                    q += 2;
                 }
-            }
 
-            chunk[r] = scale * sum;
-        }
-    });
+                // Odd trailing full byte (in_cols % 8 in {4, 5, 6, 7}).
+                if q < full_bytes {
+                    let b = row_packed[q];
+                    let base = q * 4;
+                    let v = &input_row[base..base + 4];
+                    acc[0] += ((b & 0b11) as f32 - 1.0) * v[0];
+                    acc[1] += (((b >> 2) & 0b11) as f32 - 1.0) * v[1];
+                    acc[2] += (((b >> 4) & 0b11) as f32 - 1.0) * v[2];
+                    acc[3] += (((b >> 6) & 0b11) as f32 - 1.0) * v[3];
+                }
+
+                let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3]))
+                    + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+
+                // Handle remainder (not a full quad)
+                if remainder > 0 {
+                    let packed_byte = row_packed[full_bytes];
+                    let base = full_bytes * 4;
+                    for bit_pos in 0..remainder {
+                        let code = (packed_byte >> (bit_pos * 2)) & 0b11;
+                        sum += (code as f32 - 1.0) * input_row[base + bit_pos];
+                    }
+                }
+
+                chunk[r] = scale * sum;
+            }
+        });
 
     output
 }
@@ -1137,7 +1123,10 @@ mod tests {
         // Negative weights → -1, positive → +1, near-zero → 0 or sign-preserving
         assert_eq!(quantized[0], -1, "large negative should be -1");
         assert_eq!(quantized[5], 1, "large positive should be +1");
-        assert_eq!(quantized[2], quantized[3], "symmetric near-zero should match");
+        assert_eq!(
+            quantized[2], quantized[3],
+            "symmetric near-zero should match"
+        );
     }
 
     #[test]
@@ -1372,7 +1361,15 @@ mod tests {
         let scale = 0.5f32;
 
         let ternary: Vec<i8> = (0..out_rows * in_cols)
-            .map(|i| if i % 3 == 0 { 1 } else if i % 3 == 1 { -1 } else { 0 })
+            .map(|i| {
+                if i % 3 == 0 {
+                    1
+                } else if i % 3 == 1 {
+                    -1
+                } else {
+                    0
+                }
+            })
             .collect();
 
         let input: Vec<f32> = (0..in_cols).map(|i| i as f32 * 0.1).collect();
@@ -1410,7 +1407,13 @@ mod tests {
         let ternary: Vec<i8> = (0..out_rows * in_cols)
             .map(|i| {
                 let v = i % 3;
-                if v == 0 { 1 } else if v == 1 { -1 } else { 0 }
+                if v == 0 {
+                    1
+                } else if v == 1 {
+                    -1
+                } else {
+                    0
+                }
             })
             .collect();
 
@@ -1418,15 +1421,8 @@ mod tests {
         let input: Vec<f32> = (0..in_cols).map(|i| (i as f32 * 0.1).sin()).collect();
 
         let output_unpacked = ternary_matmul(&ternary, scale, &input, out_rows, in_cols, 1);
-        let output_packed = ternary_matmul_packed(
-            &packed,
-            scale,
-            &input,
-            out_rows,
-            in_cols,
-            1,
-            ternary.len(),
-        );
+        let output_packed =
+            ternary_matmul_packed(&packed, scale, &input, out_rows, in_cols, 1, ternary.len());
 
         assert_eq!(output_unpacked.len(), output_packed.len());
         for i in 0..output_unpacked.len() {
@@ -1494,7 +1490,13 @@ mod tests {
 
         // Blocked matmul
         let output_blocked = ternary_matmul_blocked(
-            &ternary_blocked, &scales, block_size, &input, out_rows, in_cols, 1,
+            &ternary_blocked,
+            &scales,
+            block_size,
+            &input,
+            out_rows,
+            in_cols,
+            1,
         );
 
         // Manual reference: dequantize blocked per-row-column-block then FP32 matmul
@@ -1530,7 +1532,13 @@ mod tests {
         let ternary: Vec<i8> = (0..out_rows * in_cols)
             .map(|i| {
                 let v = i % 5;
-                if v < 2 { 1 } else if v < 4 { -1 } else { 0 }
+                if v < 2 {
+                    1
+                } else if v < 4 {
+                    -1
+                } else {
+                    0
+                }
             })
             .collect();
         let input: Vec<f32> = (0..in_cols).map(|i| (i as f32 * 0.05).tan()).collect();
@@ -1559,7 +1567,13 @@ mod tests {
         let ternary: Vec<i8> = (0..out_rows * in_cols)
             .map(|i| {
                 let v = i % 3;
-                if v == 0 { 1 } else if v == 1 { -1 } else { 0 }
+                if v == 0 {
+                    1
+                } else if v == 1 {
+                    -1
+                } else {
+                    0
+                }
             })
             .collect();
         let input: Vec<f32> = (0..in_cols).map(|i| i as f32 * 0.1).collect();
@@ -1584,9 +1598,9 @@ mod tests {
     fn test_sparse_indices_counts() {
         // 3×4 matrix with known pattern
         let ternary: Vec<i8> = vec![
-            1, -1, 0, 1,  // row 0: 2 pos, 1 neg, 1 zero
+            1, -1, 0, 1, // row 0: 2 pos, 1 neg, 1 zero
             -1, 0, 0, -1, // row 1: 0 pos, 2 neg, 2 zero
-            0, 0, 0, 0,   // row 2: all zero
+            0, 0, 0, 0, // row 2: all zero
         ];
         let (pos, neg) = ternary_sparse_indices(&ternary, 3, 4);
 
@@ -1603,7 +1617,10 @@ mod tests {
         let ternary = vec![0i8; 16]; // all zero weights
         let input = vec![1.0f32; 16];
         let output = ternary_matmul(&ternary, 1.0, &input, 1, 16, 1);
-        assert!((output[0]).abs() < 1e-10, "all-zero weights should give zero output");
+        assert!(
+            (output[0]).abs() < 1e-10,
+            "all-zero weights should give zero output"
+        );
     }
 
     #[test]
@@ -1630,7 +1647,12 @@ mod tests {
         // Output should be non-trivial (not all zeros, not all same)
         let min_val = output.iter().cloned().fold(f32::INFINITY, f32::min);
         let max_val = output.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        assert!(max_val > min_val, "output should have diverse values: min={}, max={}", min_val, max_val);
+        assert!(
+            max_val > min_val,
+            "output should have diverse values: min={}, max={}",
+            min_val,
+            max_val
+        );
 
         // Verify against general matmul
         let output_general = ternary_matmul(&ternary, scale, &input, out_rows, in_cols, 1);
@@ -1676,8 +1698,7 @@ mod tests {
         }
 
         // Force the scalar path off and the SIMD path on, on the same data.
-        let mut kernels: Vec<(&str, PackedKernel)> =
-            vec![("forced scalar", PackedKernel::Scalar)];
+        let mut kernels: Vec<(&str, PackedKernel)> = vec![("forced scalar", PackedKernel::Scalar)];
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("bmi2") {
@@ -1688,9 +1709,7 @@ mod tests {
             }
         }
         if kernels.len() == 1 {
-            eprintln!(
-                "note: no BMI2/AVX2 on this host; the SIMD path could not be forced on"
-            );
+            eprintln!("note: no BMI2/AVX2 on this host; the SIMD path could not be forced on");
         }
 
         let scale = 0.37f32;
@@ -1711,8 +1730,7 @@ mod tests {
                         .map(|i| ((i as f32 + 1.0) * 0.31).sin() + 0.05 * i as f32)
                         .collect();
 
-                    let reference =
-                        ternary_matmul(&unpacked, scale, &input, out_rows, in_cols, 1);
+                    let reference = ternary_matmul(&unpacked, scale, &input, out_rows, in_cols, 1);
                     let got = ternary_matmul_packed_kernel(
                         kernel,
                         &packed,
@@ -1732,9 +1750,7 @@ mod tests {
                         out_rows,
                         label
                     );
-                    for (idx, (&r, &g)) in
-                        reference.iter().zip(got.iter()).enumerate()
-                    {
+                    for (idx, (&r, &g)) in reference.iter().zip(got.iter()).enumerate() {
                         let diff = (r - g).abs();
                         let tol = 1e-5 * r.abs().max(1.0);
                         assert!(
@@ -1768,15 +1784,7 @@ mod tests {
             let unpacked = unpack_ternary(&packed, ternary.len());
             let input: Vec<f32> = (0..in_cols).map(|i| i as f32 * 0.13).collect();
             let reference = ternary_matmul(&unpacked, scale, &input, 3, in_cols, 1);
-            let got = ternary_matmul_packed(
-                &packed,
-                scale,
-                &input,
-                3,
-                in_cols,
-                1,
-                ternary.len(),
-            );
+            let got = ternary_matmul_packed(&packed, scale, &input, 3, in_cols, 1, ternary.len());
             for (idx, (&r, &g)) in reference.iter().zip(got.iter()).enumerate() {
                 let diff = (r - g).abs();
                 assert!(
@@ -2017,7 +2025,10 @@ mod tests {
         eprintln!(
             "f32 ternary matvec timing (out_rows=768, in_cols=768, best of {}): \
              seq=1 decode={:.3} ms, seq=512 prefill={:.3} ms (kernel={:?})",
-            REPS, seq1_ms, seq512_ms, F32Kernel::detect()
+            REPS,
+            seq1_ms,
+            seq512_ms,
+            F32Kernel::detect()
         );
     }
     // ── Equivalence with the pre-rewrite kernels ─────────────────────────
@@ -2069,8 +2080,10 @@ mod tests {
         if seq <= 1 {
             let mut output = vec![0.0f32; out_rows];
             let batch_size = (out_rows / 32).max(1);
-            output.par_chunks_mut(batch_size).enumerate().for_each(
-                |(batch_idx, chunk)| {
+            output
+                .par_chunks_mut(batch_size)
+                .enumerate()
+                .for_each(|(batch_idx, chunk)| {
                     let start_row = batch_idx * batch_size;
                     for r in 0..chunk.len() {
                         let row = start_row + r;
@@ -2086,26 +2099,28 @@ mod tests {
                         }
                         chunk[r] = scale * (pos_sum - neg_sum);
                     }
-                },
-            );
+                });
             return output;
         }
         let mut output = vec![0.0f32; seq * out_rows];
-        output.par_chunks_mut(out_rows).enumerate().for_each(|(s, out_slice)| {
-            let input_row = &input[s * in_cols..(s + 1) * in_cols];
-            for r in 0..out_rows {
-                let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
-                let mut pos_sum = 0.0f32;
-                let mut neg_sum = 0.0f32;
-                for j in 0..in_cols {
-                    let w = weight_row[j];
-                    let v = input_row[j];
-                    pos_sum += if w > 0 { v } else { 0.0 };
-                    neg_sum += if w < 0 { v } else { 0.0 };
+        output
+            .par_chunks_mut(out_rows)
+            .enumerate()
+            .for_each(|(s, out_slice)| {
+                let input_row = &input[s * in_cols..(s + 1) * in_cols];
+                for r in 0..out_rows {
+                    let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
+                    let mut pos_sum = 0.0f32;
+                    let mut neg_sum = 0.0f32;
+                    for j in 0..in_cols {
+                        let w = weight_row[j];
+                        let v = input_row[j];
+                        pos_sum += if w > 0 { v } else { 0.0 };
+                        neg_sum += if w < 0 { v } else { 0.0 };
+                    }
+                    out_slice[r] = scale * (pos_sum - neg_sum);
                 }
-                out_slice[r] = scale * (pos_sum - neg_sum);
-            }
-        });
+            });
         output
     }
 
@@ -2120,8 +2135,10 @@ mod tests {
         use rayon::prelude::*;
         let mut output = vec![0.0f32; out_rows];
         let batch_size = (out_rows / 32).max(1);
-        output.par_chunks_mut(batch_size).enumerate().for_each(
-            |(batch_idx, chunk)| {
+        output
+            .par_chunks_mut(batch_size)
+            .enumerate()
+            .for_each(|(batch_idx, chunk)| {
                 let start_row = batch_idx * batch_size;
                 let input_row = &input[..in_cols];
                 let full_quads = in_cols / 4;
@@ -2152,8 +2169,7 @@ mod tests {
                     }
                     chunk[r] = scale * sum;
                 }
-            },
-        );
+            });
         output
     }
 
@@ -2226,9 +2242,13 @@ mod tests {
                 // Within rounding: the AVX2/FMA kernel reassociates the sum.
                 // Exactness for the scalar path is asserted separately.
                 assert!(
-                    new.iter().zip(&old).all(|(a, b)| (a - b).abs() <= 1e-5 * (1.0 + b.abs())),
+                    new.iter()
+                        .zip(&old)
+                        .all(|(a, b)| (a - b).abs() <= 1e-5 * (1.0 + b.abs())),
                     "unpacked kernel changed the result for {}x{} seq={} beyond rounding",
-                    out_rows, in_cols, seq
+                    out_rows,
+                    in_cols,
+                    seq
                 );
             }
         }
@@ -2242,11 +2262,9 @@ mod tests {
 
             for &seq in &[1usize, 5] {
                 let input = random_activations(seq * in_cols, 0xD00D);
-                let new =
-                    ternary_matmul_parallel(&ternary, scale, &input, out_rows, in_cols, seq);
-                let old = old_ternary_matmul_parallel(
-                    &ternary, scale, &input, out_rows, in_cols, seq,
-                );
+                let new = ternary_matmul_parallel(&ternary, scale, &input, out_rows, in_cols, seq);
+                let old =
+                    old_ternary_matmul_parallel(&ternary, scale, &input, out_rows, in_cols, seq);
                 let (max_abs, max_rel, over) = diff_stats(&new, &old);
                 println!(
                     "unpacked parallel {}x{} seq={}: max_abs={:.3e} max_rel={:.3e} over_1e-6={}",
@@ -2269,16 +2287,12 @@ mod tests {
             let input = random_activations(in_cols, 0xF00D);
             let scale = 0.0173f32;
 
-            let new = ternary_matmul_packed_parallel(
-                &packed, scale, &input, out_rows, in_cols, 1,
-            );
-            let old = old_ternary_matmul_packed_parallel(
-                &packed, scale, &input, out_rows, in_cols, 1,
-            );
+            let new = ternary_matmul_packed_parallel(&packed, scale, &input, out_rows, in_cols, 1);
+            let old =
+                old_ternary_matmul_packed_parallel(&packed, scale, &input, out_rows, in_cols, 1);
             let unpacked = ternary_matmul(&ternary, scale, &input, out_rows, in_cols, 1);
-            let old_vs_unpacked = old_ternary_matmul_parallel(
-                &ternary, scale, &input, out_rows, in_cols, 1,
-            );
+            let old_vs_unpacked =
+                old_ternary_matmul_parallel(&ternary, scale, &input, out_rows, in_cols, 1);
 
             let (abs_new_old, rel_new_old, over_new_old) = diff_stats(&new, &old);
             let (abs_new_unp, _, _) = diff_stats(&new, &unpacked);
@@ -2286,8 +2300,7 @@ mod tests {
             println!(
                 "packed {}x{}: new_vs_old abs={:.3e} rel={:.3e} over_1e-6={} | \
                  new_vs_unpacked abs={:.3e} | old_vs_unpacked abs={:.3e}",
-                out_rows, in_cols, abs_new_old, rel_new_old, over_new_old,
-                abs_new_unp, abs_old_unp
+                out_rows, in_cols, abs_new_old, rel_new_old, over_new_old, abs_new_unp, abs_old_unp
             );
 
             // The packed kernel reorders the accumulation (eight lanes), so it
@@ -2297,16 +2310,19 @@ mod tests {
             assert!(
                 abs_new_old <= 1e-4,
                 "packed kernel drifted from the previous one: max_abs={:.3e} for {}x{}",
-                abs_new_old, out_rows, in_cols
+                abs_new_old,
+                out_rows,
+                in_cols
             );
             assert!(
                 abs_new_unp <= 1e-4,
                 "packed kernel disagrees with the unpacked kernel: max_abs={:.3e} for {}x{}",
-                abs_new_unp, out_rows, in_cols
+                abs_new_unp,
+                out_rows,
+                in_cols
             );
         }
     }
-
 }
 
 /// Repack 2-bit ternary from u8 (4 values/byte) to u32 (16 values/u32)

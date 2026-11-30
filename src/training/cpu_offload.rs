@@ -1,8 +1,8 @@
+use crate::compute::buffer::GpuBuffer;
+use crate::error::{FerrisResError, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::Device;
-use crate::compute::buffer::GpuBuffer;
-use crate::error::{FerrisResError, Result};
 
 /// A CPU-side buffer that holds gradient data downloaded from the GPU.
 ///
@@ -63,8 +63,14 @@ impl CpuGradientBuffer {
     /// Register a parameter with the given number of elements.
     /// Subsequent `accumulate` calls for this parameter must match `numel`.
     pub fn register(&mut self, name: &str, numel: usize) {
-        self.accumulators.insert(name.to_string(), vec![0.0f32; numel]);
-        tracing::debug!(event = "cpugradientbuffer_registered_numel", "CpuGradientBuffer: registered '{}' numel={}", name, numel);
+        self.accumulators
+            .insert(name.to_string(), vec![0.0f32; numel]);
+        tracing::debug!(
+            event = "cpugradientbuffer_registered_numel",
+            "CpuGradientBuffer: registered '{}' numel={}",
+            name,
+            numel
+        );
     }
 
     /// Add `grad` element-wise into the CPU accumulation buffer for `name`.
@@ -87,7 +93,12 @@ impl CpuGradientBuffer {
         for (dst, src) in buf.iter_mut().zip(grad.iter()) {
             *dst += src;
         }
-        tracing::debug!(event = "cpugradientbuffer_accumulated_elements", "CpuGradientBuffer: accumulated '{}' ({} elements)", name, grad.len());
+        tracing::debug!(
+            event = "cpugradientbuffer_accumulated_elements",
+            "CpuGradientBuffer: accumulated '{}' ({} elements)",
+            name,
+            grad.len()
+        );
         Ok(())
     }
 
@@ -95,7 +106,11 @@ impl CpuGradientBuffer {
     /// parameter gradients have been offloaded and accumulated for that batch.
     pub fn increment_micro_batch(&mut self) {
         self.micro_batch_count += 1;
-        tracing::debug!(event = "cpugradientbuffer_micro_batch_count", "CpuGradientBuffer: micro_batch_count={}", self.micro_batch_count);
+        tracing::debug!(
+            event = "cpugradientbuffer_micro_batch_count",
+            "CpuGradientBuffer: micro_batch_count={}",
+            self.micro_batch_count
+        );
     }
 
     /// Returns the current micro-batch accumulation count.
@@ -122,7 +137,9 @@ impl CpuGradientBuffer {
             }
             tracing::debug!(
                 "CpuGradientBuffer: normalized '{}' by 1/{} = {:.6}",
-                name, accumulation_steps, inv_k
+                name,
+                accumulation_steps,
+                inv_k
             );
         }
     }
@@ -141,7 +158,10 @@ impl CpuGradientBuffer {
             }
         }
         self.micro_batch_count = 0;
-        tracing::debug!(event = "cpugradientbuffer_reset", "CpuGradientBuffer: reset");
+        tracing::debug!(
+            event = "cpugradientbuffer_reset",
+            "CpuGradientBuffer: reset"
+        );
     }
 
     // ── Single-buffer async upload/download (original API) ───────────────────
@@ -173,14 +193,16 @@ impl CpuGradientBuffer {
         queue.submit(std::iter::once(encoder.finish()));
 
         // Use a oneshot channel to drive the async map.
-        let (tx, rx) = tokio::sync::oneshot::channel::<std::result::Result<(), wgpu::BufferAsyncError>>();
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<(), wgpu::BufferAsyncError>>();
         staging
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
 
-        device.poll(wgpu::PollType::wait_indefinitely())
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| crate::error::FerrisResError::Gpu(format!("poll error: {:?}", e)))?;
 
         rx.await
@@ -253,12 +275,21 @@ pub fn offload_gradients_to_cpu(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| {
-        FerrisResError::Device(format!("offload_gradients_to_cpu: poll failed: {:?}", e))
-    })?;
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| {
+            FerrisResError::Device(format!("offload_gradients_to_cpu: poll failed: {:?}", e))
+        })?;
     rx.recv()
-        .map_err(|e| FerrisResError::Device(format!("offload_gradients_to_cpu: channel error: {}", e)))?
-        .map_err(|e| FerrisResError::Device(format!("offload_gradients_to_cpu: map_async error: {:?}", e)))?;
+        .map_err(|e| {
+            FerrisResError::Device(format!("offload_gradients_to_cpu: channel error: {}", e))
+        })?
+        .map_err(|e| {
+            FerrisResError::Device(format!(
+                "offload_gradients_to_cpu: map_async error: {:?}",
+                e
+            ))
+        })?;
 
     let mapped = slice.get_mapped_range();
     let data: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&mapped)
@@ -268,7 +299,11 @@ pub fn offload_gradients_to_cpu(
     drop(mapped);
     staging.unmap();
 
-    tracing::debug!(event = "offload_gradients_to_cpu_read_f32", "offload_gradients_to_cpu: read {} f32 values", numel);
+    tracing::debug!(
+        event = "offload_gradients_to_cpu_read_f32",
+        "offload_gradients_to_cpu: read {} f32 values",
+        numel
+    );
     Ok(data)
 }
 
@@ -293,7 +328,11 @@ pub fn upload_gradients_from_cpu(
         )));
     }
     queue.write_buffer(target.buffer(), 0, bytemuck::cast_slice(data));
-    tracing::debug!(event = "upload_gradients_from_cpu_wrote_f32", "upload_gradients_from_cpu: wrote {} f32 values", data.len());
+    tracing::debug!(
+        event = "upload_gradients_from_cpu_wrote_f32",
+        "upload_gradients_from_cpu: wrote {} f32 values",
+        data.len()
+    );
     Ok(())
 }
 
@@ -385,4 +424,3 @@ mod tests {
         assert!((w2[2] - 5.0).abs() < 1e-6, "w2[2]={}", w2[2]);
     }
 }
-

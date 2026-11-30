@@ -40,7 +40,11 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// Create a minimal tool spec.
-    pub fn new(name: impl Into<String>, description: impl Into<String>, code: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        code: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
@@ -99,7 +103,8 @@ impl ToolSpec {
             } else if let Some(val) = trimmed.strip_prefix("category:") {
                 category = val.trim().to_string();
             } else if let Some(val) = trimmed.strip_prefix("tags:") {
-                tags = val.split(',')
+                tags = val
+                    .split(',')
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
                     .collect();
@@ -311,10 +316,7 @@ impl ToolCreationPipeline {
     ///
     /// Returns `Some(CreationAttempt)` if a [tool_create] block was found,
     /// `None` if no tool creation was requested.
-    pub fn process_creation(
-        &mut self,
-        model_output: &str,
-    ) -> Option<&CreationAttempt> {
+    pub fn process_creation(&mut self, model_output: &str) -> Option<&CreationAttempt> {
         let spec = ToolSpec::parse_from_output(model_output)?;
         self.create_tool(spec);
         self.attempts.last()
@@ -373,9 +375,7 @@ impl ToolCreationPipeline {
     pub fn format_refinement_prompt(&self, attempt: &CreationAttempt) -> String {
         let mut prompt = format!(
             "The tool '{}' failed validation (attempt {}, quality: {:.2}).\nErrors:\n",
-            attempt.spec.name,
-            attempt.attempt,
-            attempt.quality,
+            attempt.spec.name, attempt.attempt, attempt.quality,
         );
         for err in &attempt.errors {
             prompt.push_str(&format!("- {}\n", err));
@@ -396,11 +396,7 @@ impl ToolCreationPipeline {
     ///
     /// On failure, returns the error prompt for the model to retry.
     /// Returns `None` if the spec can't even be parsed.
-    pub fn create_with_refinement<F>(
-        &mut self,
-        spec: ToolSpec,
-        generate_fn: F,
-    ) -> CreationAttempt
+    pub fn create_with_refinement<F>(&mut self, spec: ToolSpec, generate_fn: F) -> CreationAttempt
     where
         F: Fn(&str) -> String,
     {
@@ -418,7 +414,9 @@ impl ToolCreationPipeline {
                 attempts += 1;
             } else {
                 // Model didn't produce a valid tool_create block
-                attempt.errors.push("Model did not produce a valid [tool_create] block in refinement".into());
+                attempt
+                    .errors
+                    .push("Model did not produce a valid [tool_create] block in refinement".into());
                 break;
             }
         }
@@ -537,7 +535,10 @@ impl ToolCreationPipeline {
                 name: "name".into(),
                 passed: false,
                 score: 0.0,
-                message: format!("Tool name '{}' contains invalid characters (use alphanumeric + underscore)", name),
+                message: format!(
+                    "Tool name '{}' contains invalid characters (use alphanumeric + underscore)",
+                    name
+                ),
             };
         }
 
@@ -882,7 +883,10 @@ Let me know if that works.
             ..Default::default()
         };
         let mut pipeline = ToolCreationPipeline::new(config);
-        let spec = make_spec("big_tool", "fn tool() { very long code that exceeds the limit }");
+        let spec = make_spec(
+            "big_tool",
+            "fn tool() { very long code that exceeds the limit }",
+        );
 
         let attempt = pipeline.create_tool(spec);
         assert!(!attempt.success);
@@ -891,11 +895,17 @@ Let me know if that works.
     #[test]
     fn test_create_tool_unsafe_code() {
         let mut pipeline = ToolCreationPipeline::default_pipeline();
-        let spec = make_spec("hack", "unsafe { std::fs::read_to_string(\"/etc/passwd\") }");
+        let spec = make_spec(
+            "hack",
+            "unsafe { std::fs::read_to_string(\"/etc/passwd\") }",
+        );
 
         let attempt = pipeline.create_tool(spec);
         assert!(!attempt.success);
-        assert!(attempt.errors.iter().any(|e| e.contains("forbidden") || e.contains("unsafe")));
+        assert!(attempt
+            .errors
+            .iter()
+            .any(|e| e.contains("forbidden") || e.contains("unsafe")));
     }
 
     #[test]
@@ -965,7 +975,9 @@ Let me know if that works.
         let spec = make_spec("refine_test", "{{{");
         let attempt = pipeline.create_with_refinement(spec, |_prompt| {
             // Simulate model returning a fixed tool
-            format!("[tool_create]\nname: refine_test\n---\nfn refine_test() {{ 42 }}\n[/tool_create]")
+            format!(
+                "[tool_create]\nname: refine_test\n---\nfn refine_test() {{ 42 }}\n[/tool_create]"
+            )
         });
 
         assert!(attempt.success);
@@ -982,7 +994,8 @@ Let me know if that works.
         let spec = make_spec("never_works", "unsafe { boom }");
         let attempt = pipeline.create_with_refinement(spec, |_prompt| {
             // Model keeps producing unsafe code
-            "[tool_create]\nname: never_works\n---\nunsafe { still_broken }\n[/tool_create]".to_string()
+            "[tool_create]\nname: never_works\n---\nunsafe { still_broken }\n[/tool_create]"
+                .to_string()
         });
 
         assert!(!attempt.success);

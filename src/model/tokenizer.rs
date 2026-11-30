@@ -31,7 +31,11 @@ impl SimpleTokenizer {
             vocab.push(token);
         }
 
-        tracing::info!(event = "simpletokenizer_created_with_vocab_size", "SimpleTokenizer created with vocab_size={}", vocab.len());
+        tracing::info!(
+            event = "simpletokenizer_created_with_vocab_size",
+            "SimpleTokenizer created with vocab_size={}",
+            vocab.len()
+        );
 
         Self {
             vocab,
@@ -90,25 +94,25 @@ impl BpeTokenizer {
         // Initialize with byte-level tokens
         let mut token_to_id = HashMap::new();
         let mut vocab = Vec::new();
-        
+
         // Special tokens
         let specials = ["<unk>", "<s>", "</s>", "<pad>"];
         for (i, tok) in specials.iter().enumerate() {
             token_to_id.insert(tok.to_string(), i as u32);
             vocab.push(tok.to_string());
         }
-        
+
         // Byte tokens
         for b in 0u8..=255u8 {
             let token = format!("{}", b as char);
             token_to_id.insert(token.clone(), vocab.len() as u32);
             vocab.push(token);
         }
-        
+
         let unk_id = 0;
         let eos_id = 2;
         let bos_id = 1;
-        
+
         Self {
             vocab,
             token_to_id,
@@ -119,17 +123,17 @@ impl BpeTokenizer {
             bos_id,
         }
     }
-    
+
     /// Create with default vocab size (32K)
     pub fn default_vocab() -> Self {
         Self::new(32000)
     }
-    
+
     /// Train tokenizer on text corpus (computes merges)
     pub fn train(&mut self, text: &str, max_merges: usize) {
         // Simple training: collect frequent pairs
         let mut pairs: HashMap<(u8, u8), usize> = HashMap::new();
-        
+
         // Count byte pairs
         for word in text.split_whitespace() {
             let bytes = word.as_bytes();
@@ -137,16 +141,16 @@ impl BpeTokenizer {
                 *pairs.entry((window[0], window[1])).or_insert(0) += 1;
             }
         }
-        
+
         // Sort by frequency and take top merges
         let mut sorted_pairs: Vec<_> = pairs.into_iter().collect();
         sorted_pairs.sort_by(|a, b| b.1.cmp(&a.1));
-        
+
         for ((b1, b2), _) in sorted_pairs.into_iter().take(max_merges) {
             let pair = (format!("{}", b1 as char), format!("{}", b2 as char));
             let pair_clone = pair.clone();
             self.merges.push(pair_clone);
-            
+
             // Add to vocab
             let merged = format!("{}{}", pair.0, pair.1);
             let merged_key = merged.clone();
@@ -156,19 +160,22 @@ impl BpeTokenizer {
                 self.vocab.push(merged);
             }
         }
-        
-        tracing::info!(event = "bpe_trained_with_merges_vocab_size", "BPE trained with {} merges, vocab size = {}", self.merges.len(), self.vocab.len());
+
+        tracing::info!(
+            event = "bpe_trained_with_merges_vocab_size",
+            "BPE trained with {} merges, vocab size = {}",
+            self.merges.len(),
+            self.vocab.len()
+        );
     }
-    
+
     /// Encode text to token IDs
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut tokens = Vec::new();
-        
+
         // Start with byte-level encoding
-        let mut current: Vec<String> = text.bytes()
-            .map(|b| format!("{}", b as char))
-            .collect();
-        
+        let mut current: Vec<String> = text.bytes().map(|b| format!("{}", b as char)).collect();
+
         // Apply merges (simplified - just greedy longest match)
         for (a, b) in &self.merges {
             let mut next = Vec::new();
@@ -184,7 +191,7 @@ impl BpeTokenizer {
             }
             current = next;
         }
-        
+
         // Convert to IDs
         for token in &current {
             if let Some(&id) = self.token_to_id.get(token) {
@@ -193,10 +200,10 @@ impl BpeTokenizer {
                 tokens.push(self.unk_id);
             }
         }
-        
+
         tokens
     }
-    
+
     /// Decode token IDs to text
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut bytes = Vec::new();
@@ -213,11 +220,11 @@ impl BpeTokenizer {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
-    
+
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
     }
-    
+
     pub fn eos_id(&self) -> u32 {
         self.eos_id
     }
@@ -246,29 +253,33 @@ impl DomainVocabulary {
             domain_offset: 0, // Will be set to base vocab size
         }
     }
-    
+
     /// Add domain-specific tokens (e.g., SMILES, gene sequences)
     pub fn extend(&mut self, tokens: Vec<String>) {
         if self.domain_offset == 0 {
             self.domain_offset = self.base_tokenizer.vocab_size() as u32;
         }
-        
+
         for token in tokens {
             if !self.domain_tokens.contains_key(&token) {
                 let id = self.domain_offset + self.domain_tokens.len() as u32;
                 self.domain_tokens.insert(token, id);
             }
         }
-        
-        tracing::info!(event = "domain_vocabulary_extended_with_tokens", "Domain vocabulary extended with {} tokens", self.domain_tokens.len());
+
+        tracing::info!(
+            event = "domain_vocabulary_extended_with_tokens",
+            "Domain vocabulary extended with {} tokens",
+            self.domain_tokens.len()
+        );
     }
-    
+
     /// Encode text with domain-specific token handling
     pub fn encode(&self, text: &str) -> Vec<u32> {
         // First try to match domain tokens
         let mut tokens = Vec::new();
         let mut remaining = text;
-        
+
         while !remaining.is_empty() {
             // Try longest domain token match first
             let mut matched = false;
@@ -280,7 +291,7 @@ impl DomainVocabulary {
                     break;
                 }
             }
-            
+
             if !matched {
                 // Fall back to base tokenizer
                 let base_ids = self.base_tokenizer.encode(remaining);
@@ -288,14 +299,14 @@ impl DomainVocabulary {
                 break;
             }
         }
-        
+
         tokens
     }
-    
+
     /// Decode with domain-specific token handling
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut result = String::new();
-        
+
         for &id in ids {
             if id >= self.domain_offset {
                 // Domain token — match by absolute ID
@@ -310,10 +321,10 @@ impl DomainVocabulary {
                 result.push('?');
             }
         }
-        
+
         result
     }
-    
+
     /// Get total vocabulary size (base + domain)
     pub fn total_vocab_size(&self) -> usize {
         self.base_tokenizer.vocab_size() + self.domain_tokens.len()
@@ -406,7 +417,6 @@ mod tests {
 ///   "added_tokens": [...], "normalizer": ..., "pre_tokenizer": ... }
 /// ```
 #[derive(Debug, Clone)]
-
 // ---------------------------------------------------------------------------
 // SentencePiece / HuggingFace Tokenizer
 // ---------------------------------------------------------------------------
@@ -430,12 +440,8 @@ impl HfTokenizer {
             .map_err(|e| format!("Failed to load tokenizer from {}: {}", path.display(), e))?;
 
         let vocab = inner.get_vocab(true);
-        let bos_id = vocab.get("<bos>")
-            .or_else(|| vocab.get("<s>"))
-            .copied();
-        let eos_id = vocab.get("<eos>")
-            .or_else(|| vocab.get("</s>"))
-            .copied();
+        let bos_id = vocab.get("<bos>").or_else(|| vocab.get("<s>")).copied();
+        let eos_id = vocab.get("<eos>").or_else(|| vocab.get("</s>")).copied();
         let pad_id = vocab.get("<pad>").copied();
         let unk_id = vocab.get("<unk>").copied();
 
@@ -447,16 +453,25 @@ impl HfTokenizer {
             "Loaded HfTokenizer via tokenizers crate"
         );
 
-        Ok(Self { inner, bos_id, eos_id, pad_id, unk_id })
+        Ok(Self {
+            inner,
+            bos_id,
+            eos_id,
+            pad_id,
+            unk_id,
+        })
     }
 
     /// Encode text to token IDs. Adds BOS if configured. Does NOT add EOS.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let encoding = self.inner.encode(text, false)
-            .unwrap_or_else(|e| {
-                tracing::warn!(event = "tokenizer_encode_error", "Encoding failed: {}, falling back to empty", e);
-                self.inner.encode("", false).unwrap()
-            });
+        let encoding = self.inner.encode(text, false).unwrap_or_else(|e| {
+            tracing::warn!(
+                event = "tokenizer_encode_error",
+                "Encoding failed: {}, falling back to empty",
+                e
+            );
+            self.inner.encode("", false).unwrap()
+        });
         let mut ids = encoding.get_ids().to_vec();
         // Add BOS if the tokenizer doesn't add it automatically
         if let Some(bos) = self.bos_id {
@@ -474,11 +489,10 @@ impl HfTokenizer {
 
     /// Decode token IDs back to text.
     pub fn decode(&self, ids: &[u32]) -> String {
-        self.inner.decode(ids, true)
-            .unwrap_or_else(|e| {
-                tracing::warn!(event = "tokenizer_decode_error", "Decoding failed: {}", e);
-                String::new()
-            })
+        self.inner.decode(ids, true).unwrap_or_else(|e| {
+            tracing::warn!(event = "tokenizer_decode_error", "Decoding failed: {}", e);
+            String::new()
+        })
     }
 
     /// Vocabulary size.
@@ -487,10 +501,18 @@ impl HfTokenizer {
     }
 
     /// Get special token IDs.
-    pub fn unk_id(&self) -> u32 { self.unk_id.unwrap_or(0) }
-    pub fn bos_id(&self) -> Option<u32> { self.bos_id }
-    pub fn eos_id(&self) -> Option<u32> { self.eos_id }
-    pub fn pad_id(&self) -> Option<u32> { self.pad_id }
+    pub fn unk_id(&self) -> u32 {
+        self.unk_id.unwrap_or(0)
+    }
+    pub fn bos_id(&self) -> Option<u32> {
+        self.bos_id
+    }
+    pub fn eos_id(&self) -> Option<u32> {
+        self.eos_id
+    }
+    pub fn pad_id(&self) -> Option<u32> {
+        self.pad_id
+    }
 }
 
 // Keep the old HfTokenizer as a fallback for environments without the tokenizers crate.
@@ -531,7 +553,11 @@ mod hf_tokenizer_tests {
             return;
         }
         let tok = tok.unwrap();
-        assert!(tok.vocab_size() >= 8, "vocab_size should be >= 8, got {}", tok.vocab_size());
+        assert!(
+            tok.vocab_size() >= 8,
+            "vocab_size should be >= 8, got {}",
+            tok.vocab_size()
+        );
         assert_eq!(tok.bos_id(), Some(1));
         assert_eq!(tok.eos_id(), Some(2));
 

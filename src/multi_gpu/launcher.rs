@@ -45,10 +45,7 @@ pub fn usable_adapters(listings: &[AdapterListing], allow_software: bool) -> Vec
 }
 
 /// Refuse a world size the host cannot satisfy, naming the count and adapters.
-pub fn check_capacity(
-    world_size: usize,
-    adapters: &[AdapterSlot],
-) -> Result<(), MultiGpuError> {
+pub fn check_capacity(world_size: usize, adapters: &[AdapterSlot]) -> Result<(), MultiGpuError> {
     if world_size == 0 {
         return Err(MultiGpuError::ZeroWorldSize);
     }
@@ -207,7 +204,9 @@ pub fn launch(
         }
     }
 
-    let deadline = options.child_timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = options
+        .child_timeout
+        .map(|timeout| Instant::now() + timeout);
     let launch_started = Instant::now();
     let mut exit_info: Vec<Option<(Option<i32>, bool)>> = vec![None; world_size];
     let mut failure: Option<(usize, String)> = None;
@@ -395,8 +394,8 @@ fn build_report(
 fn write_evidence(dir: &Path, report: &LaunchReport) -> Result<(), MultiGpuError> {
     for worker in &report.workers {
         let path = dir.join(format!("rank-{}.json", worker.rank));
-        let bytes =
-            serde_json::to_vec_pretty(worker).map_err(|err| MultiGpuError::Json(err.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(worker)
+            .map_err(|err| MultiGpuError::Json(err.to_string()))?;
         fs::write(&path, bytes).map_err(|source| MultiGpuError::Io {
             path: path.display().to_string(),
             source,
@@ -453,9 +452,7 @@ fn signal_group(pid: u32, signal: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        check_capacity, launch, usable_adapters, AdapterSlot, LaunchOptions,
-    };
+    use super::{check_capacity, launch, usable_adapters, AdapterSlot, LaunchOptions};
     use crate::compute::pipeline::AdapterListing;
     use crate::multi_gpu::error::MultiGpuError;
     use std::ffi::{OsStr, OsString};
@@ -528,8 +525,14 @@ mod tests {
         let adapters = vec![slot(0, "FakeGPU-A"), slot(1, "FakeGPU-B")];
         let err = check_capacity(3, &adapters).unwrap_err();
         let text = err.to_string();
-        assert!(text.contains("world size 3"), "must name the request: {text}");
-        assert!(text.contains("2 usable adapter"), "must name the count: {text}");
+        assert!(
+            text.contains("world size 3"),
+            "must name the request: {text}"
+        );
+        assert!(
+            text.contains("2 usable adapter"),
+            "must name the count: {text}"
+        );
         assert!(text.contains("FakeGPU-A") && text.contains("FakeGPU-B"));
         assert!(matches!(
             err,
@@ -644,10 +647,7 @@ mod tests {
     fn a_launcher_timeout_terminates_children() {
         let temp = TempDir::new("timeout");
         let adapters = vec![slot(0, "FakeGPU-A")];
-        let args = [
-            OsString::from("-c"),
-            OsString::from("sleep 30"),
-        ];
+        let args = [OsString::from("-c"), OsString::from("sleep 30")];
         let options = LaunchOptions::new(temp.path()).with_timeout(Duration::from_millis(200));
 
         let started = Instant::now();
@@ -683,11 +683,13 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan ICD; this host has one adapter, not two"]
     fn launcher_enumerates_this_hosts_adapters() {
-        let listings =
-            pollster::block_on(super::list_adapters()).expect("enumerate adapters");
+        let listings = pollster::block_on(super::list_adapters()).expect("enumerate adapters");
         let adapters = usable_adapters(&listings, false);
         for adapter in &adapters {
-            eprintln!("#{} {} selector={}", adapter.selector, adapter.name, adapter.selector);
+            eprintln!(
+                "#{} {} selector={}",
+                adapter.selector, adapter.name, adapter.selector
+            );
         }
         assert!(!adapters.is_empty(), "no usable adapter enumerated");
         assert!(adapters.iter().any(|a| a.name.contains("Intel")));

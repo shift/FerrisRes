@@ -2,8 +2,8 @@ pub mod gpu_tensor;
 
 pub use gpu_tensor::GpuTensor;
 
-use std::fmt::Debug;
 use serde::{Deserialize, Serialize};
+use std::fmt::Debug;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tensor<T: Clone + Debug> {

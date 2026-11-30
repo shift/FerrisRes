@@ -1,42 +1,48 @@
-pub mod optimizer;
-pub mod dataset;
-pub mod optimizer_scale;
-pub mod optimizer_adamem;
+pub mod async_offload;
+pub mod backward;
+pub mod bit_moe;
 pub mod checkpointing;
 pub mod cpu_offload;
-pub mod async_offload;
-pub mod lora;
+pub mod dataset;
+pub mod export;
+pub mod f32_trainer;
+pub mod gpu_train_loop;
+pub mod gpu_trainer;
 pub mod gradient_accum;
+pub mod lora;
+pub mod optimizer;
+pub mod optimizer_adamem;
+pub mod optimizer_scale;
 pub mod partial_backprop;
 pub mod qlora;
-pub mod tool_triggered_lora;
-pub mod backward;
 pub mod shadow_weights;
-pub mod bit_moe;
-pub mod f32_trainer;
-pub mod train_loop;
-pub mod export;
-pub mod gpu_trainer;
-pub mod gpu_train_loop;
 pub mod ternary;
+pub mod tool_triggered_lora;
+pub mod train_loop;
 
-pub use optimizer::{SgdOptimizer, AdamOptimizer, CrossEntropyLoss, WeightOptimizer, OptimizerHint, optimizer_for_profile};
+pub use async_offload::AsyncGradientOffload;
+pub use checkpointing::CheckpointStore;
+pub use cpu_offload::CpuGradientBuffer;
 pub use dataset::{
     load_dataset, load_dataset_with, ChatTemplate, DataFormat, DatasetError, DatasetIter,
     DatasetOptions, DatasetStats, Message, TrainingExample,
 };
-pub use optimizer_scale::ScaleOptimizer;
-pub use optimizer_adamem::AdaMeMOptimizer;
-pub use tool_triggered_lora::{ToolTriggeredLora, ToolTriggeredLoraConfig, StackedAdapter, FisherDiagonal, LearningEvent, ToolTriggeredLoraStats};
-pub use checkpointing::CheckpointStore;
-pub use cpu_offload::CpuGradientBuffer;
-pub use async_offload::AsyncGradientOffload;
 pub use lora::{LoraConfig, LoraLayer, LoraManager};
+pub use optimizer::{
+    optimizer_for_profile, AdamOptimizer, CrossEntropyLoss, OptimizerHint, SgdOptimizer,
+    WeightOptimizer,
+};
+pub use optimizer_adamem::AdaMeMOptimizer;
+pub use optimizer_scale::ScaleOptimizer;
 use std::fmt;
 use std::sync::Arc;
+pub use tool_triggered_lora::{
+    FisherDiagonal, LearningEvent, StackedAdapter, ToolTriggeredLora, ToolTriggeredLoraConfig,
+    ToolTriggeredLoraStats,
+};
 use wgpu::Device;
 
-use crate::compute::{BorrowedBufferPool, BlockCache, DeviceMemoryPhase};
+use crate::compute::{BlockCache, BorrowedBufferPool, DeviceMemoryPhase};
 use crate::device::profile::DeviceProfile;
 use crate::error::Result;
 
@@ -108,8 +114,7 @@ impl TrainingState {
         grad_size: usize,
         mem_usage_pct: f32,
     ) -> Result<Self> {
-        let depth =
-            AsyncGradientOffload::buffering_depth_for_profile(*profile, mem_usage_pct);
+        let depth = AsyncGradientOffload::buffering_depth_for_profile(*profile, mem_usage_pct);
         let offload = AsyncGradientOffload::new(Arc::clone(&device), grad_size, depth)?;
         Ok(Self {
             epoch: 0,
@@ -127,19 +132,32 @@ impl TrainingState {
         if loss < self.best_loss {
             self.best_loss = loss;
         }
-        tracing::debug!(event = "trainingstate_recorded_loss_best_loss", "TrainingState: recorded loss={:.6} best_loss={:.6}", loss, self.best_loss);
+        tracing::debug!(
+            event = "trainingstate_recorded_loss_best_loss",
+            "TrainingState: recorded loss={:.6} best_loss={:.6}",
+            loss,
+            self.best_loss
+        );
     }
 
     pub fn next_step(&mut self) {
         self.step += 1;
-        tracing::debug!(event = "trainingstate_step", "TrainingState: step -> {}", self.step);
+        tracing::debug!(
+            event = "trainingstate_step",
+            "TrainingState: step -> {}",
+            self.step
+        );
     }
 
     pub fn next_epoch(&mut self) {
         self.epoch += 1;
         self.step = 0;
         self.total_loss = 0.0;
-        tracing::info!(event = "trainingstate_epoch", "TrainingState: epoch -> {}", self.epoch);
+        tracing::info!(
+            event = "trainingstate_epoch",
+            "TrainingState: epoch -> {}",
+            self.epoch
+        );
     }
 
     pub fn avg_loss(&self) -> f32 {
@@ -172,10 +190,7 @@ impl TrainingState {
     /// provided cache and returns an empty `Vec`.
     ///
     /// Call this **before** the backward pass.
-    pub fn begin_training_step(
-        &mut self,
-        kv_cache: BlockCache,
-    ) -> Vec<crate::compute::GpuBuffer> {
+    pub fn begin_training_step(&mut self, kv_cache: BlockCache) -> Vec<crate::compute::GpuBuffer> {
         if self.borrowed_pool.is_enabled() {
             tracing::debug!(
                 "TrainingState: transitioning to Training phase (borrowed-buffer strategy active)"
@@ -196,19 +211,20 @@ impl TrainingState {
         hidden_dim: usize,
         cache_capacity: usize,
     ) -> Result<BlockCache> {
-        let device = self
-            .device
-            .clone()
-            .ok_or_else(|| crate::error::FerrisResError::Device(
+        let device = self.device.clone().ok_or_else(|| {
+            crate::error::FerrisResError::Device(
                 "TrainingState::end_training_step called without a device".into(),
-            ))?;
+            )
+        })?;
         if self.borrowed_pool.is_enabled() {
-            tracing::debug!(
-                "TrainingState: restoring KV cache (borrowed-buffer strategy)"
-            );
+            tracing::debug!("TrainingState: restoring KV cache (borrowed-buffer strategy)");
         }
-        self.borrowed_pool
-            .transition_to_inference(gradient_bufs, device, hidden_dim, cache_capacity)
+        self.borrowed_pool.transition_to_inference(
+            gradient_bufs,
+            device,
+            hidden_dim,
+            cache_capacity,
+        )
     }
 
     /// Returns the current memory phase of the borrowed-buffer pool.

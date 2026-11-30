@@ -89,7 +89,11 @@ impl L3Sanitizer {
 
     /// Create with custom pattern engine.
     pub fn with_patterns(patterns: PatternEngine, strategy: RedactionStrategy) -> Self {
-        Self { patterns, strategy, exclude_recognizers: Vec::new() }
+        Self {
+            patterns,
+            strategy,
+            exclude_recognizers: Vec::new(),
+        }
     }
 
     /// Add a recognizer to the exclusion list.
@@ -102,7 +106,8 @@ impl L3Sanitizer {
         let hits = self.patterns.scan(output);
 
         // Filter to PII-only hits (exclude injection heuristics)
-        let pii_hits: Vec<&PiiHit> = hits.iter()
+        let pii_hits: Vec<&PiiHit> = hits
+            .iter()
             .filter(|h| !self.exclude_recognizers.contains(&h.recognizer))
             .collect();
 
@@ -155,7 +160,8 @@ impl L3Sanitizer {
     pub fn redact_only(&self, output: &str, recognizers: &[&str]) -> L3RedactResult {
         let hits = self.patterns.scan(output);
 
-        let filtered: Vec<&PiiHit> = hits.iter()
+        let filtered: Vec<&PiiHit> = hits
+            .iter()
             .filter(|h| recognizers.contains(&h.recognizer.as_str()))
             .collect();
 
@@ -200,12 +206,15 @@ impl L3Sanitizer {
     /// Check if output contains any redactable PII.
     pub fn contains_pii(&self, output: &str) -> bool {
         let hits = self.patterns.scan(output);
-        hits.iter().any(|h| !self.exclude_recognizers.contains(&h.recognizer))
+        hits.iter()
+            .any(|h| !self.exclude_recognizers.contains(&h.recognizer))
     }
 }
 
 impl Default for L3Sanitizer {
-    fn default() -> Self { Self::new(RedactionStrategy::Replace) }
+    fn default() -> Self {
+        Self::new(RedactionStrategy::Replace)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +263,10 @@ mod tests {
     fn test_l3_redact_multiple() {
         let sanitizer = L3Sanitizer::new(RedactionStrategy::Replace);
         let result = sanitizer.redact("Email a@b.com and SSN 123-45-6789");
-        assert!(result.redaction_count >= 2, "Should detect both email and SSN");
+        assert!(
+            result.redaction_count >= 2,
+            "Should detect both email and SSN"
+        );
         assert!(!result.redacted.contains("a@b.com"));
         assert!(!result.redacted.contains("123-45-6789"));
     }
@@ -282,10 +294,7 @@ mod tests {
     #[test]
     fn test_l3_redact_only() {
         let sanitizer = L3Sanitizer::default();
-        let result = sanitizer.redact_only(
-            "Email a@b.com and SSN 123-45-6789",
-            &["email"],
-        );
+        let result = sanitizer.redact_only("Email a@b.com and SSN 123-45-6789", &["email"]);
         // Only email should be redacted
         assert!(!result.redacted.contains("a@b.com"));
         assert!(result.redacted.contains("123-45-6789"));

@@ -60,16 +60,18 @@ pub trait Source {
 
 /// Construct the adapter for a plan source and acquire it.
 pub fn acquire(spec: &SourceSpec, cache: &Path) -> Result<AcquiredSource> {
-    let revision =
-        spec.revision.as_deref().map(str::trim).filter(|value| !value.is_empty()).with_context(
-            || {
-                format!(
-                    "source '{}' ({}) is missing a revision; every source must pin one",
-                    spec.id,
-                    spec.kind.as_str()
-                )
-            },
-        )?;
+    let revision = spec
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .with_context(|| {
+            format!(
+                "source '{}' ({}) is missing a revision; every source must pin one",
+                spec.id,
+                spec.kind.as_str()
+            )
+        })?;
 
     match spec.kind {
         SourceKind::Local => LocalSource {
@@ -148,7 +150,11 @@ impl Source for LocalSource {
 
     fn acquire(&self, _cache: &Path) -> Result<AcquiredSource> {
         if !self.path.exists() {
-            bail!("local source '{}' path does not exist: {}", self.id, self.path.display());
+            bail!(
+                "local source '{}' path does not exist: {}",
+                self.id,
+                self.path.display()
+            );
         }
         Ok(AcquiredSource {
             id: self.id.clone(),
@@ -233,16 +239,29 @@ impl Source for GitSource {
 fn clone_into_cache(id: &str, url: &str, revision: &str, cache: &Path, dir: &Path) -> Result<()> {
     fs::create_dir_all(cache)
         .with_context(|| format!("cannot create source cache {}", cache.display()))?;
-    let nonce =
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_nanos()).unwrap_or(0);
-    let tmp = cache.join(format!(".tmp-git-{}-{}-{nonce}", slug(id), std::process::id()));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let tmp = cache.join(format!(
+        ".tmp-git-{}-{}-{nonce}",
+        slug(id),
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp);
 
     let result = (|| -> Result<()> {
         run_git(
             id,
             None,
-            &["clone", "--quiet", "--no-checkout", "--", url, &tmp.to_string_lossy()],
+            &[
+                "clone",
+                "--quiet",
+                "--no-checkout",
+                "--",
+                url,
+                &tmp.to_string_lossy(),
+            ],
         )?;
         checkout(id, &tmp, revision)?;
         Ok(())
@@ -262,7 +281,11 @@ fn clone_into_cache(id: &str, url: &str, revision: &str, cache: &Path, dir: &Pat
 }
 
 fn checkout(id: &str, dir: &Path, revision: &str) -> Result<()> {
-    run_git(id, Some(dir), &["checkout", "--quiet", "--detach", revision])
+    run_git(
+        id,
+        Some(dir),
+        &["checkout", "--quiet", "--detach", revision],
+    )
 }
 
 fn run_git(id: &str, dir: Option<&Path>, args: &[&str]) -> Result<()> {
@@ -298,7 +321,10 @@ fn git_command(id: &str, dir: Option<&Path>, args: &[&str]) -> Result<std::proce
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }
-    command.args(args).output().with_context(|| format!("git source '{}' cannot run git", id))
+    command
+        .args(args)
+        .output()
+        .with_context(|| format!("git source '{}' cannot run git", id))
 }
 
 fn is_commit_hash(value: &str) -> bool {
@@ -334,7 +360,10 @@ impl Source for HfSource {
 
     fn acquire(&self, cache: &Path) -> Result<AcquiredSource> {
         if self.files.is_empty() {
-            bail!("hf source '{}' names no files; list every file and its sha256", self.id);
+            bail!(
+                "hf source '{}' names no files; list every file and its sha256",
+                self.id
+            );
         }
 
         // A gated source needs a credential even before the location is known.
@@ -394,7 +423,11 @@ impl HfSource {
                     got
                 );
             }
-            acquired.push(AcquiredFile { rel_path: file.path.clone(), path, sha256: got });
+            acquired.push(AcquiredFile {
+                rel_path: file.path.clone(),
+                path,
+                sha256: got,
+            });
         }
         Ok(AcquiredSource {
             id: self.id.clone(),
@@ -458,7 +491,11 @@ impl HfSource {
                 );
             }
             fs::write(&dest, &bytes).with_context(|| format!("cannot write {}", dest.display()))?;
-            acquired.push(AcquiredFile { rel_path: file.path.clone(), path: dest, sha256: got });
+            acquired.push(AcquiredFile {
+                rel_path: file.path.clone(),
+                path: dest,
+                sha256: got,
+            });
         }
 
         Ok(AcquiredSource {
@@ -506,7 +543,11 @@ fn cached_files(
         if !got.eq_ignore_ascii_case(&file.sha256) {
             return Ok(None);
         }
-        acquired.push(AcquiredFile { rel_path: file.path.clone(), path, sha256: got });
+        acquired.push(AcquiredFile {
+            rel_path: file.path.clone(),
+            path,
+            sha256: got,
+        });
     }
     Ok(Some(acquired))
 }
@@ -569,7 +610,11 @@ fn relative_path(id: &str, raw: &str) -> Result<PathBuf> {
             Component::Normal(part) => path.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("hf source '{}' file '{}' must stay inside its store", id, raw)
+                bail!(
+                    "hf source '{}' file '{}' must stay inside its store",
+                    id,
+                    raw
+                )
             }
         }
     }
@@ -612,7 +657,10 @@ mod tests {
             redact_credentials("ssh://git@github.com/org/repo.git"),
             "ssh://***@github.com/org/repo.git"
         );
-        assert_eq!(redact_credentials("https://example.com/a"), "https://example.com/a");
+        assert_eq!(
+            redact_credentials("https://example.com/a"),
+            "https://example.com/a"
+        );
         assert_eq!(redact_credentials("file:///tmp/store"), "file:///tmp/store");
     }
 

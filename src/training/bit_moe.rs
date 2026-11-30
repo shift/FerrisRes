@@ -11,9 +11,9 @@
 //!   - Router (FP32):   1536 × 4 × 4 bytes = ~24 KB
 //!   Total per layer:   ~678 MB training, ~226 MB inference
 
-use half::bf16;
 use crate::model::cpu_moe::TernaryExpert;
 use crate::model::ternary::ternary_matmul;
+use half::bf16;
 
 /// Scale synchronization strategy for a MoE layer's experts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,7 +113,14 @@ impl BitExpert {
         } else {
             None
         };
-        Self { ternary, packed, scale, shadow, rows, cols }
+        Self {
+            ternary,
+            packed,
+            scale,
+            shadow,
+            rows,
+            cols,
+        }
     }
 
     /// Forward using stored ternary (inference/LoRA mode).
@@ -126,14 +133,24 @@ impl BitExpert {
     pub fn forward_ste(&self, input: &[f32], seq: usize, layer_alpha: f32) -> Vec<f32> {
         if let Some(ref shadow) = self.shadow {
             // On-the-fly quantize shadow → ternary using layer α
-            let q: Vec<i8> = shadow.iter().map(|&s| {
-                let v = s.to_f32();
-                if layer_alpha < 1e-10 { 0 }
-                else {
-                    let n = v / layer_alpha;
-                    if n > 0.5 { 1 } else if n < -0.5 { -1 } else { 0 }
-                }
-            }).collect();
+            let q: Vec<i8> = shadow
+                .iter()
+                .map(|&s| {
+                    let v = s.to_f32();
+                    if layer_alpha < 1e-10 {
+                        0
+                    } else {
+                        let n = v / layer_alpha;
+                        if n > 0.5 {
+                            1
+                        } else if n < -0.5 {
+                            -1
+                        } else {
+                            0
+                        }
+                    }
+                })
+                .collect();
             ternary_matmul(&q, layer_alpha, input, self.rows, self.cols, seq)
         } else {
             self.forward_ternary(input, seq)
@@ -156,10 +173,22 @@ impl BitMoELayer {
     pub fn from_cpu_moe(moe: &crate::model::cpu_moe::CpuMoELayer) -> Self {
         Self {
             gate_weights: moe.gate_weights.clone(),
-            expert_gate: moe.expert_gate.iter().map(BitExpert::from_ternary_expert).collect(),
-            expert_up: moe.expert_up.iter().map(BitExpert::from_ternary_expert).collect(),
-            expert_down: moe.expert_down.iter().map(BitExpert::from_ternary_expert).collect(),
-            ple_input_gate: None,  // PLE comes from CpuBlockAttnResLayer, not CpuMoELayer
+            expert_gate: moe
+                .expert_gate
+                .iter()
+                .map(BitExpert::from_ternary_expert)
+                .collect(),
+            expert_up: moe
+                .expert_up
+                .iter()
+                .map(BitExpert::from_ternary_expert)
+                .collect(),
+            expert_down: moe
+                .expert_down
+                .iter()
+                .map(BitExpert::from_ternary_expert)
+                .collect(),
+            ple_input_gate: None, // PLE comes from CpuBlockAttnResLayer, not CpuMoELayer
             ple_projection: None,
             alpha: 1.0, // Will be computed from shadows when STE starts
             hidden_dim: moe.hidden_dim,
@@ -181,8 +210,12 @@ impl BitMoELayer {
         ];
         for expert_list in experts {
             for expert in expert_list.iter_mut() {
-                if expert.shadow.is_some() { continue; }
-                let shadow: Vec<bf16> = expert.ternary.iter()
+                if expert.shadow.is_some() {
+                    continue;
+                }
+                let shadow: Vec<bf16> = expert
+                    .ternary
+                    .iter()
                     .map(|&t| bf16::from_f32(t as f32 * expert.scale))
                     .collect();
                 expert.shadow = Some(shadow);
@@ -192,7 +225,9 @@ impl BitMoELayer {
         for ple in [&mut self.ple_input_gate, &mut self.ple_projection].iter_mut() {
             if let Some(ref mut expert) = ple {
                 if expert.shadow.is_none() {
-                    let shadow: Vec<bf16> = expert.ternary.iter()
+                    let shadow: Vec<bf16> = expert
+                        .ternary
+                        .iter()
                         .map(|&t| bf16::from_f32(t as f32 * expert.scale))
                         .collect();
                     expert.shadow = Some(shadow);
@@ -208,7 +243,8 @@ impl BitMoELayer {
     /// This ensures the quantization grid is consistent — expert specialization
     /// comes from the ternary pattern, not scale differences.
     pub fn recompute_alpha(&mut self) {
-        let all_experts: Vec<&Vec<BitExpert>> = vec![&self.expert_gate, &self.expert_up, &self.expert_down];
+        let all_experts: Vec<&Vec<BitExpert>> =
+            vec![&self.expert_gate, &self.expert_up, &self.expert_down];
         let mut total_abs: f64 = 0.0;
         let mut count: usize = 0;
 
@@ -226,7 +262,10 @@ impl BitMoELayer {
         // Include PLE projections in block-wide α reduction.
         // Gemma 4 E2B's PLE adapts representation intensity to layer depth —
         // separating α would break the "Effective 2B" scaling behavior.
-        for ple in [&self.ple_input_gate, &self.ple_projection].iter().filter_map(|&x| x.as_ref()) {
+        for ple in [&self.ple_input_gate, &self.ple_projection]
+            .iter()
+            .filter_map(|&x| x.as_ref())
+        {
             if let Some(ref shadow) = ple.shadow {
                 for s in shadow.iter() {
                     total_abs += s.to_f32().abs() as f64;
@@ -250,16 +289,31 @@ impl BitMoELayer {
             ScaleSync::PerBlock => {
                 // Use synchronized α for all experts
                 let alpha = self.alpha;
-                for expert in self.expert_gate.iter_mut().chain(self.expert_up.iter_mut()).chain(self.expert_down.iter_mut()) {
+                for expert in self
+                    .expert_gate
+                    .iter_mut()
+                    .chain(self.expert_up.iter_mut())
+                    .chain(self.expert_down.iter_mut())
+                {
                     if let Some(ref shadow) = expert.shadow {
-                        expert.ternary = shadow.iter().map(|&s| {
-                            let v = s.to_f32();
-                            if alpha < 1e-10 { 0 }
-                            else {
-                                let n = v / alpha;
-                                if n > 0.5 { 1 } else if n < -0.5 { -1 } else { 0 }
-                            }
-                        }).collect();
+                        expert.ternary = shadow
+                            .iter()
+                            .map(|&s| {
+                                let v = s.to_f32();
+                                if alpha < 1e-10 {
+                                    0
+                                } else {
+                                    let n = v / alpha;
+                                    if n > 0.5 {
+                                        1
+                                    } else if n < -0.5 {
+                                        -1
+                                    } else {
+                                        0
+                                    }
+                                }
+                            })
+                            .collect();
                         expert.scale = alpha;
                         expert.packed = crate::model::ternary::pack_ternary(&expert.ternary);
                     }
@@ -267,18 +321,33 @@ impl BitMoELayer {
             }
             ScaleSync::PerExpert => {
                 // Each expert recomputes its own α
-                for expert in self.expert_gate.iter_mut().chain(self.expert_up.iter_mut()).chain(self.expert_down.iter_mut()) {
+                for expert in self
+                    .expert_gate
+                    .iter_mut()
+                    .chain(self.expert_up.iter_mut())
+                    .chain(self.expert_down.iter_mut())
+                {
                     if let Some(ref shadow) = expert.shadow {
                         let sum: f32 = shadow.iter().map(|s| s.to_f32().abs()).sum();
                         let local_alpha = sum / shadow.len() as f32;
-                        expert.ternary = shadow.iter().map(|&s| {
-                            let v = s.to_f32();
-                            if local_alpha < 1e-10 { 0 }
-                            else {
-                                let n = v / local_alpha;
-                                if n > 0.5 { 1 } else if n < -0.5 { -1 } else { 0 }
-                            }
-                        }).collect();
+                        expert.ternary = shadow
+                            .iter()
+                            .map(|&s| {
+                                let v = s.to_f32();
+                                if local_alpha < 1e-10 {
+                                    0
+                                } else {
+                                    let n = v / local_alpha;
+                                    if n > 0.5 {
+                                        1
+                                    } else if n < -0.5 {
+                                        -1
+                                    } else {
+                                        0
+                                    }
+                                }
+                            })
+                            .collect();
                         expert.scale = local_alpha;
                         expert.packed = crate::model::ternary::pack_ternary(&expert.ternary);
                     }
@@ -289,21 +358,36 @@ impl BitMoELayer {
 
     /// Drop all shadow weights — convert to inference-only mode.
     pub fn drop_shadows(&mut self) {
-        for expert in self.expert_gate.iter_mut().chain(self.expert_up.iter_mut()).chain(self.expert_down.iter_mut()) {
+        for expert in self
+            .expert_gate
+            .iter_mut()
+            .chain(self.expert_up.iter_mut())
+            .chain(self.expert_down.iter_mut())
+        {
             expert.shadow = None;
         }
     }
 
     /// Total shadow memory across all experts (bytes).
     pub fn total_shadow_memory(&self) -> usize {
-        let experts: Vec<&Vec<BitExpert>> = vec![&self.expert_gate, &self.expert_up, &self.expert_down];
-        experts.iter().flat_map(|e| e.iter()).map(|e| e.shadow_memory()).sum()
+        let experts: Vec<&Vec<BitExpert>> =
+            vec![&self.expert_gate, &self.expert_up, &self.expert_down];
+        experts
+            .iter()
+            .flat_map(|e| e.iter())
+            .map(|e| e.shadow_memory())
+            .sum()
     }
 
     /// Total base memory across all experts (bytes).
     pub fn total_base_memory(&self) -> usize {
-        let experts: Vec<&Vec<BitExpert>> = vec![&self.expert_gate, &self.expert_up, &self.expert_down];
-        experts.iter().flat_map(|e| e.iter()).map(|e| e.base_memory()).sum()
+        let experts: Vec<&Vec<BitExpert>> =
+            vec![&self.expert_gate, &self.expert_up, &self.expert_down];
+        experts
+            .iter()
+            .flat_map(|e| e.iter())
+            .map(|e| e.base_memory())
+            .sum()
     }
 
     /// Whether this layer has shadow weights (STE mode).
@@ -328,18 +412,24 @@ mod tests {
 
         BitMoELayer {
             gate_weights,
-            expert_gate: (0..ne).map(|e| {
-                let w = make_weights(e as f32, id * hd);
-                BitExpert::from_fp32(&w, id, hd, false)
-            }).collect(),
-            expert_up: (0..ne).map(|e| {
-                let w = make_weights(e as f32 + 0.5, id * hd);
-                BitExpert::from_fp32(&w, id, hd, false)
-            }).collect(),
-            expert_down: (0..ne).map(|e| {
-                let w = make_weights(e as f32 + 1.0, hd * id);
-                BitExpert::from_fp32(&w, hd, id, false)
-            }).collect(),
+            expert_gate: (0..ne)
+                .map(|e| {
+                    let w = make_weights(e as f32, id * hd);
+                    BitExpert::from_fp32(&w, id, hd, false)
+                })
+                .collect(),
+            expert_up: (0..ne)
+                .map(|e| {
+                    let w = make_weights(e as f32 + 0.5, id * hd);
+                    BitExpert::from_fp32(&w, id, hd, false)
+                })
+                .collect(),
+            expert_down: (0..ne)
+                .map(|e| {
+                    let w = make_weights(e as f32 + 1.0, hd * id);
+                    BitExpert::from_fp32(&w, hd, id, false)
+                })
+                .collect(),
             ple_input_gate: None,
             ple_projection: None,
             alpha: 1.0,
@@ -381,8 +471,12 @@ mod tests {
         // Expert scales should be set to layer alpha after requantize
         moe.requantize_all();
         for e in &moe.expert_gate {
-            assert!((e.scale - alpha).abs() < 1e-6,
-                "Expert scale {} should match layer alpha {}", e.scale, alpha);
+            assert!(
+                (e.scale - alpha).abs() < 1e-6,
+                "Expert scale {} should match layer alpha {}",
+                e.scale,
+                alpha
+            );
         }
     }
 
@@ -402,7 +496,12 @@ mod tests {
         // With per-expert sync, scales should differ
         let s0 = moe.expert_gate[0].scale;
         let s1 = moe.expert_gate[1].scale;
-        assert!(s0 > s1, "Expert 0 scale ({}) should be > expert 1 ({})", s0, s1);
+        assert!(
+            s0 > s1,
+            "Expert 0 scale ({}) should be > expert 1 ({})",
+            s0,
+            s1
+        );
     }
 
     #[test]
@@ -439,7 +538,12 @@ mod tests {
 
         // Should be close (not exact due to bf16 round-trip)
         for (a, b) in out_ternary.iter().zip(out_ste.iter()) {
-            assert!((a - b).abs() < 0.1, "STE and ternary outputs should be close: {} vs {}", a, b);
+            assert!(
+                (a - b).abs() < 0.1,
+                "STE and ternary outputs should be close: {} vs {}",
+                a,
+                b
+            );
         }
     }
 }

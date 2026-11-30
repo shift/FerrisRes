@@ -179,7 +179,9 @@ pub fn verify(dir: &Path) -> Result<VerifySummary> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let hash = parts.next().with_context(|| format!("SHA256SUMS is malformed: {line}"))?;
+        let hash = parts
+            .next()
+            .with_context(|| format!("SHA256SUMS is malformed: {line}"))?;
         let file = parts
             .next()
             .with_context(|| format!("SHA256SUMS is malformed: {line}"))?
@@ -260,7 +262,11 @@ pub fn sample(dir: &Path, n: usize, split: Option<Split>) -> Result<SampleOutput
     };
     let mut rng = StdRng::seed_from_u64(manifest.corpus.seed ^ salt);
     let max_offset = available.saturating_sub(take as u64);
-    let offset = if max_offset == 0 { 0 } else { rng.gen_range(0..=max_offset) };
+    let offset = if max_offset == 0 {
+        0
+    } else {
+        rng.gen_range(0..=max_offset)
+    };
 
     let start = (offset * 2) as usize;
     let end = start + take * 2;
@@ -271,5 +277,11 @@ pub fn sample(dir: &Path, n: usize, split: Option<Split>) -> Result<SampleOutput
     let text =
         SimpleTokenizer::new().decode(&ids.iter().map(|id| *id as u32).collect::<Vec<u32>>());
 
-    Ok(SampleOutput { split: chosen.split, file: chosen.file.clone(), offset, ids, text })
+    Ok(SampleOutput {
+        split: chosen.split,
+        file: chosen.file.clone(),
+        offset,
+        ids,
+        text,
+    })
 }

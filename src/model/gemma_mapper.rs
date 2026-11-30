@@ -34,7 +34,7 @@ pub struct CpuMoELayer {
     pub gate_weights: Vec<f32>,
     pub gate_bias: Vec<f32>,
     /// Expert weights: each expert has up_proj [intermediate × hidden] and down_proj [hidden × intermediate].
-    pub expert_up: Vec<Vec<f32>>,   // [num_experts][intermediate * hidden]
+    pub expert_up: Vec<Vec<f32>>, // [num_experts][intermediate * hidden]
     pub expert_down: Vec<Vec<f32>>, // [num_experts][hidden * intermediate]
     /// Expert gate projections (SwiGLU): [intermediate × hidden].
     pub expert_gate: Vec<Vec<f32>>, // [num_experts][intermediate * hidden]
@@ -47,7 +47,12 @@ pub struct CpuMoELayer {
 }
 
 impl CpuMoELayer {
-    pub fn new(hidden_dim: usize, intermediate_dim: usize, num_experts: usize, top_k: usize) -> Self {
+    pub fn new(
+        hidden_dim: usize,
+        intermediate_dim: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) -> Self {
         let gate_weights = vec![0.0; num_experts * hidden_dim];
         let gate_bias = vec![0.0; num_experts];
         let expert_up = (0..num_experts)
@@ -92,7 +97,9 @@ impl CpuMoELayer {
                 let expert_idx = selected_experts[t * self.top_k + k_idx];
                 let weight = expert_weights[t * self.top_k + k_idx];
 
-                if weight.abs() < 1e-8 { continue; }
+                if weight.abs() < 1e-8 {
+                    continue;
+                }
 
                 // Expert FFN: SwiGLU(gate(x) * up(x)) → down
                 let token = &input[t * h..(t + 1) * h];
@@ -136,9 +143,7 @@ impl CpuMoELayer {
 
             // Find top-k indices
             let mut indices: Vec<usize> = (0..self.num_experts).collect();
-            indices.sort_by(|&a, &b| {
-                token_logits[b].partial_cmp(&token_logits[a]).unwrap()
-            });
+            indices.sort_by(|&a, &b| token_logits[b].partial_cmp(&token_logits[a]).unwrap());
 
             // Softmax over top-k
             let mut max_logit = f32::NEG_INFINITY;
@@ -221,11 +226,15 @@ impl CpuMoELayer {
 
         // Simplified: coefficient of variation of expert usage
         let mean_count = seq_len as f32 * self.top_k as f32 / self.num_experts as f32;
-        if mean_count == 0.0 { return 0.0; }
+        if mean_count == 0.0 {
+            return 0.0;
+        }
 
-        let variance: f32 = expert_counts.iter()
+        let variance: f32 = expert_counts
+            .iter()
             .map(|&c| (c - mean_count) * (c - mean_count))
-            .sum::<f32>() / self.num_experts as f32;
+            .sum::<f32>()
+            / self.num_experts as f32;
 
         variance / (mean_count * mean_count)
     }
@@ -233,11 +242,13 @@ impl CpuMoELayer {
     /// Number of parameters in the MoE layer.
     pub fn num_params(&self) -> usize {
         let gate = self.gate_weights.len() + self.gate_bias.len();
-        let expert = self.num_experts * (
-            self.intermediate_dim * self.hidden_dim +  // up
+        let expert = self.num_experts
+            * (
+                self.intermediate_dim * self.hidden_dim +  // up
             self.hidden_dim * self.intermediate_dim +   // down
-            self.intermediate_dim * self.hidden_dim     // gate
-        );
+            self.intermediate_dim * self.hidden_dim
+                // gate
+            );
         gate + expert
     }
 }
@@ -352,7 +363,12 @@ impl BlockSummaryLayer {
         let hd = self.hidden_dim;
         let nq = self.num_summary_queries;
         let num_tokens = block_tokens.len() / hd;
-        assert!(num_tokens > 0, "Block tokens too small: need at least 1 token ({} elements, hidden_dim={})", block_tokens.len(), hd);
+        assert!(
+            num_tokens > 0,
+            "Block tokens too small: need at least 1 token ({} elements, hidden_dim={})",
+            block_tokens.len(),
+            hd
+        );
 
         // 1. Project queries: Q = summary_queries × query_proj
         let mut queries = vec![0.0; nq * hd];
@@ -465,7 +481,9 @@ impl BlockSummaryLayer {
 
     /// Number of trainable parameters.
     pub fn num_trainable_params(&self) -> usize {
-        if !self.trainable { return 0; }
+        if !self.trainable {
+            return 0;
+        }
         self.summary_queries.len() +
         self.query_proj.len() +
         self.out_proj.len() +
@@ -476,7 +494,9 @@ impl BlockSummaryLayer {
 
     /// Export trainable weights.
     pub fn export_trainable(&self) -> Vec<f32> {
-        if !self.trainable { return vec![]; }
+        if !self.trainable {
+            return vec![];
+        }
         let mut w = Vec::new();
         w.extend_from_slice(&self.summary_queries);
         w.extend_from_slice(&self.query_proj);
@@ -489,26 +509,33 @@ impl BlockSummaryLayer {
 
     /// Import trainable weights.
     pub fn import_trainable(&mut self, weights: &[f32]) {
-        if !self.trainable { return; }
+        if !self.trainable {
+            return;
+        }
         let expected = self.num_trainable_params();
         assert_eq!(weights.len(), expected);
         let mut offset = 0;
         let sq_len = self.summary_queries.len();
-        self.summary_queries.copy_from_slice(&weights[offset..offset + sq_len]);
+        self.summary_queries
+            .copy_from_slice(&weights[offset..offset + sq_len]);
         offset += sq_len;
         let qp_len = self.query_proj.len();
-        self.query_proj.copy_from_slice(&weights[offset..offset + qp_len]);
+        self.query_proj
+            .copy_from_slice(&weights[offset..offset + qp_len]);
         offset += qp_len;
         let op_len = self.out_proj.len();
-        self.out_proj.copy_from_slice(&weights[offset..offset + op_len]);
+        self.out_proj
+            .copy_from_slice(&weights[offset..offset + op_len]);
         offset += op_len;
         self.bridge_weight = weights[offset];
         offset += 1;
         let nw_len = self.norm_weight.len();
-        self.norm_weight.copy_from_slice(&weights[offset..offset + nw_len]);
+        self.norm_weight
+            .copy_from_slice(&weights[offset..offset + nw_len]);
         offset += nw_len;
         let nb_len = self.norm_bias.len();
-        self.norm_bias.copy_from_slice(&weights[offset..offset + nb_len]);
+        self.norm_bias
+            .copy_from_slice(&weights[offset..offset + nb_len]);
     }
 }
 
@@ -564,12 +591,18 @@ impl Gemma4Config {
         let val: serde_json::Value = serde_json::from_str(&json_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let tc = val.get("text_config")
+        let tc = val
+            .get("text_config")
             .ok_or_else(|| "config.json missing 'text_config'".to_string())?;
 
-        let layer_types = tc.get("layer_types")
+        let layer_types = tc
+            .get("layer_types")
             .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
 
         // RoPE parameters — may be nested under rope_parameters
@@ -593,24 +626,57 @@ impl Gemma4Config {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
 
-        let global_head_dim = tc.get("global_head_dim")
+        let global_head_dim = tc
+            .get("global_head_dim")
             .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| {
-                tc.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(256)
-            }) as usize;
+            .unwrap_or_else(|| tc.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(256))
+            as usize;
 
-        let hidden_size = tc.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(1536) as usize;
+        let hidden_size = tc
+            .get("hidden_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1536) as usize;
         let head_dim = tc.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
-        let num_heads = tc.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-        let num_kv_heads = tc.get("num_key_value_heads").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-        let num_layers = tc.get("num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(35) as usize;
-        let vocab_size = tc.get("vocab_size").and_then(|v| v.as_u64()).unwrap_or(262144) as usize;
-        let intermediate_dim = tc.get("intermediate_size").and_then(|v| v.as_u64()).unwrap_or(6144) as usize;
-        let sliding_window = tc.get("sliding_window").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
-        let max_pos = tc.get("max_position_embeddings").and_then(|v| v.as_u64()).unwrap_or(131072) as usize;
-        let final_logit_softcapping = tc.get("final_logit_softcapping").and_then(|v| v.as_f64()).map(|v| v as f32);
-        let hidden_size_per_layer_input = tc.get("hidden_size_per_layer_input").and_then(|v| v.as_u64()).map(|v| v as usize);
-        let enable_moe = tc.get("enable_moe_block").and_then(|v| v.as_bool()).unwrap_or(false);
+        let num_heads = tc
+            .get("num_attention_heads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8) as usize;
+        let num_kv_heads = tc
+            .get("num_key_value_heads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as usize;
+        let num_layers = tc
+            .get("num_hidden_layers")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(35) as usize;
+        let vocab_size = tc
+            .get("vocab_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(262144) as usize;
+        let intermediate_dim = tc
+            .get("intermediate_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(6144) as usize;
+        let sliding_window = tc
+            .get("sliding_window")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(512) as usize;
+        let max_pos = tc
+            .get("max_position_embeddings")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(131072) as usize;
+        let final_logit_softcapping = tc
+            .get("final_logit_softcapping")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let hidden_size_per_layer_input = tc
+            .get("hidden_size_per_layer_input")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let enable_moe = tc
+            .get("enable_moe_block")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let moe_layers = if enable_moe {
             // If MoE enabled, collect layer indices (would need expert config)
@@ -639,7 +705,8 @@ impl Gemma4Config {
             rope_theta_sliding,
             rope_theta_full,
             partial_rotary_factor_full,
-            num_kv_shared_layers: tc.get("num_kv_shared_layers")
+            num_kv_shared_layers: tc
+                .get("num_kv_shared_layers")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize,
         })
@@ -647,22 +714,37 @@ impl Gemma4Config {
 
     /// Returns true if the given layer uses full_attention.
     pub fn is_full_attention(&self, layer_idx: usize) -> bool {
-        self.layer_types.get(layer_idx).map(|s| s == "full_attention").unwrap_or(false)
+        self.layer_types
+            .get(layer_idx)
+            .map(|s| s == "full_attention")
+            .unwrap_or(false)
     }
 
     /// Returns the head_dim for a given layer.
     pub fn layer_head_dim(&self, layer_idx: usize) -> usize {
-        if self.is_full_attention(layer_idx) { self.global_head_dim } else { self.head_dim }
+        if self.is_full_attention(layer_idx) {
+            self.global_head_dim
+        } else {
+            self.head_dim
+        }
     }
 
     /// Returns the RoPE theta for a given layer.
     pub fn layer_rope_theta(&self, layer_idx: usize) -> f64 {
-        if self.is_full_attention(layer_idx) { self.rope_theta_full } else { self.rope_theta_sliding }
+        if self.is_full_attention(layer_idx) {
+            self.rope_theta_full
+        } else {
+            self.rope_theta_sliding
+        }
     }
 
     /// Returns the partial rotary factor for a given layer.
     pub fn layer_partial_rotary_factor(&self, layer_idx: usize) -> f32 {
-        if self.is_full_attention(layer_idx) { self.partial_rotary_factor_full } else { 1.0 }
+        if self.is_full_attention(layer_idx) {
+            self.partial_rotary_factor_full
+        } else {
+            1.0
+        }
     }
 }
 
@@ -682,7 +764,7 @@ impl Gemma4Config {
             hidden_dim: 1536,
             num_layers: 35,
             num_heads: 8,
-            num_kv_heads: 1,        // GQA: 1 KV head
+            num_kv_heads: 1, // GQA: 1 KV head
             head_dim: 256,
             intermediate_dim: 6144, // 4×1536, use_double_wide_mlp
             num_experts: 1,         // Dense
@@ -697,7 +779,7 @@ impl Gemma4Config {
             // Logit softcapping at 30.0
             final_logit_softcapping: Some(30.0),
             layer_types: vec![],  // empty = fallback to all sliding
-            global_head_dim: 256,  // same as head_dim for backward compat
+            global_head_dim: 256, // same as head_dim for backward compat
             rope_theta_sliding: 10000.0,
             rope_theta_full: 1000000.0,
             partial_rotary_factor_full: 0.25,
@@ -714,7 +796,7 @@ impl Gemma4Config {
             hidden_dim: 2560,
             num_layers: 42,
             num_heads: 8,
-            num_kv_heads: 2,        // GQA: 2 KV heads
+            num_kv_heads: 2, // GQA: 2 KV heads
             head_dim: 256,
             intermediate_dim: 10240, // 4×2560
             num_experts: 1,          // Dense (enable_moe_block: false)
@@ -724,8 +806,8 @@ impl Gemma4Config {
             sliding_window: 512,
             // Block Summary injection at full_attention layers
             moe_layers: vec![5, 11, 17, 23, 29, 35, 41],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -752,8 +834,8 @@ impl Gemma4Config {
             max_position_embeddings: 131072,
             sliding_window: 1024,
             moe_layers: (1..48).step_by(2).collect(), // Placeholder
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -780,8 +862,8 @@ impl Gemma4Config {
             max_position_embeddings: 262144,
             sliding_window: 1024,
             moe_layers: (1..60).step_by(2).collect(), // Placeholder
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -807,7 +889,7 @@ impl Gemma4Config {
             hidden_dim: 2816,
             num_layers: 30,
             num_heads: 16,
-            num_kv_heads: 8,        // GQA: 8 KV heads
+            num_kv_heads: 8, // GQA: 8 KV heads
             head_dim: 256,
             intermediate_dim: 2112, // expert_intermediate_size (not the usual 4×hidden)
             num_experts: 128,
@@ -817,8 +899,8 @@ impl Gemma4Config {
             sliding_window: 1024,
             // Block Summary injection at full_attention layers
             moe_layers: vec![5, 11, 17, 23, 29],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -837,7 +919,7 @@ impl Gemma4Config {
             hidden_dim: 5376,
             num_layers: 60,
             num_heads: 32,
-            num_kv_heads: 16,       // GQA: 16 KV heads
+            num_kv_heads: 16, // GQA: 16 KV heads
             head_dim: 256,
             intermediate_dim: 21504, // 4×5376
             num_experts: 1,          // Dense
@@ -847,8 +929,8 @@ impl Gemma4Config {
             sliding_window: 1024,
             // Block Summary injection at full_attention layers
             moe_layers: vec![5, 11, 17, 23, 29, 35, 41, 47, 53, 59],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -873,8 +955,8 @@ impl Gemma4Config {
             max_position_embeddings: 131072,
             sliding_window: 8192,
             moe_layers: vec![],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -899,8 +981,8 @@ impl Gemma4Config {
             max_position_embeddings: 131072,
             sliding_window: 8192,
             moe_layers: vec![],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -925,8 +1007,8 @@ impl Gemma4Config {
             max_position_embeddings: 32768,
             sliding_window: 4096,
             moe_layers: vec![],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -951,8 +1033,8 @@ impl Gemma4Config {
             max_position_embeddings: 32768,
             sliding_window: 4096,
             moe_layers: (0..32).step_by(2).collect(),
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -977,8 +1059,8 @@ impl Gemma4Config {
             max_position_embeddings: 131072,
             sliding_window: 4096,
             moe_layers: vec![],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -1003,8 +1085,8 @@ impl Gemma4Config {
             max_position_embeddings: 131072,
             sliding_window: 4096,
             moe_layers: vec![],
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -1131,12 +1213,12 @@ impl Gemma4WeightMapper {
     /// Create Block Summary layers with identity initialization.
     pub fn create_block_summary_layers(&self) -> Vec<BlockSummaryLayer> {
         let injection_points = self.config.block_summary_injection_points();
-        injection_points.iter().map(|&_layer| {
-            BlockSummaryLayer::new_identity(
-                self.config.hidden_dim,
-                self.config.sliding_window,
-            )
-        }).collect()
+        injection_points
+            .iter()
+            .map(|&_layer| {
+                BlockSummaryLayer::new_identity(self.config.hidden_dim, self.config.sliding_window)
+            })
+            .collect()
     }
 
     /// Map RMSNorm weights (direct copy).
@@ -1288,8 +1370,12 @@ pub fn kl_divergence_loss(
             for v in 0..vocab_size {
                 let tv = teacher_logits.get(t_start + v).copied().unwrap_or(0.0) * scale;
                 let sv = student_logits.get(s_start + v).copied().unwrap_or(0.0) * scale;
-                if tv > t_max { t_max = tv; }
-                if sv > s_max { s_max = sv; }
+                if tv > t_max {
+                    t_max = tv;
+                }
+                if sv > s_max {
+                    s_max = sv;
+                }
             }
 
             let mut t_probs = vec![0.0; vocab_size];
@@ -1323,7 +1409,11 @@ pub fn kl_divergence_loss(
         count += 1;
     }
 
-    if count > 0 { total_loss / count as f32 } else { 0.0 }
+    if count > 0 {
+        total_loss / count as f32
+    } else {
+        0.0
+    }
 }
 
 /// Compute distillation gradients for Block Summary weights.
@@ -1371,7 +1461,8 @@ pub fn compute_distillation_gradients(
     for t in 0..seq {
         for d in 0..hd {
             let mut sum = 0.0f32;
-            for v in 0..vocab_size.min(256) { // Sample for efficiency
+            for v in 0..vocab_size.min(256) {
+                // Sample for efficiency
                 sum += d_logits.get(t * vocab_size + v).copied().unwrap_or(0.0);
             }
             d_hidden[t * hd + d] = sum / vocab_size.min(256) as f32;
@@ -1449,15 +1540,24 @@ impl Gemma4TensorNames {
     }
     /// MoE expert gate projection: layer N, expert E.
     pub fn expert_gate(layer: usize, expert: usize) -> String {
-        format!("model.layers.{}.block_sparse_moe.experts.{}.w1.weight", layer, expert)
+        format!(
+            "model.layers.{}.block_sparse_moe.experts.{}.w1.weight",
+            layer, expert
+        )
     }
     /// MoE expert up projection: layer N, expert E.
     pub fn expert_up(layer: usize, expert: usize) -> String {
-        format!("model.layers.{}.block_sparse_moe.experts.{}.w3.weight", layer, expert)
+        format!(
+            "model.layers.{}.block_sparse_moe.experts.{}.w3.weight",
+            layer, expert
+        )
     }
     /// MoE expert down projection: layer N, expert E.
     pub fn expert_down(layer: usize, expert: usize) -> String {
-        format!("model.layers.{}.block_sparse_moe.experts.{}.w2.weight", layer, expert)
+        format!(
+            "model.layers.{}.block_sparse_moe.experts.{}.w2.weight",
+            layer, expert
+        )
     }
     /// Token embedding weight.
     pub fn embed_tokens() -> &'static str {
@@ -1480,28 +1580,52 @@ pub struct Gemma4MmTensorNames;
 
 impl Gemma4MmTensorNames {
     pub fn q_proj(layer: usize) -> String {
-        format!("model.language_model.layers.{}.self_attn.q_proj.weight", layer)
+        format!(
+            "model.language_model.layers.{}.self_attn.q_proj.weight",
+            layer
+        )
     }
     pub fn k_proj(layer: usize) -> String {
-        format!("model.language_model.layers.{}.self_attn.k_proj.weight", layer)
+        format!(
+            "model.language_model.layers.{}.self_attn.k_proj.weight",
+            layer
+        )
     }
     pub fn v_proj(layer: usize) -> String {
-        format!("model.language_model.layers.{}.self_attn.v_proj.weight", layer)
+        format!(
+            "model.language_model.layers.{}.self_attn.v_proj.weight",
+            layer
+        )
     }
     pub fn o_proj(layer: usize) -> String {
-        format!("model.language_model.layers.{}.self_attn.o_proj.weight", layer)
+        format!(
+            "model.language_model.layers.{}.self_attn.o_proj.weight",
+            layer
+        )
     }
     pub fn input_norm(layer: usize) -> String {
-        format!("model.language_model.layers.{}.input_layernorm.weight", layer)
+        format!(
+            "model.language_model.layers.{}.input_layernorm.weight",
+            layer
+        )
     }
     pub fn post_attn_norm(layer: usize) -> String {
-        format!("model.language_model.layers.{}.post_attention_layernorm.weight", layer)
+        format!(
+            "model.language_model.layers.{}.post_attention_layernorm.weight",
+            layer
+        )
     }
     pub fn pre_ffn_norm(layer: usize) -> String {
-        format!("model.language_model.layers.{}.pre_feedforward_layernorm.weight", layer)
+        format!(
+            "model.language_model.layers.{}.pre_feedforward_layernorm.weight",
+            layer
+        )
     }
     pub fn post_ffn_norm(layer: usize) -> String {
-        format!("model.language_model.layers.{}.post_feedforward_layernorm.weight", layer)
+        format!(
+            "model.language_model.layers.{}.post_feedforward_layernorm.weight",
+            layer
+        )
     }
     pub fn gate_proj(layer: usize) -> String {
         format!("model.language_model.layers.{}.mlp.gate_proj.weight", layer)
@@ -1513,10 +1637,16 @@ impl Gemma4MmTensorNames {
         format!("model.language_model.layers.{}.mlp.down_proj.weight", layer)
     }
     pub fn q_norm(layer: usize) -> String {
-        format!("model.language_model.layers.{}.self_attn.q_norm.weight", layer)
+        format!(
+            "model.language_model.layers.{}.self_attn.q_norm.weight",
+            layer
+        )
     }
     pub fn k_norm(layer: usize) -> String {
-        format!("model.language_model.layers.{}.self_attn.k_norm.weight", layer)
+        format!(
+            "model.language_model.layers.{}.self_attn.k_norm.weight",
+            layer
+        )
     }
     pub fn embed_tokens() -> &'static str {
         "model.language_model.embed_tokens.weight"
@@ -1599,10 +1729,10 @@ pub struct Gemma4LayerWeights {
 #[derive(Clone)]
 pub struct MappedGemma4Model {
     pub config: Gemma4Config,
-    pub embed_tokens: Vec<f32>,  // [vocab_size × hidden_dim]
+    pub embed_tokens: Vec<f32>, // [vocab_size × hidden_dim]
     pub layers: Vec<Gemma4LayerWeights>,
     pub final_norm: Vec<f32>,
-    pub lm_head: Vec<f32>,      // [vocab_size × hidden_dim] (may be tied)
+    pub lm_head: Vec<f32>, // [vocab_size × hidden_dim] (may be tied)
     /// PLE model-level projection: [hidden_dim × (num_layers × ple_dim)].
     /// Projects hidden state to per-layer PLE space for Per-Layer Embeddings.
     pub ple_model_projection: Option<Vec<f32>>,
@@ -1623,16 +1753,14 @@ impl MappedGemma4Model {
         mmaped: &crate::model::safetensors::MmapedSafetensors,
     ) -> Result<Self, String> {
         // Probe for multimodal naming convention
-        let is_mm = mmaped.get_tensor_f32(Gemma4MmTensorNames::embed_tokens()).is_ok();
+        let is_mm = mmaped
+            .get_tensor_f32(Gemma4MmTensorNames::embed_tokens())
+            .is_ok();
         if is_mm {
-            let get = |name: &str| -> Option<Vec<f32>> {
-                mmaped.get_tensor_f32(name).ok()
-            };
+            let get = |name: &str| -> Option<Vec<f32>> { mmaped.get_tensor_f32(name).ok() };
             Self::build_from_getter_mm(config, get)
         } else {
-            let get = |name: &str| -> Option<Vec<f32>> {
-                mmaped.get_tensor_f32(name).ok()
-            };
+            let get = |name: &str| -> Option<Vec<f32>> { mmaped.get_tensor_f32(name).ok() };
             Self::build_from_getter(config, get)
         }
     }
@@ -1643,9 +1771,7 @@ impl MappedGemma4Model {
         config: Gemma4Config,
         mmaped: &crate::model::safetensors::MmapedSafetensors,
     ) -> Result<Self, String> {
-        let get = |name: &str| -> Option<Vec<f32>> {
-            mmaped.get_tensor_f32(name).ok()
-        };
+        let get = |name: &str| -> Option<Vec<f32>> { mmaped.get_tensor_f32(name).ok() };
 
         Self::build_from_getter_mm(config, get)
     }
@@ -1657,9 +1783,7 @@ impl MappedGemma4Model {
         config: Gemma4Config,
         mmaped: &crate::model::safetensors::MmapedSafetensors,
     ) -> Result<Self, String> {
-        let get = |name: &str| -> Option<Vec<f32>> {
-            mmaped.get_tensor_f32(name).ok()
-        };
+        let get = |name: &str| -> Option<Vec<f32>> { mmaped.get_tensor_f32(name).ok() };
 
         Self::build_skeleton_mm(config, get)
     }
@@ -1669,18 +1793,23 @@ impl MappedGemma4Model {
         config: Gemma4Config,
         file_st: &mut crate::model::safetensors::FileSafetensors,
     ) -> Result<Self, String> {
-        let embed_tokens = file_st.get_tensor_f32(Gemma4MmTensorNames::embed_tokens())
+        let embed_tokens = file_st
+            .get_tensor_f32(Gemma4MmTensorNames::embed_tokens())
             .map_err(|e| format!("embed_tokens: {:?}", e))?;
-        let lm_head = file_st.get_tensor_f32(Gemma4MmTensorNames::lm_head())
+        let lm_head = file_st
+            .get_tensor_f32(Gemma4MmTensorNames::lm_head())
             .unwrap_or_else(|_| embed_tokens.clone());
-        let final_norm = file_st.get_tensor_f32(Gemma4MmTensorNames::final_norm())
+        let final_norm = file_st
+            .get_tensor_f32(Gemma4MmTensorNames::final_norm())
             .map_err(|e| format!("final_norm: {:?}", e))?;
 
         let mut layers = Vec::with_capacity(config.num_layers);
         for layer_idx in 0..config.num_layers {
-            let inorm = file_st.get_tensor_f32(&Gemma4MmTensorNames::input_norm(layer_idx))
+            let inorm = file_st
+                .get_tensor_f32(&Gemma4MmTensorNames::input_norm(layer_idx))
                 .map_err(|e| format!("input_norm {}: {:?}", layer_idx, e))?;
-            let pnorm = file_st.get_tensor_f32(&Gemma4MmTensorNames::post_attn_norm(layer_idx))
+            let pnorm = file_st
+                .get_tensor_f32(&Gemma4MmTensorNames::post_attn_norm(layer_idx))
                 .map_err(|e| format!("post_attn_norm {}: {:?}", layer_idx, e))?;
 
             let attn = Gemma4AttnWeights {
@@ -1702,7 +1831,8 @@ impl MappedGemma4Model {
                 down_proj: Vec::new(),
             };
             layers.push(Gemma4LayerWeights {
-                attn, ffn,
+                attn,
+                ffn,
                 pre_ffn_norm: vec![1.0f32; config.hidden_dim],
                 post_ffn_norm: vec![1.0f32; config.hidden_dim],
                 layer_scalar: 1.0,
@@ -1715,17 +1845,25 @@ impl MappedGemma4Model {
             });
         }
 
-        Ok(Self { config, embed_tokens, layers, final_norm, lm_head, ple_model_projection: None, ple_projection_norm: None, embed_tokens_per_layer: None })
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+        })
     }
 
-    fn build_skeleton_mm<
-        F: Fn(&str) -> Option<Vec<f32>>,
-    >(config: Gemma4Config, get: F) -> Result<Self, String> {
-
+    fn build_skeleton_mm<F: Fn(&str) -> Option<Vec<f32>>>(
+        config: Gemma4Config,
+        get: F,
+    ) -> Result<Self, String> {
         let embed_tokens = get(Gemma4MmTensorNames::embed_tokens())
             .ok_or_else(|| "Missing embed_tokens".to_string())?;
-        let lm_head = get(Gemma4MmTensorNames::lm_head())
-            .unwrap_or_else(|| embed_tokens.clone());
+        let lm_head = get(Gemma4MmTensorNames::lm_head()).unwrap_or_else(|| embed_tokens.clone());
         let final_norm = get(Gemma4MmTensorNames::final_norm())
             .ok_or_else(|| "Missing final_norm".to_string())?;
 
@@ -1758,7 +1896,8 @@ impl MappedGemma4Model {
             };
 
             layers.push(Gemma4LayerWeights {
-                attn, ffn,
+                attn,
+                ffn,
                 pre_ffn_norm: vec![1.0f32; config.hidden_dim],
                 post_ffn_norm: vec![1.0f32; config.hidden_dim],
                 layer_scalar: 1.0,
@@ -1771,7 +1910,16 @@ impl MappedGemma4Model {
             });
         }
 
-        Ok(Self { config, embed_tokens, layers, final_norm, lm_head, ple_model_projection: None, ple_projection_norm: None, embed_tokens_per_layer: None })
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+        })
     }
 
     /// Load from a safetensors LoadedWeights object.
@@ -1780,9 +1928,7 @@ impl MappedGemma4Model {
         config: Gemma4Config,
         weights: &crate::model::safetensors::LoadedWeights,
     ) -> Result<Self, String> {
-        let get = |name: &str| -> Option<Vec<f32>> {
-            weights.get(name).map(|t| t.data.clone())
-        };
+        let get = |name: &str| -> Option<Vec<f32>> { weights.get(name).map(|t| t.data.clone()) };
 
         Self::build_from_getter(config, get)
     }
@@ -1807,33 +1953,51 @@ impl MappedGemma4Model {
             .ok_or_else(|| "Missing embed_tokens".to_string())?;
 
         // LM head — stored as [vocab_size × hd], transpose to [hd × vocab_size]
-        let lm_head_raw = get(Gemma4TensorNames::lm_head())
-            .unwrap_or_else(|| embed_tokens.clone());
+        let lm_head_raw = get(Gemma4TensorNames::lm_head()).unwrap_or_else(|| embed_tokens.clone());
         let lm_head = transpose(&lm_head_raw, config.vocab_size, hd);
 
         // Final norm
-        let final_norm = get(Gemma4TensorNames::final_norm())
-            .ok_or_else(|| "Missing final norm".to_string())?;
+        let final_norm =
+            get(Gemma4TensorNames::final_norm()).ok_or_else(|| "Missing final norm".to_string())?;
 
         // Per-layer weights
         let mut layers = Vec::new();
         for layer_idx in 0..config.num_layers {
             // Attention: safetensors stores [out × in], transpose to [in × out]
-            let q = transpose(&get(&Gemma4TensorNames::q_proj(layer_idx))
-                .ok_or_else(|| format!("Missing q_proj for layer {}", layer_idx))?, q_dim, hd);
-            let k = transpose(&get(&Gemma4TensorNames::k_proj(layer_idx))
-                .ok_or_else(|| format!("Missing k_proj for layer {}", layer_idx))?, kv_dim, hd);
-            let v = transpose(&get(&Gemma4TensorNames::v_proj(layer_idx))
-                .ok_or_else(|| format!("Missing v_proj for layer {}", layer_idx))?, kv_dim, hd);
-            let o = transpose(&get(&Gemma4TensorNames::o_proj(layer_idx))
-                .ok_or_else(|| format!("Missing o_proj for layer {}", layer_idx))?, hd, q_dim);
+            let q = transpose(
+                &get(&Gemma4TensorNames::q_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing q_proj for layer {}", layer_idx))?,
+                q_dim,
+                hd,
+            );
+            let k = transpose(
+                &get(&Gemma4TensorNames::k_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing k_proj for layer {}", layer_idx))?,
+                kv_dim,
+                hd,
+            );
+            let v = transpose(
+                &get(&Gemma4TensorNames::v_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing v_proj for layer {}", layer_idx))?,
+                kv_dim,
+                hd,
+            );
+            let o = transpose(
+                &get(&Gemma4TensorNames::o_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing o_proj for layer {}", layer_idx))?,
+                hd,
+                q_dim,
+            );
             let inorm = get(&Gemma4TensorNames::input_norm(layer_idx))
                 .ok_or_else(|| format!("Missing input_norm for layer {}", layer_idx))?;
             let pnorm = get(&Gemma4TensorNames::post_attn_norm(layer_idx))
                 .ok_or_else(|| format!("Missing post_attn_norm for layer {}", layer_idx))?;
 
             let attn = Gemma4AttnWeights {
-                q_proj: q, k_proj: k, v_proj: v, o_proj: o,
+                q_proj: q,
+                k_proj: k,
+                v_proj: v,
+                o_proj: o,
                 input_norm: inorm,
                 post_attn_norm: pnorm,
                 q_norm: vec![1.0f32; config.head_dim],
@@ -1855,12 +2019,27 @@ impl MappedGemma4Model {
                 let mut expert_downs = Vec::new();
 
                 for e in 0..config.num_experts {
-                    let g = transpose(&get(&Gemma4TensorNames::expert_gate(layer_idx, e))
-                        .ok_or_else(|| format!("Missing expert {} gate for layer {}", e, layer_idx))?, idim, hd);
-                    let u = transpose(&get(&Gemma4TensorNames::expert_up(layer_idx, e))
-                        .ok_or_else(|| format!("Missing expert {} up for layer {}", e, layer_idx))?, idim, hd);
-                    let d = transpose(&get(&Gemma4TensorNames::expert_down(layer_idx, e))
-                        .ok_or_else(|| format!("Missing expert {} down for layer {}", e, layer_idx))?, hd, idim);
+                    let g = transpose(
+                        &get(&Gemma4TensorNames::expert_gate(layer_idx, e)).ok_or_else(|| {
+                            format!("Missing expert {} gate for layer {}", e, layer_idx)
+                        })?,
+                        idim,
+                        hd,
+                    );
+                    let u = transpose(
+                        &get(&Gemma4TensorNames::expert_up(layer_idx, e)).ok_or_else(|| {
+                            format!("Missing expert {} up for layer {}", e, layer_idx)
+                        })?,
+                        idim,
+                        hd,
+                    );
+                    let d = transpose(
+                        &get(&Gemma4TensorNames::expert_down(layer_idx, e)).ok_or_else(|| {
+                            format!("Missing expert {} down for layer {}", e, layer_idx)
+                        })?,
+                        hd,
+                        idim,
+                    );
                     expert_gates.push(g);
                     expert_ups.push(u);
                     expert_downs.push(d);
@@ -1874,12 +2053,24 @@ impl MappedGemma4Model {
                 }
             } else {
                 // Dense FFN
-                let gate = transpose(&get(&Gemma4TensorNames::gate_proj(layer_idx))
-                    .ok_or_else(|| format!("Missing gate_proj for layer {}", layer_idx))?, idim, hd);
-                let up = transpose(&get(&Gemma4TensorNames::up_proj(layer_idx))
-                    .ok_or_else(|| format!("Missing up_proj for layer {}", layer_idx))?, idim, hd);
-                let down = transpose(&get(&Gemma4TensorNames::down_proj(layer_idx))
-                    .ok_or_else(|| format!("Missing down_proj for layer {}", layer_idx))?, hd, idim);
+                let gate = transpose(
+                    &get(&Gemma4TensorNames::gate_proj(layer_idx))
+                        .ok_or_else(|| format!("Missing gate_proj for layer {}", layer_idx))?,
+                    idim,
+                    hd,
+                );
+                let up = transpose(
+                    &get(&Gemma4TensorNames::up_proj(layer_idx))
+                        .ok_or_else(|| format!("Missing up_proj for layer {}", layer_idx))?,
+                    idim,
+                    hd,
+                );
+                let down = transpose(
+                    &get(&Gemma4TensorNames::down_proj(layer_idx))
+                        .ok_or_else(|| format!("Missing down_proj for layer {}", layer_idx))?,
+                    hd,
+                    idim,
+                );
 
                 Gemma4FfnWeights::Dense {
                     gate_proj: gate,
@@ -1889,7 +2080,8 @@ impl MappedGemma4Model {
             };
 
             layers.push(Gemma4LayerWeights {
-                attn, ffn,
+                attn,
+                ffn,
                 pre_ffn_norm: vec![1.0f32; config.hidden_dim],
                 post_ffn_norm: vec![1.0f32; config.hidden_dim],
                 layer_scalar: 1.0,
@@ -1902,7 +2094,16 @@ impl MappedGemma4Model {
             });
         }
 
-        Ok(Self { config, embed_tokens, layers, final_norm, lm_head, ple_model_projection: None, ple_projection_norm: None, embed_tokens_per_layer: None })
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+        })
     }
 
     /// Build model using multimodal naming convention (model.language_model.layers.N.*).
@@ -1920,8 +2121,8 @@ impl MappedGemma4Model {
         let embed_tokens = get(Gemma4MmTensorNames::embed_tokens())
             .ok_or_else(|| "Missing embed_tokens".to_string())?;
 
-        let lm_head_raw = get(Gemma4MmTensorNames::lm_head())
-            .unwrap_or_else(|| embed_tokens.clone());
+        let lm_head_raw =
+            get(Gemma4MmTensorNames::lm_head()).unwrap_or_else(|| embed_tokens.clone());
         let lm_head = transpose(&lm_head_raw, config.vocab_size, hd);
 
         let final_norm = get(Gemma4MmTensorNames::final_norm())
@@ -1932,24 +2133,39 @@ impl MappedGemma4Model {
         tracing::info!(event = "ple_lookup", "Looking for PLE model projection");
         let ple_model_projection = get("model.language_model.per_layer_model_projection.weight")
             .map(|w| {
-                let ple_total = config.num_layers * config.hidden_size_per_layer_input.unwrap_or(256);
-                tracing::info!(event = "ple_model_proj", raw_len = w.len(), ple_total, hd, "PLE model projection");
+                let ple_total =
+                    config.num_layers * config.hidden_size_per_layer_input.unwrap_or(256);
+                tracing::info!(
+                    event = "ple_model_proj",
+                    raw_len = w.len(),
+                    ple_total,
+                    hd,
+                    "PLE model projection"
+                );
                 transpose(&w, ple_total, hd)
             });
         let ple_projection_norm = get("model.language_model.per_layer_projection_norm.weight");
 
         // Load per-layer token embeddings for PLE: [vocab_size × (num_layers × ple_dim)]
         // This is the token-level component that gets ADDED to the context projection.
-        let embed_tokens_per_layer = get("model.language_model.embed_tokens_per_layer.weight")
-            .map(|w| {
+        let embed_tokens_per_layer =
+            get("model.language_model.embed_tokens_per_layer.weight").map(|w| {
                 let ple_dim = config.hidden_size_per_layer_input.unwrap_or(256);
                 let ple_total = config.num_layers * ple_dim;
-                tracing::info!(event = "ple_tokens_loaded", raw_len = w.len(), expected = config.vocab_size * ple_total, "Loaded embed_tokens_per_layer");
+                tracing::info!(
+                    event = "ple_tokens_loaded",
+                    raw_len = w.len(),
+                    expected = config.vocab_size * ple_total,
+                    "Loaded embed_tokens_per_layer"
+                );
                 // Store as-is: [vocab_size × ple_total], rows are token embeddings
                 w
             });
         if embed_tokens_per_layer.is_some() {
-            tracing::info!(event = "ple_tokens_loaded", "Loaded per-layer token embeddings for PLE");
+            tracing::info!(
+                event = "ple_tokens_loaded",
+                "Loaded per-layer token embeddings for PLE"
+            );
         }
 
         if ple_model_projection.is_some() {
@@ -1977,12 +2193,24 @@ impl MappedGemma4Model {
             let partial_rotary_factor = config.layer_partial_rotary_factor(layer_idx);
 
             let q = transpose(&q_raw, layer_q_dim, hd);
-            let k = transpose(&get(&Gemma4MmTensorNames::k_proj(layer_idx))
-                .ok_or_else(|| format!("Missing k_proj for layer {}", layer_idx))?, layer_kv_dim, hd);
-            let v = transpose(&get(&Gemma4MmTensorNames::v_proj(layer_idx))
-                .ok_or_else(|| format!("Missing v_proj for layer {}", layer_idx))?, layer_kv_dim, hd);
-            let o = transpose(&get(&Gemma4MmTensorNames::o_proj(layer_idx))
-                .ok_or_else(|| format!("Missing o_proj for layer {}", layer_idx))?, hd, layer_q_dim);
+            let k = transpose(
+                &get(&Gemma4MmTensorNames::k_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing k_proj for layer {}", layer_idx))?,
+                layer_kv_dim,
+                hd,
+            );
+            let v = transpose(
+                &get(&Gemma4MmTensorNames::v_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing v_proj for layer {}", layer_idx))?,
+                layer_kv_dim,
+                hd,
+            );
+            let o = transpose(
+                &get(&Gemma4MmTensorNames::o_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing o_proj for layer {}", layer_idx))?,
+                hd,
+                layer_q_dim,
+            );
             let inorm = get(&Gemma4MmTensorNames::input_norm(layer_idx))
                 .ok_or_else(|| format!("Missing input_norm for layer {}", layer_idx))?;
             let pnorm = get(&Gemma4MmTensorNames::post_attn_norm(layer_idx))
@@ -1995,7 +2223,10 @@ impl MappedGemma4Model {
                 .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
 
             let attn = Gemma4AttnWeights {
-                q_proj: q, k_proj: k, v_proj: v, o_proj: o,
+                q_proj: q,
+                k_proj: k,
+                v_proj: v,
+                o_proj: o,
                 input_norm: inorm,
                 post_attn_norm: pnorm,
                 q_norm,
@@ -2006,10 +2237,18 @@ impl MappedGemma4Model {
             };
 
             let gate = transpose(&gate_raw, layer_inter_dim, hd);
-            let up = transpose(&get(&Gemma4MmTensorNames::up_proj(layer_idx))
-                .ok_or_else(|| format!("Missing up_proj for layer {}", layer_idx))?, layer_inter_dim, hd);
-            let down = transpose(&get(&Gemma4MmTensorNames::down_proj(layer_idx))
-                .ok_or_else(|| format!("Missing down_proj for layer {}", layer_idx))?, hd, layer_inter_dim);
+            let up = transpose(
+                &get(&Gemma4MmTensorNames::up_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing up_proj for layer {}", layer_idx))?,
+                layer_inter_dim,
+                hd,
+            );
+            let down = transpose(
+                &get(&Gemma4MmTensorNames::down_proj(layer_idx))
+                    .ok_or_else(|| format!("Missing down_proj for layer {}", layer_idx))?,
+                hd,
+                layer_inter_dim,
+            );
 
             let ffn = Gemma4FfnWeights::Dense {
                 gate_proj: gate,
@@ -2024,43 +2263,74 @@ impl MappedGemma4Model {
                 .unwrap_or_else(|| vec![1.0f32; hd]);
 
             // Per-layer scalar — NO .weight suffix in the actual tensor name
-            let layer_scalar = get(&format!("model.language_model.layers.{}.layer_scalar", layer_idx))
-                .and_then(|v| v.first().copied())
-                .unwrap_or(1.0f32);
+            let layer_scalar = get(&format!(
+                "model.language_model.layers.{}.layer_scalar",
+                layer_idx
+            ))
+            .and_then(|v| v.first().copied())
+            .unwrap_or(1.0f32);
 
             // Per-layer embeddings (PLE)
             // Gate: raw [ple_dim, hd] → transpose to [hd, ple_dim] for matmul(hidden, gate)
             // HuggingFace: nn.Linear(hidden_size=hd, ple_dim) stores weight as [ple_dim, hd]
             let per_layer_input_gate = if ple_dim > 0 {
-                get(&format!("model.language_model.layers.{}.per_layer_input_gate.weight", layer_idx))
-                    .map(|w| {
-                        tracing::info!(event = "ple_gate_shape", layer = layer_idx, raw_len = w.len(), ple_dim, hd, "PLE gate weight");
-                        transpose(&w, ple_dim, hd) // [ple_dim, hd] → [hd, ple_dim]
-                    })
+                get(&format!(
+                    "model.language_model.layers.{}.per_layer_input_gate.weight",
+                    layer_idx
+                ))
+                .map(|w| {
+                    tracing::info!(
+                        event = "ple_gate_shape",
+                        layer = layer_idx,
+                        raw_len = w.len(),
+                        ple_dim,
+                        hd,
+                        "PLE gate weight"
+                    );
+                    transpose(&w, ple_dim, hd) // [ple_dim, hd] → [hd, ple_dim]
+                })
             } else {
                 None
             };
             // Projection: raw [hd, ple_dim] → transpose to [ple_dim, hd] for matmul(gated, proj)
             // HuggingFace: nn.Linear(ple_dim, hidden_size=hd) stores weight as [hd, ple_dim]
             let per_layer_projection = if ple_dim > 0 {
-                get(&format!("model.language_model.layers.{}.per_layer_projection.weight", layer_idx))
-                    .map(|w| {
-                        tracing::info!(event = "ple_proj_shape", layer = layer_idx, raw_len = w.len(), ple_dim, hd, "PLE proj weight");
-                        transpose(&w, hd, ple_dim) // [hd, ple_dim] → [ple_dim, hd]
-                    })
+                get(&format!(
+                    "model.language_model.layers.{}.per_layer_projection.weight",
+                    layer_idx
+                ))
+                .map(|w| {
+                    tracing::info!(
+                        event = "ple_proj_shape",
+                        layer = layer_idx,
+                        raw_len = w.len(),
+                        ple_dim,
+                        hd,
+                        "PLE proj weight"
+                    );
+                    transpose(&w, hd, ple_dim) // [hd, ple_dim] → [ple_dim, hd]
+                })
             } else {
                 None
             };
             let post_per_layer_input_norm = if ple_dim > 0 {
-                get(&format!("model.language_model.layers.{}.post_per_layer_input_norm.weight", layer_idx))
+                get(&format!(
+                    "model.language_model.layers.{}.post_per_layer_input_norm.weight",
+                    layer_idx
+                ))
             } else {
                 None
             };
 
             layers.push(Gemma4LayerWeights {
-                attn, ffn,
-                pre_ffn_norm, post_ffn_norm, layer_scalar,
-                per_layer_input_gate, per_layer_projection, post_per_layer_input_norm,
+                attn,
+                ffn,
+                pre_ffn_norm,
+                post_ffn_norm,
+                layer_scalar,
+                per_layer_input_gate,
+                per_layer_projection,
+                post_per_layer_input_norm,
                 rope_theta,
                 partial_rotary_factor,
                 intermediate_dim: layer_inter_dim,
@@ -2068,11 +2338,25 @@ impl MappedGemma4Model {
             tracing::info!(
                 event = "loaded_layer",
                 "Loaded layer {}/{}: head_dim={}, inter_dim={}, rope_theta={}, scalar={:.4}",
-                layer_idx + 1, config.num_layers, layer_head_dim, layer_inter_dim, rope_theta, layer_scalar,
+                layer_idx + 1,
+                config.num_layers,
+                layer_head_dim,
+                layer_inter_dim,
+                rope_theta,
+                layer_scalar,
             );
         }
 
-        Ok(Self { config, embed_tokens, layers, final_norm, lm_head, ple_model_projection, ple_projection_norm, embed_tokens_per_layer })
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            ple_model_projection,
+            ple_projection_norm,
+            embed_tokens_per_layer,
+        })
     }
 }
 
@@ -2091,7 +2375,13 @@ pub fn gelu_tanh(x: f32) -> f32 {
 /// Per-head RMSNorm: apply RMSNorm independently to each attention head.
 /// Input shape: [seq × (num_heads × head_dim)]
 /// Weight shape: [head_dim] (shared across all heads and seq positions)
-pub fn per_head_rms_norm(input: &[f32], weight: &[f32], seq_len: usize, num_heads: usize, head_dim: usize) -> Vec<f32> {
+pub fn per_head_rms_norm(
+    input: &[f32],
+    weight: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
     let total_dim = num_heads * head_dim;
     let mut output = vec![0.0f32; seq_len * total_dim];
     for t in 0..seq_len {
@@ -2116,7 +2406,12 @@ pub fn per_head_rms_norm(input: &[f32], weight: &[f32], seq_len: usize, num_head
 
 /// Per-head RMSNorm without learned scale (for V normalization in Gemma 4).
 /// Just normalizes: x / sqrt(mean(x^2) + eps)
-pub fn per_head_rms_norm_no_scale(input: &[f32], seq_len: usize, num_heads: usize, head_dim: usize) -> Vec<f32> {
+pub fn per_head_rms_norm_no_scale(
+    input: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
     let total_dim = num_heads * head_dim;
     let mut output = vec![0.0f32; seq_len * total_dim];
     for t in 0..seq_len {
@@ -2165,7 +2460,15 @@ pub fn rms_norm(input: &[f32], weight: &[f32], dim: usize, eps: f32) -> Vec<f32>
 /// `partial_rotary_factor` controls what fraction of dimensions get RoPE.
 /// For standard RoPE: partial_rotary_factor=1.0 (all dims).
 /// For Gemma 4 full attention: partial_rotary_factor=0.25 (first 25% of dims).
-pub fn apply_rope(x: &mut [f32], seq_len: usize, num_heads: usize, head_dim: usize, offset: usize, theta: f64, partial_rotary_factor: f32) {
+pub fn apply_rope(
+    x: &mut [f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    offset: usize,
+    theta: f64,
+    partial_rotary_factor: f32,
+) {
     let rotary_dims = (head_dim as f32 * partial_rotary_factor) as usize;
     let half = rotary_dims / 2;
     for t in 0..seq_len {
@@ -2191,7 +2494,15 @@ pub fn apply_rope(x: &mut [f32], seq_len: usize, num_heads: usize, head_dim: usi
 }
 
 /// RoPE for GQA KV heads (fewer heads than Q).
-pub fn apply_rope_gqa(x: &mut [f32], seq_len: usize, num_kv_heads: usize, head_dim: usize, offset: usize, theta: f64, partial_rotary_factor: f32) {
+pub fn apply_rope_gqa(
+    x: &mut [f32],
+    seq_len: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    offset: usize,
+    theta: f64,
+    partial_rotary_factor: f32,
+) {
     let rotary_dims = (head_dim as f32 * partial_rotary_factor) as usize;
     let half = rotary_dims / 2;
     let kv_dim = num_kv_heads * head_dim;
@@ -2260,7 +2571,11 @@ impl Gemma4Teacher {
         let nh = config.num_heads;
         let seq = token_ids.len();
         let vs = config.vocab_size;
-        let mut layer_states: Vec<Vec<f32>> = if collect_states { Vec::new() } else { Vec::new() };
+        let mut layer_states: Vec<Vec<f32>> = if collect_states {
+            Vec::new()
+        } else {
+            Vec::new()
+        };
 
         // 1. Embedding lookup (Gemma scales by sqrt(hidden_dim))
         let mut hidden = vec![0.0f32; seq * hd];
@@ -2273,10 +2588,14 @@ impl Gemma4Teacher {
             }
         }
         let scale = (hd as f32).sqrt();
-        for h in hidden.iter_mut() { *h *= scale; }
+        for h in hidden.iter_mut() {
+            *h *= scale;
+        }
 
         // Collect post-embedding state
-        if collect_states { layer_states.push(hidden.clone()); }
+        if collect_states {
+            layer_states.push(hidden.clone());
+        }
 
         // Diagnostic: embedding output
         let emb_norm: f32 = hidden.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
@@ -2286,14 +2605,21 @@ impl Gemma4Teacher {
         // Debug: dump first 10 values at key points for layer 0 to compare with Python reference
         // Python ref: after_embed=[-1.636183, -1.530931, 0.187778, ...]
         if false {
-            let first10: Vec<String> = hidden.iter().take(10).map(|v| format!("{:.6}", v)).collect();
+            let first10: Vec<String> = hidden
+                .iter()
+                .take(10)
+                .map(|v| format!("{:.6}", v))
+                .collect();
             tracing::info!(event = "debug_compare", step = "after_embed", vals = ?first10);
         }
 
         // KV sharing: Gemma 4 layers 15-34 share K/V states from layers 13/14.
         // We store computed K/V so shared layers can reuse them.
-        let first_shared_layer = config.num_layers.saturating_sub(config.num_kv_shared_layers);
-        let mut shared_kv_states: std::collections::HashMap<usize, (Vec<f32>, Vec<f32>)> = std::collections::HashMap::new();
+        let first_shared_layer = config
+            .num_layers
+            .saturating_sub(config.num_kv_shared_layers);
+        let mut shared_kv_states: std::collections::HashMap<usize, (Vec<f32>, Vec<f32>)> =
+            std::collections::HashMap::new();
 
         // Pre-compute PLE (Per-Layer Embedding) inputs using the INITIAL hidden state.
         // This matches llama.cpp's project_per_layer_inputs() which runs ONCE before the layer loop.
@@ -2330,9 +2656,9 @@ impl Gemma4Teacher {
             for t in 0..seq {
                 for l in 0..config.num_layers {
                     let base = t * config.num_layers * ple_dim + l * ple_dim;
-                    let slice = &ple_projected[base..base+ple_dim];
+                    let slice = &ple_projected[base..base + ple_dim];
                     let normed = rms_norm(slice, proj_norm, ple_dim, 1e-6);
-                    ple_normed[base..base+ple_dim].copy_from_slice(&normed);
+                    ple_normed[base..base + ple_dim].copy_from_slice(&normed);
                 }
             }
 
@@ -2384,8 +2710,12 @@ impl Gemma4Teacher {
 
             // Diagnostic: detailed layer trace for comparison with Python reference
             if layer_idx == 0 {
-                let first10: Vec<String> = hidden.iter().take(10).map(|v| format!("{:.6}", v)).collect();
-                let l2 = hidden.iter().take(hd).map(|x| x*x).sum::<f32>().sqrt();
+                let first10: Vec<String> = hidden
+                    .iter()
+                    .take(10)
+                    .map(|v| format!("{:.6}", v))
+                    .collect();
+                let l2 = hidden.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
                 tracing::info!(event = "debug_compare", step = "before_layer", layer = layer_idx, l2 = l2, vals = ?first10);
             }
 
@@ -2398,30 +2728,61 @@ impl Gemma4Teacher {
             let attn_out = if layer_idx >= first_shared_layer && first_shared_layer > 0 {
                 // Shared KV layer — look up which layer to share from
                 let kv_source = Self::kv_shared_source_layer(
-                    layer_idx, first_shared_layer, &config.layer_types,
+                    layer_idx,
+                    first_shared_layer,
+                    &config.layer_types,
                 );
                 if let Some((shared_k, shared_v)) = shared_kv_states.get(&kv_source) {
                     self.attention_forward_with_shared_kv(
-                        &normed, &layer.attn, nh, config.num_kv_heads, layer_head_dim,
-                        layer_q_dim, seq, hd,
-                        layer.rope_theta, layer.partial_rotary_factor,
-                        shared_k, shared_v,
+                        &normed,
+                        &layer.attn,
+                        nh,
+                        config.num_kv_heads,
+                        layer_head_dim,
+                        layer_q_dim,
+                        seq,
+                        hd,
+                        layer.rope_theta,
+                        layer.partial_rotary_factor,
+                        shared_k,
+                        shared_v,
                     )
                 } else {
                     // Fallback: compute own K/V (shouldn't happen if source layer < first_shared)
-                    tracing::warn!(event = "kv_share_fallback", layer = layer_idx, source = kv_source, "No shared KV found, computing own");
+                    tracing::warn!(
+                        event = "kv_share_fallback",
+                        layer = layer_idx,
+                        source = kv_source,
+                        "No shared KV found, computing own"
+                    );
                     self.attention_forward(
-                        &normed, &layer.attn, nh, config.num_kv_heads, layer_head_dim,
-                        layer_q_dim, layer_kv_dim, seq, hd,
-                        layer.rope_theta, layer.partial_rotary_factor,
+                        &normed,
+                        &layer.attn,
+                        nh,
+                        config.num_kv_heads,
+                        layer_head_dim,
+                        layer_q_dim,
+                        layer_kv_dim,
+                        seq,
+                        hd,
+                        layer.rope_theta,
+                        layer.partial_rotary_factor,
                     )
                 }
             } else {
                 // Normal layer — compute own K/V and store for potential sharing
                 let (attn_output, kv_k, kv_v) = self.attention_forward_collect_kv(
-                    &normed, &layer.attn, nh, config.num_kv_heads, layer_head_dim,
-                    layer_q_dim, layer_kv_dim, seq, hd,
-                    layer.rope_theta, layer.partial_rotary_factor,
+                    &normed,
+                    &layer.attn,
+                    nh,
+                    config.num_kv_heads,
+                    layer_head_dim,
+                    layer_q_dim,
+                    layer_kv_dim,
+                    seq,
+                    hd,
+                    layer.rope_theta,
+                    layer.partial_rotary_factor,
                 );
                 // Store K/V for shared layers to reference
                 if first_shared_layer > 0 {
@@ -2434,11 +2795,19 @@ impl Gemma4Teacher {
             let attn_out_raw_l2 = if layer_idx == 0 {
                 let n: f32 = attn_out.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
                 Some(n)
-            } else { None };
+            } else {
+                None
+            };
             let attn_out = rms_norm(&attn_out, &layer.attn.post_attn_norm, hd, 1e-6);
             if let Some(raw) = attn_out_raw_l2 {
                 let post: f32 = attn_out.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
-                tracing::info!(event = "substep", step = "attn_raw_vs_normed", layer = 0, raw_l2 = raw, normed_l2 = post);
+                tracing::info!(
+                    event = "substep",
+                    step = "attn_raw_vs_normed",
+                    layer = 0,
+                    raw_l2 = raw,
+                    normed_l2 = post
+                );
             }
 
             // Residual connection
@@ -2448,7 +2817,12 @@ impl Gemma4Teacher {
 
             if layer_idx == 0 {
                 let n: f32 = hidden.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
-                tracing::info!(event = "substep", step = "after_attn_residual", layer = layer_idx, l2 = n);
+                tracing::info!(
+                    event = "substep",
+                    step = "after_attn_residual",
+                    layer = layer_idx,
+                    l2 = n
+                );
             }
 
             let residual2 = hidden.clone();
@@ -2458,25 +2832,54 @@ impl Gemma4Teacher {
 
             // FFN: GeLU(gate(x)) * up(x), NOT SwiGLU
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                    self.dense_ffn_gelu(&normed2, gate_proj, up_proj, down_proj, hd, layer_inter_dim)
-                }
-                Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
-                    self.moe_ffn(&normed2, router, expert_gates, expert_ups, expert_downs,
-                                 hd, layer_inter_dim, config.num_experts, config.top_k)
-                }
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => self.dense_ffn_gelu(
+                    &normed2,
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                    hd,
+                    layer_inter_dim,
+                ),
+                Gemma4FfnWeights::Moe {
+                    router,
+                    expert_gates,
+                    expert_ups,
+                    expert_downs,
+                } => self.moe_ffn(
+                    &normed2,
+                    router,
+                    expert_gates,
+                    expert_ups,
+                    expert_downs,
+                    hd,
+                    layer_inter_dim,
+                    config.num_experts,
+                    config.top_k,
+                ),
             };
 
             // Post-FFN RMSNorm (applied TO ffn output, before residual)
             if layer_idx == 0 {
-                let first10: Vec<String> = ffn_out.iter().take(10).map(|v| format!("{:.6}", v)).collect();
-                let l2 = ffn_out.iter().take(hd).map(|x| x*x).sum::<f32>().sqrt();
+                let first10: Vec<String> = ffn_out
+                    .iter()
+                    .take(10)
+                    .map(|v| format!("{:.6}", v))
+                    .collect();
+                let l2 = ffn_out.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
                 tracing::info!(event = "debug_compare", step = "ffn_out_before_norm", layer = layer_idx, l2 = l2, vals = ?first10);
             }
             let ffn_out = rms_norm(&ffn_out, &layer.post_ffn_norm, hd, 1e-6);
             if layer_idx == 0 {
-                let first10: Vec<String> = ffn_out.iter().take(10).map(|v| format!("{:.6}", v)).collect();
-                let l2 = ffn_out.iter().take(hd).map(|x| x*x).sum::<f32>().sqrt();
+                let first10: Vec<String> = ffn_out
+                    .iter()
+                    .take(10)
+                    .map(|v| format!("{:.6}", v))
+                    .collect();
+                let l2 = ffn_out.iter().take(hd).map(|x| x * x).sum::<f32>().sqrt();
                 tracing::info!(event = "debug_compare", step = "ffn_out_after_norm", layer = layer_idx, l2 = l2, vals = ?first10);
             }
 
@@ -2488,7 +2891,9 @@ impl Gemma4Teacher {
             // Per-Layer Embeddings (PLE) — uses PRE-COMPUTED inputs from initial hidden state.
             // Inside the loop, we only do: gate = gelu(hidden @ gate_w), then gate * ple_input @ proj_w
             if let Some(ref ple_pre) = ple_precomputed {
-                if layer.per_layer_input_gate.is_some() && layer.per_layer_projection.is_some() && layer.post_per_layer_input_norm.is_some()
+                if layer.per_layer_input_gate.is_some()
+                    && layer.per_layer_projection.is_some()
+                    && layer.post_per_layer_input_norm.is_some()
                 {
                     // Extract this layer's PLE slice: [seq, ple_dim]
                     let mut ple_input = vec![0.0f32; seq * ple_dim];
@@ -2501,7 +2906,13 @@ impl Gemma4Teacher {
                     }
 
                     // Gate: hidden → ple_dim with GELU
-                    let gate_out = matmul(&hidden, layer.per_layer_input_gate.as_ref().unwrap(), seq, hd, ple_dim);
+                    let gate_out = matmul(
+                        &hidden,
+                        layer.per_layer_input_gate.as_ref().unwrap(),
+                        seq,
+                        hd,
+                        ple_dim,
+                    );
                     let gate_gelu: Vec<f32> = gate_out.iter().map(|&x| gelu_tanh(x)).collect();
 
                     // Gated input: gate * ple_input (element-wise in ple_dim)
@@ -2511,10 +2922,21 @@ impl Gemma4Teacher {
                     }
 
                     // Project back: [seq, ple_dim] → [seq, hd]
-                    let proj_out = matmul(&gated_input, layer.per_layer_projection.as_ref().unwrap(), seq, ple_dim, hd);
+                    let proj_out = matmul(
+                        &gated_input,
+                        layer.per_layer_projection.as_ref().unwrap(),
+                        seq,
+                        ple_dim,
+                        hd,
+                    );
 
                     // Post norm and add residual
-                    let ple_final = rms_norm(&proj_out, layer.post_per_layer_input_norm.as_ref().unwrap(), hd, 1e-6);
+                    let ple_final = rms_norm(
+                        &proj_out,
+                        layer.post_per_layer_input_norm.as_ref().unwrap(),
+                        hd,
+                        1e-6,
+                    );
                     for i in 0..hidden.len() {
                         hidden[i] += ple_final[i];
                     }
@@ -2524,11 +2946,15 @@ impl Gemma4Teacher {
             // Layer scalar
             let ls = layer.layer_scalar;
             if ls != 1.0 {
-                for h in hidden.iter_mut() { *h *= ls; }
+                for h in hidden.iter_mut() {
+                    *h *= ls;
+                }
             }
 
             // Collect post-layer state
-            if collect_states { layer_states.push(hidden.clone()); }
+            if collect_states {
+                layer_states.push(hidden.clone());
+            }
 
             // Diagnostic: hidden state stats after each layer
             // Show first token AND last token to detect if generation is changing
@@ -2547,8 +2973,12 @@ impl Gemma4Teacher {
                 // Last token stats
                 if seq > 1 {
                     let last_off = (seq - 1) * hd;
-                    let last_norm: f32 = hidden[last_off..last_off+hd].iter().map(|x| x * x).sum::<f32>().sqrt();
-                    let last5: Vec<f32> = hidden[last_off..last_off+5].to_vec();
+                    let last_norm: f32 = hidden[last_off..last_off + hd]
+                        .iter()
+                        .map(|x| x * x)
+                        .sum::<f32>()
+                        .sqrt();
+                    let last5: Vec<f32> = hidden[last_off..last_off + 5].to_vec();
                     tracing::info!(
                         event = "hidden_stats_last",
                         layer = layer_idx,
@@ -2565,8 +2995,18 @@ impl Gemma4Teacher {
         // Diagnostic: check final_norm weights
         {
             let fn5: Vec<f32> = self.model.final_norm.iter().take(5).copied().collect();
-            let fn_max: f32 = self.model.final_norm.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let fn_min: f32 = self.model.final_norm.iter().cloned().fold(f32::INFINITY, f32::min);
+            let fn_max: f32 = self
+                .model
+                .final_norm
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let fn_min: f32 = self
+                .model
+                .final_norm
+                .iter()
+                .cloned()
+                .fold(f32::INFINITY, f32::min);
             tracing::info!(event = "final_norm_weights", first5 = ?fn5, min = fn_min, max = fn_max, "Final norm weights");
         }
         hidden = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
@@ -2574,8 +3014,12 @@ impl Gemma4Teacher {
         // Diagnostic: hidden state at last position before logits
         if seq > 0 {
             let last_off = (seq - 1) * hd;
-            let last_norm: f32 = hidden[last_off..last_off+hd].iter().map(|x| x * x).sum::<f32>().sqrt();
-            let last5: Vec<f32> = hidden[last_off..last_off+5].to_vec();
+            let last_norm: f32 = hidden[last_off..last_off + hd]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt();
+            let last5: Vec<f32> = hidden[last_off..last_off + 5].to_vec();
             tracing::info!(event = "final_hidden", l2 = last_norm, first5 = ?last5, "Final hidden state (last pos)");
         }
 
@@ -2584,12 +3028,19 @@ impl Gemma4Teacher {
 
         // Diagnostic: logit stats at last position
         if seq > 0 {
-            let last_logits = &logits[(seq-1)*vs..seq*vs];
-            let max_l = last_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let last_logits = &logits[(seq - 1) * vs..seq * vs];
+            let max_l = last_logits
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
             let min_l = last_logits.iter().cloned().fold(f32::INFINITY, f32::min);
             let mean_l: f32 = last_logits.iter().sum::<f32>() / vs as f32;
             let top5: Vec<(usize, f32)> = {
-                let mut indexed: Vec<(usize, f32)> = last_logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                let mut indexed: Vec<(usize, f32)> = last_logits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i, v))
+                    .collect();
                 indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
                 indexed[..5.min(indexed.len())].to_vec()
             };
@@ -2605,18 +3056,29 @@ impl Gemma4Teacher {
 
         // Diagnostic: entropy after softcapping
         if seq > 0 {
-            let last_logits = &logits[(seq-1)*vs..seq*vs];
-            let max_l = last_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let last_logits = &logits[(seq - 1) * vs..seq * vs];
+            let max_l = last_logits
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
             let mut sum_exp = 0.0f32;
-            for l in last_logits { sum_exp += (l - max_l).exp(); }
+            for l in last_logits {
+                sum_exp += (l - max_l).exp();
+            }
             let log_sum_exp = sum_exp.ln() + max_l;
             let mut entropy = 0.0f32;
             for l in last_logits {
                 let p = (l - log_sum_exp).exp();
-                if p > 0.0 { entropy -= p * p.ln(); }
+                if p > 0.0 {
+                    entropy -= p * p.ln();
+                }
             }
             let top5: Vec<(usize, f32)> = {
-                let mut indexed: Vec<(usize, f32)> = last_logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                let mut indexed: Vec<(usize, f32)> = last_logits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i, v))
+                    .collect();
                 indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
                 indexed[..5.min(indexed.len())].to_vec()
             };
@@ -2626,16 +3088,29 @@ impl Gemma4Teacher {
         let logits = logits;
 
         // Return both logits and collected states
-        Gemma4ForwardResult { logits, layer_states }
+        Gemma4ForwardResult {
+            logits,
+            layer_states,
+        }
     }
 
     /// Compute which layer a shared layer gets its KV from.
     /// Mirrors HuggingFace: kv_shared_layer_index = last non-shared layer of same type.
-    fn kv_shared_source_layer(layer_idx: usize, first_shared: usize, layer_types: &[String]) -> usize {
-        let my_type = layer_types.get(layer_idx).map(|s| s.as_str()).unwrap_or("sliding_attention");
+    fn kv_shared_source_layer(
+        layer_idx: usize,
+        first_shared: usize,
+        layer_types: &[String],
+    ) -> usize {
+        let my_type = layer_types
+            .get(layer_idx)
+            .map(|s| s.as_str())
+            .unwrap_or("sliding_attention");
         let prev_layers = &layer_types[..first_shared];
         // Find last layer of same type before sharing starts
-        prev_layers.iter().enumerate().rev()
+        prev_layers
+            .iter()
+            .enumerate()
+            .rev()
             .find(|(_, lt)| lt.as_str() == my_type)
             .map(|(i, _)| i)
             .unwrap_or(first_shared.saturating_sub(1))
@@ -2665,8 +3140,24 @@ impl Gemma4Teacher {
         k = per_head_rms_norm(&k, &attn.k_norm, seq_len, num_kv_heads, head_dim);
         let v = per_head_rms_norm_no_scale(&v_raw, seq_len, num_kv_heads, head_dim);
 
-        apply_rope(&mut q, seq_len, num_heads, head_dim, 0, rope_theta, partial_rotary_factor);
-        apply_rope_gqa(&mut k, seq_len, num_kv_heads, head_dim, 0, rope_theta, partial_rotary_factor);
+        apply_rope(
+            &mut q,
+            seq_len,
+            num_heads,
+            head_dim,
+            0,
+            rope_theta,
+            partial_rotary_factor,
+        );
+        apply_rope_gqa(
+            &mut k,
+            seq_len,
+            num_kv_heads,
+            head_dim,
+            0,
+            rope_theta,
+            partial_rotary_factor,
+        );
 
         let heads_per_kv = num_heads / num_kv_heads;
         let scale = 1.0f32;
@@ -2680,18 +3171,22 @@ impl Gemma4Teacher {
                 for s in 0..=t {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
-                        dot += q[t * q_dim + h * head_dim + d]
-                             * k[s * kv_dim + kv_h * head_dim + d];
+                        dot +=
+                            q[t * q_dim + h * head_dim + d] * k[s * kv_dim + kv_h * head_dim + d];
                     }
                     scores[s] = dot * scale;
-                    if scores[s] > max_score { max_score = scores[s]; }
+                    if scores[s] > max_score {
+                        max_score = scores[s];
+                    }
                 }
                 let mut sum_exp = 0.0f32;
                 for s in 0..=t {
                     scores[s] = (scores[s] - max_score).exp();
                     sum_exp += scores[s];
                 }
-                for s in 0..=t { scores[s] /= sum_exp; }
+                for s in 0..=t {
+                    scores[s] /= sum_exp;
+                }
                 for d in 0..head_dim {
                     let mut sum = 0.0f32;
                     for s in 0..=t {
@@ -2702,7 +3197,11 @@ impl Gemma4Teacher {
             }
         }
 
-        (matmul(&attn_out, &attn.o_proj, seq_len, q_dim, hidden_dim), k, v)
+        (
+            matmul(&attn_out, &attn.o_proj, seq_len, q_dim, hidden_dim),
+            k,
+            v,
+        )
     }
 
     /// Attention forward with shared K/V states (for KV-shared layers).
@@ -2723,7 +3222,15 @@ impl Gemma4Teacher {
     ) -> Vec<f32> {
         let mut q = matmul(input, &attn.q_proj, seq_len, hidden_dim, q_dim);
         q = per_head_rms_norm(&q, &attn.q_norm, seq_len, num_heads, head_dim);
-        apply_rope(&mut q, seq_len, num_heads, head_dim, 0, rope_theta, partial_rotary_factor);
+        apply_rope(
+            &mut q,
+            seq_len,
+            num_heads,
+            head_dim,
+            0,
+            rope_theta,
+            partial_rotary_factor,
+        );
 
         let kv_dim = num_kv_heads * head_dim;
         let heads_per_kv = num_heads / num_kv_heads;
@@ -2739,17 +3246,21 @@ impl Gemma4Teacher {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
                         dot += q[t * q_dim + h * head_dim + d]
-                             * shared_k[s * kv_dim + kv_h * head_dim + d];
+                            * shared_k[s * kv_dim + kv_h * head_dim + d];
                     }
                     scores[s] = dot * scale;
-                    if scores[s] > max_score { max_score = scores[s]; }
+                    if scores[s] > max_score {
+                        max_score = scores[s];
+                    }
                 }
                 let mut sum_exp = 0.0f32;
                 for s in 0..=t {
                     scores[s] = (scores[s] - max_score).exp();
                     sum_exp += scores[s];
                 }
-                for s in 0..=t { scores[s] /= sum_exp; }
+                for s in 0..=t {
+                    scores[s] /= sum_exp;
+                }
                 for d in 0..head_dim {
                     let mut sum = 0.0f32;
                     for s in 0..=t {
@@ -2800,8 +3311,24 @@ impl Gemma4Teacher {
 
         // Apply RoPE with per-layer theta and partial_rotary_factor
         // (Values are passed in from the layer struct)
-        apply_rope(&mut q, seq_len, num_heads, head_dim, 0, rope_theta, partial_rotary_factor);
-        apply_rope_gqa(&mut k, seq_len, num_kv_heads, head_dim, 0, rope_theta, partial_rotary_factor);
+        apply_rope(
+            &mut q,
+            seq_len,
+            num_heads,
+            head_dim,
+            0,
+            rope_theta,
+            partial_rotary_factor,
+        );
+        apply_rope_gqa(
+            &mut k,
+            seq_len,
+            num_kv_heads,
+            head_dim,
+            0,
+            rope_theta,
+            partial_rotary_factor,
+        );
 
         // Number of Q heads per KV head
         let heads_per_kv = num_heads / num_kv_heads;
@@ -2825,11 +3352,13 @@ impl Gemma4Teacher {
                 for s in 0..=t {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
-                        dot += q[t * q_dim + h * head_dim + d]
-                             * k[s * kv_dim + kv_h * head_dim + d];
+                        dot +=
+                            q[t * q_dim + h * head_dim + d] * k[s * kv_dim + kv_h * head_dim + d];
                     }
                     scores[s] = dot * scale;
-                    if scores[s] > max_score { max_score = scores[s]; }
+                    if scores[s] > max_score {
+                        max_score = scores[s];
+                    }
                 }
 
                 // Softmax
@@ -2948,7 +3477,9 @@ impl Gemma4Teacher {
                 weights[k] = (logits[idx] - max_l).exp();
                 sum_exp += weights[k];
             }
-            for w in &mut weights { *w /= sum_exp; }
+            for w in &mut weights {
+                *w /= sum_exp;
+            }
 
             // Expert forward
             for (k, &expert_idx) in indices.iter().enumerate() {
@@ -2956,7 +3487,8 @@ impl Gemma4Teacher {
                 let up_w = &expert_ups[expert_idx];
                 let down_w = &expert_downs[expert_idx];
 
-                let expert_out = self.dense_ffn(token, gate_w, up_w, down_w, hidden_dim, intermediate_dim);
+                let expert_out =
+                    self.dense_ffn(token, gate_w, up_w, down_w, hidden_dim, intermediate_dim);
 
                 for (d, &v) in expert_out.iter().enumerate() {
                     output[t * hidden_dim + d] += weights[k] * v;
@@ -2984,7 +3516,9 @@ fn transpose(mat: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 /// than naive triple loop on large matrices).
 pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
-    if m == 0 || k == 0 || n == 0 { return c; }
+    if m == 0 || k == 0 || n == 0 {
+        return c;
+    }
 
     // Bounds check: fall back to safe loop if dimensions don't match slices
     if a.len() < m * k || b.len() < k * n {
@@ -2993,7 +3527,7 @@ pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
                 let mut sum = 0.0f32;
                 for l in 0..k {
                     sum += a.get(i * k + l).copied().unwrap_or(0.0)
-                         * b.get(l * n + j).copied().unwrap_or(0.0);
+                        * b.get(l * n + j).copied().unwrap_or(0.0);
                 }
                 c[i * n + j] = sum;
             }
@@ -3003,12 +3537,20 @@ pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 
     unsafe {
         matrixmultiply::sgemm(
-            m, k, n,
+            m,
+            k,
+            n,
             1.0,
-            a.as_ptr(), k as isize, 1,
-            b.as_ptr(), n as isize, 1,
+            a.as_ptr(),
+            k as isize,
+            1,
+            b.as_ptr(),
+            n as isize,
+            1,
             1.0,
-            c.as_mut_ptr(), n as isize, 1,
+            c.as_mut_ptr(),
+            n as isize,
+            1,
         );
     }
     c
@@ -3031,7 +3573,11 @@ impl Gemma4Student {
         block_summaries: Vec<BlockSummaryLayer>,
         distill_config: DistillationConfig,
     ) -> Self {
-        Self { model, block_summaries, distill_config }
+        Self {
+            model,
+            block_summaries,
+            distill_config,
+        }
     }
 
     /// Forward pass: token IDs → logits.
@@ -3055,7 +3601,9 @@ impl Gemma4Student {
             }
         }
         let scale = (hd as f32).sqrt();
-        for h in hidden.iter_mut() { *h *= scale; }
+        for h in hidden.iter_mut() {
+            *h *= scale;
+        }
 
         // 2. Per-layer transformer with Block Summary injection
         let mut summary_idx = 0;
@@ -3064,7 +3612,15 @@ impl Gemma4Student {
             let normed = rms_norm(&hidden, &layer.attn.input_norm, hd, 1e-6);
 
             // Attention
-            let attn_out = self.student_attention(&normed, &layer.attn, nh, config.num_kv_heads, head_d, seq, hd);
+            let attn_out = self.student_attention(
+                &normed,
+                &layer.attn,
+                nh,
+                config.num_kv_heads,
+                head_d,
+                seq,
+                hd,
+            );
 
             for i in 0..hidden.len() {
                 hidden[i] = residual[i] + attn_out[i];
@@ -3099,12 +3655,31 @@ impl Gemma4Student {
             let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
 
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                    swiglu_ffn(&normed2, gate_proj, up_proj, down_proj, hd, config.intermediate_dim)
-                }
-                Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => swiglu_ffn(
+                    &normed2,
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                    hd,
+                    config.intermediate_dim,
+                ),
+                Gemma4FfnWeights::Moe {
+                    router,
+                    expert_gates,
+                    expert_ups,
+                    expert_downs,
+                } => {
                     // Build a temporary CpuMoELayer
-                    let mut moe = CpuMoELayer::new(hd, config.intermediate_dim, config.num_experts, config.top_k);
+                    let mut moe = CpuMoELayer::new(
+                        hd,
+                        config.intermediate_dim,
+                        config.num_experts,
+                        config.top_k,
+                    );
                     moe.gate_weights = router.clone();
                     moe.expert_gate = expert_gates.clone();
                     moe.expert_up = expert_ups.clone();
@@ -3142,19 +3717,33 @@ impl Gemma4Student {
         for (t, &tid) in token_ids.iter().enumerate() {
             let id = tid as usize;
             if id * hd + hd <= self.model.embed_tokens.len() {
-                for d in 0..hd { hidden[t * hd + d] = self.model.embed_tokens[id * hd + d]; }
+                for d in 0..hd {
+                    hidden[t * hd + d] = self.model.embed_tokens[id * hd + d];
+                }
             }
         }
         let scale = (hd as f32).sqrt();
-        for h in hidden.iter_mut() { *h *= scale; }
+        for h in hidden.iter_mut() {
+            *h *= scale;
+        }
         layer_states.push(hidden.clone());
 
         let mut summary_idx = 0;
         for (layer_idx, layer) in self.model.layers.iter().enumerate() {
             let residual = hidden.clone();
             let normed = rms_norm(&hidden, &layer.attn.input_norm, hd, 1e-6);
-            let attn_out = self.student_attention(&normed, &layer.attn, nh, config.num_kv_heads, head_d, seq, hd);
-            for i in 0..hidden.len() { hidden[i] = residual[i] + attn_out[i]; }
+            let attn_out = self.student_attention(
+                &normed,
+                &layer.attn,
+                nh,
+                config.num_kv_heads,
+                head_d,
+                seq,
+                hd,
+            );
+            for i in 0..hidden.len() {
+                hidden[i] = residual[i] + attn_out[i];
+            }
 
             // Block Summary injection
             if config.moe_layers.contains(&layer_idx) {
@@ -3177,11 +3766,30 @@ impl Gemma4Student {
             let residual2 = hidden.clone();
             let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                    swiglu_ffn(&normed2, gate_proj, up_proj, down_proj, hd, config.intermediate_dim)
-                }
-                Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
-                    let mut moe = CpuMoELayer::new(hd, config.intermediate_dim, config.num_experts, config.top_k);
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => swiglu_ffn(
+                    &normed2,
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                    hd,
+                    config.intermediate_dim,
+                ),
+                Gemma4FfnWeights::Moe {
+                    router,
+                    expert_gates,
+                    expert_ups,
+                    expert_downs,
+                } => {
+                    let mut moe = CpuMoELayer::new(
+                        hd,
+                        config.intermediate_dim,
+                        config.num_experts,
+                        config.top_k,
+                    );
                     moe.gate_weights = router.clone();
                     moe.expert_gate = expert_gates.clone();
                     moe.expert_up = expert_ups.clone();
@@ -3189,7 +3797,9 @@ impl Gemma4Student {
                     moe.forward(&normed2, seq)
                 }
             };
-            for i in 0..hidden.len() { hidden[i] = residual2[i] + ffn_out[i]; }
+            for i in 0..hidden.len() {
+                hidden[i] = residual2[i] + ffn_out[i];
+            }
             layer_states.push(hidden.clone());
         }
 
@@ -3211,7 +3821,9 @@ impl Gemma4Student {
         let head_d = config.head_dim;
         let vs = config.vocab_size;
         let seq = frozen_states.first().map(|s| s.len() / hd).unwrap_or(0);
-        if seq == 0 { return vec![]; }
+        if seq == 0 {
+            return vec![];
+        }
 
         let injection_points = config.block_summary_injection_points();
 
@@ -3242,16 +3854,45 @@ impl Gemma4Student {
                 // because the hidden state was modified by the block summary
                 let residual = hidden.clone();
                 let normed = rms_norm(&hidden, &layer.attn.input_norm, hd, 1e-6);
-                let attn_out = self.student_attention(&normed, &layer.attn, nh, config.num_kv_heads, head_d, seq, hd);
-                for i in 0..hidden.len() { hidden[i] = residual[i] + attn_out[i]; }
+                let attn_out = self.student_attention(
+                    &normed,
+                    &layer.attn,
+                    nh,
+                    config.num_kv_heads,
+                    head_d,
+                    seq,
+                    hd,
+                );
+                for i in 0..hidden.len() {
+                    hidden[i] = residual[i] + attn_out[i];
+                }
                 let residual2 = hidden.clone();
                 let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
                 let ffn_out = match &layer.ffn {
-                    Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                        swiglu_ffn(&normed2, gate_proj, up_proj, down_proj, hd, config.intermediate_dim)
-                    }
-                    Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
-                        let mut moe = CpuMoELayer::new(hd, config.intermediate_dim, config.num_experts, config.top_k);
+                    Gemma4FfnWeights::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    } => swiglu_ffn(
+                        &normed2,
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                        hd,
+                        config.intermediate_dim,
+                    ),
+                    Gemma4FfnWeights::Moe {
+                        router,
+                        expert_gates,
+                        expert_ups,
+                        expert_downs,
+                    } => {
+                        let mut moe = CpuMoELayer::new(
+                            hd,
+                            config.intermediate_dim,
+                            config.num_experts,
+                            config.top_k,
+                        );
                         moe.gate_weights = router.clone();
                         moe.expert_gate = expert_gates.clone();
                         moe.expert_up = expert_ups.clone();
@@ -3259,7 +3900,9 @@ impl Gemma4Student {
                         moe.forward(&normed2, seq)
                     }
                 };
-                for i in 0..hidden.len() { hidden[i] = residual2[i] + ffn_out[i]; }
+                for i in 0..hidden.len() {
+                    hidden[i] = residual2[i] + ffn_out[i];
+                }
                 continue;
             } else {
                 // Before any injection point: use frozen state directly
@@ -3275,16 +3918,45 @@ impl Gemma4Student {
             {
                 let residual = hidden.clone();
                 let normed = rms_norm(&hidden, &layer.attn.input_norm, hd, 1e-6);
-                let attn_out = self.student_attention(&normed, &layer.attn, nh, config.num_kv_heads, head_d, seq, hd);
-                for i in 0..hidden.len() { hidden[i] = residual[i] + attn_out[i]; }
+                let attn_out = self.student_attention(
+                    &normed,
+                    &layer.attn,
+                    nh,
+                    config.num_kv_heads,
+                    head_d,
+                    seq,
+                    hd,
+                );
+                for i in 0..hidden.len() {
+                    hidden[i] = residual[i] + attn_out[i];
+                }
                 let residual2 = hidden.clone();
                 let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
                 let ffn_out = match &layer.ffn {
-                    Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                        swiglu_ffn(&normed2, gate_proj, up_proj, down_proj, hd, config.intermediate_dim)
-                    }
-                    Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
-                        let mut moe = CpuMoELayer::new(hd, config.intermediate_dim, config.num_experts, config.top_k);
+                    Gemma4FfnWeights::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    } => swiglu_ffn(
+                        &normed2,
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                        hd,
+                        config.intermediate_dim,
+                    ),
+                    Gemma4FfnWeights::Moe {
+                        router,
+                        expert_gates,
+                        expert_ups,
+                        expert_downs,
+                    } => {
+                        let mut moe = CpuMoELayer::new(
+                            hd,
+                            config.intermediate_dim,
+                            config.num_experts,
+                            config.top_k,
+                        );
                         moe.gate_weights = router.clone();
                         moe.expert_gate = expert_gates.clone();
                         moe.expert_up = expert_ups.clone();
@@ -3292,7 +3964,9 @@ impl Gemma4Student {
                         moe.forward(&normed2, seq)
                     }
                 };
-                for i in 0..hidden.len() { hidden[i] = residual2[i] + ffn_out[i]; }
+                for i in 0..hidden.len() {
+                    hidden[i] = residual2[i] + ffn_out[i];
+                }
             }
 
             // Apply block summary blending
@@ -3333,14 +4007,16 @@ impl Gemma4Student {
         // GPU transformer pipeline is available if gpu.transformer_pipeline() returns Some
         // For now we use per-layer GPU path, but this enables single-sync later
         let _ = gpu.transformer_pipeline();
-        
+
         let config = &self.model.config;
         let hd = config.hidden_dim;
         let nh = config.num_heads;
         let head_d = config.head_dim;
         let vs = config.vocab_size;
         let seq = frozen_states.first().map(|s| s.len() / hd).unwrap_or(0);
-        if seq == 0 { return vec![]; }
+        if seq == 0 {
+            return vec![];
+        }
 
         let injection_points = config.block_summary_injection_points();
 
@@ -3370,7 +4046,19 @@ impl Gemma4Student {
             } else if summary_idx > 0 {
                 // Recompute this layer (post-injection) with GPU matmuls
                 // Pass pipeline for GPU attention/RoPE
-                hidden = self.recompute_layer_gpu(&gpu_mm, pipeline, Some(gpu), &hidden, layer, nh, config.num_kv_heads, head_d, seq, hd, config.intermediate_dim);
+                hidden = self.recompute_layer_gpu(
+                    &gpu_mm,
+                    pipeline,
+                    Some(gpu),
+                    &hidden,
+                    layer,
+                    nh,
+                    config.num_kv_heads,
+                    head_d,
+                    seq,
+                    hd,
+                    config.intermediate_dim,
+                );
                 continue;
             } else {
                 hidden = if layer_idx + 1 < frozen_states.len() {
@@ -3382,7 +4070,19 @@ impl Gemma4Student {
             }
 
             // At injection point: recompute + apply block summary
-            hidden = self.recompute_layer_gpu(&gpu_mm, pipeline, Some(gpu), &hidden, layer, nh, config.num_kv_heads, head_d, seq, hd, config.intermediate_dim);
+            hidden = self.recompute_layer_gpu(
+                &gpu_mm,
+                pipeline,
+                Some(gpu),
+                &hidden,
+                layer,
+                nh,
+                config.num_kv_heads,
+                head_d,
+                seq,
+                hd,
+                config.intermediate_dim,
+            );
 
             if summary_idx < self.block_summaries.len() {
                 let bs = &self.block_summaries[summary_idx];
@@ -3450,39 +4150,92 @@ impl Gemma4Student {
         // Attention: GPU if pipeline available
         let attn_out = if let (Some(p), Some(g)) = (pipeline, gpu) {
             // Try GPU attention
-            match self.gpu_attention(&p, g.device(), g.queue(), &q, &k, &v, num_heads, num_kv_heads, head_dim, seq, q_dim, kv_dim) {
+            match self.gpu_attention(
+                &p,
+                g.device(),
+                g.queue(),
+                &q,
+                &k,
+                &v,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq,
+                q_dim,
+                kv_dim,
+            ) {
                 Ok(out) => out,
                 Err(e) => {
                     tracing::warn!(event = "gpu_attention_failed", error = ?e, "falling back to CPU");
-                    self.cpu_attention(&q, &k, &v, num_heads, num_kv_heads, head_dim, seq, q_dim, kv_dim)
+                    self.cpu_attention(
+                        &q,
+                        &k,
+                        &v,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        seq,
+                        q_dim,
+                        kv_dim,
+                    )
                 }
             }
         } else {
-            self.cpu_attention(&q, &k, &v, num_heads, num_kv_heads, head_dim, seq, q_dim, kv_dim)
+            self.cpu_attention(
+                &q,
+                &k,
+                &v,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq,
+                q_dim,
+                kv_dim,
+            )
         };
 
         // O projection on GPU
         let o = gpu_mm(&attn_out, &layer.attn.o_proj, seq, q_dim, hd);
 
         // Residual
-        let mut hidden: Vec<f32> = residual.iter().zip(o.iter()).map(|(&r, &o)| r + o).collect();
+        let mut hidden: Vec<f32> = residual
+            .iter()
+            .zip(o.iter())
+            .map(|(&r, &o)| r + o)
+            .collect();
 
         // FFN block
         let residual2 = hidden.clone();
         let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
 
         let ffn_out = match &layer.ffn {
-            Gemma4FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
+            Gemma4FfnWeights::Dense {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } => {
                 // SwiGLU with GPU matmuls
                 let gated = gpu_mm(&normed2, gate_proj, seq, hd, intermediate_dim);
                 let gated: Vec<f32> = gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
                 let upped = gpu_mm(&normed2, up_proj, seq, hd, intermediate_dim);
                 let mut combined = vec![0.0f32; seq * intermediate_dim];
-                for i in 0..combined.len() { combined[i] = gated[i] * upped[i]; }
+                for i in 0..combined.len() {
+                    combined[i] = gated[i] * upped[i];
+                }
                 gpu_mm(&combined, down_proj, seq, intermediate_dim, hd)
             }
-            Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs } => {
-                let mut moe = CpuMoELayer::new(hd, intermediate_dim, self.model.config.num_experts, self.model.config.top_k);
+            Gemma4FfnWeights::Moe {
+                router,
+                expert_gates,
+                expert_ups,
+                expert_downs,
+            } => {
+                let mut moe = CpuMoELayer::new(
+                    hd,
+                    intermediate_dim,
+                    self.model.config.num_experts,
+                    self.model.config.top_k,
+                );
                 moe.gate_weights = router.clone();
                 moe.expert_gate = expert_gates.clone();
                 moe.expert_up = expert_ups.clone();
@@ -3491,7 +4244,9 @@ impl Gemma4Student {
             }
         };
 
-        for i in 0..hidden.len() { hidden[i] = residual2[i] + ffn_out[i]; }
+        for i in 0..hidden.len() {
+            hidden[i] = residual2[i] + ffn_out[i];
+        }
         hidden
     }
 
@@ -3508,7 +4263,9 @@ impl Gemma4Student {
         let hd = config.hidden_dim;
         let vs = config.vocab_size;
         let seq = frozen_states.first().map(|s| s.len() / hd).unwrap_or(0);
-        if seq == 0 { return vec![]; }
+        if seq == 0 {
+            return vec![];
+        }
 
         let injection_points = config.block_summary_injection_points();
 
@@ -3523,7 +4280,9 @@ impl Gemma4Student {
         // Blend block summaries from each injection point into the final hidden state
         // Each injection contributes a small perturbation proportional to bridge_weight
         for (summary_idx, &layer_idx) in injection_points.iter().enumerate() {
-            if summary_idx >= self.block_summaries.len() { break; }
+            if summary_idx >= self.block_summaries.len() {
+                break;
+            }
             let bs = &self.block_summaries[summary_idx];
 
             // Use the frozen state at this injection point as block tokens
@@ -3549,8 +4308,11 @@ impl Gemma4Student {
                     for d in 0..hd {
                         let pre_val = if d < pre_layer_state.len() / seq {
                             pre_layer_state[t * hd + d]
-                        } else { 0.0 };
-                        hidden[t * hd + d] += blend_scale * bs.bridge_weight * (summary_clamped[d] - pre_val);
+                        } else {
+                            0.0
+                        };
+                        hidden[t * hd + d] +=
+                            blend_scale * bs.bridge_weight * (summary_clamped[d] - pre_val);
                     }
                 }
             }
@@ -3600,18 +4362,22 @@ impl Gemma4Student {
                 for s in 0..=t {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
-                        dot += q[t * q_dim + h * head_dim + d]
-                             * k[s * kv_dim + kv_h * head_dim + d];
+                        dot +=
+                            q[t * q_dim + h * head_dim + d] * k[s * kv_dim + kv_h * head_dim + d];
                     }
                     scores[s] = dot * scale;
-                    if scores[s] > max_score { max_score = scores[s]; }
+                    if scores[s] > max_score {
+                        max_score = scores[s];
+                    }
                 }
                 let mut sum_exp = 0.0f32;
                 for s in 0..=t {
                     scores[s] = (scores[s] - max_score).exp();
                     sum_exp += scores[s];
                 }
-                for s in 0..=t { scores[s] /= sum_exp; }
+                for s in 0..=t {
+                    scores[s] /= sum_exp;
+                }
                 for d in 0..head_dim {
                     let mut sum = 0.0f32;
                     for s in 0..=t {
@@ -3650,18 +4416,27 @@ impl Gemma4Student {
                 for s in 0..=t {
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
-                        dot += q[t * q_dim + h * head_dim + d]
-                             * k[s * kv_dim + kv_h * head_dim + d];
+                        dot +=
+                            q[t * q_dim + h * head_dim + d] * k[s * kv_dim + kv_h * head_dim + d];
                     }
                     scores[s] = dot * attn_scale;
-                    if scores[s] > max_score { max_score = scores[s]; }
+                    if scores[s] > max_score {
+                        max_score = scores[s];
+                    }
                 }
                 let mut sum_exp = 0.0f32;
-                for s in 0..=t { scores[s] = (scores[s] - max_score).exp(); sum_exp += scores[s]; }
-                for s in 0..=t { scores[s] /= sum_exp; }
+                for s in 0..=t {
+                    scores[s] = (scores[s] - max_score).exp();
+                    sum_exp += scores[s];
+                }
+                for s in 0..=t {
+                    scores[s] /= sum_exp;
+                }
                 for d in 0..head_dim {
                     let mut val = 0.0f32;
-                    for s in 0..=t { val += scores[s] * v[s * kv_dim + kv_h * head_dim + d]; }
+                    for s in 0..=t {
+                        val += scores[s] * v[s * kv_dim + kv_h * head_dim + d];
+                    }
                     attn_out[t * q_dim + h * head_dim + d] = val;
                 }
             }
@@ -3687,24 +4462,40 @@ impl Gemma4Student {
         _kv_dim: usize,
     ) -> std::result::Result<Vec<f32>, crate::error::FerrisResError> {
         use crate::compute::GpuBuffer;
-        
+
         // Upload Q, K, V to GPU
-        let q_buf = GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(q), Some("attn_q"))?;
-        let k_buf = GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(k), Some("attn_k"))?;
-        let v_buf = GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(v), Some("attn_v"))?;
+        let q_buf =
+            GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(q), Some("attn_q"))?;
+        let k_buf =
+            GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(k), Some("attn_k"))?;
+        let v_buf =
+            GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(v), Some("attn_v"))?;
         let out_buf = GpuBuffer::new(device, seq * q_dim * 4, Some("attn_out"))?;
 
         // Create encoder and dispatch
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("attn") });
-        pipeline.dispatch_attention(device, queue, &mut enc, &q_buf, &k_buf, &v_buf, &out_buf, 
-            seq as u32, num_heads as u32, num_kv_heads as u32, head_dim as u32)?;
-        
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("attn"),
+        });
+        pipeline.dispatch_attention(
+            device,
+            queue,
+            &mut enc,
+            &q_buf,
+            &k_buf,
+            &v_buf,
+            &out_buf,
+            seq as u32,
+            num_heads as u32,
+            num_kv_heads as u32,
+            head_dim as u32,
+        )?;
+
         queue.submit(std::iter::once(enc.finish()));
-        
+
         // Read back result
         let mut result = vec![0.0f32; seq * q_dim];
         out_buf.read(device, queue, bytemuck::cast_slice_mut(&mut result))?;
-        
+
         Ok(result)
     }
 }
@@ -3763,9 +4554,14 @@ impl BlockSummaryGradients {
 
     /// Total number of gradient values.
     pub fn len(&self) -> usize {
-        self.d_summary_queries.len() + self.d_query_proj.len() + self.d_key_proj.len()
-            + self.d_value_proj.len() + self.d_out_proj.len() + 1
-            + self.d_norm_weight.len() + self.d_norm_bias.len()
+        self.d_summary_queries.len()
+            + self.d_query_proj.len()
+            + self.d_key_proj.len()
+            + self.d_value_proj.len()
+            + self.d_out_proj.len()
+            + 1
+            + self.d_norm_weight.len()
+            + self.d_norm_bias.len()
     }
 }
 
@@ -3774,7 +4570,7 @@ impl BlockSummaryGradients {
 pub fn backprop_block_summary(
     layer: &BlockSummaryLayer,
     block_tokens: &[f32],
-    d_loss_d_output: &[f32],  // Gradient of loss w.r.t. student hidden state
+    d_loss_d_output: &[f32], // Gradient of loss w.r.t. student hidden state
 ) -> BlockSummaryGradients {
     let hd = layer.hidden_dim;
     let nq = layer.num_summary_queries;
@@ -3792,13 +4588,16 @@ pub fn backprop_block_summary(
             hidden_mean[d] += block_tokens[t * hd + d];
         }
     }
-    for d in &mut hidden_mean { *d /= bs as f32; }
+    for d in &mut hidden_mean {
+        *d /= bs as f32;
+    }
 
     // d_bridge_weight = Σ_t Σ_d d_loss_d_output[t,d] * (summary[d] - hidden[t,d])
     for t in 0..d_loss_d_output.len() / hd {
         for d in 0..hd {
             let d_out = d_loss_d_output.get(t * hd + d).copied().unwrap_or(0.0);
-            grads.d_bridge_weight += d_out * (summary.get(d).copied().unwrap_or(0.0) - hidden_mean[d]);
+            grads.d_bridge_weight +=
+                d_out * (summary.get(d).copied().unwrap_or(0.0) - hidden_mean[d]);
         }
     }
 
@@ -3809,7 +4608,8 @@ pub fn backprop_block_summary(
     // which is correct — the model learns gradually from the bridge.
     for q in 0..nq {
         for d in 0..hd {
-            let d_summary_out = d_loss_d_output.get(d).copied().unwrap_or(0.0) * layer.bridge_weight;
+            let d_summary_out =
+                d_loss_d_output.get(d).copied().unwrap_or(0.0) * layer.bridge_weight;
             for k in 0..hd {
                 grads.d_summary_queries[q * hd + k] +=
                     d_summary_out * layer.query_proj.get(k * hd + d).copied().unwrap_or(0.0);
@@ -3837,8 +4637,12 @@ pub fn backprop_block_summary(
         for k in 0..hd {
             for d in 0..hd {
                 let d_q_out = d_loss_d_output.get(d).copied().unwrap_or(0.0) * bridge_signal;
-                grads.d_query_proj[k * hd + d] +=
-                    layer.summary_queries.get(q * hd + k).copied().unwrap_or(0.0) * d_q_out;
+                grads.d_query_proj[k * hd + d] += layer
+                    .summary_queries
+                    .get(q * hd + k)
+                    .copied()
+                    .unwrap_or(0.0)
+                    * d_q_out;
             }
         }
     }
@@ -3852,14 +4656,18 @@ pub fn backprop_block_summary(
 
 /// Adam optimizer state for a single parameter tensor.
 pub struct AdamState {
-    pub m: Vec<f32>,  // First moment
-    pub v: Vec<f32>,  // Second moment
-    pub t: usize,     // Step count
+    pub m: Vec<f32>, // First moment
+    pub v: Vec<f32>, // Second moment
+    pub t: usize,    // Step count
 }
 
 impl AdamState {
     pub fn new(size: usize) -> Self {
-        Self { m: vec![0.0; size], v: vec![0.0; size], t: 0 }
+        Self {
+            m: vec![0.0; size],
+            v: vec![0.0; size],
+            t: 0,
+        }
     }
 }
 
@@ -3885,7 +4693,8 @@ impl BlockSummaryAdam {
             sq_state: AdamState::new(layer.summary_queries.len()),
             qp_state: AdamState::new(hd * hd),
             op_state: AdamState::new(hd * hd),
-            bw_m: 0.0, bw_v: 0.0,
+            bw_m: 0.0,
+            bw_v: 0.0,
             nw_state: AdamState::new(hd),
             nb_state: AdamState::new(hd),
             lr,
@@ -3903,20 +4712,48 @@ impl BlockSummaryAdam {
         let bc2 = 1.0 - self.beta2.powf(t);
 
         // Summary queries
-        adam_update(&mut layer.summary_queries, &grads.d_summary_queries,
-                    &mut self.sq_state, self.lr, self.beta1, self.beta2, self.eps, bc1, bc2);
+        adam_update(
+            &mut layer.summary_queries,
+            &grads.d_summary_queries,
+            &mut self.sq_state,
+            self.lr,
+            self.beta1,
+            self.beta2,
+            self.eps,
+            bc1,
+            bc2,
+        );
 
         // Query projection
-        adam_update(&mut layer.query_proj, &grads.d_query_proj,
-                    &mut self.qp_state, self.lr, self.beta1, self.beta2, self.eps, bc1, bc2);
+        adam_update(
+            &mut layer.query_proj,
+            &grads.d_query_proj,
+            &mut self.qp_state,
+            self.lr,
+            self.beta1,
+            self.beta2,
+            self.eps,
+            bc1,
+            bc2,
+        );
 
         // Output projection
-        adam_update(&mut layer.out_proj, &grads.d_out_proj,
-                    &mut self.op_state, self.lr, self.beta1, self.beta2, self.eps, bc1, bc2);
+        adam_update(
+            &mut layer.out_proj,
+            &grads.d_out_proj,
+            &mut self.op_state,
+            self.lr,
+            self.beta1,
+            self.beta2,
+            self.eps,
+            bc1,
+            bc2,
+        );
 
         // Bridge weight
         self.bw_m = self.beta1 * self.bw_m + (1.0 - self.beta1) * grads.d_bridge_weight;
-        self.bw_v = self.beta2 * self.bw_v + (1.0 - self.beta2) * grads.d_bridge_weight * grads.d_bridge_weight;
+        self.bw_v = self.beta2 * self.bw_v
+            + (1.0 - self.beta2) * grads.d_bridge_weight * grads.d_bridge_weight;
         let m_hat = self.bw_m / bc1;
         let v_hat = self.bw_v / bc2;
         layer.bridge_weight -= self.lr * m_hat / (v_hat.sqrt() + self.eps);
@@ -3924,12 +4761,30 @@ impl BlockSummaryAdam {
         layer.bridge_weight = layer.bridge_weight.clamp(0.0, 1.0);
 
         // Norm weight
-        adam_update(&mut layer.norm_weight, &grads.d_norm_weight,
-                    &mut self.nw_state, self.lr, self.beta1, self.beta2, self.eps, bc1, bc2);
+        adam_update(
+            &mut layer.norm_weight,
+            &grads.d_norm_weight,
+            &mut self.nw_state,
+            self.lr,
+            self.beta1,
+            self.beta2,
+            self.eps,
+            bc1,
+            bc2,
+        );
 
         // Norm bias
-        adam_update(&mut layer.norm_bias, &grads.d_norm_bias,
-                    &mut self.nb_state, self.lr, self.beta1, self.beta2, self.eps, bc1, bc2);
+        adam_update(
+            &mut layer.norm_bias,
+            &grads.d_norm_bias,
+            &mut self.nb_state,
+            self.lr,
+            self.beta1,
+            self.beta2,
+            self.eps,
+            bc1,
+            bc2,
+        );
     }
 }
 
@@ -3984,7 +4839,9 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         norm_b += b[i] as f64 * b[i] as f64;
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom < 1e-12 { return 0.0; }
+    if denom < 1e-12 {
+        return 0.0;
+    }
     (dot / denom) as f32
 }
 
@@ -3994,7 +4851,9 @@ pub fn layer_cosine_similarities(
     teacher_states: &[Vec<f32>],
     student_states: &[Vec<f32>],
 ) -> Vec<f32> {
-    teacher_states.iter().zip(student_states.iter())
+    teacher_states
+        .iter()
+        .zip(student_states.iter())
         .map(|(t, s)| cosine_similarity(t, s))
         .collect()
 }
@@ -4012,7 +4871,9 @@ pub fn run_distillation(
     let mut results = Vec::new();
 
     // Initialize Adam optimizer for each Block Summary
-    let mut optimizers: Vec<BlockSummaryAdam> = student.block_summaries.iter()
+    let mut optimizers: Vec<BlockSummaryAdam> = student
+        .block_summaries
+        .iter()
         .map(|bs| BlockSummaryAdam::new(bs, config.learning_rate))
         .collect();
 
@@ -4044,8 +4905,11 @@ pub fn run_distillation(
 
         // KL divergence loss
         let loss = kl_divergence_loss(
-            &teacher_logits, &student_logits,
-            config.temperature, vs, actual_seq,
+            &teacher_logits,
+            &student_logits,
+            config.temperature,
+            vs,
+            actual_seq,
         );
 
         // Compute d_loss / d_student_logits (simplified)
@@ -4067,7 +4931,10 @@ pub fn run_distillation(
         }
 
         // Backprop through Block Summary layers
-        let all_grads: Vec<(usize, BlockSummaryGradients)> = student.block_summaries.iter().enumerate()
+        let all_grads: Vec<(usize, BlockSummaryGradients)> = student
+            .block_summaries
+            .iter()
+            .enumerate()
             .filter(|(_, bs)| bs.trainable)
             .filter(|(si, _)| *si < optimizers.len())
             .map(|(si, bs)| {
@@ -4089,7 +4956,9 @@ pub fn run_distillation(
             vec![] // Skip on most steps for performance
         };
 
-        let bridge_w = student.block_summaries.first()
+        let bridge_w = student
+            .block_summaries
+            .first()
             .map(|bs| bs.bridge_weight)
             .unwrap_or(0.0);
 
@@ -4167,17 +5036,27 @@ impl DistillationCheckpoint {
         for lc in &self.layer_checkpoints {
             let pc = lc.params.len() as u64;
             buf.extend_from_slice(&pc.to_le_bytes());
-            for &v in &lc.params { buf.extend_from_slice(&v.to_le_bytes()); }
-            for &v in &lc.adam_m { buf.extend_from_slice(&v.to_le_bytes()); }
-            for &v in &lc.adam_v { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &lc.params {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &lc.adam_m {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &lc.adam_v {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             buf.extend_from_slice(&(lc.adam_t as u64).to_le_bytes());
             buf.extend_from_slice(&lc.bridge_weight.to_le_bytes());
             buf.extend_from_slice(&lc.bw_m.to_le_bytes());
             buf.extend_from_slice(&lc.bw_v.to_le_bytes());
             let nwc = lc.norm_weight.len() as u64;
             buf.extend_from_slice(&nwc.to_le_bytes());
-            for &v in &lc.norm_weight { buf.extend_from_slice(&v.to_le_bytes()); }
-            for &v in &lc.norm_bias { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &lc.norm_weight {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &lc.norm_bias {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
         }
 
         // Write to temp file first, then rename (atomic)
@@ -4189,7 +5068,11 @@ impl DistillationCheckpoint {
         }
         // Atomic rename
         std::fs::rename(&temp_path, path)?;
-        tracing::info!(event = "checkpoint_saved", bytes = buf.len(), "Checkpoint saved");
+        tracing::info!(
+            event = "checkpoint_saved",
+            bytes = buf.len(),
+            "Checkpoint saved"
+        );
         Ok(())
     }
 
@@ -4201,11 +5084,16 @@ impl DistillationCheckpoint {
         let mut buf = Vec::new();
         std::fs::File::open(path)?.read_to_end(&mut buf)?;
         let buf_len = buf.len();
-        
+
         // Empty or truncated file check
         if buf_len < 12 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                format!("Checkpoint file too small ({} bytes) - corrupt or empty", buf_len)));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Checkpoint file too small ({} bytes) - corrupt or empty",
+                    buf_len
+                ),
+            ));
         }
         let mut pos = 0usize;
 
@@ -4214,51 +5102,93 @@ impl DistillationCheckpoint {
 
         let read_u32 = |buf: &[u8], pos: &mut usize, buf_len: usize| -> std::io::Result<u32> {
             if *pos + 4 > buf_len {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,
-                    format!("Unexpected EOF reading u32 at offset {} (buf len {})", *pos, buf_len)));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Unexpected EOF reading u32 at offset {} (buf len {})",
+                        *pos, buf_len
+                    ),
+                ));
             }
-            let v = u32::from_le_bytes(buf[*pos..*pos+4].try_into().unwrap());
-            *pos += 4; Ok(v)
+            let v = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(v)
         };
         let read_u64 = |buf: &[u8], pos: &mut usize, buf_len: usize| -> std::io::Result<u64> {
             if *pos + 8 > buf_len {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,
-                    format!("Unexpected EOF reading u64 at offset {} (buf len {})", *pos, buf_len)));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Unexpected EOF reading u64 at offset {} (buf len {})",
+                        *pos, buf_len
+                    ),
+                ));
             }
-            let v = u64::from_le_bytes(buf[*pos..*pos+8].try_into().unwrap());
-            *pos += 8; Ok(v)
+            let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+            *pos += 8;
+            Ok(v)
         };
         let read_f32 = |buf: &[u8], pos: &mut usize, buf_len: usize| -> std::io::Result<f32> {
             if *pos + 4 > buf_len {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,
-                    format!("Unexpected EOF reading f32 at offset {} (buf len {})", *pos, buf_len)));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Unexpected EOF reading f32 at offset {} (buf len {})",
+                        *pos, buf_len
+                    ),
+                ));
             }
-            let v = f32::from_le_bytes(buf[*pos..*pos+4].try_into().unwrap());
-            *pos += 4; Ok(v)
-        };
-        let read_vec_f32 = |buf: &[u8], pos: &mut usize, n: usize, buf_len: usize| -> std::io::Result<Vec<f32>> {
-            let needed = n.checked_mul(4).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData,
-                    format!("Param count {} overflows when multiplied by 4 (byte size)", n))
-            })?;
-            if n > MAX_PARAM_COUNT {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                    format!("Param count {} exceeds sanity limit {} — corrupt checkpoint?", n, MAX_PARAM_COUNT)));
-            }
-            if *pos + needed > buf_len {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,
-                    format!("Unexpected EOF reading {} f32s at offset {} (buf len {}, need {} bytes)",
-                            n, *pos, buf_len, needed)));
-            }
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n { v.push(f32::from_le_bytes(buf[*pos..*pos+4].try_into().unwrap())); *pos += 4; }
+            let v = f32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
             Ok(v)
         };
+        let read_vec_f32 =
+            |buf: &[u8], pos: &mut usize, n: usize, buf_len: usize| -> std::io::Result<Vec<f32>> {
+                let needed = n.checked_mul(4).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Param count {} overflows when multiplied by 4 (byte size)",
+                            n
+                        ),
+                    )
+                })?;
+                if n > MAX_PARAM_COUNT {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "Param count {} exceeds sanity limit {} — corrupt checkpoint?",
+                            n, MAX_PARAM_COUNT
+                        ),
+                    ));
+                }
+                if *pos + needed > buf_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                        "Unexpected EOF reading {} f32s at offset {} (buf len {}, need {} bytes)",
+                        n, *pos, buf_len, needed
+                    ),
+                    ));
+                }
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(f32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap()));
+                    *pos += 4;
+                }
+                Ok(v)
+            };
 
         let version = read_u32(&buf, &mut pos, buf_len)?;
         if version != Self::FORMAT_VERSION {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                format!("Checkpoint version {} does not match expected {}", version, Self::FORMAT_VERSION)));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Checkpoint version {} does not match expected {}",
+                    version,
+                    Self::FORMAT_VERSION
+                ),
+            ));
         }
 
         let global_step = read_u64(&buf, &mut pos, buf_len)? as usize;
@@ -4266,8 +5196,13 @@ impl DistillationCheckpoint {
 
         // Sanity: num_layers should be reasonable (< 1000)
         if num_layers > 1000 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                format!("num_layers {} exceeds sanity limit 1000 — corrupt checkpoint?", num_layers)));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "num_layers {} exceeds sanity limit 1000 — corrupt checkpoint?",
+                    num_layers
+                ),
+            ));
         }
 
         let mut layer_checkpoints = Vec::with_capacity(num_layers);
@@ -4285,19 +5220,33 @@ impl DistillationCheckpoint {
             let norm_bias = read_vec_f32(&buf, &mut pos, nwc, buf_len)?;
 
             layer_checkpoints.push(BlockSummaryCheckpoint {
-                params, adam_m, adam_v, adam_t,
-                bridge_weight, bw_m, bw_v,
-                norm_weight, norm_bias,
+                params,
+                adam_m,
+                adam_v,
+                adam_t,
+                bridge_weight,
+                bw_m,
+                bw_v,
+                norm_weight,
+                norm_bias,
             });
         }
 
         // Check for trailing data (mild warning, not an error)
         if pos < buf_len {
-            tracing::info!(event = "checkpoint_trailing_data", bytes_remaining = buf_len - pos,
-                           "Checkpoint has {} bytes of trailing data", buf_len - pos);
+            tracing::info!(
+                event = "checkpoint_trailing_data",
+                bytes_remaining = buf_len - pos,
+                "Checkpoint has {} bytes of trailing data",
+                buf_len - pos
+            );
         }
 
-        Ok(Self { version, global_step, layer_checkpoints })
+        Ok(Self {
+            version,
+            global_step,
+            layer_checkpoints,
+        })
     }
 
     /// Create checkpoint from current student + optimizer state.
@@ -4306,28 +5255,46 @@ impl DistillationCheckpoint {
         optimizers: &[BlockSummaryAdam],
         global_step: usize,
     ) -> Self {
-        let layer_checkpoints = student.block_summaries.iter().enumerate()
+        let layer_checkpoints = student
+            .block_summaries
+            .iter()
+            .enumerate()
             .map(|(i, bs)| {
                 let params = bs.export_trainable();
-                let (adam_m, adam_v, adam_t, bw_m, bw_v, norm_w, norm_b) =
-                    if i < optimizers.len() {
-                        let opt = &optimizers[i];
-                        let mut m = Vec::new();
-                        m.extend_from_slice(&opt.sq_state.m);
-                        m.extend_from_slice(&opt.qp_state.m);
-                        m.extend_from_slice(&opt.op_state.m);
-                        let mut v = Vec::new();
-                        v.extend_from_slice(&opt.sq_state.v);
-                        v.extend_from_slice(&opt.qp_state.v);
-                        v.extend_from_slice(&opt.op_state.v);
-                        (m, v, opt.sq_state.t, opt.bw_m, opt.bw_v,
-                         opt.nw_state.m.clone(), opt.nb_state.m.clone())
-                    } else {
-                        let hd = bs.hidden_dim;
-                        let sz = params.len().max(bs.summary_queries.len() + hd*hd + hd*hd);
-                        (vec![0.0; sz], vec![0.0; sz], 0, 0.0, 0.0,
-                         vec![0.0; hd], vec![0.0; hd])
-                    };
+                let (adam_m, adam_v, adam_t, bw_m, bw_v, norm_w, norm_b) = if i < optimizers.len() {
+                    let opt = &optimizers[i];
+                    let mut m = Vec::new();
+                    m.extend_from_slice(&opt.sq_state.m);
+                    m.extend_from_slice(&opt.qp_state.m);
+                    m.extend_from_slice(&opt.op_state.m);
+                    let mut v = Vec::new();
+                    v.extend_from_slice(&opt.sq_state.v);
+                    v.extend_from_slice(&opt.qp_state.v);
+                    v.extend_from_slice(&opt.op_state.v);
+                    (
+                        m,
+                        v,
+                        opt.sq_state.t,
+                        opt.bw_m,
+                        opt.bw_v,
+                        opt.nw_state.m.clone(),
+                        opt.nb_state.m.clone(),
+                    )
+                } else {
+                    let hd = bs.hidden_dim;
+                    let sz = params
+                        .len()
+                        .max(bs.summary_queries.len() + hd * hd + hd * hd);
+                    (
+                        vec![0.0; sz],
+                        vec![0.0; sz],
+                        0,
+                        0.0,
+                        0.0,
+                        vec![0.0; hd],
+                        vec![0.0; hd],
+                    )
+                };
                 let _hd = bs.hidden_dim;
                 BlockSummaryCheckpoint {
                     params,
@@ -4356,7 +5323,9 @@ impl DistillationCheckpoint {
         let mut optimizers = Vec::with_capacity(self.layer_checkpoints.len());
 
         for (i, lc) in self.layer_checkpoints.iter().enumerate() {
-            if i >= student.block_summaries.len() { break; }
+            if i >= student.block_summaries.len() {
+                break;
+            }
             let bs = &mut student.block_summaries[i];
 
             // Restore trainable params
@@ -4374,8 +5343,16 @@ impl DistillationCheckpoint {
             let op_end = op_off + hd * hd;
 
             let mut opt = BlockSummaryAdam::new(bs, lr);
-            opt.sq_state.m = if sq_m.len() == sq_len { sq_m } else { vec![0.0; sq_len] };
-            opt.sq_state.v = if sq_v.len() == sq_len { sq_v } else { vec![0.0; sq_len] };
+            opt.sq_state.m = if sq_m.len() == sq_len {
+                sq_m
+            } else {
+                vec![0.0; sq_len]
+            };
+            opt.sq_state.v = if sq_v.len() == sq_len {
+                sq_v
+            } else {
+                vec![0.0; sq_len]
+            };
             opt.sq_state.t = lc.adam_t;
             if qp_end <= lc.adam_m.len() {
                 opt.qp_state.m = lc.adam_m[qp_off..qp_end].to_vec();
@@ -4631,11 +5608,13 @@ impl BlockSummaryGpuOp {
 
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("BlockSummary Forward"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("BlockSummary Pipeline Layout"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("BlockSummary Pipeline Layout"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                }),
+            ),
             module: &shader,
             entry_point: Some("block_summary_cross_attn"),
             cache: None,
@@ -4653,44 +5632,82 @@ impl BlockSummaryGpuOp {
             entries: &[
                 // binding 0: d_output (grad from upstream) [nq × hd] read-only
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
                 // binding 1: queries [nq × hd] read-only
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
                 // binding 2: tokens [bs × hd] read-only
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
                 // binding 3: d_queries output [nq × hd] read-write
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
                 // binding 4: d_tokens output [bs × hd] read-write
                 wgpu::BindGroupLayoutEntry {
-                    binding: 4, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
                 // binding 5: params uniform
                 wgpu::BindGroupLayoutEntry {
-                    binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
             ],
         });
 
         let backward_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("BlockSummary Backward"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("BlockSummary Backward Pipeline Layout"),
-                bind_group_layouts: &[Some(&backward_layout)],
-                immediate_size: 0,
-            })),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("BlockSummary Backward Pipeline Layout"),
+                    bind_group_layouts: &[Some(&backward_layout)],
+                    immediate_size: 0,
+                }),
+            ),
             module: &backward_shader,
             entry_point: Some("block_summary_backward"),
             cache: None,
@@ -4698,9 +5715,15 @@ impl BlockSummaryGpuOp {
         });
 
         Self {
-            device, queue, pipeline, bind_group_layout: layout,
-            backward_pipeline, backward_layout,
-            num_queries, hidden_dim, block_size,
+            device,
+            queue,
+            pipeline,
+            bind_group_layout: layout,
+            backward_pipeline,
+            backward_layout,
+            num_queries,
+            hidden_dim,
+            block_size,
         }
     }
 
@@ -4725,16 +5748,29 @@ impl BlockSummaryGpuOp {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("BlockSummary Forward BG"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: queries.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: tokens.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: queries.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tokens.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -4750,7 +5786,9 @@ impl BlockSummaryGpuOp {
 
         tracing::debug!(
             "BlockSummary forward dispatch: nq={} hd={} bs={}",
-            self.num_queries, self.hidden_dim, self.block_size
+            self.num_queries,
+            self.hidden_dim,
+            self.block_size
         );
         Ok(())
     }
@@ -4777,18 +5815,37 @@ impl BlockSummaryGpuOp {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
+        self.queue
+            .write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params_data));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("BlockSummary Backward BG"),
             layout: &self.backward_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: d_output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: queries.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: tokens.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: d_queries.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: d_tokens.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: d_output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: queries.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tokens.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: d_queries.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: d_tokens.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -4811,7 +5868,9 @@ impl BlockSummaryGpuOp {
 
         tracing::debug!(
             "BlockSummary backward dispatch: nq={} hd={} bs={}",
-            self.num_queries, self.hidden_dim, self.block_size
+            self.num_queries,
+            self.hidden_dim,
+            self.block_size
         );
         Ok(())
     }
@@ -4824,9 +5883,15 @@ impl BlockSummaryGpuOp {
         layer.forward(tokens)
     }
 
-    pub fn num_queries(&self) -> usize { self.num_queries }
-    pub fn hidden_dim(&self) -> usize { self.hidden_dim }
-    pub fn block_size(&self) -> usize { self.block_size }
+    pub fn num_queries(&self) -> usize {
+        self.num_queries
+    }
+    pub fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4851,12 +5916,22 @@ impl TextDataset {
     pub fn from_text(text: &str, seq_len: usize, name: &str) -> Self {
         // Simple byte-level tokenization
         let token_ids: Vec<u32> = text.bytes().map(|b| b as u32).collect();
-        Self { token_ids, seq_len, position: 0, name: name.to_string() }
+        Self {
+            token_ids,
+            seq_len,
+            position: 0,
+            name: name.to_string(),
+        }
     }
 
     /// Create from pre-tokenized IDs.
     pub fn from_token_ids(token_ids: Vec<u32>, seq_len: usize, name: &str) -> Self {
-        Self { token_ids, seq_len, position: 0, name: name.to_string() }
+        Self {
+            token_ids,
+            seq_len,
+            position: 0,
+            name: name.to_string(),
+        }
     }
 
     /// Create a synthetic dataset for testing.
@@ -4943,13 +6018,16 @@ pub fn load_gemma4_model(
     // Verify architecture
     let arch = weights.detect_architecture();
     match arch {
-        crate::model::safetensors::ModelArchitecture::Llama => {}, // Gemma uses LLaMA naming
+        crate::model::safetensors::ModelArchitecture::Llama => {} // Gemma uses LLaMA naming
         crate::model::safetensors::ModelArchitecture::Unknown => {
             // Still try — detection may miss Gemma variants
         }
         other => {
             // Log warning but continue
-            eprintln!("Warning: detected architecture {:?}, expected Llama (Gemma)", other);
+            eprintln!(
+                "Warning: detected architecture {:?}, expected Llama (Gemma)",
+                other
+            );
         }
     }
 
@@ -5004,15 +6082,22 @@ pub fn load_gemma4_model_mmap(
     let uses_mm_naming = names.iter().any(|n| n.starts_with("model.language_model."));
 
     if uses_mm_naming {
-        tracing::info!(event = "detected_gemma_4_multimodal_naming_model", "Detected Gemma 4 multimodal naming (model.language_model.layers.N.*)");
+        tracing::info!(
+            event = "detected_gemma_4_multimodal_naming_model",
+            "Detected Gemma 4 multimodal naming (model.language_model.layers.N.*)"
+        );
     } else {
-        tracing::info!(event = "detected_standard_naming_model_layers_n", "Detected standard naming (model.layers.N.*)");
+        tracing::info!(
+            event = "detected_standard_naming_model_layers_n",
+            "Detected standard naming (model.layers.N.*)"
+        );
     }
 
     // Verify dimensions — use language_model-specific detection for MM
     if uses_mm_naming {
         // For MM models, check language_model layer count
-        let lang_layers: Vec<usize> = names.iter()
+        let lang_layers: Vec<usize> = names
+            .iter()
             .filter(|n| n.starts_with("model.language_model.layers."))
             .filter_map(|n| {
                 let rest = n.strip_prefix("model.language_model.layers.")?;
@@ -5022,18 +6107,27 @@ pub fn load_gemma4_model_mmap(
             .collect();
         let max_layer = lang_layers.iter().max().map(|&m| m + 1).unwrap_or(0);
         if max_layer > 0 && max_layer != config.num_layers {
-            return Err(format!("Layer count mismatch: config={}, detected language_model layers={}", config.num_layers, max_layer));
+            return Err(format!(
+                "Layer count mismatch: config={}, detected language_model layers={}",
+                config.num_layers, max_layer
+            ));
         }
     } else {
         if let Some(detected) = Some(mmaped.infer_num_layers()).filter(|&d| d > 0) {
             if detected != config.num_layers {
-                return Err(format!("Layer count mismatch: config={}, detected={}", config.num_layers, detected));
+                return Err(format!(
+                    "Layer count mismatch: config={}, detected={}",
+                    config.num_layers, detected
+                ));
             }
         }
     }
 
     // Stream tensors from mmap (only one in RAM at a time)
-    tracing::info!(event = "streaming_tensors_from_mmap_one_at", "Streaming tensors from mmap (one at a time)...");
+    tracing::info!(
+        event = "streaming_tensors_from_mmap_one_at",
+        "Streaming tensors from mmap (one at a time)..."
+    );
     if uses_mm_naming {
         MappedGemma4Model::from_mmap_mm(config, &mmaped)
     } else {
@@ -5047,26 +6141,28 @@ pub fn load_gemma4_model_gguf(
     path: &std::path::Path,
     config: Gemma4Config,
 ) -> Result<MappedGemma4Model, String> {
-    let gguf = crate::model::gguf::load_gguf(path)
-        .map_err(|e| format!("Failed to load GGUF: {:?}", e))?;
+    let gguf =
+        crate::model::gguf::load_gguf(path).map_err(|e| format!("Failed to load GGUF: {:?}", e))?;
 
     // Map GGUF tensor names to HuggingFace names
     let name_map = gguf.standard_name_map();
 
     // Load all tensors and map names
-    let raw_tensors: HashMap<String, Vec<f32>> = gguf.tensor_infos.keys()
+    let raw_tensors: HashMap<String, Vec<f32>> = gguf
+        .tensor_infos
+        .keys()
         .filter_map(|name| {
             let loaded = gguf.load_tensor(name).ok()?;
             // Try mapped name first, then original
-            let target_name = name_map.get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
+            let target_name = name_map.get(name).cloned().unwrap_or_else(|| name.clone());
             Some((target_name, loaded.data))
         })
         .collect();
 
     // Build a LoadedWeights-compatible wrapper
-    let fake_weights = RawWeights { tensors: raw_tensors };
+    let fake_weights = RawWeights {
+        tensors: raw_tensors,
+    };
     MappedGemma4Model::from_raw_weights(config, &fake_weights)
 }
 
@@ -5087,13 +6183,8 @@ impl MappedGemma4Model {
     /// Build model from a raw weight map (used by GGUF and LLaMA loaders).
     /// Infers per-layer dimensions from actual tensor shapes so it works
     /// correctly with any Gemma 4 variant (mixed sliding/full attention).
-    pub fn from_raw_weights(
-        config: Gemma4Config,
-        weights: &RawWeights,
-    ) -> Result<Self, String> {
-        let get = |name: &str| -> Option<Vec<f32>> {
-            weights.get(name)
-        };
+    pub fn from_raw_weights(config: Gemma4Config, weights: &RawWeights) -> Result<Self, String> {
+        let get = |name: &str| -> Option<Vec<f32>> { weights.get(name) };
 
         let hd = config.hidden_dim;
 
@@ -5116,7 +6207,8 @@ impl MappedGemma4Model {
         let ple_model_projection = get("model.language_model.per_layer_model_projection.weight")
             .or_else(|| get("model.per_layer_model_projection.weight"))
             .map(|w| {
-                let ple_total = config.num_layers * config.hidden_size_per_layer_input.unwrap_or(256);
+                let ple_total =
+                    config.num_layers * config.hidden_size_per_layer_input.unwrap_or(256);
                 tracing::info!(event = "ple_model_proj", raw_len = w.len(), ple_total, hd);
                 transpose(&w, ple_total, hd)
             });
@@ -5138,25 +6230,43 @@ impl MappedGemma4Model {
         // Per-layer weights — infer dimensions from actual tensor shapes
         let mut layers = Vec::new();
         for layer_idx in 0..config.num_layers {
-            let q = get(&format!("model.layers.{}.self_attn.q_proj.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.q_proj.weight", layer_idx)))
-                .ok_or_else(|| format!("Missing q_proj for layer {}", layer_idx))?;
-            let k = get(&format!("model.layers.{}.self_attn.k_proj.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.k_proj.weight", layer_idx)))
-                .ok_or_else(|| format!("Missing k_proj for layer {}", layer_idx))?;
-            let v = get(&format!("model.layers.{}.self_attn.v_proj.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.v_proj.weight", layer_idx)))
-                .ok_or_else(|| format!("Missing v_proj for layer {}", layer_idx))?;
-            let o = get(&format!("model.layers.{}.self_attn.o_proj.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.out_proj.weight", layer_idx)))
-                .ok_or_else(|| format!("Missing o_proj for layer {}", layer_idx))?;
-            let inorm = get(&format!("model.layers.{}.input_layernorm.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.attn_norm.weight", layer_idx)))
-                .ok_or_else(|| format!("Missing input_norm for layer {}", layer_idx))?;
-            let pnorm = get(&format!("model.layers.{}.post_attention_layernorm.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.post_attn_norm.weight", layer_idx)))
-                .or_else(|| get(&format!("layers.{}.ff_norm.weight", layer_idx)))
-                .ok_or_else(|| format!("Missing post_attn_norm for layer {}", layer_idx))?;
+            let q = get(&format!(
+                "model.layers.{}.self_attn.q_proj.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.q_proj.weight", layer_idx)))
+            .ok_or_else(|| format!("Missing q_proj for layer {}", layer_idx))?;
+            let k = get(&format!(
+                "model.layers.{}.self_attn.k_proj.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.k_proj.weight", layer_idx)))
+            .ok_or_else(|| format!("Missing k_proj for layer {}", layer_idx))?;
+            let v = get(&format!(
+                "model.layers.{}.self_attn.v_proj.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.v_proj.weight", layer_idx)))
+            .ok_or_else(|| format!("Missing v_proj for layer {}", layer_idx))?;
+            let o = get(&format!(
+                "model.layers.{}.self_attn.o_proj.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.out_proj.weight", layer_idx)))
+            .ok_or_else(|| format!("Missing o_proj for layer {}", layer_idx))?;
+            let inorm = get(&format!(
+                "model.layers.{}.input_layernorm.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.attn_norm.weight", layer_idx)))
+            .ok_or_else(|| format!("Missing input_norm for layer {}", layer_idx))?;
+            let pnorm = get(&format!(
+                "model.layers.{}.post_attention_layernorm.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.post_attn_norm.weight", layer_idx)))
+            .or_else(|| get(&format!("layers.{}.ff_norm.weight", layer_idx)))
+            .ok_or_else(|| format!("Missing post_attn_norm for layer {}", layer_idx))?;
 
             // Infer per-layer head dimensions from q_proj shape
             // q_proj is stored as [q_dim, hidden_dim] → len = q_dim * hidden_dim
@@ -5165,12 +6275,18 @@ impl MappedGemma4Model {
             let layer_kv_dim = k.len() / hd;
 
             // Q/K norms — try per-layer names, fallback to identity
-            let q_norm = get(&format!("model.layers.{}.self_attn.q_norm.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.q_norm.weight", layer_idx)))
-                .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
-            let k_norm = get(&format!("model.layers.{}.self_attn.k_norm.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.k_norm.weight", layer_idx)))
-                .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
+            let q_norm = get(&format!(
+                "model.layers.{}.self_attn.q_norm.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.q_norm.weight", layer_idx)))
+            .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
+            let k_norm = get(&format!(
+                "model.layers.{}.self_attn.k_norm.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.k_norm.weight", layer_idx)))
+            .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
 
             // Transpose attention weights from [out, in] to [in, out]
             // GGUF stores weights as [out_features, in_features] row-major,
@@ -5181,7 +6297,10 @@ impl MappedGemma4Model {
             let o = transpose(&o, hd, layer_q_dim);
 
             let attn = Gemma4AttnWeights {
-                q_proj: q, k_proj: k, v_proj: v, o_proj: o,
+                q_proj: q,
+                k_proj: k,
+                v_proj: v,
+                o_proj: o,
                 input_norm: inorm,
                 post_attn_norm: pnorm,
                 q_norm,
@@ -5194,12 +6313,18 @@ impl MappedGemma4Model {
             // Infer per-layer intermediate dim from gate_proj shape
             let gate_raw = get(&format!("model.layers.{}.mlp.gate_proj.weight", layer_idx))
                 .or_else(|| get(&format!("layers.{}.ff_gate.weight", layer_idx)));
-            let layer_inter_dim = gate_raw.as_ref().map(|g| g.len() / hd).unwrap_or(config.intermediate_dim);
+            let layer_inter_dim = gate_raw
+                .as_ref()
+                .map(|g| g.len() / hd)
+                .unwrap_or(config.intermediate_dim);
 
             let ffn = if config.moe_layers.contains(&layer_idx) {
-                let router_raw = get(&format!("model.layers.{}.block_sparse_moe.gate.weight", layer_idx))
-                    .or_else(|| get(&format!("layers.{}.ff_gate.weight", layer_idx)))
-                    .ok_or_else(|| format!("Missing MoE router for layer {}", layer_idx))?;
+                let router_raw = get(&format!(
+                    "model.layers.{}.block_sparse_moe.gate.weight",
+                    layer_idx
+                ))
+                .or_else(|| get(&format!("layers.{}.ff_gate.weight", layer_idx)))
+                .ok_or_else(|| format!("Missing MoE router for layer {}", layer_idx))?;
                 let router = transpose(&router_raw, config.num_experts, hd);
 
                 let mut expert_gates = Vec::new();
@@ -5207,15 +6332,24 @@ impl MappedGemma4Model {
                 let mut expert_downs = Vec::new();
 
                 for e in 0..config.num_experts {
-                    let g_raw = get(&format!("model.layers.{}.block_sparse_moe.experts.{}.w1.weight", layer_idx, e))
-                        .or_else(|| get(&format!("layers.{}.expert.{}.gate.weight", layer_idx, e)))
-                        .ok_or_else(|| format!("Missing expert {} gate for layer {}", e, layer_idx))?;
-                    let u_raw = get(&format!("model.layers.{}.block_sparse_moe.experts.{}.w3.weight", layer_idx, e))
-                        .or_else(|| get(&format!("layers.{}.expert.{}.up.weight", layer_idx, e)))
-                        .ok_or_else(|| format!("Missing expert {} up for layer {}", e, layer_idx))?;
-                    let d_raw = get(&format!("model.layers.{}.block_sparse_moe.experts.{}.w2.weight", layer_idx, e))
-                        .or_else(|| get(&format!("layers.{}.expert.{}.down.weight", layer_idx, e)))
-                        .ok_or_else(|| format!("Missing expert {} down for layer {}", e, layer_idx))?;
+                    let g_raw = get(&format!(
+                        "model.layers.{}.block_sparse_moe.experts.{}.w1.weight",
+                        layer_idx, e
+                    ))
+                    .or_else(|| get(&format!("layers.{}.expert.{}.gate.weight", layer_idx, e)))
+                    .ok_or_else(|| format!("Missing expert {} gate for layer {}", e, layer_idx))?;
+                    let u_raw = get(&format!(
+                        "model.layers.{}.block_sparse_moe.experts.{}.w3.weight",
+                        layer_idx, e
+                    ))
+                    .or_else(|| get(&format!("layers.{}.expert.{}.up.weight", layer_idx, e)))
+                    .ok_or_else(|| format!("Missing expert {} up for layer {}", e, layer_idx))?;
+                    let d_raw = get(&format!(
+                        "model.layers.{}.block_sparse_moe.experts.{}.w2.weight",
+                        layer_idx, e
+                    ))
+                    .or_else(|| get(&format!("layers.{}.expert.{}.down.weight", layer_idx, e)))
+                    .ok_or_else(|| format!("Missing expert {} down for layer {}", e, layer_idx))?;
                     let g = transpose(&g_raw, layer_inter_dim, hd);
                     let u = transpose(&u_raw, layer_inter_dim, hd);
                     let d = transpose(&d_raw, hd, layer_inter_dim);
@@ -5224,10 +6358,15 @@ impl MappedGemma4Model {
                     expert_downs.push(d);
                 }
 
-                Gemma4FfnWeights::Moe { router, expert_gates, expert_ups, expert_downs }
+                Gemma4FfnWeights::Moe {
+                    router,
+                    expert_gates,
+                    expert_ups,
+                    expert_downs,
+                }
             } else {
-                let gate_raw = gate_raw
-                    .ok_or_else(|| format!("Missing gate_proj for layer {}", layer_idx))?;
+                let gate_raw =
+                    gate_raw.ok_or_else(|| format!("Missing gate_proj for layer {}", layer_idx))?;
                 let up_raw = get(&format!("model.layers.{}.mlp.up_proj.weight", layer_idx))
                     .or_else(|| get(&format!("layers.{}.ff_up.weight", layer_idx)))
                     .ok_or_else(|| format!("Missing up_proj for layer {}", layer_idx))?;
@@ -5239,16 +6378,26 @@ impl MappedGemma4Model {
                 let up = transpose(&up_raw, layer_inter_dim, hd);
                 let down = transpose(&down_raw, hd, layer_inter_dim);
 
-                Gemma4FfnWeights::Dense { gate_proj: gate, up_proj: up, down_proj: down }
+                Gemma4FfnWeights::Dense {
+                    gate_proj: gate,
+                    up_proj: up,
+                    down_proj: down,
+                }
             };
 
             // Pre/post FFN norms
-            let pre_ffn_norm = get(&format!("model.layers.{}.pre_feedforward_layernorm.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.pre_ff_norm.weight", layer_idx)))
-                .unwrap_or_else(|| vec![1.0f32; hd]);
-            let post_ffn_norm = get(&format!("model.layers.{}.post_feedforward_layernorm.weight", layer_idx))
-                .or_else(|| get(&format!("layers.{}.post_ff_norm.weight", layer_idx)))
-                .unwrap_or_else(|| vec![1.0f32; hd]);
+            let pre_ffn_norm = get(&format!(
+                "model.layers.{}.pre_feedforward_layernorm.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.pre_ff_norm.weight", layer_idx)))
+            .unwrap_or_else(|| vec![1.0f32; hd]);
+            let post_ffn_norm = get(&format!(
+                "model.layers.{}.post_feedforward_layernorm.weight",
+                layer_idx
+            ))
+            .or_else(|| get(&format!("layers.{}.post_ff_norm.weight", layer_idx)))
+            .unwrap_or_else(|| vec![1.0f32; hd]);
 
             // Layer scalar — try multiple names
             let layer_scalar = get(&format!("model.layers.{}.layer_scalar", layer_idx))
@@ -5259,27 +6408,59 @@ impl MappedGemma4Model {
             // Per-layer embeddings (PLE) — try standard HuggingFace names
             let ple_dim = config.hidden_size_per_layer_input.unwrap_or(0);
             let per_layer_input_gate = if ple_dim > 0 {
-                get(&format!("model.layers.{}.per_layer_input_gate.weight", layer_idx))
-                    .map(|w| {
-                        tracing::info!(event = "ple_gate_shape", layer = layer_idx, raw_len = w.len(), ple_dim, hd);
-                        transpose(&w, ple_dim, hd) // [ple_dim, hd] → [hd, ple_dim]
-                    })
-            } else { None };
+                get(&format!(
+                    "model.layers.{}.per_layer_input_gate.weight",
+                    layer_idx
+                ))
+                .map(|w| {
+                    tracing::info!(
+                        event = "ple_gate_shape",
+                        layer = layer_idx,
+                        raw_len = w.len(),
+                        ple_dim,
+                        hd
+                    );
+                    transpose(&w, ple_dim, hd) // [ple_dim, hd] → [hd, ple_dim]
+                })
+            } else {
+                None
+            };
             let per_layer_projection = if ple_dim > 0 {
-                get(&format!("model.layers.{}.per_layer_projection.weight", layer_idx))
-                    .map(|w| {
-                        tracing::info!(event = "ple_proj_shape", layer = layer_idx, raw_len = w.len(), ple_dim, hd);
-                        transpose(&w, hd, ple_dim) // [hd, ple_dim] → [ple_dim, hd]
-                    })
-            } else { None };
+                get(&format!(
+                    "model.layers.{}.per_layer_projection.weight",
+                    layer_idx
+                ))
+                .map(|w| {
+                    tracing::info!(
+                        event = "ple_proj_shape",
+                        layer = layer_idx,
+                        raw_len = w.len(),
+                        ple_dim,
+                        hd
+                    );
+                    transpose(&w, hd, ple_dim) // [hd, ple_dim] → [ple_dim, hd]
+                })
+            } else {
+                None
+            };
             let post_per_layer_input_norm = if ple_dim > 0 {
-                get(&format!("model.layers.{}.post_per_layer_input_norm.weight", layer_idx))
-            } else { None };
+                get(&format!(
+                    "model.layers.{}.post_per_layer_input_norm.weight",
+                    layer_idx
+                ))
+            } else {
+                None
+            };
 
             layers.push(Gemma4LayerWeights {
-                attn, ffn,
-                pre_ffn_norm, post_ffn_norm, layer_scalar,
-                per_layer_input_gate, per_layer_projection, post_per_layer_input_norm,
+                attn,
+                ffn,
+                pre_ffn_norm,
+                post_ffn_norm,
+                layer_scalar,
+                per_layer_input_gate,
+                per_layer_projection,
+                post_per_layer_input_norm,
                 rope_theta: config.layer_rope_theta(layer_idx),
                 partial_rotary_factor: config.layer_partial_rotary_factor(layer_idx),
                 intermediate_dim: layer_inter_dim,
@@ -5287,12 +6468,25 @@ impl MappedGemma4Model {
             tracing::info!(
                 event = "loaded_layer",
                 "Loaded layer {}/{}: head_dim={}, inter_dim={}, rope_theta={}, scalar={:.4}",
-                layer_idx + 1, config.num_layers, layer_head_dim, layer_inter_dim,
-                config.layer_rope_theta(layer_idx), layer_scalar,
+                layer_idx + 1,
+                config.num_layers,
+                layer_head_dim,
+                layer_inter_dim,
+                config.layer_rope_theta(layer_idx),
+                layer_scalar,
             );
         }
 
-        Ok(Self { config, embed_tokens, layers, final_norm, lm_head, ple_model_projection, ple_projection_norm, embed_tokens_per_layer })
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            ple_model_projection,
+            ple_projection_norm,
+            embed_tokens_per_layer,
+        })
     }
 }
 // ---------------------------------------------------------------------------
@@ -5342,7 +6536,7 @@ mod tests {
         assert_eq!(selected.len(), 2); // top_k = 2
         assert_eq!(selected[0], 3); // 5.0 is highest
         assert_eq!(selected[1], 5); // 4.0 is second highest
-        // Weights should sum to 1.0
+                                    // Weights should sum to 1.0
         let sum: f32 = weights.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5);
     }
@@ -5463,7 +6657,10 @@ mod tests {
         assert_eq!(config.vocab_size, 262144);
         assert_eq!(config.max_position_embeddings, 262144);
         assert_eq!(config.sliding_window, 1024);
-        assert_eq!(config.moe_layers, vec![5, 11, 17, 23, 29, 35, 41, 47, 53, 59]);
+        assert_eq!(
+            config.moe_layers,
+            vec![5, 11, 17, 23, 29, 35, 41, 47, 53, 59]
+        );
     }
 
     #[test]
@@ -5494,7 +6691,7 @@ mod tests {
         let q = vec![0.1f32; q_heads * head_dim * hd]; // [2048, 1536]
         let k = vec![0.1f32; kv_heads * head_dim * hd]; // [256, 1536]
         let v = vec![0.1f32; kv_heads * head_dim * hd]; // [256, 1536]
-        let o = vec![0.1f32; hd * q_heads * head_dim];   // [1536, 2048]
+        let o = vec![0.1f32; hd * q_heads * head_dim]; // [1536, 2048]
         let mapped = mapper.map_attention_weights(&q, &k, &v, &o, 0);
         assert!(!mapped.is_global); // Layer 0 is sliding_attention
         assert_eq!(mapped.hidden_dim, 1536);
@@ -5551,8 +6748,13 @@ mod tests {
         }
         // Since bridge_weight=0, output = mean_pool
         for d in 0..128 {
-            assert!((summary[d] - expected_mean[d]).abs() < 0.01,
-                "Mismatch at dim {}: got {} expected {}", d, summary[d], expected_mean[d]);
+            assert!(
+                (summary[d] - expected_mean[d]).abs() < 0.01,
+                "Mismatch at dim {}: got {} expected {}",
+                d,
+                summary[d],
+                expected_mean[d]
+            );
         }
     }
 
@@ -5578,10 +6780,18 @@ mod tests {
         // E2B is dense (1 expert, top_k=1) — verify MoE handles it
         // Use smaller dims to keep test fast
         let mut moe = CpuMoELayer::new(64, 128, 1, 1);
-        for w in moe.gate_weights.iter_mut() { *w = 1.0; }
-        for w in moe.expert_up[0].iter_mut() { *w = 0.01; }
-        for w in moe.expert_down[0].iter_mut() { *w = 0.01; }
-        for w in moe.expert_gate[0].iter_mut() { *w = 0.01; }
+        for w in moe.gate_weights.iter_mut() {
+            *w = 1.0;
+        }
+        for w in moe.expert_up[0].iter_mut() {
+            *w = 0.01;
+        }
+        for w in moe.expert_down[0].iter_mut() {
+            *w = 0.01;
+        }
+        for w in moe.expert_gate[0].iter_mut() {
+            *w = 0.01;
+        }
         let input = vec![1.0f32; 2 * 64];
         let output = moe.forward(&input, 2);
         assert_eq!(output.len(), 2 * 64);
@@ -5692,7 +6902,11 @@ mod tests {
         let teacher = vec![10.0f32, 0.0, 0.0]; // Peaked distribution
         let student = vec![0.0f32, 10.0, 0.0]; // Different peak
         let loss = kl_divergence_loss(&teacher, &student, 1.0, 3, 1);
-        assert!(loss > 0.0, "KL should be positive for different distributions, got {}", loss);
+        assert!(
+            loss > 0.0,
+            "KL should be positive for different distributions, got {}",
+            loss
+        );
     }
 
     #[test]
@@ -5743,20 +6957,46 @@ mod tests {
 
     #[test]
     fn test_tensor_names_format() {
-        assert_eq!(Gemma4TensorNames::q_proj(3), "model.layers.3.self_attn.q_proj.weight");
-        assert_eq!(Gemma4TensorNames::k_proj(0), "model.layers.0.self_attn.k_proj.weight");
-        assert_eq!(Gemma4TensorNames::o_proj(7), "model.layers.7.self_attn.o_proj.weight");
-        assert_eq!(Gemma4TensorNames::input_norm(1), "model.layers.1.input_layernorm.weight");
-        assert_eq!(Gemma4TensorNames::gate_proj(2), "model.layers.2.mlp.gate_proj.weight");
-        assert_eq!(Gemma4TensorNames::expert_gate(3, 5),
-                   "model.layers.3.block_sparse_moe.experts.5.w1.weight");
-        assert_eq!(Gemma4TensorNames::expert_up(3, 5),
-                   "model.layers.3.block_sparse_moe.experts.5.w3.weight");
-        assert_eq!(Gemma4TensorNames::expert_down(3, 5),
-                   "model.layers.3.block_sparse_moe.experts.5.w2.weight");
-        assert_eq!(Gemma4TensorNames::moe_router(3),
-                   "model.layers.3.block_sparse_moe.gate.weight");
-        assert_eq!(Gemma4TensorNames::embed_tokens(), "model.embed_tokens.weight");
+        assert_eq!(
+            Gemma4TensorNames::q_proj(3),
+            "model.layers.3.self_attn.q_proj.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::k_proj(0),
+            "model.layers.0.self_attn.k_proj.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::o_proj(7),
+            "model.layers.7.self_attn.o_proj.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::input_norm(1),
+            "model.layers.1.input_layernorm.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::gate_proj(2),
+            "model.layers.2.mlp.gate_proj.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::expert_gate(3, 5),
+            "model.layers.3.block_sparse_moe.experts.5.w1.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::expert_up(3, 5),
+            "model.layers.3.block_sparse_moe.experts.5.w3.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::expert_down(3, 5),
+            "model.layers.3.block_sparse_moe.experts.5.w2.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::moe_router(3),
+            "model.layers.3.block_sparse_moe.gate.weight"
+        );
+        assert_eq!(
+            Gemma4TensorNames::embed_tokens(),
+            "model.embed_tokens.weight"
+        );
         assert_eq!(Gemma4TensorNames::final_norm(), "model.norm.weight");
         assert_eq!(Gemma4TensorNames::lm_head(), "lm_head.weight");
     }
@@ -5852,7 +7092,11 @@ mod tests {
             grads.d_bridge_weight = -1.0; // Negative grad → weight increases
             adam.step(&mut bs, &grads);
         }
-        assert!(bs.bridge_weight > 0.0, "bridge_weight should be > 0 after 100 steps, got {}", bs.bridge_weight);
+        assert!(
+            bs.bridge_weight > 0.0,
+            "bridge_weight should be > 0 after 100 steps, got {}",
+            bs.bridge_weight
+        );
     }
 
     #[test]
@@ -5928,7 +7172,9 @@ mod tests {
         let batch2 = ds.next_batch().unwrap();
         assert_eq!(batch2.len(), 4);
         // Should wrap around
-        for _ in 0..4 { ds.next_batch(); }
+        for _ in 0..4 {
+            ds.next_batch();
+        }
         let wrapped = ds.next_batch().unwrap();
         assert_eq!(wrapped.len(), 4);
     }
@@ -5983,7 +7229,10 @@ mod tests {
             let end = data_blob.len();
 
             let mut meta = serde_json::Map::new();
-            meta.insert("dtype".to_string(), serde_json::Value::String("F32".to_string()));
+            meta.insert(
+                "dtype".to_string(),
+                serde_json::Value::String("F32".to_string()),
+            );
             meta.insert(
                 "shape".to_string(),
                 serde_json::Value::Array(shape.iter().map(|&d| num(d as i64)).collect()),
@@ -6022,8 +7271,8 @@ mod tests {
             max_position_embeddings: 256,
             sliding_window: 32,
             moe_layers: vec![], // Dense only
-        hidden_size_per_layer_input: None,
-        final_logit_softcapping: None,
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
             layer_types: vec![],
             global_head_dim: 256,
             rope_theta_sliding: 10000.0,
@@ -6041,12 +7290,15 @@ mod tests {
         let mut tensors = Vec::new();
 
         // Simple deterministic init: 0.01 * sin(i)
-        let init = |n: usize| -> Vec<f32> {
-            (0..n).map(|i| 0.01 * (i as f32 * 0.1).sin()).collect()
-        };
+        let init =
+            |n: usize| -> Vec<f32> { (0..n).map(|i| 0.01 * (i as f32 * 0.1).sin()).collect() };
 
         // Embedding
-        tensors.push(("model.embed_tokens.weight".to_string(), vec![vs, hd], init(vs * hd)));
+        tensors.push((
+            "model.embed_tokens.weight".to_string(),
+            vec![vs, hd],
+            init(vs * hd),
+        ));
         // LM head (tied for now — use same data)
         tensors.push(("lm_head.weight".to_string(), vec![vs, hd], init(vs * hd)));
         // Final norm
@@ -6054,17 +7306,53 @@ mod tests {
 
         for layer in 0..config.num_layers {
             // Attention
-            tensors.push((format!("model.layers.{}.self_attn.q_proj.weight", layer), vec![hd, hd], init(hd * hd)));
-            tensors.push((format!("model.layers.{}.self_attn.k_proj.weight", layer), vec![hd, hd], init(hd * hd)));
-            tensors.push((format!("model.layers.{}.self_attn.v_proj.weight", layer), vec![hd, hd], init(hd * hd)));
-            tensors.push((format!("model.layers.{}.self_attn.o_proj.weight", layer), vec![hd, hd], init(hd * hd)));
+            tensors.push((
+                format!("model.layers.{}.self_attn.q_proj.weight", layer),
+                vec![hd, hd],
+                init(hd * hd),
+            ));
+            tensors.push((
+                format!("model.layers.{}.self_attn.k_proj.weight", layer),
+                vec![hd, hd],
+                init(hd * hd),
+            ));
+            tensors.push((
+                format!("model.layers.{}.self_attn.v_proj.weight", layer),
+                vec![hd, hd],
+                init(hd * hd),
+            ));
+            tensors.push((
+                format!("model.layers.{}.self_attn.o_proj.weight", layer),
+                vec![hd, hd],
+                init(hd * hd),
+            ));
             // Norms
-            tensors.push((format!("model.layers.{}.input_layernorm.weight", layer), vec![hd], vec![1.0; hd]));
-            tensors.push((format!("model.layers.{}.post_attention_layernorm.weight", layer), vec![hd], vec![1.0; hd]));
+            tensors.push((
+                format!("model.layers.{}.input_layernorm.weight", layer),
+                vec![hd],
+                vec![1.0; hd],
+            ));
+            tensors.push((
+                format!("model.layers.{}.post_attention_layernorm.weight", layer),
+                vec![hd],
+                vec![1.0; hd],
+            ));
             // FFN (dense)
-            tensors.push((format!("model.layers.{}.mlp.gate_proj.weight", layer), vec![id, hd], init(id * hd)));
-            tensors.push((format!("model.layers.{}.mlp.up_proj.weight", layer), vec![id, hd], init(id * hd)));
-            tensors.push((format!("model.layers.{}.mlp.down_proj.weight", layer), vec![hd, id], init(hd * id)));
+            tensors.push((
+                format!("model.layers.{}.mlp.gate_proj.weight", layer),
+                vec![id, hd],
+                init(id * hd),
+            ));
+            tensors.push((
+                format!("model.layers.{}.mlp.up_proj.weight", layer),
+                vec![id, hd],
+                init(id * hd),
+            ));
+            tensors.push((
+                format!("model.layers.{}.mlp.down_proj.weight", layer),
+                vec![hd, id],
+                init(hd * id),
+            ));
         }
 
         tensors
@@ -6078,7 +7366,8 @@ mod tests {
 
         let config = tiny_gemma_config();
         let tensors = build_tiny_model_tensors(&config);
-        let flat: Vec<(&str, &[usize], &[f32])> = tensors.iter()
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
             .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
@@ -6090,7 +7379,9 @@ mod tests {
         // Load it back
         let weights = crate::model::safetensors::load_safetensors(&path).unwrap();
         assert!(weights.get("model.embed_tokens.weight").is_some());
-        assert!(weights.get("model.layers.0.self_attn.q_proj.weight").is_some());
+        assert!(weights
+            .get("model.layers.0.self_attn.q_proj.weight")
+            .is_some());
         assert!(weights.get("model.layers.1.mlp.gate_proj.weight").is_some());
 
         // Clean up
@@ -6105,17 +7396,25 @@ mod tests {
 
         let config = tiny_gemma_config();
         let tensors = build_tiny_model_tensors(&config);
-        let flat: Vec<(&str, &[usize], &[f32])> = tensors.iter()
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
             .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
         // Load through the full pipeline
         let result = load_gemma4_model(&path, config.clone());
-        assert!(result.is_ok(), "load_gemma4_model failed: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "load_gemma4_model failed: {:?}",
+            result.err()
+        );
         let model = result.unwrap();
         assert_eq!(model.layers.len(), 2);
-        assert_eq!(model.embed_tokens.len(), config.vocab_size * config.hidden_dim);
+        assert_eq!(
+            model.embed_tokens.len(),
+            config.vocab_size * config.hidden_dim
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -6128,7 +7427,8 @@ mod tests {
 
         let config = tiny_gemma_config();
         let tensors = build_tiny_model_tensors(&config);
-        let flat: Vec<(&str, &[usize], &[f32])> = tensors.iter()
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
             .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
@@ -6140,7 +7440,13 @@ mod tests {
         let token_ids: &[u32] = &[1, 2, 3, 4];
         let logits = teacher.forward(token_ids);
         let vs = config.vocab_size;
-        assert_eq!(logits.len(), 4 * vs, "Expected {} logits, got {}", 4 * vs, logits.len());
+        assert_eq!(
+            logits.len(),
+            4 * vs,
+            "Expected {} logits, got {}",
+            4 * vs,
+            logits.len()
+        );
 
         // Logits should be finite
         for (i, &l) in logits.iter().enumerate() {
@@ -6158,13 +7464,17 @@ mod tests {
 
         let config = tiny_gemma_config();
         let tensors = build_tiny_model_tensors(&config);
-        let flat: Vec<(&str, &[usize], &[f32])> = tensors.iter()
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
             .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
         let model = load_gemma4_model(&path, config.clone()).unwrap();
-        let block_summaries = vec![BlockSummaryLayer::new_identity(config.hidden_dim, config.sliding_window)];
+        let block_summaries = vec![BlockSummaryLayer::new_identity(
+            config.hidden_dim,
+            config.sliding_window,
+        )];
         let distill_config = DistillationConfig::default();
         let student = Gemma4Student::new(model, block_summaries, distill_config);
 
@@ -6189,7 +7499,8 @@ mod tests {
 
         let config = tiny_gemma_config();
         let tensors = build_tiny_model_tensors(&config);
-        let flat: Vec<(&str, &[usize], &[f32])> = tensors.iter()
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
             .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
@@ -6198,7 +7509,10 @@ mod tests {
         let teacher = Gemma4Teacher::new(model1);
 
         let model2 = load_gemma4_model(&path, config.clone()).unwrap();
-        let block_summaries = vec![BlockSummaryLayer::new_identity(config.hidden_dim, config.sliding_window)];
+        let block_summaries = vec![BlockSummaryLayer::new_identity(
+            config.hidden_dim,
+            config.sliding_window,
+        )];
         let mut distill_config = DistillationConfig::default();
         distill_config.num_steps = 3; // Just 3 steps for smoke test
         distill_config.learning_rate = 0.01;

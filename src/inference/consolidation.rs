@@ -209,14 +209,19 @@ impl ConsolidationEngine {
             .unwrap_or(0);
 
         // Step 1: Select episodes for replay
-        let candidates: Vec<&EpisodeSummary> = episodes.iter()
+        let candidates: Vec<&EpisodeSummary> = episodes
+            .iter()
             .filter(|e| !e.consolidated)
             .filter(|e| e.importance >= self.policy.min_importance)
             .collect();
 
         // Sort by importance (descending)
         let mut sorted_candidates: Vec<&EpisodeSummary> = candidates;
-        sorted_candidates.sort_by(|a, b| b.importance.partial_cmp(&a.importance).unwrap_or(std::cmp::Ordering::Equal));
+        sorted_candidates.sort_by(|a, b| {
+            b.importance
+                .partial_cmp(&a.importance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         let mut episodes_replayed = 0;
         let mut concepts_strengthened = 0;
@@ -244,7 +249,8 @@ impl ConsolidationEngine {
 
         // Step 3: Prune low-importance consolidated episodes
         let episodes_pruned = if self.policy.prune_consolidated {
-            episodes.iter()
+            episodes
+                .iter()
                 .filter(|e| e.consolidated)
                 .filter(|e| e.importance < self.policy.prune_importance_threshold)
                 .filter(|e| e.quality_score < self.policy.preserve_quality_threshold)
@@ -277,12 +283,18 @@ impl ConsolidationEngine {
 
     /// Select which episode IDs should be marked consolidated.
     pub fn select_for_consolidation(&self, episodes: &[EpisodeSummary]) -> Vec<u64> {
-        let mut candidates: Vec<&EpisodeSummary> = episodes.iter()
+        let mut candidates: Vec<&EpisodeSummary> = episodes
+            .iter()
             .filter(|e| !e.consolidated)
             .filter(|e| e.importance >= self.policy.min_importance)
             .collect();
-        candidates.sort_by(|a, b| b.importance.partial_cmp(&a.importance).unwrap_or(std::cmp::Ordering::Equal));
-        candidates.iter()
+        candidates.sort_by(|a, b| {
+            b.importance
+                .partial_cmp(&a.importance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates
+            .iter()
             .take(self.policy.max_replay)
             .map(|e| e.id)
             .collect()
@@ -294,7 +306,8 @@ impl ConsolidationEngine {
             return vec![];
         }
 
-        episodes.iter()
+        episodes
+            .iter()
             .filter(|e| e.consolidated)
             .filter(|e| e.importance < self.policy.prune_importance_threshold)
             .filter(|e| e.quality_score < self.policy.preserve_quality_threshold)
@@ -347,7 +360,8 @@ impl ConsolidationEngine {
                     *tag_counts.entry(tag.clone()).or_insert(0) += 1;
                 }
             }
-            let common_tags: Vec<String> = tag_counts.iter()
+            let common_tags: Vec<String> = tag_counts
+                .iter()
                 .filter(|(_, &count)| count >= cluster.len() / 2)
                 .map(|(tag, _)| tag.clone())
                 .collect();
@@ -364,8 +378,10 @@ impl ConsolidationEngine {
                 *v /= cluster.len() as f32;
             }
 
-            let avg_quality: f32 = cluster.iter().map(|e| e.quality_score).sum::<f32>() / cluster.len() as f32;
-            let prompt_summary: String = cluster.iter()
+            let avg_quality: f32 =
+                cluster.iter().map(|e| e.quality_score).sum::<f32>() / cluster.len() as f32;
+            let prompt_summary: String = cluster
+                .iter()
                 .take(3)
                 .map(|e| e.prompt.chars().take(60).collect::<String>())
                 .collect::<Vec<_>>()
@@ -434,7 +450,11 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         nb += b[i] * b[i];
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 { 0.0 } else { dot / denom }
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -450,7 +470,11 @@ mod tests {
             id,
             importance,
             quality_score: quality,
-            outcome: if quality >= 0.7 { EpisodeOutcome::Success } else { EpisodeOutcome::Failure },
+            outcome: if quality >= 0.7 {
+                EpisodeOutcome::Success
+            } else {
+                EpisodeOutcome::Failure
+            },
             tags: vec!["test".into()],
             embedding: vec![1.0, 0.0, 0.0],
             prompt: format!("prompt {}", id),
@@ -460,7 +484,11 @@ mod tests {
         }
     }
 
-    fn make_episode_with_embedding(id: u64, embedding: Vec<f32>, tags: Vec<&str>) -> EpisodeSummary {
+    fn make_episode_with_embedding(
+        id: u64,
+        embedding: Vec<f32>,
+        tags: Vec<&str>,
+    ) -> EpisodeSummary {
         EpisodeSummary {
             id,
             importance: 0.8,
@@ -480,8 +508,8 @@ mod tests {
         let mut engine = ConsolidationEngine::default_engine();
         let episodes = vec![
             make_episode(1, 0.8, 0.9, false),
-            make_episode(2, 0.1, 0.2, false),  // Too low importance
-            make_episode(3, 0.7, 0.8, true),   // Already consolidated
+            make_episode(2, 0.1, 0.2, false), // Too low importance
+            make_episode(3, 0.7, 0.8, true),  // Already consolidated
             make_episode(4, 0.6, 0.7, false),
         ];
 
@@ -502,11 +530,13 @@ mod tests {
 
     #[test]
     fn test_consolidate_respects_max_replay() {
-        let policy = ConsolidationPolicy { max_replay: 2, ..Default::default() };
+        let policy = ConsolidationPolicy {
+            max_replay: 2,
+            ..Default::default()
+        };
         let mut engine = ConsolidationEngine::new(policy);
-        let episodes: Vec<EpisodeSummary> = (0..10)
-            .map(|i| make_episode(i, 0.8, 0.9, false))
-            .collect();
+        let episodes: Vec<EpisodeSummary> =
+            (0..10).map(|i| make_episode(i, 0.8, 0.9, false)).collect();
 
         let result = engine.consolidate(&episodes);
         assert!(result.episodes_replayed <= 2);
@@ -546,7 +576,10 @@ mod tests {
 
     #[test]
     fn test_select_for_pruning_disabled() {
-        let policy = ConsolidationPolicy { prune_consolidated: false, ..Default::default() };
+        let policy = ConsolidationPolicy {
+            prune_consolidated: false,
+            ..Default::default()
+        };
         let engine = ConsolidationEngine::new(policy);
         let episodes = vec![make_episode(1, 0.01, 0.1, true)];
 
@@ -571,18 +604,28 @@ mod tests {
         ];
 
         let result = engine.consolidate(&episodes);
-        assert!(result.concepts_formed >= 1, "Should form at least 1 concept, got {}", result.concepts_formed);
+        assert!(
+            result.concepts_formed >= 1,
+            "Should form at least 1 concept, got {}",
+            result.concepts_formed
+        );
         assert!(engine.pending_concept_count() >= 1);
 
         let concepts = engine.drain_pending_concepts();
-        let sort_concept = concepts.iter().find(|c| c.tags.contains(&"sort".to_string())).unwrap();
+        let sort_concept = concepts
+            .iter()
+            .find(|c| c.tags.contains(&"sort".to_string()))
+            .unwrap();
         assert!(sort_concept.source_count >= 2);
         assert!(sort_concept.description.contains("episodes"));
     }
 
     #[test]
     fn test_concept_formation_disabled() {
-        let policy = ConsolidationPolicy { form_concepts: false, ..Default::default() };
+        let policy = ConsolidationPolicy {
+            form_concepts: false,
+            ..Default::default()
+        };
         let mut engine = ConsolidationEngine::new(policy);
         let episodes = vec![
             make_episode_with_embedding(1, vec![1.0, 0.0], vec!["test"]),
@@ -669,23 +712,24 @@ mod tests {
     fn test_preserve_exemplars() {
         // High-quality episodes should NOT be pruned even if low importance
         let engine = ConsolidationEngine::default_engine();
-        let episodes = vec![
-            EpisodeSummary {
-                id: 1,
-                importance: 0.05,
-                quality_score: 0.95, // Above preserve threshold
-                outcome: EpisodeOutcome::Success,
-                tags: vec![],
-                embedding: vec![1.0],
-                prompt: "test".into(),
-                output: "test".into(),
-                consolidated: true,
-                timestamp: 100,
-            },
-        ];
+        let episodes = vec![EpisodeSummary {
+            id: 1,
+            importance: 0.05,
+            quality_score: 0.95, // Above preserve threshold
+            outcome: EpisodeOutcome::Success,
+            tags: vec![],
+            embedding: vec![1.0],
+            prompt: "test".into(),
+            output: "test".into(),
+            consolidated: true,
+            timestamp: 100,
+        }];
 
         let pruned = engine.select_for_pruning(&episodes);
-        assert!(pruned.is_empty(), "High-quality episode should be preserved");
+        assert!(
+            pruned.is_empty(),
+            "High-quality episode should be preserved"
+        );
     }
 
     #[test]

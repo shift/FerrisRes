@@ -9,10 +9,13 @@
 //!   - 2 bits: signs of the 2 non-zero values
 //!   - Total: 5 bits per group of 4
 
-use std::sync::Arc;
-use wgpu::{Device, Queue, CommandEncoder, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, CommandEncoder, Device, Queue,
+    ShaderStages,
+};
 
 /// 6 valid 2-of-4 patterns: which positions (0-3) are non-zero.
 /// Pattern index maps to two position indices.
@@ -221,11 +224,26 @@ impl SparseTernaryMatMulOp {
             label: Some("Sparse Ternary MatMul Bind Group"),
             layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: patterns.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: scales.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: input.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: patterns.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scales.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: input.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -283,7 +301,11 @@ mod tests {
                     }
                 }
 
-                assert_eq!(nonzero.len(), 2, "Each group must have exactly 2 non-zero values");
+                assert_eq!(
+                    nonzero.len(),
+                    2,
+                    "Each group must have exactly 2 non-zero values"
+                );
 
                 // Determine pattern index
                 let (pos_a, pos_b) = (nonzero[0].0, nonzero[1].0);
@@ -330,7 +352,7 @@ mod tests {
         let groups_per_word = 6;
         let words_per_row = (groups_per_row + groups_per_word - 1) / groups_per_word;
 
-        let patterns = [(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)];
+        let patterns = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
         let mut output = vec![0.0f32; seq_len * rows];
 
         for s in 0..seq_len {
@@ -350,8 +372,12 @@ mod tests {
                     let sign_a: f32 = if signs & 1 != 0 { -1.0 } else { 1.0 };
                     let sign_b: f32 = if signs & 2 != 0 { -1.0 } else { 1.0 };
 
-                    if col_a < cols { sum += sign_a * input[s * cols + col_a]; }
-                    if col_b < cols { sum += sign_b * input[s * cols + col_b]; }
+                    if col_a < cols {
+                        sum += sign_a * input[s * cols + col_a];
+                    }
+                    if col_b < cols {
+                        sum += sign_b * input[s * cols + col_b];
+                    }
                 }
                 output[s * rows + r] = sum * scales[r];
             }
@@ -364,10 +390,10 @@ mod tests {
         // 4×4 identity with 2:4 sparsity
         // Row 0: [1,1,0,0], Row 1: [1,0,1,0], Row 2: [0,1,0,1], Row 3: [0,0,1,1]
         let weights: Vec<i8> = vec![
-            1, 1, 0, 0,  // row 0
-            1, 0, 1, 0,  // row 1
-            0, 1, 0, 1,  // row 2
-            0, 0, 1, 1,  // row 3
+            1, 1, 0, 0, // row 0
+            1, 0, 1, 0, // row 1
+            0, 1, 0, 1, // row 2
+            0, 0, 1, 1, // row 3
         ];
         let (packed, scales) = pack_sparse_ternary(&weights, 4, 4);
         let input = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -386,10 +412,7 @@ mod tests {
 
     #[test]
     fn test_sparse_ternary_negate() {
-        let weights: Vec<i8> = vec![
-            -1, -1, 0, 0,
-            -1, 0, -1, 0,
-        ];
+        let weights: Vec<i8> = vec![-1, -1, 0, 0, -1, 0, -1, 0];
         let (packed, scales) = pack_sparse_ternary(&weights, 2, 4);
         let input = vec![1.0f32, 2.0, 3.0, 4.0];
 
@@ -407,8 +430,8 @@ mod tests {
         // Group 0: pattern 0 (pos 0,1) = [1, -1, 0, 0]
         // Group 1: pattern 5 (pos 2,3) = [0, 0, 1, -1]
         let weights: Vec<i8> = vec![
-            1, -1, 0, 0,  // group 0: pattern 0
-            0, 0, 1, -1,  // group 1: pattern 5
+            1, -1, 0, 0, // group 0: pattern 0
+            0, 0, 1, -1, // group 1: pattern 5
         ];
         let (packed, scales) = pack_sparse_ternary(&weights, 1, 8);
         let input = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -424,8 +447,8 @@ mod tests {
         let weights: Vec<i8> = vec![1, 1, 0, 0];
         let (packed, scales) = pack_sparse_ternary(&weights, 1, 4);
         let input = vec![
-            1.0f32, 2.0, 0.0, 0.0,  // pos 0
-            3.0f32, 4.0, 0.0, 0.0,  // pos 1
+            1.0f32, 2.0, 0.0, 0.0, // pos 0
+            3.0f32, 4.0, 0.0, 0.0, // pos 1
         ];
 
         let output = sparse_ternary_matmul_ref(&packed, &scales, &input, 2, 4, 1);

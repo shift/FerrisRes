@@ -11,14 +11,14 @@
 //!
 //! Task: b3f74a12, c9e2d541 — see papers_research/ for details.
 
-use std::sync::Arc;
-use wgpu::{Device, Queue};
-use crate::compute::GpuBuffer;
 use crate::compute::kernels::fused_patch_embed::FusedPatchEmbedOp;
 use crate::compute::kernels::im2col::Im2ColOp;
 use crate::compute::kernels::matmul::MatMulOp;
-use crate::compute::kernels::tome_merge::{TomeMergeOp, bipartite_match};
+use crate::compute::kernels::tome_merge::{bipartite_match, TomeMergeOp};
+use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 /// Configuration for the vision encoder.
 #[derive(Debug, Clone)]
@@ -162,7 +162,10 @@ impl VisionEncoder {
             let inner_dim = self.config.patch_inner_dim();
             let patch_buf_size = (n_patches * inner_dim) as usize * std::mem::size_of::<f32>();
             let patch_buf = GpuBuffer::zeros(
-                &self.device, &self.queue, patch_buf_size, Some("im2col patches"),
+                &self.device,
+                &self.queue,
+                patch_buf_size,
+                Some("im2col patches"),
             )?;
 
             self.im2col_op.dispatch_im2col(
@@ -177,7 +180,7 @@ impl VisionEncoder {
 
             self.matmul_op.dispatch(
                 cmd_encoder,
-                &patch_buf,  // [N_patches, P*P*C]
+                &patch_buf,   // [N_patches, P*P*C]
                 &self.weight, // [P*P*C, D]
                 output,       // [N_patches, D]
                 n_patches,
@@ -228,15 +231,25 @@ impl VisionEncoder {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let mut enc = self.device.create_command_encoder(
-                &wgpu::CommandEncoderDescriptor { label: Some("tome key readback") }
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("tome key readback"),
+                });
+            enc.copy_buffer_to_buffer(
+                key_buffer.buffer(),
+                0,
+                &staging,
+                0,
+                key_buffer.size() as u64,
             );
-            enc.copy_buffer_to_buffer(key_buffer.buffer(), 0, &staging, 0, key_buffer.size() as u64);
             self.queue.submit(std::iter::once(enc.finish()));
 
             let slice = staging.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
             self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
             rx.recv().ok().unwrap().ok().unwrap();
             let data = slice.get_mapped_range();
@@ -254,11 +267,21 @@ impl VisionEncoder {
         let pair_a_bytes = match_result.pair_a.len() * std::mem::size_of::<u32>();
         let pair_b_bytes = match_result.pair_b.len() * std::mem::size_of::<u32>();
 
-        let pair_a_buf = GpuBuffer::zeros(&self.device, &self.queue, pair_a_bytes, Some("tome pair_a"))?;
-        let pair_b_buf = GpuBuffer::zeros(&self.device, &self.queue, pair_b_bytes, Some("tome pair_b"))?;
+        let pair_a_buf =
+            GpuBuffer::zeros(&self.device, &self.queue, pair_a_bytes, Some("tome pair_a"))?;
+        let pair_b_buf =
+            GpuBuffer::zeros(&self.device, &self.queue, pair_b_bytes, Some("tome pair_b"))?;
 
-        self.queue.write_buffer(pair_a_buf.buffer(), 0, bytemuck::cast_slice(&match_result.pair_a));
-        self.queue.write_buffer(pair_b_buf.buffer(), 0, bytemuck::cast_slice(&match_result.pair_b));
+        self.queue.write_buffer(
+            pair_a_buf.buffer(),
+            0,
+            bytemuck::cast_slice(&match_result.pair_a),
+        );
+        self.queue.write_buffer(
+            pair_b_buf.buffer(),
+            0,
+            bytemuck::cast_slice(&match_result.pair_b),
+        );
 
         self.tome_op.dispatch(
             cmd_encoder,

@@ -77,10 +77,7 @@ impl Default for CovoConfig {
 /// 2. Consistency: cosine similarity between block pseudo-logits and final logits
 /// 3. Volatility: KL divergence between block pseudo-logits and final logits
 /// 4. Reward = mean(consistency) - λ * mean(volatility)
-pub fn compute_covo_reward(
-    block_states: &BlockHiddenStates,
-    config: &CovoConfig,
-) -> CovoReward {
+pub fn compute_covo_reward(block_states: &BlockHiddenStates, config: &CovoConfig) -> CovoReward {
     let num_blocks = block_states.states.len();
     if num_blocks == 0 || block_states.final_logits.is_empty() {
         return CovoReward {
@@ -96,7 +93,10 @@ pub fn compute_covo_reward(
     let final_probs = softmax(&block_states.final_logits, config.temperature);
 
     // Find target token probability (ground truth)
-    let target_prob = final_probs.get(block_states.target_token as usize).copied().unwrap_or(0.0);
+    let target_prob = final_probs
+        .get(block_states.target_token as usize)
+        .copied()
+        .unwrap_or(0.0);
 
     let mut per_block_consistency = Vec::with_capacity(num_blocks);
     let mut per_block_volatility = Vec::with_capacity(num_blocks);
@@ -186,7 +186,10 @@ fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
         return vec![];
     }
     let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = logits.iter().map(|&v| ((v - max_val) / temperature).exp()).collect();
+    let exps: Vec<f32> = logits
+        .iter()
+        .map(|&v| ((v - max_val) / temperature).exp())
+        .collect();
     let sum: f32 = exps.iter().sum();
     if sum > 0.0 {
         exps.iter().map(|&e| e / sum).collect()
@@ -215,14 +218,22 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         norm_b += b[i] * b[i];
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom > 0.0 { dot / denom } else { 0.0 }
+    if denom > 0.0 {
+        dot / denom
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_block_states(num_blocks: usize, hidden_dim: usize, vocab_dim: usize) -> BlockHiddenStates {
+    fn make_block_states(
+        num_blocks: usize,
+        hidden_dim: usize,
+        vocab_dim: usize,
+    ) -> BlockHiddenStates {
         let mut states = Vec::new();
         for _ in 0..num_blocks {
             states.push(vec![0.1f32; hidden_dim]);
@@ -303,7 +314,8 @@ mod tests {
         assert!(
             reward_conv.reward > reward_div.reward,
             "Converging reward ({}) should exceed diverging ({})",
-            reward_conv.reward, reward_div.reward
+            reward_conv.reward,
+            reward_div.reward
         );
     }
 

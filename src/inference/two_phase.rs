@@ -2,13 +2,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use wgpu::{Device, Queue};
 
-use crate::compute::cache::BlockCache;
 use crate::compute::buffer::GpuBuffer;
+use crate::compute::cache::BlockCache;
 use crate::compute::kernels::elementwise::ElementWiseOp;
-use crate::compute::turboquant::{TurboQuantConfig, OutlierChannelSplitter};
+use crate::compute::turboquant::{OutlierChannelSplitter, TurboQuantConfig};
+use crate::error::Result;
 use crate::model::config::BlockAttnResConfig;
 use crate::model::model::BlockAttnResModel;
-use crate::error::Result;
 
 #[derive(Debug, Clone)]
 pub struct TwoPhaseConfig {
@@ -17,8 +17,8 @@ pub struct TwoPhaseConfig {
     pub use_online_softmax: bool,
     // TurboQuant KV cache compression settings
     pub use_turboquant: bool,
-    pub compression_bit_width: Option<u32>,  // 2, 2.5, 3, or 4 bits
-    pub use_outlier_splitting: bool,  // For fractional bit precision
+    pub compression_bit_width: Option<u32>, // 2, 2.5, 3, or 4 bits
+    pub use_outlier_splitting: bool,        // For fractional bit precision
 }
 
 impl Default for TwoPhaseConfig {
@@ -42,30 +42,30 @@ impl TwoPhaseConfig {
         self.compression_bit_width = Some(bit_width);
         self
     }
-    
+
     /// Enable 2-bit compression (16x memory reduction)
     pub fn with_2bit_compression(self) -> Self {
         self.with_turboquant(2)
     }
-    
+
     /// Enable 2.5-bit compression (12.8x memory reduction)
     pub fn with_2_5bit_compression(self) -> Self {
         let mut config = self.with_turboquant(2);
         config.use_outlier_splitting = true;
         config
     }
-    
+
     /// Enable 3-bit compression (10.7x memory reduction)
     pub fn with_3bit_compression(self) -> Self {
         self.with_turboquant(3)
     }
-    
+
     /// Calculate compression ratio based on settings
     pub fn compression_ratio(&self) -> f32 {
         if !self.use_turboquant {
-            return 1.0;  // No compression
+            return 1.0; // No compression
         }
-        
+
         match self.compression_bit_width {
             Some(2) if self.use_outlier_splitting => 12.8,
             Some(2) => 16.0,
@@ -119,11 +119,8 @@ impl TwoPhaseInference {
             1
         };
 
-        let block_cache = BlockCache::new(
-            Arc::clone(&device),
-            model_config.hidden_dim,
-            cache_capacity,
-        )?;
+        let block_cache =
+            BlockCache::new(Arc::clone(&device), model_config.hidden_dim, cache_capacity)?;
 
         let lse_bytes = model_config.hidden_dim * std::mem::size_of::<f32>();
         let lse_buffer = GpuBuffer::zeros(&device, &queue, lse_bytes, Some("LSE Buffer"))?;
@@ -136,31 +133,34 @@ impl TwoPhaseInference {
             let tq_config = TurboQuantConfig::new(
                 bit_width,
                 model_config.hidden_dim as u32,
-                true,  // enable QJL
+                true, // enable QJL
             );
-            
+
             let splitter = if inference_config.use_outlier_splitting {
                 Some(OutlierChannelSplitter::new(
                     model_config.hidden_dim as u32,
-                    2.5,  // 2.5-bit average
+                    2.5, // 2.5-bit average
                 ))
             } else {
                 None
             };
-            
+
             tracing::info!(
                 "TurboQuant compression enabled: {}bit, outlier_splitting={}, compression={:.1}x",
                 bit_width,
                 inference_config.use_outlier_splitting,
                 inference_config.compression_ratio()
             );
-            
+
             (Some(tq_config), splitter)
         } else {
             (None, None)
         };
 
-        tracing::info!(event = "twophaseinference_created_successfully", "TwoPhaseInference created successfully");
+        tracing::info!(
+            event = "twophaseinference_created_successfully",
+            "TwoPhaseInference created successfully"
+        );
 
         Ok(Self {
             config: inference_config,
@@ -175,12 +175,7 @@ impl TwoPhaseInference {
         })
     }
 
-    pub fn forward(
-        &self,
-        input: &GpuBuffer,
-        output: &GpuBuffer,
-        batch_size: u32,
-    ) -> Result<()> {
+    pub fn forward(&self, input: &GpuBuffer, output: &GpuBuffer, batch_size: u32) -> Result<()> {
         tracing::info!(
             "TwoPhaseInference::forward batch_size={} cache_block_reps={}",
             batch_size,
@@ -193,9 +188,11 @@ impl TwoPhaseInference {
         let hidden_dim_bytes = (hidden_dim * std::mem::size_of::<f32>()) as u64;
 
         if self.config.cache_block_reps {
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("TwoPhase Cache Clear"),
-            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("TwoPhase Cache Clear"),
+                });
             encoder.clear_buffer(self.lse_buffer.buffer(), 0, Some(hidden_dim_bytes));
             self.queue.submit(std::iter::once(encoder.finish()));
         }
@@ -203,9 +200,11 @@ impl TwoPhaseInference {
         self.model.forward(input, output, batch_size)?;
 
         if self.config.cache_block_reps {
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("TwoPhase Cache Reps"),
-            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("TwoPhase Cache Reps"),
+                });
 
             let rep_slot_size = hidden_dim * std::mem::size_of::<f32>();
             let cache_buf = self.block_cache.buffer().buffer();
@@ -226,7 +225,10 @@ impl TwoPhaseInference {
             self.queue.submit(std::iter::once(encoder.finish()));
         }
 
-        tracing::info!(event = "twophaseinference_forward_complete", "TwoPhaseInference::forward complete");
+        tracing::info!(
+            event = "twophaseinference_forward_complete",
+            "TwoPhaseInference::forward complete"
+        );
         Ok(())
     }
 
@@ -272,9 +274,11 @@ impl TwoPhaseInference {
             Some("block_partial_sum"),
         )?;
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(&format!("Forward Block {}", block_idx)),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(&format!("Forward Block {}", block_idx)),
+            });
 
         encoder.clear_buffer(partial_sum.buffer(), 0, Some(partial_sum_bytes as u64));
 
@@ -319,10 +323,7 @@ impl TwoPhaseInference {
 
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        tracing::info!(
-            "TwoPhaseInference::forward_block {} complete",
-            block_idx,
-        );
+        tracing::info!("TwoPhaseInference::forward_block {} complete", block_idx,);
         Ok(())
     }
 
@@ -493,4 +494,3 @@ pub struct GenerationState {
     pub finished: bool,
     pub finish_reason: String,
 }
-

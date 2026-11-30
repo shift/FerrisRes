@@ -214,12 +214,7 @@ impl ToolUsageTracker {
     // ---- Main API ----
 
     /// Record a tool usage event.
-    pub fn record(
-        &mut self,
-        tool_name: &str,
-        context_embedding: &[f32],
-        quality: f32,
-    ) {
+    pub fn record(&mut self, tool_name: &str, context_embedding: &[f32], quality: f32) {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -235,9 +230,7 @@ impl ToolUsageTracker {
             .record(quality, timestamp);
 
         // Update contextual stats
-        let ctx_entry = self.context_stats
-            .entry(context_hash)
-            .or_default();
+        let ctx_entry = self.context_stats.entry(context_hash).or_default();
         let tool_ctx = ctx_entry
             .entry(tool_name.to_string())
             .or_insert(ContextToolStats {
@@ -286,7 +279,8 @@ impl ToolUsageTracker {
 
         // Try contextual stats first
         if let Some(ctx_tools) = self.context_stats.get(&context_hash) {
-            let best = candidates.iter()
+            let best = candidates
+                .iter()
                 .filter_map(|t| {
                     ctx_tools.get(t).and_then(|stats| {
                         if stats.sample_count >= self.config.min_context_samples {
@@ -305,7 +299,8 @@ impl ToolUsageTracker {
         }
 
         // Fall back to global stats
-        candidates.iter()
+        candidates
+            .iter()
             .filter_map(|t| {
                 self.tool_stats.get(t).map(|s| {
                     // Combine success rate with EMA quality
@@ -325,21 +320,22 @@ impl ToolUsageTracker {
     ) -> Vec<(String, f32)> {
         let context_hash = Self::quantize_embedding(context_embedding, self.config.context_buckets);
 
-        let mut ranked: Vec<(String, f32)> = candidates.iter()
+        let mut ranked: Vec<(String, f32)> = candidates
+            .iter()
             .map(|t| {
-                let ctx_score = self.context_stats
+                let ctx_score = self
+                    .context_stats
                     .get(&context_hash)
                     .and_then(|m| m.get(t))
                     .filter(|s| s.sample_count >= self.config.min_context_samples)
                     .map(|s| s.ema_quality);
 
-                let global_score = self.tool_stats
+                let global_score = self
+                    .tool_stats
                     .get(t)
                     .map(|s| 0.5 * s.success_rate() + 0.5 * s.ema_quality);
 
-                let score = ctx_score
-                    .or(global_score)
-                    .unwrap_or(0.5); // Default score for unknown tools
+                let score = ctx_score.or(global_score).unwrap_or(0.5); // Default score for unknown tools
 
                 (t.clone(), score)
             })
@@ -355,11 +351,7 @@ impl ToolUsageTracker {
     }
 
     /// Get contextual quality for a (context, tool) pair.
-    pub fn get_context_quality(
-        &self,
-        context_embedding: &[f32],
-        tool_name: &str,
-    ) -> Option<f32> {
+    pub fn get_context_quality(&self, context_embedding: &[f32], tool_name: &str) -> Option<f32> {
         let hash = Self::quantize_embedding(context_embedding, self.config.context_buckets);
         self.context_stats
             .get(&hash)
@@ -376,8 +368,11 @@ impl ToolUsageTracker {
         let context_hash = Self::quantize_embedding(context_embedding, self.config.context_buckets);
 
         if let Some(ctx_tools) = self.context_stats.get(&context_hash) {
-            let mut poor: Vec<_> = ctx_tools.iter()
-                .filter(|(_, s)| s.sample_count >= self.config.min_context_samples && s.ema_quality < threshold)
+            let mut poor: Vec<_> = ctx_tools
+                .iter()
+                .filter(|(_, s)| {
+                    s.sample_count >= self.config.min_context_samples && s.ema_quality < threshold
+                })
                 .map(|(name, s)| (name.clone(), s.ema_quality))
                 .collect();
             poor.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -395,12 +390,16 @@ impl ToolUsageTracker {
             .unwrap_or(0) as f64;
 
         if self.config.time_decay_half_life_secs <= 0.0 {
-            return self.tool_stats.get(tool_name)
+            return self
+                .tool_stats
+                .get(tool_name)
                 .map(|s| s.ema_quality)
                 .unwrap_or(0.0);
         }
 
-        let events: Vec<&UsageEvent> = self.history.iter()
+        let events: Vec<&UsageEvent> = self
+            .history
+            .iter()
             .filter(|e| e.tool_name == tool_name)
             .collect();
 
@@ -428,7 +427,8 @@ impl ToolUsageTracker {
 
     /// Get usage history for a specific tool.
     pub fn tool_history(&self, tool_name: &str) -> Vec<&UsageEvent> {
-        self.history.iter()
+        self.history
+            .iter()
             .filter(|e| e.tool_name == tool_name)
             .collect()
     }
@@ -462,9 +462,11 @@ impl ToolUsageTracker {
         let total_calls: usize = self.tool_stats.values().map(|s| s.total_calls).sum();
         let total_successes: usize = self.tool_stats.values().map(|s| s.success_count).sum();
         let avg_quality = if total_calls > 0 {
-            self.tool_stats.values()
+            self.tool_stats
+                .values()
                 .map(|s| s.total_quality)
-                .sum::<f32>() / total_calls as f32
+                .sum::<f32>()
+                / total_calls as f32
         } else {
             0.0
         };
@@ -494,7 +496,8 @@ impl ToolUsageTracker {
             context_stats: self.context_stats.clone(),
             history: self.history.clone(),
         };
-        let json = serde_json::to_string_pretty(&data).map_err(|e| format!("Serialize error: {}", e))?;
+        let json =
+            serde_json::to_string_pretty(&data).map_err(|e| format!("Serialize error: {}", e))?;
 
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -510,7 +513,8 @@ impl ToolUsageTracker {
     /// Load tracker state from JSON.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let json = std::fs::read_to_string(path).map_err(|e| format!("Read error: {}", e))?;
-        let data: TrackerState = serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {}", e))?;
+        let data: TrackerState =
+            serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {}", e))?;
 
         Ok(Self {
             config: data.config,
@@ -666,10 +670,8 @@ mod tests {
         tracker.record("beta", &[1.0], 0.5);
         tracker.record("gamma", &[1.0], 0.8);
 
-        let ranked = tracker.rank_tools_for_context(
-            &[1.0],
-            &["alpha".into(), "beta".into(), "gamma".into()],
-        );
+        let ranked = tracker
+            .rank_tools_for_context(&[1.0], &["alpha".into(), "beta".into(), "gamma".into()]);
 
         assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0].0, "alpha");
@@ -716,7 +718,7 @@ mod tests {
             context_hash: 0,
             quality: 1.0,
             success: true,
-            timestamp: now - 100,      // Recent
+            timestamp: now - 100, // Recent
             args_hash: 0,
         });
         tracker.history.push(UsageEvent {
@@ -724,7 +726,7 @@ mod tests {
             context_hash: 0,
             quality: 0.6,
             success: true,
-            timestamp: now - 10000,    // Older
+            timestamp: now - 10000, // Older
             args_hash: 0,
         });
 
