@@ -39,8 +39,8 @@ struct P { m: u32, k: u32, n: u32, flags: u32 }
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<uniform>             p: P;
 
-var<workgroup> a_t: array<f32, 1024>;  // [k][m]
-var<workgroup> b_t: array<f32, 1024>;  // [k][n]
+var<workgroup> a_t: array<f32, 32 * 33>;  // [k][m], stride 33 avoids bank conflicts
+var<workgroup> b_t: array<f32, 32 * 33>;  // [k][n], stride 33
 
 @compute @workgroup_size(16, 16)
 fn main(
@@ -68,7 +68,7 @@ fn main(
             // A tile: row = output row, col = reduction index.
             let am = m0 + row;
             let ak = k0 + col;
-            a_t[col * 32u + row] =
+            a_t[col * 33u + row] =
                 select(0.0, a[am * p.k + ak], am < p.m && ak < p.k);
 
             // B tile. Non-transposed B is [K, N]: row = reduction, col = output.
@@ -77,11 +77,11 @@ fn main(
             if (transposed) {
                 let bn = n0 + row;
                 let bk = k0 + col;
-                b_t[col * 32u + row] = select(0.0, b[bn * p.k + bk], bn < p.n && bk < p.k);
+                b_t[col * 33u + row] = select(0.0, b[bn * p.k + bk], bn < p.n && bk < p.k);
             } else {
                 let bk = k0 + row;
                 let bn = n0 + col;
-                b_t[row * 32u + col] = select(0.0, b[bk * p.n + bn], bk < p.k && bn < p.n);
+                b_t[row * 33u + col] = select(0.0, b[bk * p.n + bn], bk < p.k && bn < p.n);
             }
         }
         workgroupBarrier();
@@ -91,10 +91,10 @@ fn main(
         let c0 = lid.y * 2u;
         let c1 = c0 + 1u;
         for (var kk = 0u; kk < 32u; kk = kk + 1u) {
-            let a0 = a_t[kk * 32u + r0];
-            let a1 = a_t[kk * 32u + r1];
-            let b0 = b_t[kk * 32u + c0];
-            let b1 = b_t[kk * 32u + c1];
+            let a0 = a_t[kk * 33u + r0];
+            let a1 = a_t[kk * 33u + r1];
+            let b0 = b_t[kk * 33u + c0];
+            let b1 = b_t[kk * 33u + c1];
             acc00 = acc00 + a0 * b0;
             acc01 = acc01 + a0 * b1;
             acc10 = acc10 + a1 * b0;
@@ -133,8 +133,8 @@ struct P { m: u32, k: u32, n: u32, flags: u32 }
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;  // [K, N]
 @group(0) @binding(3) var<uniform>             p: P;
 
-var<workgroup> a_t: array<f32, 1024>;  // [m][k]
-var<workgroup> b_t: array<f32, 1024>;  // [m][n]
+var<workgroup> a_t: array<f32, 32 * 33>;  // [m][k], stride 33
+var<workgroup> b_t: array<f32, 32 * 33>;  // [m][n], stride 33
 
 @compute @workgroup_size(16, 16)
 fn main(
@@ -160,10 +160,10 @@ fn main(
 
             let am = m0 + row;
             let ak = k0 + col;
-            a_t[row * 32u + col] = select(0.0, a[am * p.k + ak], am < p.m && ak < p.k);
+            a_t[row * 33u + col] = select(0.0, a[am * p.k + ak], am < p.m && ak < p.k);
 
             let bn = n0 + col;
-            b_t[row * 32u + col] = select(0.0, b[am * p.n + bn], am < p.m && bn < p.n);
+            b_t[row * 33u + col] = select(0.0, b[am * p.n + bn], am < p.m && bn < p.n);
         }
         workgroupBarrier();
 
@@ -172,10 +172,10 @@ fn main(
         let nn0 = lid.y * 2u;
         let nn1 = nn0 + 1u;
         for (var mm = 0u; mm < 32u; mm = mm + 1u) {
-            let a0 = a_t[mm * 32u + kk0];
-            let a1 = a_t[mm * 32u + kk1];
-            let b0 = b_t[mm * 32u + nn0];
-            let b1 = b_t[mm * 32u + nn1];
+            let a0 = a_t[mm * 33u + kk0];
+            let a1 = a_t[mm * 33u + kk1];
+            let b0 = b_t[mm * 33u + nn0];
+            let b1 = b_t[mm * 33u + nn1];
             acc00 = acc00 + a0 * b0;
             acc01 = acc01 + a0 * b1;
             acc10 = acc10 + a1 * b0;
