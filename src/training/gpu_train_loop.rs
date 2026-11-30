@@ -23,6 +23,9 @@ use crate::training::train_loop::{
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
     let cfg = options.config;
+    // Refuse before creating a device: the point is that no work is done and
+    // no checkpoint can be written for an architecture this path cannot run.
+    GpuModel::ensure_supported_attention(&cfg)?;
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 

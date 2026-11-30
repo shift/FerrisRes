@@ -24,6 +24,7 @@ use crate::compute::kernels::sgemm::SgemmOp;
 use crate::compute::kernels::ternary_quantise::TernaryQuantiseOp;
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
+use crate::model::linear_attention::AttentionPattern;
 use crate::training::f32_trainer::{F32Config, F32Model};
 use crate::training::optimizer::AdamOptimizer;
 use crate::training::ternary::{self, Precision, TernaryConfig};
@@ -166,6 +167,23 @@ impl GpuModel {
         )
     }
 
+    /// Refuse an attention pattern this path cannot execute.
+    ///
+    /// The GPU trainer dispatches causal GQA attention on every layer. For a
+    /// hybrid model that would upload the linear gate tensors, never read
+    /// them, train full attention, and then write a checkpoint labelled with
+    /// the requested pattern. Refusing here is the same rule the decode and
+    /// export paths follow: name the pattern and say it is not implemented.
+    pub fn ensure_supported_attention(config: &F32Config) -> Result<()> {
+        if config.attention != AttentionPattern::Full {
+            return Err(FerrisResError::Unsupported(format!(
+                "GPU training does not implement {}; this path runs causal GQA attention only",
+                config.attention.name()
+            )));
+        }
+        Ok(())
+    }
+
     /// Upload a CPU model's parameters as f32 master weights and derive the
     /// forward-only shipping-precision copies.
     pub fn from_f32_model_with_precision(
@@ -175,6 +193,7 @@ impl GpuModel {
         precision: Precision,
         ternary_config: TernaryConfig,
     ) -> Result<Self> {
+        Self::ensure_supported_attention(&model.config)?;
         if model.block_config != crate::training::f32_trainer::F32BlockConfig::plain() {
             return Err(FerrisResError::Unsupported(
                 "GPU trainer supports the plain transformer only; block boundaries have a separate gradient defect".to_string(),
