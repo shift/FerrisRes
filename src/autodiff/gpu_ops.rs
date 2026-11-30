@@ -394,53 +394,61 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(2) var<storage, read> v: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @group(0) @binding(4) var<uniform> p: P;
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = gid.x;
-    let h = gid.y;
+
+// One workgroup per (t, h), 64 lanes. The QK dot and the weighted V sum are
+// reductions over d, so every lane owns a strided slice of d; earlier versions
+// ran the whole row on one invocation, which left 63 of 64 lanes idle at seq
+// 1024. `scores` holds the normalised row so the V pass reads it instead of
+// recomputing the dot a third time.
+var<workgroup> scores: array<f32, 8192>;
+var<workgroup> red: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
     let base = (t * p.heads + h) * p.head_dim;
-    var mx = -1.0e30;
+
     for (var s = 0u; s <= t; s = s + 1u) {
         let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + q[base + d] * k[kb + d];
+        var partial = 0.0;
+        for (var d = lane; d < p.head_dim; d = d + 64u) {
+            partial = partial + q[base + d] * k[kb + d];
         }
-        mx = max(mx, dot * p.scale);
-    }
-    var sum = 0.0;
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + q[base + d] * k[kb + d];
+        red[lane] = partial;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
         }
-        sum = sum + exp(dot * p.scale - mx);
+        if (lane == 0u) { scores[s] = red[0] * p.scale; }
+        workgroupBarrier();
     }
-    // The dot product is loop-invariant in `d`. Computing it inside the
-    // output-dimension loop made this pass O(seq * head_dim^2) instead of
-    // O(seq * head_dim); at head_dim 64 that is 64x the work and was ~8 of the
-    // 10 seconds in a forward step. Accumulate into a per-lane array (the
-    // largest head_dim in the models is 256) so the `s` reduction order is
-    // unchanged.
-    var acc: array<f32, 256>;
-    for (var d = 0u; d < p.head_dim; d = d + 1u) {
-        acc[d] = 0.0;
-    }
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var i = 0u; i < p.head_dim; i = i + 1u) {
-            dot = dot + q[base + i] * k[kb + i];
+
+    if (lane == 0u) {
+        var mx = -1.0e30;
+        for (var s = 0u; s <= t; s = s + 1u) { mx = max(mx, scores[s]); }
+        var sum = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let e = exp(scores[s] - mx);
+            scores[s] = e;
+            sum = sum + e;
         }
-        let prob = exp(dot * p.scale - mx) / sum;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            acc[d] = acc[d] + prob * v[kb + d];
-        }
+        for (var s = 0u; s <= t; s = s + 1u) { scores[s] = scores[s] / sum; }
     }
-    for (var d = 0u; d < p.head_dim; d = d + 1u) {
-        out[base + d] = acc[d];
+    workgroupBarrier();
+
+    for (var d = lane; d < p.head_dim; d = d + 64u) {
+        var acc = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            acc = acc + scores[s] * v[kb + d];
+        }
+        out[base + d] = acc;
     }
 }
 "#;
@@ -455,6 +463,14 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(5) var<storage, read_write> probs: array<f32>;
 @group(0) @binding(6) var<storage, read_write> ds: array<f32>;
 @group(0) @binding(7) var<uniform> p: P;
+
+// One workgroup per (t, h). QK scores and the DO*V dots are reductions over d,
+// so all 64 lanes work; only the row scalars (max, sum, weighted) stay on
+// lane 0. The previous version computed both dots on one invocation, twice for
+// QK, which is what made backward the largest phase.
+var<workgroup> probs_s: array<f32, 8192>;
+var<workgroup> red: array<f32, 64>;
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = wid.x;
@@ -463,64 +479,72 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (t >= p.seq || h >= p.heads) { return; }
     let base = (t * p.heads + h) * p.head_dim;
     let row = (h * p.seq + t) * p.seq;
-    // `probs` and `ds` are shared by the whole row, and computing them needs
-    // the QK and DO*V dots (reductions over d), so one lane computes them
-    // exactly as the previous single-invocation kernel did: the s order and
-    // the d order are unchanged. The other lanes wait at the barrier.
+
+    // Pass 1: raw QK scores, then normalise on lane 0.
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var partial = 0.0;
+        for (var d = lane; d < p.head_dim; d = d + 64u) {
+            partial = partial + q[base + d] * k[kb + d];
+        }
+        red[lane] = partial;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        if (lane == 0u) { probs_s[s] = red[0] * p.scale; }
+        workgroupBarrier();
+    }
     if (lane == 0u) {
         var mx = -1.0e30;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + q[base + d] * k[kb + d];
-            }
-            mx = max(mx, dot * p.scale);
-        }
-        // Keep the unnormalised exp values in `probs` so the next pass does
-        // not recompute the QK dot. Dividing `e` by `sum` gives the same f32
-        // value as the old `exp(dot * scale - mx) / sum`.
+        for (var s = 0u; s <= t; s = s + 1u) { mx = max(mx, probs_s[s]); }
         var sum = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + q[base + d] * k[kb + d];
-            }
-            let e = exp(dot * p.scale - mx);
-            probs[row + s] = e;
+            let e = exp(probs_s[s] - mx);
+            probs_s[s] = e;
             sum = sum + e;
         }
-        // First pass: normalise p, and accumulate sum_s(p * dp) for the
-        // softmax Jacobian. `ds` temporarily holds dp, so the second pass does
-        // not recompute the DO*V dot either. Both keep the same s order and
-        // therefore the same f32 result as before.
-        var weighted = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            let prob = probs[row + s] / sum;
-            probs[row + s] = prob;
-            var dpv = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dpv = dpv + dout[base + d] * v[kb + d];
-            }
-            ds[row + s] = dpv;
-            weighted = weighted + prob * dpv;
+            probs_s[s] = probs_s[s] / sum;
+            probs[row + s] = probs_s[s];
         }
-        for (var s = 0u; s <= t; s = s + 1u) {
-            ds[row + s] = probs[row + s] * (ds[row + s] - weighted);
-        }
-        for (var s = t + 1u; s < p.seq; s = s + 1u) {
-            probs[row + s] = 0.0;
-            ds[row + s] = 0.0;
-        }
+        for (var s = t + 1u; s < p.seq; s = s + 1u) { probs[row + s] = 0.0; }
     }
     workgroupBarrier();
+
+    // Pass 2: dpv[s] = dout . v[s], reduced over d, kept in ds for pass 3.
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var partial = 0.0;
+        for (var d = lane; d < p.head_dim; d = d + 64u) {
+            partial = partial + dout[base + d] * v[kb + d];
+        }
+        red[lane] = partial;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        if (lane == 0u) { ds[row + s] = red[0]; }
+        workgroupBarrier();
+    }
     storageBarrier();
-    // dq[t,h,d] only sums over s, so every lane owns a distinct d. Chunking
-    // by 64 keeps head_dim 128/256 correct without truncating any dimension.
-    // The s order is the same as the old per-lane loop, so each output element
-    // is bit-comparable with the previous kernel.
+    if (lane == 0u) {
+        var weighted = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) { weighted = weighted + probs_s[s] * ds[row + s]; }
+        for (var s = 0u; s <= t; s = s + 1u) {
+            ds[row + s] = probs_s[s] * (ds[row + s] - weighted);
+        }
+        for (var s = t + 1u; s < p.seq; s = s + 1u) { ds[row + s] = 0.0; }
+    }
+    storageBarrier();
+
+    // Pass 3: dq[t,h,d] = sum_s ds[t,s] * scale * k[s,h,d].
     for (var d = lane; d < p.head_dim; d = d + 64u) {
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
