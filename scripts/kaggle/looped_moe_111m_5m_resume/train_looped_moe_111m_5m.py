@@ -314,11 +314,16 @@ log(run(["bash", "-lc", "rustc --version && cargo --version"], env=ENV).stdout.s
 
 if not REPO.exists():
     r = run(
-        ["git", "clone", "--branch", BRANCH, "--depth", "1", REPO_URL, str(REPO)],
+        ["git", "clone", "--branch", BRANCH, "--depth", "50", REPO_URL, str(REPO)],
         timeout=1200,
     )
     if r.returncode != 0:
         fail("clone", "git clone failed", r.stdout + r.stderr)
+# The branch head may carry kernel metadata commits after the pinned code
+# commit; check out the pinned commit explicitly and refuse a mismatch.
+r = run(["git", "-C", str(REPO), "checkout", "--detach", EXPECTED_COMMIT], timeout=600)
+if r.returncode != 0:
+    fail("clone", f"cannot check out pinned commit {EXPECTED_COMMIT}", r.stdout + r.stderr)
 head = run(["git", "-C", str(REPO), "rev-parse", "HEAD"]).stdout.strip()
 subject = run(["git", "-C", str(REPO), "log", "-1", "--format=%s"]).stdout.strip()
 STATE["commit"] = head
@@ -586,6 +591,14 @@ STATE["train_command"] = cmd
 log("TRAIN " + " ".join(cmd))
 
 train_log_path = LOG_DIR / "train.log"
+# Seed the CSV with the previous sessions' rows so a hard session stop still
+# leaves the full evidence series on disk.
+with LOSS_CSV.open("w") as handle:
+    handle.write("step,loss\n")
+    for row in sorted(prior_losses, key=lambda r: r["step"]):
+        handle.write(f"{row['step']},{row['loss']}\n")
+    handle.flush()
+
 losses = []
 timings = []
 layers = {}
@@ -616,6 +629,9 @@ with train_log_path.open("w") as lf:
         if loss:
             last_step = loss["step"]
             losses.append(loss)
+            with LOSS_CSV.open("a") as handle:
+                handle.write(f"{loss['step']},{loss['loss']}\n")
+                handle.flush()
         timing = parse_timing(line)
         if timing:
             timings.append(timing)
@@ -630,6 +646,15 @@ with train_log_path.open("w") as lf:
         if saved:
             checkpoints.append({"step": int(saved.group(1)), "path": saved.group(2).strip()})
             log(f"checkpoint at step {checkpoints[-1]['step']}")
+            live = summarise(losses, timings, chosen, SEQ_LEN, start_step)
+            STATE["live"] = {
+                "last_step": live["last_step"],
+                "loss_last": live["loss_last"],
+                "tokens_trained_cumulative": prior_tokens + live["tokens_trained_this_session"],
+                "s_per_step": live["s_per_step"],
+                "tokens_per_s": live["tokens_per_s"],
+            }
+            write_state()
 
         now = time.time()
         cumulative = prior_tokens + max(0, last_step - start_step) * tokens_per_step

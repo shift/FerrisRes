@@ -591,6 +591,14 @@ STATE["train_command"] = cmd
 log("TRAIN " + " ".join(cmd))
 
 train_log_path = LOG_DIR / "train.log"
+# Seed the CSV with the previous sessions' rows so a hard session stop still
+# leaves the full evidence series on disk.
+with LOSS_CSV.open("w") as handle:
+    handle.write("step,loss\n")
+    for row in sorted(prior_losses, key=lambda r: r["step"]):
+        handle.write(f"{row['step']},{row['loss']}\n")
+    handle.flush()
+
 losses = []
 timings = []
 layers = {}
@@ -621,6 +629,9 @@ with train_log_path.open("w") as lf:
         if loss:
             last_step = loss["step"]
             losses.append(loss)
+            with LOSS_CSV.open("a") as handle:
+                handle.write(f"{loss['step']},{loss['loss']}\n")
+                handle.flush()
         timing = parse_timing(line)
         if timing:
             timings.append(timing)
@@ -635,6 +646,15 @@ with train_log_path.open("w") as lf:
         if saved:
             checkpoints.append({"step": int(saved.group(1)), "path": saved.group(2).strip()})
             log(f"checkpoint at step {checkpoints[-1]['step']}")
+            live = summarise(losses, timings, chosen, SEQ_LEN, start_step)
+            STATE["live"] = {
+                "last_step": live["last_step"],
+                "loss_last": live["loss_last"],
+                "tokens_trained_cumulative": prior_tokens + live["tokens_trained_this_session"],
+                "s_per_step": live["s_per_step"],
+                "tokens_per_s": live["tokens_per_s"],
+            }
+            write_state()
 
         now = time.time()
         cumulative = prior_tokens + max(0, last_step - start_step) * tokens_per_step
