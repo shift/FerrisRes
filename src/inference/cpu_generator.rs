@@ -1217,6 +1217,64 @@ mod tests {
         assert_eq!(gen.kv_cache().num_layers(), num_layers * visits);
     }
 
+    /// `CpuTokenGenerator` is the reference visit-major implementation. The
+    /// model's cached decode must agree with it over the same prefix and the
+    /// same visits, so the two cannot drift apart again.
+    #[test]
+    fn cpu_generator_and_model_decode_agree() {
+        use crate::inference::student_kv_cache::ModelKVCache;
+
+        let prefix: Vec<u32> = vec![1, 5, 2, 7, 0];
+        let decoded: [u32; 3] = [3, 11, 8];
+
+        for moe in [false, true] {
+            for visits in 1..=3 {
+                let seed = 0xC0FF_EE09 + visits as u64 + if moe { 0x100 } else { 0 };
+                let reference_model = tiny_model(seed, visits, moe);
+                let gen_model = tiny_model(seed, visits, moe);
+                let vs = reference_model.vocab_size;
+                let kv_dim =
+                    reference_model.layers[0].num_kv_heads * reference_model.layers[0].head_dim;
+                let kv_dims = vec![kv_dim; reference_model.num_layers];
+                let mut cache = ModelKVCache::new(
+                    reference_model.num_layers,
+                    reference_model.hidden_dim,
+                    &kv_dims,
+                    reference_model.block_config.layers_per_block,
+                    0,
+                );
+
+                // Reference cached decode: model prefill + model forward_decode.
+                let model_prefill_all = reference_model.forward_prefill(&prefix, &mut cache);
+                let model_prefill = &model_prefill_all[(prefix.len() - 1) * vs..prefix.len() * vs];
+                let mut model_decodes: Vec<Vec<f32>> = Vec::new();
+                for &token in &decoded {
+                    model_decodes.push(reference_model.forward_decode(token, &mut cache));
+                }
+
+                // Generator uses the same checkpoint and its own cache.
+                let mut gen = CpuTokenGenerator::new(gen_model, 64);
+                let cfg = decode_config(visits, 8);
+                let generator_prefill = gen.prefill_logits(&prefix, &cfg).expect("prefill");
+
+                let prefill_diff = max_abs_diff(&generator_prefill, model_prefill);
+                assert!(
+                    prefill_diff <= 1e-4,
+                    "generator/model prefill differ by {prefill_diff} (visits={visits}, moe={moe})"
+                );
+
+                for (i, &token) in decoded.iter().enumerate() {
+                    let generator = gen.decode_logits(token, &cfg).expect("decode");
+                    let diff = max_abs_diff(&generator, &model_decodes[i]);
+                    assert!(
+                        diff <= 1e-4,
+                        "generator/model decode differ by {diff} at step {i} (visits={visits}, moe={moe})"
+                    );
+                }
+            }
+        }
+    }
+
     /// A model trained at 4 visits must change when decoded at 1, and the
     /// 4-visit decode must match the model's own 4-visit forward. Proves the
     /// knob is wired rather than ignored.

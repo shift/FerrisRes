@@ -1173,6 +1173,7 @@ impl CpuBlockAttnResModel {
         }
         cache.block_token_count = seq;
         self.ensure_visit_cache(cache);
+        cache.block_reps.clear();
 
         for visit in 0..self.visits.max(1) {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -1267,13 +1268,16 @@ impl CpuBlockAttnResModel {
                     }
                 }
             }
-        }
 
-        // Store the full-prefix running sums for decode.
-        cache.block_reps.clear();
-        if has_blocks && seq > 0 {
-            for entry in &prefix_sums {
-                cache.block_reps.push(entry[(seq - 1) * hd..].to_vec());
+            // Snapshot the prompt prefix sums as visit `v` leaves them, so a
+            // decode at visit `v` sees only visits `0..=v`, as in `forward`.
+            if has_blocks && seq > 0 {
+                cache.block_reps.push(
+                    prefix_sums
+                        .iter()
+                        .map(|entry| entry[(seq - 1) * hd..].to_vec())
+                        .collect(),
+                );
             }
         }
 
@@ -1337,7 +1341,41 @@ impl CpuBlockAttnResModel {
         let first_shared_layer = self.num_layers.saturating_sub(self.num_kv_shared_layers);
         self.ensure_visit_cache(cache);
 
+        // `token_contrib[e]` accumulates this token's block contributions visit
+        // by visit (entry 0 is the embedding, which `begin_decode_block_state`
+        // already added to every snapshot). Inside visit `v`, `cur` is the
+        // running sum a boundary must see: snapshot `v` plus contributions
+        // through visit `v`.
+        let mut token_contrib: Vec<Vec<f32>> = if has_blocks {
+            vec![vec![0.0f32; hd]; boundaries.len() + 1]
+        } else {
+            Vec::new()
+        };
+        let mut new_snapshots: Vec<Vec<Vec<f32>>> = Vec::new();
+
         for visit in 0..self.visits.max(1) {
+            let mut cur: Vec<Vec<f32>> = if has_blocks {
+                cache
+                    .block_reps
+                    .get(visit)
+                    .or_else(|| cache.block_reps.last())
+                    .map(|snapshot| {
+                        snapshot
+                            .iter()
+                            .zip(token_contrib.iter())
+                            .map(|(sum, contribution)| {
+                                sum.iter()
+                                    .zip(contribution.iter())
+                                    .map(|(s, c)| s + c)
+                                    .collect()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![vec![0.0f32; hd]; boundaries.len() + 1])
+            } else {
+                Vec::new()
+            };
+
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let cache_idx = self.visit_cache_index(visit, layer_idx);
                 // Later visits in shared mode read the first visit's slot instead
@@ -1557,12 +1595,12 @@ impl CpuBlockAttnResModel {
                     let bi = block_index_of_layer(boundaries, layer_idx);
                     let entry = bi + 1;
                     for d in 0..hd {
-                        cache.block_reps[entry][d] += hidden[d];
+                        token_contrib[entry][d] += hidden[d];
+                        cur[entry][d] += hidden[d];
                     }
 
                     if self.is_block_boundary(layer_idx) {
-                        let means =
-                            running_means(&cache.block_reps, entry, cache.block_token_count, lpb);
+                        let means = running_means(&cur, entry, cache.block_token_count, lpb);
                         let inter_out = self.inter_block_attention_single(&hidden, &means);
                         for d in 0..hd {
                             hidden[d] += inter_out[d];
@@ -1570,6 +1608,15 @@ impl CpuBlockAttnResModel {
                     }
                 }
             }
+
+            if has_blocks {
+                new_snapshots.push(cur);
+            }
+        }
+
+        if has_blocks {
+            // Advance every visit's prefix snapshot by this token.
+            cache.block_reps = new_snapshots;
         }
 
         // 4. Final norm + LM head
@@ -2491,9 +2538,9 @@ pub(crate) fn running_means(
 impl CpuBlockAttnResModel {
     /// Start (or extend) the causal block state for one decode position.
     ///
-    /// Adds the new token's embedding to entry 0 and increments the processed
-    /// position count. Per-layer outputs are added by the caller with
-    /// [`block_index_of_layer`].
+    /// Adds the new token's embedding to entry 0 of every visit snapshot and
+    /// increments the processed position count. Per-layer outputs are added by
+    /// the caller with [`block_index_of_layer`].
     fn begin_decode_block_state(
         &self,
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
@@ -2504,12 +2551,21 @@ impl CpuBlockAttnResModel {
             return;
         }
         let hd = self.hidden_dim;
-        if cache.block_reps.len() < boundaries.len() + 1 {
-            cache.block_reps = vec![vec![0.0f32; hd]; boundaries.len() + 1];
+        let num_entries = boundaries.len() + 1;
+        let num_visits = self.visits.max(1);
+        let valid = cache.block_reps.len() == num_visits
+            && cache
+                .block_reps
+                .first()
+                .is_some_and(|visit| visit.len() == num_entries);
+        if !valid {
+            cache.block_reps = vec![vec![vec![0.0f32; hd]; num_entries]; num_visits];
         }
         cache.block_token_count += 1;
-        for d in 0..hd {
-            cache.block_reps[0][d] += embedding[d];
+        for visit in cache.block_reps.iter_mut() {
+            for d in 0..hd {
+                visit[0][d] += embedding[d];
+            }
         }
     }
 
@@ -3202,11 +3258,11 @@ impl CpuBlockAttnResModel {
                 let bi = block_index_of_layer(boundaries, layer_idx);
                 let entry = bi + 1;
                 for d in 0..hd {
-                    cache.block_reps[entry][d] += hidden[d];
+                    cache.block_reps[0][entry][d] += hidden[d];
                 }
                 if self.is_block_boundary(layer_idx) {
                     let means = running_means(
-                        &cache.block_reps,
+                        &cache.block_reps[0],
                         entry,
                         cache.block_token_count,
                         self.block_config.layers_per_block,
@@ -3521,11 +3577,11 @@ impl CpuBlockAttnResModel {
                 let bi = block_index_of_layer(boundaries, layer_idx);
                 let entry = bi + 1;
                 for d in 0..hd {
-                    cache.block_reps[entry][d] += hidden[d];
+                    cache.block_reps[0][entry][d] += hidden[d];
                 }
                 if self.is_block_boundary(layer_idx) {
                     let means = running_means(
-                        &cache.block_reps,
+                        &cache.block_reps[0],
                         entry,
                         cache.block_token_count,
                         self.block_config.layers_per_block,
@@ -3885,11 +3941,11 @@ impl CpuBlockAttnResModel {
                 let bi = block_index_of_layer(boundaries, layer_idx);
                 let entry = bi + 1;
                 for d in 0..hd {
-                    cache.block_reps[entry][d] += hidden[d];
+                    cache.block_reps[0][entry][d] += hidden[d];
                 }
                 if self.is_block_boundary(layer_idx) {
                     let means = running_means(
-                        &cache.block_reps,
+                        &cache.block_reps[0],
                         entry,
                         cache.block_token_count,
                         self.block_config.layers_per_block,

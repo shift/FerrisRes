@@ -2722,6 +2722,47 @@ mod tests {
         }
     }
 
+    /// The same dense model, but every layer's FFN is a top-1 MoE with two
+    /// ternary experts. The prefill path batches experts and the decode path
+    /// runs one token at a time, so an equivalence test over this model also
+    /// covers the MoE branches.
+    fn cpu_dense_block_model_moe(
+        cfg: &F32Config,
+        block: &F32BlockConfig,
+        seed: u64,
+    ) -> CpuBlockAttnResModel {
+        use crate::model::cpu_moe::{CpuMoELayer, TernaryExpert};
+
+        let mut model = cpu_dense_block_model(cfg, block, seed);
+        let h = cfg.hidden;
+        let inter = cfg.intermediate;
+        let mut rng = SplitMix64::new(seed ^ 0x9E37_79B9_7F4A_7C15);
+
+        for layer in model.layers.iter_mut() {
+            let mut moe = CpuMoELayer::new(h, inter, 2, 1);
+            // Trainer top-1 semantics: scale by the raw softmax probability
+            // instead of renormalising a single expert to 1.
+            moe.renormalize_topk = false;
+            fill_uniform(&mut moe.gate_weights, 0.5, &mut rng);
+            for e in 0..2 {
+                let mut g = vec![0.0f32; inter * h];
+                let mut u = vec![0.0f32; inter * h];
+                let mut d = vec![0.0f32; h * inter];
+                fill_uniform(&mut g, 0.6, &mut rng);
+                fill_uniform(&mut u, 0.6, &mut rng);
+                fill_uniform(&mut d, 0.6, &mut rng);
+                moe.expert_gate[e] = TernaryExpert::from_fp32(&g, inter, h);
+                moe.expert_up[e] = TernaryExpert::from_fp32(&u, inter, h);
+                moe.expert_down[e] = TernaryExpert::from_fp32(&d, h, inter);
+            }
+            layer.moe = Some(moe);
+            layer.ffn_gate = None;
+            layer.ffn_up = None;
+            layer.ffn_down = None;
+        }
+        model
+    }
+
     /// Copy the (ternary-quantised, dequantised) CPU weights into an
     /// `F32Model`, transposing every `[out, in]` projection to `[in, out]`.
     fn f32_from_cpu_model(
@@ -2968,55 +3009,83 @@ mod tests {
 
     /// Prefill the first token, then decode the rest one token at a time; the
     /// logits must match the full `forward` at every position.
+    ///
+    /// Loop depth is the point: a cached decode that keeps one summed block
+    /// prefix agrees with `forward` only at `visits = 1`. The test therefore
+    /// runs 1, 2 and 3 visits, dense and MoE, with the same tolerance.
     #[test]
     fn cpu_prefill_decode_matches_forward() {
         use crate::inference::student_kv_cache::ModelKVCache;
 
-        let cfg = two_block_config();
         let block = two_blocks();
-        let cpu = cpu_dense_block_model(&cfg, &block, 0xC0FF_EE04);
-        let tokens: Vec<u32> = vec![1, 4, 2, 7];
+        let tokens: Vec<u32> = vec![1, 4, 2, 7, 0, 3];
+        let mut cases: Vec<(usize, bool, f32)> = Vec::new();
 
-        let full = cpu.forward(&tokens);
+        for moe in [false, true] {
+            for visits in 1..=3 {
+                let mut cfg = two_block_config();
+                cfg.visits = visits;
+                cfg.experts = if moe { 2 } else { 1 };
+                let seed = 0xC0FF_EE04 + visits as u64 + if moe { 0x100 } else { 0 };
+                let mut cpu = if moe {
+                    cpu_dense_block_model_moe(&cfg, &block, seed)
+                } else {
+                    cpu_dense_block_model(&cfg, &block, seed)
+                };
+                cpu.visits = visits;
 
-        let kv_dims = vec![cfg.kv_dim(); cfg.num_layers];
-        let mut cache = ModelKVCache::new(
-            cfg.num_layers,
-            cfg.hidden,
-            &kv_dims,
-            block.layers_per_block,
-            0,
-        );
+                let full = cpu.forward(&tokens);
 
-        let mut step_logits: Vec<Vec<f32>> = Vec::new();
-        step_logits.push(cpu.forward_prefill(&tokens[..1], &mut cache));
-        for &tok in &tokens[1..] {
-            step_logits.push(cpu.forward_decode(tok, &mut cache));
-        }
+                let kv_dims = vec![cfg.kv_dim(); cfg.num_layers];
+                let mut cache = ModelKVCache::new(
+                    cfg.num_layers,
+                    cfg.hidden,
+                    &kv_dims,
+                    block.layers_per_block,
+                    0,
+                );
 
-        let mut max_diff = 0.0f32;
-        let mut max_at = (0usize, 0usize);
-        for t in 0..tokens.len() {
-            for j in 0..cfg.vocab {
-                let a = full[t * cfg.vocab + j];
-                let b = step_logits[t][j];
-                let d = (a - b).abs();
-                if d > max_diff {
-                    max_diff = d;
-                    max_at = (t, j);
+                let mut step_logits: Vec<Vec<f32>> = Vec::new();
+                step_logits.push(cpu.forward_prefill(&tokens[..1], &mut cache));
+                for &tok in &tokens[1..] {
+                    step_logits.push(cpu.forward_decode(tok, &mut cache));
                 }
+
+                let mut max_diff = 0.0f32;
+                let mut max_at = (0usize, 0usize);
+                for t in 0..tokens.len() {
+                    for j in 0..cfg.vocab {
+                        let a = full[t * cfg.vocab + j];
+                        let b = step_logits[t][j];
+                        let d = (a - b).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                            max_at = (t, j);
+                        }
+                    }
+                }
+                println!(
+                    "prefill+decode visits={} moe={}: max |forward - cached| = {:.3e} at (t={}, j={})",
+                    visits, moe, max_diff, max_at.0, max_at.1
+                );
+                cases.push((visits, moe, max_diff));
             }
         }
-        println!(
-            "prefill+decode: max |forward - cached| = {:.3e} at (t={}, j={})",
-            max_diff, max_at.0, max_at.1
-        );
+
+        let worst = cases.iter().fold((1usize, false, 0.0f32), |acc, &case| {
+            if case.2 > acc.2 {
+                case
+            } else {
+                acc
+            }
+        });
         assert!(
-            max_diff <= 1e-4,
-            "prefill/decode differs from forward by {} at (t={}, j={})",
-            max_diff,
-            max_at.0,
-            max_at.1
+            worst.2 <= 1e-4,
+            "prefill/decode differs from forward by {} (visits={}, moe={}); all cases: {:?}",
+            worst.2,
+            worst.0,
+            worst.1,
+            cases
         );
     }
 

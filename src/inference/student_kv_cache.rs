@@ -122,16 +122,22 @@ impl LayerKVCache {
 pub struct ModelKVCache {
     /// Per-layer caches.
     pub layers: Vec<LayerKVCache>,
-    /// Causal running sums for inter-block attention.
+    /// Causal running sums for inter-block attention, one snapshot per visit.
     ///
-    /// `block_reps[0]` is the sum of the initial embeddings over every processed
-    /// position. `block_reps[i + 1]` is the sum over every processed position of
-    /// all layer outputs in block `i`. The causal mean for entry `e` at the
-    /// current position is `block_reps[e] / (block_token_count * divisor)`,
-    /// where `divisor` is 1 for the embedding entry and `layers_per_block` for
-    /// a block entry. See the module docs of
-    /// [`crate::model::cpu_block_attn_res`] for the exact rule.
-    pub block_reps: Vec<Vec<f32>>,
+    /// `block_reps[v][0]` is the sum of the initial embeddings over every
+    /// processed position after visits `0..=v` have run.
+    /// `block_reps[v][i + 1]` is the sum over every processed position of all
+    /// layer outputs in block `i` after visits `0..=v` have run. The causal
+    /// mean for entry `e` at the current position is
+    /// `block_reps[v][e] / (block_token_count * divisor)`, where `divisor` is 1
+    /// for the embedding entry and `layers_per_block` for a block entry.
+    ///
+    /// Training and the reference forward are visit-major: a boundary in visit
+    /// `v` sees only visits `0..=v` in its prefix. A single summed snapshot
+    /// would let an earlier visit's boundary read a later visit's block output.
+    /// See the module docs of [`crate::model::cpu_block_attn_res`] for the
+    /// exact rule.
+    pub block_reps: Vec<Vec<Vec<f32>>>,
     /// Number of positions processed so far (the prefix length used by the
     /// causal means above).
     pub block_token_count: usize,
@@ -182,7 +188,11 @@ impl ModelKVCache {
     /// Memory usage across all layers.
     pub fn total_memory_bytes(&self) -> usize {
         let kv_mem: usize = self.layers.iter().map(|l| l.memory_bytes()).sum();
-        let block_mem: usize = self.block_reps.iter().map(|b| b.len() * 4).sum();
+        let block_mem: usize = self
+            .block_reps
+            .iter()
+            .map(|visit| visit.iter().map(|b| b.len() * 4).sum::<usize>())
+            .sum();
         let ple_mem = self.ple_prefix.as_ref().map_or(0, |p| p.len() * 4);
         kv_mem + block_mem + ple_mem
     }
