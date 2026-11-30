@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp};
 use ferrisres::model::gemma_mapper::{
     self, load_gemma4_model_gguf, load_gemma4_model_mmap, DistillationCheckpoint, Gemma4Config,
@@ -22,6 +22,24 @@ use tracing::{info, warn};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+/// CLI spelling of the loop KV mode persisted in a checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum KvSharingArg {
+    #[value(name = "per_visit")]
+    PerVisit,
+    #[value(name = "first_visit_shared")]
+    FirstVisitShared,
+}
+
+impl From<KvSharingArg> for ferrisres::model::cpu_block_attn_res::KvSharing {
+    fn from(value: KvSharingArg) -> Self {
+        match value {
+            KvSharingArg::PerVisit => Self::PerVisit,
+            KvSharingArg::FirstVisitShared => Self::FirstVisitShared,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -96,6 +114,17 @@ enum Commands {
         /// `1` is a plain transformer; the weights are shared, never copied.
         #[arg(long, default_value_t = 1)]
         visits: usize,
+        /// How loop visits share the KV cache: `per_visit` (the original
+        /// behaviour) or `first_visit_shared`. Shared KV is learned behaviour,
+        /// but the f32 trainer still runs per-visit attention, so
+        /// `first_visit_shared` is refused with a named error rather than
+        /// training a mode the weights were not trained for.
+        #[arg(long, value_enum, default_value = "per_visit")]
+        kv_sharing: KvSharingArg,
+        /// Positions each later visit keeps in its own ring in shared-KV
+        /// decode. Only `infer` uses it; `train` refuses a non-zero value.
+        #[arg(long, default_value_t = 0)]
+        local_window: usize,
         /// Experts per FFN block, top-1 routed. `1` is dense.
         #[arg(long, default_value_t = 1)]
         experts: usize,
@@ -252,6 +281,17 @@ enum Commands {
         /// mismatch is logged and the flag wins.
         #[arg(long)]
         visits: Option<usize>,
+        /// How loop visits share the KV cache: `per_visit` (the original
+        /// behaviour and the default) or `first_visit_shared`. A checkpoint
+        /// saved with a different mode is refused by
+        /// `load_model_with_kv_sharing`, naming both settings.
+        #[arg(long, value_enum, default_value = "per_visit")]
+        kv_sharing: KvSharingArg,
+        /// In `first_visit_shared` mode, positions each later visit keeps in
+        /// its own ring. Must match the checkpoint. Supports at most two
+        /// visits: the ring is per layer, not per visit.
+        #[arg(long, default_value_t = 0)]
+        local_window: usize,
     },
 
     /// GPU microbenchmark: matmul, RMSNorm, softmax and elementwise kernels.
@@ -476,6 +516,8 @@ async fn main() -> anyhow::Result<()> {
             head_dim,
             intermediate,
             visits,
+            kv_sharing,
+            local_window,
             experts,
             tie_embeddings,
             target_params,
@@ -508,6 +550,8 @@ async fn main() -> anyhow::Result<()> {
                 head_dim,
                 intermediate,
                 visits,
+                kv_sharing,
+                local_window,
                 experts,
                 tie_embeddings,
                 target_params,
@@ -558,6 +602,8 @@ async fn main() -> anyhow::Result<()> {
             moe_experts,
             lora_path,
             visits,
+            kv_sharing,
+            local_window,
         } => {
             cmd_infer(
                 model_path,
@@ -583,6 +629,8 @@ async fn main() -> anyhow::Result<()> {
                 moe_experts,
                 lora_path,
                 visits,
+                kv_sharing,
+                local_window,
             )
             .await
         }
@@ -846,6 +894,8 @@ async fn cmd_train(
     head_dim: usize,
     intermediate: Option<usize>,
     visits: usize,
+    kv_sharing: KvSharingArg,
+    local_window: usize,
     experts: usize,
     tie_embeddings: bool,
     target_params: Option<usize>,
@@ -880,6 +930,18 @@ async fn cmd_train(
             rank
         );
     }
+    if kv_sharing != KvSharingArg::PerVisit {
+        anyhow::bail!(
+            "--kv-sharing first_visit_shared is not a training mode yet: the f32 trainer \
+             runs per-visit attention and export writes a per-visit checkpoint, so training \
+             would not teach the shared-KV architecture (docs/looped-inference-memory.md §5)"
+        );
+    }
+    anyhow::ensure!(
+        local_window == 0,
+        "--local-window is only meaningful with --kv-sharing first_visit_shared; the trainer \
+         has no shared-KV local window"
+    );
 
     let precision: Precision = precision.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
     if precision == Precision::Ternary {
@@ -1138,6 +1200,8 @@ async fn cmd_infer(
     moe_experts: usize,
     lora_path: Option<String>,
     visits: Option<usize>,
+    kv_sharing: KvSharingArg,
+    local_window: usize,
 ) -> anyhow::Result<()> {
     info!(
         event = "initializing_inference_pipeline",
@@ -1253,10 +1317,65 @@ async fn cmd_infer(
                 "Loading FerrisRes-native checkpoint"
             );
             let prefix = prefix.to_string_lossy();
-            let model = ferrisres::model::checkpoint::load_model(&prefix)
-                .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
+            let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
+                kv_sharing.into();
+            let model = ferrisres::model::checkpoint::load_model_with_kv_sharing(
+                &prefix,
+                expected_kv_sharing,
+                local_window,
+            )
+            .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
             let checkpoint_visits = model.visits.max(1);
             let effective_visits = resolve_visits(visits, checkpoint_visits)?;
+            if model.kv_sharing == ferrisres::model::cpu_block_attn_res::KvSharing::FirstVisitShared
+            {
+                anyhow::ensure!(
+                    effective_visits == checkpoint_visits,
+                    "--visits cannot override a shared-KV checkpoint: the model's forward uses \
+                     the saved visits ({})",
+                    checkpoint_visits
+                );
+                anyhow::ensure!(
+                    !(local_window > 0 && effective_visits > 2),
+                    "--local-window with --kv-sharing first_visit_shared supports at most 2 \
+                     visits: the ring is per layer, not per visit, so a third visit would \
+                     overwrite the second visit's rows"
+                );
+                info!(
+                    event = "shared_kv_decode_selected",
+                    visits = effective_visits,
+                    checkpoint_visits,
+                    local_window,
+                    layers = model.layers.len(),
+                    "Decoding the shared-KV checkpoint on the CpuBlockAttnResModel path"
+                );
+                let gen_tokens = generate_student(
+                    &model,
+                    &tokens,
+                    max_tokens,
+                    temperature as f32,
+                    None,
+                    None,
+                    None,
+                );
+                let output_text = decoder(&gen_tokens);
+                let display_output = if let Some(ref mut layer) = armor_layer {
+                    match layer.sanitize_output(&output_text) {
+                        ferrisres::SecurityVerdict::Redact(sanitized) => sanitized,
+                        _ => output_text.clone(),
+                    }
+                } else {
+                    output_text.clone()
+                };
+                info!(
+                    event = "native_checkpoint_inference_complete",
+                    prompt_tokens = tokens.len(),
+                    generated_tokens = gen_tokens.len(),
+                    "Native checkpoint inference complete"
+                );
+                println!("{}", display_output);
+                return Ok(());
+            }
             info!(
                 event = "cpu_generator_selected",
                 visits = effective_visits,
