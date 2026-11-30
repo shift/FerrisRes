@@ -44,6 +44,7 @@ fn config() -> F32Config {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     }
 }
 

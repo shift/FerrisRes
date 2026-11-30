@@ -105,6 +105,12 @@ pub struct LayerConfig {
 /// - `{path}.safetensors` — model weights
 /// - `{path}.json` — model configuration
 pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
+    if model.attention != crate::model::linear_attention::AttentionPattern::Full {
+        return Err(crate::error::FerrisResError::Unsupported(format!(
+            "save_model: {} has no constant-state layer tensors in the safetensors format",
+            model.attention.name()
+        )));
+    }
     let st_path = format!("{}.safetensors", path);
     let json_path = format!("{}.json", path);
 
@@ -593,6 +599,7 @@ fn load_model_impl(
         vocab_size: config.vocab_size,
         num_layers: config.num_layers,
         visits: config.visits.max(1),
+        attention: crate::model::linear_attention::AttentionPattern::Full,
         kv_sharing: config.kv_sharing,
         local_window: config.local_window,
         final_logit_softcapping: config.final_logit_softcapping,

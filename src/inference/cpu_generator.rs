@@ -287,6 +287,9 @@ impl CpuTokenGenerator {
         prompt_tokens: &[u32],
         config: &CpuGenerateConfig,
     ) -> Result<Vec<u32>> {
+        if let Some(err) = self.model.attention_refusal("CpuTokenGenerator::generate") {
+            return Err(err);
+        }
         if prompt_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -341,6 +344,12 @@ impl CpuTokenGenerator {
         prompt_tokens: &[u32],
         config: &CpuGenerateConfig,
     ) -> Result<Vec<f32>> {
+        if let Some(err) = self
+            .model
+            .attention_refusal("CpuTokenGenerator::prefill_logits")
+        {
+            return Err(err);
+        }
         if prompt_tokens.is_empty() {
             return Err(FerrisResError::Shape(
                 "prefill_logits needs a non-empty prompt".to_string(),
@@ -356,6 +365,12 @@ impl CpuTokenGenerator {
     /// Decode one token against the state left by `prefill_logits`, returning
     /// its logits without sampling.
     pub fn decode_logits(&mut self, token_id: u32, config: &CpuGenerateConfig) -> Result<Vec<f32>> {
+        if let Some(err) = self
+            .model
+            .attention_refusal("CpuTokenGenerator::decode_logits")
+        {
+            return Err(err);
+        }
         let visits = validate_visits(config.visits)?;
         self.decode_impl(token_id, visits)
     }
@@ -1131,6 +1146,7 @@ mod tests {
             vocab_size: vs,
             num_layers,
             visits,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing: KvSharing::PerVisit,
             local_window: 0,
             final_logit_softcapping: None,
@@ -1360,6 +1376,31 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.safetensors", prefix_path));
         let _ = std::fs::remove_file(format!("{}.json", prefix_path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hybrid model has no KV cache for its linear layers. Decode must
+    /// refuse by name instead of running full attention over an empty cache.
+    #[test]
+    fn hybrid_attention_decode_is_refused_by_name() {
+        let mut model = tiny_model(0xC0FF_EE09, 1, false);
+        model.attention = crate::model::linear_attention::AttentionPattern::Hybrid3To1;
+        let mut gen = CpuTokenGenerator::new(model, 16);
+        let err = gen
+            .prefill_logits(&[0, 1], &decode_config(1, 1))
+            .expect_err("hybrid decode must be refused");
+        match err {
+            FerrisResError::Unsupported(msg) => {
+                assert!(
+                    msg.contains("hybrid_3_to_1_linear_attention"),
+                    "error must name the pattern: {msg}"
+                );
+                assert!(
+                    msg.contains("cached decode supports only full attention"),
+                    "error must name the unsupported path: {msg}"
+                );
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 
     /// `visits = 0` is a configuration error, not "apply once".

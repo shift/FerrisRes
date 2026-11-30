@@ -78,6 +78,7 @@
 use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means,
 };
+use crate::model::linear_attention::{self, AttentionKind, AttentionPattern, LinearAttentionCache};
 
 /// Shape and numerical settings of the reference model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +104,11 @@ pub struct F32Config {
     /// Share the token embedding as the LM head (one parameter tensor). Small
     /// and Nano are tied by design; the head is not duplicated for them.
     pub tie_embeddings: bool,
+    /// Per-layer attention kind. [`AttentionPattern::Full`] is the default and
+    /// leaves every existing checkpoint bit-identical; `Hybrid3To1` replaces
+    /// three of every four full-attention layers with constant-state linear
+    /// attention.
+    pub attention: AttentionPattern,
 }
 
 impl F32Config {
@@ -136,12 +142,17 @@ impl F32Config {
             + 3 * h * inter * experts
             + if experts > 1 { h * experts } else { 0 }
             + 1;
+        let linear_per_layer = h * 2 * self.num_kv_heads;
         let embedding = if self.tie_embeddings {
             h * self.vocab
         } else {
             2 * h * self.vocab
         };
-        embedding + self.num_layers * per_layer + 2 * h
+        let attention_extra = (0..self.num_layers)
+            .filter(|&l| self.attention.is_linear(l))
+            .count()
+            * linear_per_layer;
+        embedding + self.num_layers * per_layer + attention_extra + 2 * h
     }
 
     fn validate(&self) {
@@ -275,6 +286,11 @@ pub struct LayerParams {
     pub router: Vec<f32>,
     pub post_ffn_norm_w: Vec<f32>, // [hidden]
     pub layer_scalar: f32,
+    /// Attention kind for this layer.
+    pub attention_kind: AttentionKind,
+    /// Linear-attention gates `[hidden, 2 * num_kv_heads]` (`alpha`, `beta`).
+    /// Empty on a full-attention layer.
+    pub linear_gate: Vec<f32>,
 }
 
 impl LayerParams {
@@ -385,7 +401,8 @@ impl F32Model {
         fill_uniform(&mut embed, init_scale(h), &mut rng);
 
         let mut layers = Vec::with_capacity(config.num_layers);
-        for _ in 0..config.num_layers {
+        for layer_idx in 0..config.num_layers {
+            let attention_kind = config.attention.kind(layer_idx);
             let mut q = vec![0.0; h * q_dim];
             fill_uniform(&mut q, init_scale(h), &mut rng);
             let mut k = vec![0.0; h * kv_dim];
@@ -426,6 +443,16 @@ impl F32Model {
                 Vec::new()
             };
 
+            // Full-attention layers must keep the historical parameter layout:
+            // an empty gate tensor consumes no RNG and adds no parameter.
+            let linear_gate = if attention_kind == AttentionKind::Linear {
+                let mut g = vec![0.0; h * 2 * config.num_kv_heads];
+                fill_uniform(&mut g, init_scale(h), &mut rng);
+                g
+            } else {
+                Vec::new()
+            };
+
             layers.push(LayerParams {
                 attn_norm_w: vec![1.0; h],
                 q,
@@ -443,6 +470,8 @@ impl F32Model {
                 router,
                 post_ffn_norm_w: vec![1.0; h],
                 layer_scalar: 1.0,
+                attention_kind,
+                linear_gate,
             });
         }
 
@@ -487,6 +516,9 @@ impl F32Model {
             out.push((n("q_norm"), lp.q_norm_w.as_slice()));
             out.push((n("k_norm"), lp.k_norm_w.as_slice()));
             out.push((n("o"), lp.o.as_slice()));
+            if !lp.linear_gate.is_empty() {
+                out.push((n("linear_gate"), lp.linear_gate.as_slice()));
+            }
             out.push((n("post_attn_norm"), lp.post_attn_norm_w.as_slice()));
             out.push((n("pre_ffn_norm"), lp.pre_ffn_norm_w.as_slice()));
             out.push((n("gate"), lp.gate.as_slice()));
@@ -526,6 +558,9 @@ impl F32Model {
             out.push((n("q_norm"), lp.q_norm_w.as_mut_slice()));
             out.push((n("k_norm"), lp.k_norm_w.as_mut_slice()));
             out.push((n("o"), lp.o.as_mut_slice()));
+            if !lp.linear_gate.is_empty() {
+                out.push((n("linear_gate"), lp.linear_gate.as_mut_slice()));
+            }
             out.push((n("post_attn_norm"), lp.post_attn_norm_w.as_mut_slice()));
             out.push((n("pre_ffn_norm"), lp.pre_ffn_norm_w.as_mut_slice()));
             out.push((n("gate"), lp.gate.as_mut_slice()));
@@ -684,22 +719,54 @@ impl F32Model {
             let mut k = vec![0.0; seq * kv_dim];
             rmsnorm_fwd(&k_proj, &lp.k_norm_w, eps, seq * kv_heads, head_dim, &mut k);
 
-            apply_rope(&mut q, seq, heads, head_dim, &cos, &sin);
-            apply_rope(&mut k, seq, kv_heads, head_dim, &cos, &sin);
-
-            let mut attn_probs = vec![0.0; heads * seq * seq];
+            let mut attn_probs = Vec::new();
             let mut attn_concat = vec![0.0; seq * q_dim];
-            attention_fwd(
-                &q,
-                &k,
-                &v,
-                seq,
-                heads,
-                kv_heads,
-                head_dim,
-                &mut attn_probs,
-                &mut attn_concat,
-            );
+            let mut linear_cache: Option<LinearAttentionCache> = None;
+            match lp.attention_kind {
+                AttentionKind::Full => {
+                    apply_rope(&mut q, seq, heads, head_dim, &cos, &sin);
+                    apply_rope(&mut k, seq, kv_heads, head_dim, &cos, &sin);
+
+                    attn_probs = vec![0.0; heads * seq * seq];
+                    attention_fwd(
+                        &q,
+                        &k,
+                        &v,
+                        seq,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        &mut attn_probs,
+                        &mut attn_concat,
+                    );
+                }
+                AttentionKind::Linear => {
+                    // No RoPE: the constant state carries position through the
+                    // recurrence, not through a rotation.
+                    let gate_dim = 2 * kv_heads;
+                    let mut linear_gate_pre = vec![0.0; seq * gate_dim];
+                    matmul(
+                        &h_attn,
+                        &lp.linear_gate,
+                        seq,
+                        h,
+                        gate_dim,
+                        &mut linear_gate_pre,
+                    );
+                    let (out, cache) = linear_attention::forward(
+                        &q,
+                        &k,
+                        &v,
+                        &linear_gate_pre,
+                        seq,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                    );
+                    attn_concat.copy_from_slice(&out);
+                    linear_cache = Some(cache);
+                }
+            }
 
             let mut attn_out = vec![0.0; seq * h];
             matmul(&attn_concat, &lp.o, seq, q_dim, h, &mut attn_out);
@@ -841,6 +908,8 @@ impl F32Model {
                 selected_experts,
                 gate_scale,
                 expert_out,
+                attention_kind: lp.attention_kind,
+                linear_cache,
             });
 
             x = x_out;
@@ -1286,24 +1355,66 @@ impl F32Model {
             let mut dq = vec![0.0; seq * q_dim];
             let mut dk = vec![0.0; seq * kv_dim];
             let mut dv = vec![0.0; seq * kv_dim];
-            attention_bwd(
-                &d_attn_concat,
-                &lc.attn_probs,
-                &lc.q,
-                &lc.k,
-                &lc.v,
-                seq,
-                heads,
-                kv_heads,
-                head_dim,
-                &mut dq,
-                &mut dk,
-                &mut dv,
-            );
+            let mut d_h_attn_gate: Option<Vec<f32>> = None;
+            match lc.attention_kind {
+                AttentionKind::Full => {
+                    attention_bwd(
+                        &d_attn_concat,
+                        &lc.attn_probs,
+                        &lc.q,
+                        &lc.k,
+                        &lc.v,
+                        seq,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        &mut dq,
+                        &mut dk,
+                        &mut dv,
+                    );
 
-            // undo RoPE
-            apply_rope_backward(&mut dq, seq, heads, head_dim, &cache.cos, &cache.sin);
-            apply_rope_backward(&mut dk, seq, kv_heads, head_dim, &cache.cos, &cache.sin);
+                    // undo RoPE
+                    apply_rope_backward(&mut dq, seq, heads, head_dim, &cache.cos, &cache.sin);
+                    apply_rope_backward(&mut dk, seq, kv_heads, head_dim, &cache.cos, &cache.sin);
+                }
+                AttentionKind::Linear => {
+                    let linear_cache = lc
+                        .linear_cache
+                        .as_ref()
+                        .expect("linear layer cache must be present in backward");
+                    let g = linear_attention::backward(
+                        linear_cache,
+                        &lc.q,
+                        &lc.k,
+                        &lc.v,
+                        &d_attn_concat,
+                    );
+                    dq.copy_from_slice(&g.dq);
+                    dk.copy_from_slice(&g.dk);
+                    dv.copy_from_slice(&g.dv);
+
+                    // gate = h_attn @ linear_gate
+                    let gate_dim = 2 * kv_heads;
+                    let mut d_h_gate = vec![0.0; seq * h];
+                    matmul_bwd_w(
+                        &lc.h_attn,
+                        &g.dgate_pre,
+                        &mut lg.linear_gate,
+                        seq,
+                        h,
+                        gate_dim,
+                    );
+                    matmul_bwd_x(
+                        &g.dgate_pre,
+                        &lp.linear_gate,
+                        &mut d_h_gate,
+                        seq,
+                        h,
+                        gate_dim,
+                    );
+                    d_h_attn_gate = Some(d_h_gate);
+                }
+            }
 
             // undo per-head q/k norm
             let mut dq_proj = vec![0.0; seq * q_dim];
@@ -1345,6 +1456,11 @@ impl F32Model {
             matmul_bwd_x(&dv_raw, &lp.v, &mut d_h_attn_v, seq, h, kv_dim);
             for i in 0..seq * h {
                 d_h_attn[i] += d_h_attn_k[i] + d_h_attn_v[i];
+            }
+            if let Some(d_gate) = d_h_attn_gate {
+                for i in 0..seq * h {
+                    d_h_attn[i] += d_gate[i];
+                }
             }
 
             let mut d_x_in = vec![0.0; seq * h];
@@ -1431,6 +1547,10 @@ pub struct LayerCache {
     pub gate_scale: Vec<f32>,       // [seq] probability of the selected expert
     /// [seq, hidden] selected expert's output *before* gate scaling.
     pub expert_out: Vec<f32>,
+    /// Which attention mechanism this application used.
+    pub attention_kind: AttentionKind,
+    /// Linear-attention state history and gates; `None` for full attention.
+    pub linear_cache: Option<LinearAttentionCache>,
 }
 
 /// One inter-block attention site, cached for the backward pass.
@@ -1501,6 +1621,8 @@ pub struct LayerGradients {
     pub router: Vec<f32>,
     pub post_ffn_norm_w: Vec<f32>,
     pub layer_scalar: f32,
+    /// Linear-attention gate gradients. Empty on a full-attention layer.
+    pub linear_gate: Vec<f32>,
 }
 
 impl LayerGradients {
@@ -1546,6 +1668,7 @@ impl LayerGradients {
         }
         add(&mut self.router, &other.router, scale);
         add(&mut self.post_ffn_norm_w, &other.post_ffn_norm_w, scale);
+        add(&mut self.linear_gate, &other.linear_gate, scale);
         self.layer_scalar += scale * other.layer_scalar;
     }
 
@@ -1572,6 +1695,9 @@ impl LayerGradients {
             out.push(("expert.down", g.down.as_slice()));
         }
         out.push(("router", self.router.as_slice()));
+        if !self.linear_gate.is_empty() {
+            out.push(("linear_gate", self.linear_gate.as_slice()));
+        }
         out.push(("post_ffn_norm", self.post_ffn_norm_w.as_slice()));
         out.push(("layer_scalar", std::slice::from_ref(&self.layer_scalar)));
         out
@@ -1623,10 +1749,19 @@ impl Gradients {
             },
             post_ffn_norm_w: vec![0.0; h],
             layer_scalar: 0.0,
+            linear_gate: Vec::new(),
         };
         Self {
             embed: vec![0.0; cfg.vocab * h],
-            layers: (0..cfg.num_layers).map(|_| layer()).collect(),
+            layers: (0..cfg.num_layers)
+                .map(|l| {
+                    let mut g = layer();
+                    if cfg.attention.is_linear(l) {
+                        g.linear_gate = vec![0.0; h * 2 * cfg.num_kv_heads];
+                    }
+                    g
+                })
+                .collect(),
             final_norm_w: vec![0.0; h],
             lm_head: if cfg.tie_embeddings {
                 Vec::new()
@@ -1681,6 +1816,7 @@ impl Gradients {
                 add(&mut de.down, &se.down, scale);
             }
             add(&mut dst.router, &src.router, scale);
+            add(&mut dst.linear_gate, &src.linear_gate, scale);
             add(&mut dst.post_ffn_norm_w, &src.post_ffn_norm_w, scale);
             dst.layer_scalar += scale * src.layer_scalar;
         }
@@ -1702,6 +1838,9 @@ impl Gradients {
             out.push((n("q_norm"), lg.q_norm_w.as_slice()));
             out.push((n("k_norm"), lg.k_norm_w.as_slice()));
             out.push((n("o"), lg.o.as_slice()));
+            if !lg.linear_gate.is_empty() {
+                out.push((n("linear_gate"), lg.linear_gate.as_slice()));
+            }
             out.push((n("post_attn_norm"), lg.post_attn_norm_w.as_slice()));
             out.push((n("pre_ffn_norm"), lg.pre_ffn_norm_w.as_slice()));
             out.push((n("gate"), lg.gate.as_slice()));
@@ -2430,6 +2569,7 @@ mod tests {
             visits: 1,
             experts: 1,
             tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
         }
     }
 
@@ -2491,6 +2631,18 @@ mod tests {
     /// Central-difference check of every parameter tensor. Panics with the
     /// offending tensor and index if any entry exceeds the tolerance.
     fn run_gradient_check(cfg: F32Config, block_config: F32BlockConfig, seed: u64) {
+        run_gradient_check_with_eps(cfg, block_config, seed, 1e-2);
+    }
+
+    /// Same check with an explicit finite-difference step. The linear-attention
+    /// recurrence is smooth but more curved than softmax attention at this
+    /// scale, so the hybrid check uses a smaller step.
+    fn run_gradient_check_with_eps(
+        cfg: F32Config,
+        block_config: F32BlockConfig,
+        seed: u64,
+        eps: f32,
+    ) {
         let mut model = F32Model::new_random_with_blocks(cfg, block_config.clone(), seed);
         // Non-unit scalars make the once-per-layer placement observable to the
         // finite-difference check.
@@ -2520,7 +2672,6 @@ mod tests {
             .collect();
         assert_eq!(param_tensors.len(), grad_tensors.len());
 
-        let eps = 1e-2f32;
         let abs_tol = 1e-2f64;
         let rel_tol = 1e-2f64;
         let mut worst_tensor = String::new();
@@ -2702,6 +2853,7 @@ mod tests {
             vocab_size: cfg.vocab,
             num_layers: cfg.num_layers,
             visits: 1,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
             local_window: 0,
             final_logit_softcapping: None,
@@ -3336,6 +3488,7 @@ mod tests {
             visits: 10,
             experts: 2,
             tie_embeddings: true,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
         };
         let count = cfg.param_count();
         println!("documented Small parameter count = {}", count);
@@ -3365,6 +3518,15 @@ mod tests {
     /// Two blocks of two layers each: boundaries at layers 1 and 3. Exercises
     /// the block-summary gradient into every layer of both blocks and the
     /// `attn_res_norm` gradient through the RMSNorm of the summaries.
+    /// The linear-attention branch of the full model, including the gate
+    /// projection and the shared q/k/v norms, must match finite differences.
+    #[test]
+    fn gradient_check_hybrid_3_to_1() {
+        let mut cfg = tiny_config(4, 1);
+        cfg.attention = AttentionPattern::Hybrid3To1;
+        run_gradient_check_with_eps(cfg, F32BlockConfig::plain(), 0x5EED_0008, 1e-4);
+    }
+
     #[test]
     fn gradient_check_two_blocks() {
         run_gradient_check(two_block_config(), two_blocks(), 0x5EED_0003);
@@ -3396,6 +3558,7 @@ mod tests {
             visits: 1,
             experts: 1,
             tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
         };
         let mut model = F32Model::new_random(cfg, 42);
         // Period-4 pattern: the next token is a deterministic function of the
@@ -3446,6 +3609,7 @@ mod tests {
             visits: 1,
             experts: 1,
             tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
         };
         let block = F32BlockConfig {
             num_blocks: 2,
@@ -3654,5 +3818,146 @@ mod tests {
             wrong > 1.0,
             "a pre-shifted window double-shifts, got {wrong}"
         );
+    }
+
+    /// SHA-256 of the raw f32 little-endian bytes.
+    fn logits_sha256(logits: &[f32]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for value in logits {
+            hasher.update(value.to_le_bytes());
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
+    /// Criterion: the default config is the original full-attention model.
+    /// The digest was captured from `origin/main` (128225f) with this exact
+    /// shape, seed and token list before the hybrid branch existed.
+    #[test]
+    fn full_attention_default_is_unchanged() {
+        assert_eq!(AttentionPattern::default(), AttentionPattern::Full);
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 4,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: AttentionPattern::Full,
+        };
+        let model = F32Model::new_random(cfg, 0x1234_5678);
+        assert_eq!(model.param_count(), 1506);
+        assert!(
+            model
+                .layers
+                .iter()
+                .all(|l| l.attention_kind == AttentionKind::Full && l.linear_gate.is_empty()),
+            "the default path must not add linear-attention state or parameters"
+        );
+        let tokens = [1u32, 4, 2, 7];
+        let (logits, _) = model.forward(&tokens);
+        assert_eq!(
+            logits_sha256(&logits),
+            "bda360477b032d5838bcf630d56076c9b365ab7a87e509e4e0644c0f0ecd45ae",
+            "default full-attention logits changed from origin/main"
+        );
+    }
+
+    /// Criterion: a 3:1 config builds and completes one forward+backward step
+    /// with finite values and consistent shapes. This is plumbing, not a
+    /// quality result.
+    #[test]
+    fn a_3_to_1_hybrid_config_builds_and_runs_a_step() {
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 4,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: AttentionPattern::Hybrid3To1,
+        };
+        let model = F32Model::new_random(cfg, 0x5EED_0007);
+        assert_eq!(model.param_count(), cfg.param_count());
+        assert_eq!(
+            model
+                .layers
+                .iter()
+                .filter(|l| l.attention_kind == AttentionKind::Linear)
+                .count(),
+            3
+        );
+        for layer in &model.layers {
+            match layer.attention_kind {
+                AttentionKind::Linear => {
+                    assert_eq!(layer.linear_gate.len(), cfg.hidden * 2 * cfg.num_kv_heads)
+                }
+                AttentionKind::Full => assert!(layer.linear_gate.is_empty()),
+            }
+        }
+
+        let tokens: Vec<u32> = vec![1, 4, 2, 7, 3, 5, 6, 0];
+        let (logits, cache) = model.forward(&tokens);
+        assert_eq!(logits.len(), tokens.len() * cfg.vocab);
+        assert!(logits.iter().all(|v| v.is_finite()), "logits contain NaN");
+
+        let (loss, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        assert!(loss.is_finite(), "hybrid loss is not finite: {loss}");
+        let grads = model.backward(&cache, &d_logits);
+        let params = model.tensors();
+        let grad_tensors = grads.tensors();
+        assert_eq!(params.len(), grad_tensors.len());
+        for ((name, p), (gname, g)) in params.iter().zip(grad_tensors.iter()) {
+            assert_eq!(name, gname);
+            assert_eq!(p.len(), g.len(), "shape mismatch for {name}");
+            assert!(
+                g.iter().all(|v| v.is_finite()),
+                "gradient for {name} contains NaN"
+            );
+        }
+        let linear_gate_grads: Vec<&Vec<f32>> = grads
+            .layers
+            .iter()
+            .zip(model.layers.iter())
+            .filter(|(_, p)| p.attention_kind == AttentionKind::Linear)
+            .map(|(g, _)| &g.linear_gate)
+            .collect();
+        assert_eq!(linear_gate_grads.len(), 3);
+        assert!(
+            linear_gate_grads
+                .iter()
+                .all(|g| g.iter().any(|v| *v != 0.0)),
+            "linear-attention gates received no gradient"
+        );
+
+        // The running state per layer is independent of sequence length.
+        let state_bytes =
+            crate::model::linear_attention::state_bytes_per_layer(cfg.num_kv_heads, cfg.head_dim);
+        assert_eq!(state_bytes, 4 * 4 * std::mem::size_of::<f32>());
+        let (_, short_cache) = model.forward(&tokens[..1]);
+        let linear = short_cache
+            .layers
+            .iter()
+            .find_map(|c| c.linear_cache.as_ref())
+            .expect("a linear layer must leave a cache");
+        assert_eq!(linear.running_state_bytes(), state_bytes);
     }
 }

@@ -840,6 +840,10 @@ pub struct CpuBlockAttnResModel {
     /// Applications of the stored layer stack (looped depth). `1` is a plain
     /// transformer; the stored weights are shared by every visit.
     pub visits: usize,
+    /// Per-layer attention arrangement. Full attention is the default so an
+    /// existing checkpoint keeps its architecture. A hybrid model is a
+    /// training-side feature for now; cached decode refuses it by name.
+    pub attention: crate::model::linear_attention::AttentionPattern,
     /// How visits share the KV cache (see [`KvSharing`]). Persisted in the
     /// checkpoint and checked on load.
     pub kv_sharing: KvSharing,
@@ -880,6 +884,28 @@ pub struct BlockConfig {
 }
 
 impl CpuBlockAttnResModel {
+    /// Named refusal for operations that cannot run a hybrid model yet.
+    ///
+    /// Returning an error instead of computing a different function is the
+    /// point: a hybrid model's linear layers have no KV cache, so the cached
+    /// decode path would silently use full attention over an empty cache.
+    pub fn attention_refusal(&self, operation: &str) -> Option<crate::error::FerrisResError> {
+        if self.attention == crate::model::linear_attention::AttentionPattern::Full {
+            None
+        } else {
+            Some(crate::error::FerrisResError::Unsupported(format!(
+                "{operation}: {} is not implemented; cached decode supports only full attention",
+                self.attention.name()
+            )))
+        }
+    }
+
+    fn assert_full_attention(&self, operation: &str) {
+        if let Some(err) = self.attention_refusal(operation) {
+            panic!("{err}");
+        }
+    }
+
     /// LM-head logits. With a tied head (`lm_head` empty) this is
     /// `logits[t, v] = hidden[t] . embed[v]`, i.e. `h @ embed^T`; otherwise it
     /// is the stored `[hidden, vocab]` head. No duplicate head tensor exists
@@ -961,6 +987,7 @@ impl CpuBlockAttnResModel {
 
     /// Full forward pass: token IDs → logits.
     pub fn forward(&self, token_ids: &[u32]) -> Vec<f32> {
+        self.assert_full_attention("CpuBlockAttnResModel::forward");
         let seq = token_ids.len();
         let hd = self.hidden_dim;
 
@@ -1086,6 +1113,7 @@ impl CpuBlockAttnResModel {
         token_ids: &[u32],
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
+        self.assert_full_attention("CpuBlockAttnResModel::forward_prefill");
         self.forward_prefill_impl(token_ids, cache, None)
     }
 
@@ -1306,6 +1334,7 @@ impl CpuBlockAttnResModel {
         new_token_id: u32,
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
+        self.assert_full_attention("CpuBlockAttnResModel::forward_decode");
         let hd = self.hidden_dim;
         let pos = cache.seq_len(); // Current position before appending
 
@@ -4623,6 +4652,7 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
         vocab_size: vs,
         num_layers: config.num_layers,
         visits: 1,
+        attention: crate::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         final_logit_softcapping: config.final_logit_softcapping,
@@ -5120,6 +5150,7 @@ mod tests {
             vocab_size: TINY_VOCAB,
             num_layers: TINY_LAYERS,
             visits,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing,
             local_window,
             final_logit_softcapping: None,

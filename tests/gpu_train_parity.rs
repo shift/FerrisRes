@@ -37,6 +37,7 @@ fn config() -> F32Config {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     }
 }
 
@@ -104,6 +105,7 @@ fn looped_moe_tied_matches_cpu_forward_and_gradients() {
         visits: 2,
         experts: 2,
         tie_embeddings: true,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     let seed = 0x5EED_1234u64;
     let toks = tokens(cfg.vocab, 10, 7);
@@ -254,6 +256,7 @@ fn checkpointed_visits_match_cpu_forward_and_gradients() {
         visits: 4,
         experts: 2,
         tie_embeddings: true,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     let toks = tokens(cfg.vocab, 10, 7);
     let (dev, queue) = device();
