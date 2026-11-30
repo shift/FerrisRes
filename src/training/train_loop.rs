@@ -96,7 +96,7 @@ pub struct TrainReport {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 3;
+const CHECKPOINT_VERSION: u32 = 4;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -551,6 +551,14 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
             requested.tie_embeddings
         )));
     }
+    if checkpoint.attention != requested.attention {
+        return Err(FerrisResError::ArchitectureMismatch(format!(
+            "checkpoint {} has attention={} but this run uses {}; refusing to reinterpret the weights",
+            path.display(),
+            checkpoint.attention.name(),
+            requested.attention.name()
+        )));
+    }
     Ok(())
 }
 
@@ -570,8 +578,10 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
 //
 // Version 2 added the precision code. Version 3 adds the loop/MoE/tied-head
 // metadata; a version 1 or 2 checkpoint is read as 1 visit, 1 expert, untied.
-// The header duplicates `num_layers`/`visits`/`experts`/`tie_embeddings` so a
-// resume refuses a mismatch before it rebuilds a tensor layout.
+// Version 4 adds the per-layer attention pattern; versions 1-3 are read as
+// full attention. The header duplicates
+// `num_layers`/`visits`/`experts`/`tie_embeddings`/`attention` so a resume
+// refuses a mismatch before it rebuilds a tensor layout.
 
 /// Write a checkpoint only when the loss, every parameter and every Adam
 /// moment are finite. The file is written to a sibling temporary path and
@@ -613,6 +623,7 @@ pub(crate) fn save_checkpoint(
         write_u64(&mut w, model.config.visits as u64)?;
         write_u64(&mut w, model.config.experts as u64)?;
         write_u32(&mut w, u32::from(model.config.tie_embeddings))?;
+        write_u32(&mut w, model.config.attention.code())?;
         write_config(&mut w, &model.config)?;
         write_u64(&mut w, model.block_config.num_blocks as u64)?;
         write_u64(&mut w, model.block_config.layers_per_block as u64)?;
@@ -657,7 +668,7 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Preci
         )));
     }
     let version = read_u32(&mut r)?;
-    if version != 1 && version != 2 && version != CHECKPOINT_VERSION {
+    if !(1..=CHECKPOINT_VERSION).contains(&version) {
         return Err(FerrisResError::Unsupported(format!(
             "checkpoint version {} is not supported (expected 1, 2 or {})",
             version, CHECKPOINT_VERSION
@@ -677,35 +688,57 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Preci
         // Version 1 predates precision selection: its weights are f32.
         Precision::F32
     };
-    let (header_layers, header_visits, header_experts, header_tied) = if version >= 3 {
-        (
-            read_u64(&mut r)? as usize,
-            read_u64(&mut r)? as usize,
-            read_u64(&mut r)? as usize,
-            read_u32(&mut r)? != 0,
-        )
+    let (header_layers, header_visits, header_experts, header_tied, header_attention) = if version
+        >= 3
+    {
+        let layers = read_u64(&mut r)? as usize;
+        let visits = read_u64(&mut r)? as usize;
+        let experts = read_u64(&mut r)? as usize;
+        let tied = read_u32(&mut r)? != 0;
+        let attention = if version >= 4 {
+            let code = read_u32(&mut r)?;
+            crate::model::linear_attention::AttentionPattern::from_code(code).ok_or_else(|| {
+                FerrisResError::Shape(format!(
+                    "checkpoint {} records unknown attention code {}",
+                    path.display(),
+                    code
+                ))
+            })?
+        } else {
+            crate::model::linear_attention::AttentionPattern::Full
+        };
+        (layers, visits, experts, tied, attention)
     } else {
-        // Versions 1 and 2 are dense, single-visit, untied.
-        (0, 1, 1, false)
+        // Versions 1 and 2 are dense, single-visit, untied, full attention.
+        (
+            0,
+            1,
+            1,
+            false,
+            crate::model::linear_attention::AttentionPattern::Full,
+        )
     };
     let config = read_config(&mut r, version)?;
     if version >= 3
         && (header_layers != config.num_layers
             || header_visits != config.visits
             || header_experts != config.experts
-            || header_tied != config.tie_embeddings)
+            || header_tied != config.tie_embeddings
+            || header_attention != config.attention)
     {
         return Err(FerrisResError::ArchitectureMismatch(format!(
-            "checkpoint {} header says layers={} visits={} experts={} tied={} but its config says layers={} visits={} experts={} tied={}",
+            "checkpoint {} header says layers={} visits={} experts={} tied={} attention={} but its config says layers={} visits={} experts={} tied={} attention={}",
             path.display(),
             header_layers,
             header_visits,
             header_experts,
             header_tied,
+            header_attention.name(),
             config.num_layers,
             config.visits,
             config.experts,
-            config.tie_embeddings
+            config.tie_embeddings,
+            config.attention.name()
         )));
     }
     let block_config = F32BlockConfig {
@@ -779,7 +812,8 @@ fn write_config<W: Write>(w: &mut W, cfg: &F32Config) -> std::io::Result<()> {
     write_f32(w, cfg.eps)?;
     write_u64(w, cfg.visits as u64)?;
     write_u64(w, cfg.experts as u64)?;
-    write_u32(w, u32::from(cfg.tie_embeddings))
+    write_u32(w, u32::from(cfg.tie_embeddings))?;
+    write_u32(w, cfg.attention.code())
 }
 
 fn read_config<R: Read>(r: &mut R, version: u32) -> Result<F32Config> {
@@ -797,11 +831,19 @@ fn read_config<R: Read>(r: &mut R, version: u32) -> Result<F32Config> {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: crate::model::linear_attention::AttentionPattern::Full,
     };
     if version >= 3 {
         config.visits = read_u64(r)? as usize;
         config.experts = read_u64(r)? as usize;
         config.tie_embeddings = read_u32(r)? != 0;
+    }
+    if version >= 4 {
+        let code = read_u32(r)?;
+        config.attention = crate::model::linear_attention::AttentionPattern::from_code(code)
+            .ok_or_else(|| {
+                FerrisResError::Shape(format!("checkpoint records unknown attention code {code}"))
+            })?;
     }
     Ok(config)
 }
@@ -885,6 +927,7 @@ mod schedule_tests {
                 visits: 1,
                 experts: 1,
                 tie_embeddings: false,
+                attention: crate::model::linear_attention::AttentionPattern::Full,
             },
             seq_len,
             batch_size,
@@ -923,6 +966,41 @@ mod schedule_tests {
         assert!(error.to_string().contains("--tokens"));
         let steps = total_steps(0, 200_762, &options(4, 1024, 1, Some(5_000_000))).unwrap();
         assert_eq!(steps, 1_221);
+    }
+
+    #[test]
+    fn hybrid_attention_checkpoint_round_trips_at_version_4() {
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 4,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Hybrid3To1,
+        };
+        let model = F32Model::new_random(cfg, 7);
+        let adam = Adam::new(&model);
+        let path =
+            std::env::temp_dir().join(format!("frs-hybrid-checkpoint-{}.bin", std::process::id()));
+        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32)
+            .expect("hybrid checkpoint saves");
+        let (loaded, loaded_adam, step, _) = load_checkpoint(&path).unwrap();
+        assert_eq!(step, 1);
+        assert_eq!(
+            loaded.config.attention,
+            crate::model::linear_attention::AttentionPattern::Hybrid3To1
+        );
+        assert_eq!(loaded.param_count(), model.param_count());
+        assert_eq!(loaded_adam.m.len(), model.param_count());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

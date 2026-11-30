@@ -131,6 +131,11 @@ enum Commands {
         /// Tie the LM head to the embedding table (one parameter tensor).
         #[arg(long)]
         tie_embeddings: bool,
+        /// Use the 3:1 hybrid arrangement: three constant-state linear
+        /// attention layers, then one full-attention layer, repeating.
+        /// All-full attention is the default and is unchanged.
+        #[arg(long)]
+        hybrid_linear_attention: bool,
         /// Refuse to train when the exact parameter count differs from this
         /// target by more than `--target-tolerance` (fraction, default 5%).
         #[arg(long)]
@@ -542,6 +547,7 @@ async fn main() -> anyhow::Result<()> {
             local_window,
             experts,
             tie_embeddings,
+            hybrid_linear_attention,
             target_params,
             target_tolerance,
             epochs,
@@ -579,6 +585,7 @@ async fn main() -> anyhow::Result<()> {
                 local_window,
                 experts,
                 tie_embeddings,
+                hybrid_linear_attention,
                 target_params,
                 target_tolerance,
                 epochs,
@@ -926,6 +933,7 @@ async fn cmd_train(
     local_window: usize,
     experts: usize,
     tie_embeddings: bool,
+    hybrid_linear_attention: bool,
     target_params: Option<usize>,
     target_tolerance: f64,
     epochs: u32,
@@ -1134,6 +1142,11 @@ async fn cmd_train(
         visits,
         experts,
         tie_embeddings,
+        attention: if hybrid_linear_attention {
+            ferrisres::model::linear_attention::AttentionPattern::Hybrid3To1
+        } else {
+            ferrisres::model::linear_attention::AttentionPattern::Full
+        },
     };
     info!(
         event = "f32_model_config",

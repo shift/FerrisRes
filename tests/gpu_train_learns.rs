@@ -39,6 +39,7 @@ fn loss_falls_below_half_and_parameters_change() {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     let tokens: Vec<u32> = (0..cfg.max_seq)
         .map(|i| (i * 7 + 3) as u32 % cfg.vocab as u32)
@@ -113,6 +114,7 @@ fn batched_training_still_learns() {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     // Four distinct windows, so the mean of their gradients differs from the
     // last one.
@@ -183,6 +185,7 @@ fn looped_moe_tied_trains_and_round_trips() {
         visits: 2,
         experts: 2,
         tie_embeddings: true,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     let tokens: Vec<u32> = (0..cfg.max_seq)
         .map(|i| ((i * 5 + 2) % cfg.vocab) as u32)

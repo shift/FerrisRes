@@ -50,6 +50,7 @@ fn no_dispatch_exceeds_the_spec_limit() {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     let mut model =
         GpuModel::new(Arc::clone(&device), Arc::clone(&queue), config, 7).expect("upload model");
@@ -111,6 +112,7 @@ fn the_loss_gradient_at_a_real_sequence_fits_the_dispatch_limit() {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     };
     let mut model =
         GpuModel::new(Arc::clone(&device), Arc::clone(&queue), config, 7).expect("upload model");
