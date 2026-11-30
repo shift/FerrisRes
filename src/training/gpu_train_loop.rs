@@ -11,11 +11,12 @@ use std::path::PathBuf;
 
 use crate::compute::pipeline::WgpuCompute;
 use crate::error::{FerrisResError, Result};
+use crate::training::checkpoint::{ensure_finite_loss, ensure_step_finite};
 use crate::training::f32_trainer::{Adam, F32BlockConfig, F32Model};
 use crate::training::gpu_trainer::GpuModel;
 use crate::training::ternary::{Precision, TernaryConfig};
 use crate::training::train_loop::{
-    load_checkpoint, save_checkpoint, validate, TrainOptions, TrainReport,
+    load_checkpoint, save_checkpoint, total_steps, validate, TrainOptions, TrainReport,
 };
 
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
@@ -93,7 +94,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     };
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
-    let total_step = start_step + options.epochs as u64 * windows_per_epoch as u64;
+    let total_step = total_steps(start_step, windows_per_epoch, options)?;
     let before = model.read_param("embed")?;
 
     let mut initial_loss = f32::NAN;
@@ -113,6 +114,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         let mut ms_checkpoint = 0.0f64;
         let first_window = ((step - 1) % windows_per_epoch as u64) as usize;
         let mut step_loss = 0.0f32;
+        let mut step_layer_stats: Option<Vec<(usize, f32, f32)>> = None;
 
         for b in 0..options.batch_size {
             let window = (first_window + b) % windows_per_epoch;
@@ -122,6 +124,14 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             let t = std::time::Instant::now();
             let (logits_node, loss_node) = model.forward(input)?;
             ms_forward += t.elapsed().as_secs_f64() * 1e3;
+
+            // Read the ternary diagnostics now, while this forward pass's
+            // activation trace is still alive. `clear_activations()` runs after
+            // the backward pass, and reading the trace later is what produced
+            // `output_norm=NaN` on every logged step of the looped-MoE run.
+            if options.precision == Precision::Ternary && b + 1 == options.batch_size {
+                step_layer_stats = Some(model.ternary_layer_stats()?);
+            }
 
             // The logits readback is the phase that makes a GPU step cost like
             // a CPU one: seq * vocab * 4 bytes per window, then a CPU softmax.
@@ -135,11 +145,9 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             // loss measure an objective the model was not trained on.
             let (loss, _) = F32Model::cross_entropy(&logits, input, cfg.vocab);
             ms_cross_entropy += t.elapsed().as_secs_f64() * 1e3;
-            if !loss.is_finite() {
-                return Err(FerrisResError::Shape(format!(
-                    "non-finite loss at step {}: {}",
-                    step, loss
-                )));
+            if let Err(error) = ensure_finite_loss(step, loss) {
+                note_last_finite_checkpoint(&options.output);
+                return Err(error);
             }
             step_loss += loss;
 
@@ -164,6 +172,13 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
         final_loss = mean_loss;
 
+        // Guard before the optimizer update: a diverged step must not move the
+        // parameters or overwrite the last good checkpoint.
+        if let Err(error) = ensure_step_finite(step, mean_loss, step_layer_stats.as_deref()) {
+            note_last_finite_checkpoint(&options.output);
+            return Err(error);
+        }
+
         let t = std::time::Instant::now();
         model.step_accumulated(options.learning_rate, options.batch_size as u32)?;
         ms_adam += t.elapsed().as_secs_f64() * 1e3;
@@ -185,7 +200,12 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
-            save_gpu_checkpoint(&options.output, &model, step, options.precision)?;
+            if let Err(error) =
+                save_gpu_checkpoint(&options.output, &model, step, mean_loss, options.precision)
+            {
+                note_last_finite_checkpoint(&options.output);
+                return Err(error);
+            }
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
         }
 
@@ -242,7 +262,9 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 ms_checkpoint
             );
             if options.precision == Precision::Ternary {
-                for (layer, zero_fraction, output_norm) in model.ternary_layer_stats()? {
+                for &(layer, zero_fraction, output_norm) in
+                    step_layer_stats.as_deref().unwrap_or(&[])
+                {
                     tracing::info!(
                         event = "ternary_layer_stats",
                         step,
@@ -260,7 +282,16 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     }
 
-    save_gpu_checkpoint(&options.output, &model, total_step, options.precision)?;
+    if let Err(error) = save_gpu_checkpoint(
+        &options.output,
+        &model,
+        total_step,
+        final_loss,
+        options.precision,
+    ) {
+        note_last_finite_checkpoint(&options.output);
+        return Err(error);
+    }
 
     let after = model.read_param("embed")?;
     let report = TrainReport {
@@ -283,12 +314,36 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     Ok(report)
 }
 
+/// On divergence, say which on-disk checkpoint is the usable one. The writer
+/// only ever renames a finite checkpoint into place, so this is a report, not
+/// a rollback: the previous good file was never overwritten.
+fn note_last_finite_checkpoint(path: &PathBuf) {
+    match load_checkpoint(path) {
+        Ok((_, _, step, _)) => tracing::error!(
+            event = "training_diverged_kept_checkpoint",
+            step,
+            path = %path.display(),
+            "Training aborted; the last finite checkpoint is step {} at {}",
+            step,
+            path.display()
+        ),
+        Err(error) => tracing::error!(
+            event = "training_diverged_no_checkpoint",
+            path = %path.display(),
+            "Training aborted with no usable checkpoint at {}: {}",
+            path.display(),
+            error
+        ),
+    }
+}
+
 /// Build the `FRTRAIN1` writer's [`Adam`] from the GPU optimizer state. Reads
 /// one tensor at a time; only called at checkpoint boundaries.
 fn save_gpu_checkpoint(
     path: &PathBuf,
     model: &GpuModel,
     step: u64,
+    loss: f32,
     precision: Precision,
 ) -> Result<()> {
     let cpu = model.to_f32_model()?;
@@ -304,7 +359,7 @@ fn save_gpu_checkpoint(
         v,
         t: model.adam.timestep(),
     };
-    save_checkpoint(path, &cpu, &adam, step, precision)?;
+    save_checkpoint(path, &cpu, &adam, step, loss, precision)?;
     tracing::info!(
         event = "checkpoint_saved_step_path",
         "Checkpoint saved: step={} path={}",

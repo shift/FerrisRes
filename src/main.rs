@@ -137,9 +137,18 @@ enum Commands {
         target_params: Option<usize>,
         #[arg(long, default_value_t = 0.05)]
         target_tolerance: f64,
-        /// Epochs to run from the resume point.
-        #[arg(long, default_value_t = 1)]
+        /// Epochs to run from the resume point. One epoch is one pass over
+        /// the corpus (`ceil(windows / batch_size)` steps). Prefer --tokens for
+        /// unattended runs; an epoch-based schedule larger than the safety cap
+        /// is refused.
+        #[arg(long, default_value_t = 0)]
         epochs: u32,
+        /// Target tokens for this run, over the resume point. Takes precedence
+        /// over --epochs: steps = ceil(tokens / (batch_size * seq_len)). This
+        /// is the knob that keeps a 5M-token job 1,221 steps instead of four
+        /// epochs of a 205M-token shard.
+        #[arg(long)]
+        tokens: Option<u64>,
         /// Windows averaged into one optimizer step.
         #[arg(long, default_value_t = 32)]
         batch_size: u32,
@@ -536,6 +545,7 @@ async fn main() -> anyhow::Result<()> {
             target_params,
             target_tolerance,
             epochs,
+            tokens,
             batch_size,
             learning_rate,
             data,
@@ -572,6 +582,7 @@ async fn main() -> anyhow::Result<()> {
                 target_params,
                 target_tolerance,
                 epochs,
+                tokens,
                 batch_size,
                 learning_rate,
                 data,
@@ -918,6 +929,7 @@ async fn cmd_train(
     target_params: Option<usize>,
     target_tolerance: f64,
     epochs: u32,
+    token_target: Option<u64>,
     batch_size: u32,
     learning_rate: f64,
     data: Option<String>,
@@ -1196,6 +1208,7 @@ async fn cmd_train(
         seq_len,
         batch_size: batch_size as usize,
         epochs,
+        tokens: token_target,
         learning_rate: learning_rate as f32,
         seed,
         checkpoint_every,

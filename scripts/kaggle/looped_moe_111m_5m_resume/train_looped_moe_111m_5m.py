@@ -497,7 +497,7 @@ STATE["resume_step"] = start_step
 # ---------------------------------------------------------------------------
 
 
-def train_cmd(batch_size, checkpoint_every, log_every, extra=()):
+def train_cmd(batch_size, checkpoint_every, log_every, token_target=TARGET_TOKENS, extra=()):
     cmd = [
         str(BIN), "train",
         "--data", str(shard),
@@ -517,7 +517,7 @@ def train_cmd(batch_size, checkpoint_every, log_every, extra=()):
         "--tie-embeddings",
         "--batch-size", str(batch_size),
         "--learning-rate", LEARNING_RATE,
-        "--epochs", "1",
+        "--tokens", str(token_target),
         "--seed", SEED,
         "--checkpoint-every", str(checkpoint_every),
         "--output", str(CKPT),
@@ -610,7 +610,7 @@ log(f"chosen batch {chosen}: {tokens_per_step} tokens/step; {prior_tokens} token
 # Long run
 # ---------------------------------------------------------------------------
 
-cmd = train_cmd(chosen, CHECKPOINT_EVERY, LOG_EVERY)
+cmd = train_cmd(chosen, CHECKPOINT_EVERY, LOG_EVERY, max(1, TARGET_TOKENS - prior_tokens))
 if resume_path is not None:
     cmd += ["--resume", str(resume_path)]
 STATE["train_command"] = cmd
