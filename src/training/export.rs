@@ -20,6 +20,16 @@
 //!
 //! # Explicit differences from the trainer
 //!
+//! # Linear weight orientation
+//!
+//! The trainer stores a linear weight as `[in_features, out_features]` and
+//! computes `y[o] = sum_i x[i] * W[i, o]`. [`CpuLinear`] stores
+//! `[out_features, in_features]` and quantises that layout. Export therefore
+//! transposes every `CpuLinear` weight (Q/K/V/O, dense FFN and MoE experts).
+//! The embedding table, the LM head (`[hidden, vocab]` for the loader's
+//! `matmul`) and the router (`[hidden, experts]`) are already in loader order
+//! and are copied as-is.
+//!
 //! - `F32Model` has a single per-head Q/K norm of length `head_dim`; the CPU
 //!   loader applies the first `head_dim` weights of each head, so the tensor is
 //!   copied as-is (not broadcast and not dropped).
@@ -45,7 +55,7 @@ use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -96,11 +106,11 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
     let version = read_u32(&mut r)?;
-    if version != 1 && version != CHECKPOINT_VERSION {
+    if version != 1 && version != 2 && version != CHECKPOINT_VERSION {
         return Err(export_error(
             "checkpoint_version",
             format!(
-                "version {} is not supported (expected 1 or {})",
+                "version {} is not supported (expected 1, 2 or {})",
                 version, CHECKPOINT_VERSION
             ),
         ));
@@ -111,7 +121,15 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         // export is well-defined regardless; the code is validated elsewhere.
         let _precision = read_u32(&mut r)?;
     }
-    let config = read_config(&mut r)?;
+    if version >= 3 {
+        // stored layers, visits, experts, tie_embeddings; the config repeats
+        // them and is checked below by the layout.
+        let _stored_layers = read_u64(&mut r)?;
+        let _visits = read_u64(&mut r)?;
+        let _experts = read_u64(&mut r)?;
+        let _tied = read_u32(&mut r)?;
+    }
+    let config = read_config(&mut r, version)?;
     let block_config = F32BlockConfig {
         num_blocks: read_u64(&mut r)? as usize,
         layers_per_block: read_u64(&mut r)? as usize,
@@ -232,19 +250,22 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
         Ok(())
     };
 
-    // Embedding, LM head and final norm.
+    // Embedding, LM head and final norm. A tied checkpoint has no `lm_head`
+    // tensor; the loader derives `h @ embed^T` from this table.
     consumed.insert("embed".to_string());
     push(
         "embed_tokens".into(),
         vec![cfg.vocab, cfg.hidden],
         take("embed")?,
     )?;
-    consumed.insert("lm_head".to_string());
-    push(
-        "lm_head".into(),
-        vec![cfg.hidden, cfg.vocab],
-        take("lm_head")?,
-    )?;
+    if !cfg.tie_embeddings {
+        consumed.insert("lm_head".to_string());
+        push(
+            "lm_head".into(),
+            vec![cfg.hidden, cfg.vocab],
+            take("lm_head")?,
+        )?;
+    }
     consumed.insert("final_norm".to_string());
     push("final_norm".into(), vec![cfg.hidden], take("final_norm")?)?;
 
@@ -273,24 +294,88 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
         let pfx = format!("layers.{}", layer);
         let src = |suffix: &str| format!("layer{}.{}", layer, suffix);
 
+        // Norms are `[hidden]`/`[head_dim]` in both layouts.
         for (suffix, dst, shape) in [
             ("attn_norm", "attn_norm", vec![cfg.hidden]),
-            ("q", "q_proj", vec![cfg.hidden, q_dim]),
-            ("k", "k_proj", vec![cfg.hidden, kv_dim]),
-            ("v", "v_proj", vec![cfg.hidden, kv_dim]),
             ("q_norm", "q_norm", vec![cfg.head_dim]),
             ("k_norm", "k_norm", vec![cfg.head_dim]),
-            ("o", "out_proj", vec![q_dim, cfg.hidden]),
             ("post_attn_norm", "post_attn_norm", vec![cfg.hidden]),
             ("pre_ffn_norm", "pre_ffn_norm", vec![cfg.hidden]),
-            ("gate", "ffn_gate", vec![cfg.hidden, cfg.intermediate]),
-            ("up", "ffn_up", vec![cfg.hidden, cfg.intermediate]),
-            ("down", "ffn_down", vec![cfg.intermediate, cfg.hidden]),
             ("post_ffn_norm", "post_ffn_norm", vec![cfg.hidden]),
         ] {
             let name = src(suffix);
             consumed.insert(name.clone());
             push(format!("{}.{}", pfx, dst), shape, take(&name)?)?;
+        }
+
+        // `CpuLinear` stores `[out, in]`; the trainer stores `[in, out]`.
+        for (suffix, dst, in_dim, out_dim) in [
+            ("q", "q_proj", cfg.hidden, q_dim),
+            ("k", "k_proj", cfg.hidden, kv_dim),
+            ("v", "v_proj", cfg.hidden, kv_dim),
+            ("o", "out_proj", q_dim, cfg.hidden),
+        ] {
+            let name = src(suffix);
+            consumed.insert(name.clone());
+            push_transposed(
+                &mut push,
+                &format!("{}.{}", pfx, dst),
+                take(&name)?,
+                in_dim,
+                out_dim,
+            )?;
+        }
+
+        if cfg.experts > 1 {
+            // Router stays `[hidden, experts]`: the loader's `matmul` consumes
+            // it in the same orientation the trainer trains it in.
+            let router = src("router");
+            consumed.insert(router.clone());
+            push(
+                format!("{}.moe.router", pfx),
+                vec![cfg.hidden, cfg.experts],
+                take(&router)?,
+            )?;
+            for e in 0..cfg.experts {
+                let expert_src = |suffix: &str| {
+                    if e == 0 {
+                        src(suffix)
+                    } else {
+                        format!("layer{}.expert{}.{}", layer, e, suffix)
+                    }
+                };
+                for (suffix, dst, in_dim, out_dim) in [
+                    ("gate", "gate", cfg.hidden, cfg.intermediate),
+                    ("up", "up", cfg.hidden, cfg.intermediate),
+                    ("down", "down", cfg.intermediate, cfg.hidden),
+                ] {
+                    let name = expert_src(suffix);
+                    consumed.insert(name.clone());
+                    push_transposed(
+                        &mut push,
+                        &format!("{}.moe.expert.{}.{}", pfx, e, dst),
+                        take(&name)?,
+                        in_dim,
+                        out_dim,
+                    )?;
+                }
+            }
+        } else {
+            for (suffix, dst, in_dim, out_dim) in [
+                ("gate", "ffn_gate", cfg.hidden, cfg.intermediate),
+                ("up", "ffn_up", cfg.hidden, cfg.intermediate),
+                ("down", "ffn_down", cfg.intermediate, cfg.hidden),
+            ] {
+                let name = src(suffix);
+                consumed.insert(name.clone());
+                push_transposed(
+                    &mut push,
+                    &format!("{}.{}", pfx, dst),
+                    take(&name)?,
+                    in_dim,
+                    out_dim,
+                )?;
+            }
         }
 
         // `layer_scalar` lives in the config, not in the weights.
@@ -371,6 +456,29 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
 
 fn validate_mapping(checkpoint: &TrainedCheckpoint) -> Result<()> {
     let cfg = &checkpoint.config;
+    if cfg.visits == 0 {
+        return Err(export_error(
+            "visits_zero",
+            "a looped checkpoint must have visits >= 1".into(),
+        ));
+    }
+    if cfg.experts == 0 {
+        return Err(export_error(
+            "experts_zero",
+            "a checkpoint must have at least one expert".into(),
+        ));
+    }
+    if cfg.visits > 1 && !checkpoint.block_config.boundary_layers.is_empty() {
+        return Err(export_error(
+            "looped_blocks_not_representable",
+            format!(
+                "checkpoint has visits={} with Block AttnRes boundaries {:?}; the incremental \
+                 inference paths process visits per layer, which would make each boundary's \
+                 running summary differ from the trainer's outer-visit order",
+                cfg.visits, checkpoint.block_config.boundary_layers
+            ),
+        ));
+    }
     if cfg.eps != CPU_RMS_EPS {
         return Err(export_error(
             "eps_not_representable",
@@ -442,9 +550,13 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
             partial_rotary_factor: 1.0,
             layer_scalar: values[0],
             has_ple: false,
-            has_moe: false,
-            num_experts: 0,
-            top_k: 0,
+            has_moe: cfg.experts > 1,
+            num_experts: if cfg.experts > 1 { cfg.experts } else { 0 },
+            top_k: if cfg.experts > 1 { 1 } else { 0 },
+            // The reference trainer scales a top-1 expert by its raw softmax
+            // probability; renormalising a single selected weight would make it
+            // exactly 1 and silently drop the router from the function.
+            moe_renormalize_topk: false,
             inter_dim: cfg.intermediate,
         });
     }
@@ -462,6 +574,8 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         num_blocks: checkpoint.block_config.num_blocks,
         layers_per_block: checkpoint.block_config.layers_per_block,
         boundary_layers: checkpoint.block_config.boundary_layers.clone(),
+        visits: cfg.visits,
+        tie_embeddings: cfg.tie_embeddings,
         layer_configs,
     })
 }
@@ -473,7 +587,7 @@ fn tensor_layout(cfg: &F32Config) -> Vec<(String, usize)> {
     let kv_dim = cfg.kv_dim();
     let inter = cfg.intermediate;
 
-    let mut layout = Vec::with_capacity(4 + cfg.num_layers * 14);
+    let mut layout = Vec::with_capacity(4 + cfg.num_layers * (14 + 3 * cfg.experts));
     layout.push(("embed".to_string(), cfg.vocab * h));
     for layer in 0..cfg.num_layers {
         let n = |suffix: &str| format!("layer{}.{}", layer, suffix);
@@ -490,16 +604,58 @@ fn tensor_layout(cfg: &F32Config) -> Vec<(String, usize)> {
             ("gate", h * inter),
             ("up", h * inter),
             ("down", inter * h),
-            ("post_ffn_norm", h),
-            ("layer_scalar", 1),
         ] {
             layout.push((n(suffix), len));
         }
+        for e in 1..cfg.experts {
+            let en = |suffix: &str| format!("layer{}.expert{}.{}", layer, e, suffix);
+            layout.push((en("gate"), h * inter));
+            layout.push((en("up"), h * inter));
+            layout.push((en("down"), inter * h));
+        }
+        if cfg.experts > 1 {
+            layout.push((n("router"), h * cfg.experts));
+        }
+        layout.push((n("post_ffn_norm"), h));
+        layout.push((n("layer_scalar"), 1));
     }
     layout.push(("final_norm".to_string(), h));
-    layout.push(("lm_head".to_string(), h * cfg.vocab));
+    if !cfg.tie_embeddings {
+        layout.push(("lm_head".to_string(), h * cfg.vocab));
+    }
     layout.push(("attn_res_norm".to_string(), h));
     layout
+}
+
+/// Write one `CpuLinear` weight, translating the trainer's `[in, out]` layout
+/// to the loader's `[out, in]` layout.
+fn push_transposed(
+    push: &mut impl FnMut(String, Vec<usize>, &[f32]) -> Result<()>,
+    name: &str,
+    data: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<()> {
+    if data.len() != in_dim * out_dim {
+        return Err(export_error(
+            "tensor_shape_mismatch",
+            format!(
+                "`{}` has {} elements but [in={}, out={}] needs {}",
+                name,
+                data.len(),
+                in_dim,
+                out_dim,
+                in_dim * out_dim
+            ),
+        ));
+    }
+    let mut transposed = vec![0.0f32; data.len()];
+    for i in 0..in_dim {
+        for o in 0..out_dim {
+            transposed[o * in_dim + i] = data[i * out_dim + o];
+        }
+    }
+    push(name.to_string(), vec![out_dim, in_dim], &transposed)
 }
 
 fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
@@ -512,8 +668,8 @@ fn export_error(code: &str, detail: String) -> FerrisResError {
     FerrisResError::Unsupported(format!("export: {}: {}", code, detail))
 }
 
-fn read_config<R: Read>(r: &mut R) -> Result<F32Config> {
-    Ok(F32Config {
+fn read_config<R: Read>(r: &mut R, version: u32) -> Result<F32Config> {
+    let mut cfg = F32Config {
         hidden: read_u64(r)? as usize,
         num_layers: read_u64(r)? as usize,
         num_heads: read_u64(r)? as usize,
@@ -524,7 +680,16 @@ fn read_config<R: Read>(r: &mut R) -> Result<F32Config> {
         max_seq: read_u64(r)? as usize,
         rope_theta: read_f32(r)?,
         eps: read_f32(r)?,
-    })
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+    };
+    if version >= 3 {
+        cfg.visits = read_u64(r)? as usize;
+        cfg.experts = read_u64(r)? as usize;
+        cfg.tie_embeddings = read_u32(r)? != 0;
+    }
+    Ok(cfg)
 }
 
 fn read_u32<R: Read>(r: &mut R) -> Result<u32> {

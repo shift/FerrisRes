@@ -24,6 +24,12 @@ pub enum FerrisResError {
     /// tries to resume it. Mixing them silently would train a different model.
     #[error("precision mismatch: {0}")]
     PrecisionMismatch(String),
+
+    /// A checkpoint's loop/MoE/tied-head shape differs from the run that tries
+    /// to resume it. Reinterpreting the weights would silently train another
+    /// architecture.
+    #[error("architecture mismatch: {0}")]
+    ArchitectureMismatch(String),
 }
 
 impl From<std::io::Error> for FerrisResError {

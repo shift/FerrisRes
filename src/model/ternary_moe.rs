@@ -335,6 +335,7 @@ mod tests {
             intermediate_dim,
             num_experts,
             top_k,
+            renormalize_topk: true,
             use_gelu: false,
         }
     }
@@ -480,6 +481,7 @@ mod tests {
             intermediate_dim,
             num_experts,
             top_k: 1,
+            renormalize_topk: true,
             use_gelu: true,
         };
 
@@ -492,6 +494,7 @@ mod tests {
             intermediate_dim,
             num_experts,
             top_k: 1,
+            renormalize_topk: true,
             use_gelu: false,
         };
 

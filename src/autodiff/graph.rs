@@ -112,6 +112,42 @@ pub enum NodeKind {
     LayerScale {
         numel: u32,
     },
+    /// `out[r, c] = in[indices[r], c]`. Forward selects a row subset (the
+    /// tokens routed to one MoE expert); backward scatters the gradient back
+    /// with `+=`, so the selected rows receive exactly their own gradient.
+    RowGather {
+        rows: u32,
+        cols: u32,
+        indices: Vec<u32>,
+    },
+    /// `out[indices[r], c] = a[r, c] * scale[r]`, with every other output row
+    /// zero. `a` is one expert's output `[rows, cols]` and `scale` is the
+    /// router probability for those rows. Backward returns `d_a` (scaled) and
+    /// `d_scale` (the dot of the expert output with the scattered gradient),
+    /// which is the path that trains the router.
+    RowScatterScale {
+        rows: u32,
+        cols: u32,
+        indices: Vec<u32>,
+    },
+    /// Top-1 router for one MoE layer. Forward writes the selected softmax
+    /// probability per token. Backward maps `d_gate` into the router logits
+    /// with `ds * p_s * (onehot(s) - p)`; `probs` is the full softmax row the
+    /// forward pass used, so the gradient is over the same probabilities.
+    RouterTop1 {
+        rows: u32,
+        experts: u32,
+        selected: Vec<u32>,
+        probs: Vec<f32>,
+    },
+    /// `logits = h @ embed^T` with `embed` stored `[vocab, hidden]`. The
+    /// embedding parameter is the same node the token gather uses, so its
+    /// gradient accumulates from both uses when the head is tied.
+    TiedHead {
+        m: u32,
+        k: u32,
+        n: u32,
+    },
 
     Parameter {
         name: String,
@@ -924,6 +960,82 @@ impl ComputationGraph {
         self.record_op(
             NodeKind::LayerScale { numel },
             vec![input_id, scalar_id],
+            output_buf,
+        )
+    }
+
+    pub fn record_row_gather(
+        &mut self,
+        input_id: NodeId,
+        output_buf: GpuBuffer,
+        rows: u32,
+        cols: u32,
+        indices: Vec<u32>,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RowGather {
+                rows,
+                cols,
+                indices,
+            },
+            vec![input_id],
+            output_buf,
+        )
+    }
+
+    pub fn record_row_scatter_scale(
+        &mut self,
+        values_id: NodeId,
+        scale_id: NodeId,
+        output_buf: GpuBuffer,
+        rows: u32,
+        cols: u32,
+        indices: Vec<u32>,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RowScatterScale {
+                rows,
+                cols,
+                indices,
+            },
+            vec![values_id, scale_id],
+            output_buf,
+        )
+    }
+
+    pub fn record_router_top1(
+        &mut self,
+        logits_id: NodeId,
+        output_buf: GpuBuffer,
+        rows: u32,
+        experts: u32,
+        selected: Vec<u32>,
+        probs: Vec<f32>,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RouterTop1 {
+                rows,
+                experts,
+                selected,
+                probs,
+            },
+            vec![logits_id],
+            output_buf,
+        )
+    }
+
+    pub fn record_tied_head(
+        &mut self,
+        hidden_id: NodeId,
+        embed_id: NodeId,
+        output_buf: GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::TiedHead { m, k, n },
+            vec![hidden_id, embed_id],
             output_buf,
         )
     }

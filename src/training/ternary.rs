@@ -517,6 +517,28 @@ mod tests {
             TernaryConfig::default()
         )
         .is_some());
+        // MoE: every expert's FFN is quantised; the f32 router is not.
+        assert!(forward_weight(
+            "layer0.expert1.gate",
+            &values,
+            Precision::Ternary,
+            TernaryConfig::default()
+        )
+        .is_some());
+        assert!(forward_weight(
+            "layer0.expert1.down",
+            &values,
+            Precision::Ternary,
+            TernaryConfig::default()
+        )
+        .is_some());
+        assert!(forward_weight(
+            "layer0.router",
+            &values,
+            Precision::Ternary,
+            TernaryConfig::default()
+        )
+        .is_none());
         // f32 never transforms, even for a linear weight.
         assert!(forward_weight(
             "layer0.q",

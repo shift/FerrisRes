@@ -819,6 +819,9 @@ pub struct CpuBlockAttnResModel {
     pub hidden_dim: usize,
     pub vocab_size: usize,
     pub num_layers: usize,
+    /// Applications of the stored layer stack (looped depth). `1` is a plain
+    /// transformer; the stored weights are shared by every visit.
+    pub visits: usize,
     pub final_logit_softcapping: Option<f32>,
 
     // PLE model-level weights
@@ -852,11 +855,54 @@ pub struct BlockConfig {
 }
 
 impl CpuBlockAttnResModel {
+    /// LM-head logits. With a tied head (`lm_head` empty) this is
+    /// `logits[t, v] = hidden[t] . embed[v]`, i.e. `h @ embed^T`; otherwise it
+    /// is the stored `[hidden, vocab]` head. No duplicate head tensor exists
+    /// for a tied model.
+    pub(crate) fn head_logits(&self, hidden: &[f32], seq: usize) -> Vec<f32> {
+        let hd = self.hidden_dim;
+        let vs = self.vocab_size;
+        if !self.lm_head.is_empty() {
+            return matmul(hidden, &self.lm_head, seq, hd, vs);
+        }
+        let mut out = vec![0.0f32; seq * vs];
+        for t in 0..seq {
+            let x = &hidden[t * hd..(t + 1) * hd];
+            for v in 0..vs {
+                let w = &self.embed_tokens[v * hd..(v + 1) * hd];
+                let mut acc = 0.0f32;
+                for c in 0..hd {
+                    acc += x[c] * w[c];
+                }
+                out[t * vs + v] = acc;
+            }
+        }
+        out
+    }
+
+    /// Grow the per-layer KV cache so every loop visit has its own slots.
+    /// A visit's attention must not see the previous visit's K/V, so the slots
+    /// are per `(visit, layer)` just as the loop is.
+    fn ensure_visit_cache(&self, cache: &mut crate::inference::student_kv_cache::ModelKVCache) {
+        if self.visits <= 1 {
+            return;
+        }
+        let need = self.layers.len() * self.visits;
+        while cache.layers.len() < need {
+            let layer = &self.layers[cache.layers.len() % self.layers.len()];
+            cache
+                .layers
+                .push(crate::inference::student_kv_cache::LayerKVCache::new(
+                    self.hidden_dim,
+                    layer.num_kv_heads * layer.head_dim,
+                ));
+        }
+    }
+
     /// Full forward pass: token IDs → logits.
     pub fn forward(&self, token_ids: &[u32]) -> Vec<f32> {
         let seq = token_ids.len();
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
 
         // 1. Embedding (Gemma scales by sqrt(hidden_dim))
         let mut hidden = vec![0.0f32; seq * hd];
@@ -899,23 +945,26 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            // Get PLE slice for this layer
-            let ple_slice = ple_precomputed.as_ref().map(|pre| {
-                let mut slice = vec![0.0f32; seq * ple_dim];
-                for t in 0..seq {
-                    let src = t * self.num_layers * ple_dim + layer_idx * ple_dim;
-                    let dst = t * ple_dim;
-                    for d in 0..ple_dim {
-                        slice[dst + d] = pre[src + d];
+        for _visit in 0..self.visits.max(1) {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                // Get PLE slice for this layer
+                let ple_slice = ple_precomputed.as_ref().map(|pre| {
+                    let mut slice = vec![0.0f32; seq * ple_dim];
+                    for t in 0..seq {
+                        let src = t * self.num_layers * ple_dim + layer_idx * ple_dim;
+                        let dst = t * ple_dim;
+                        for d in 0..ple_dim {
+                            slice[dst + d] = pre[src + d];
+                        }
                     }
-                }
-                slice
-            });
+                    slice
+                });
 
-            // Determine KV sharing
-            let (kv, should_store) =
-                if layer_idx >= first_shared_layer && first_shared_layer > 0 && layer.kv_shared {
+                // Determine KV sharing
+                let (kv, should_store) = if layer_idx >= first_shared_layer
+                    && first_shared_layer > 0
+                    && layer.kv_shared
+                {
                     let kv_source =
                         Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
                     if let Some((sk, sv)) = shared_kv.get(&kv_source) {
@@ -927,24 +976,25 @@ impl CpuBlockAttnResModel {
                     (None, true)
                 };
 
-            let (k_states, v_states) =
-                layer.forward_full(&mut hidden, ple_slice.as_ref().map(|s| s.as_slice()), kv);
+                let (k_states, v_states) =
+                    layer.forward_full(&mut hidden, ple_slice.as_ref().map(|s| s.as_slice()), kv);
 
-            // Store K/V for later shared layers
-            if should_store && first_shared_layer > 0 && !k_states.is_empty() {
-                shared_kv.insert(layer_idx, (k_states, v_states));
-            }
+                // Store K/V for later shared layers
+                if should_store && first_shared_layer > 0 && !k_states.is_empty() {
+                    shared_kv.insert(layer_idx, (k_states, v_states));
+                }
 
-            if has_blocks {
-                let bi = block_index_of_layer(boundaries, layer_idx);
-                add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
+                if has_blocks {
+                    let bi = block_index_of_layer(boundaries, layer_idx);
+                    add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
 
-                // Block boundary: inter-block attention.
-                if self.is_block_boundary(layer_idx) {
-                    let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
-                    let inter_out = self.inter_block_attention(&hidden, &means, seq);
-                    for i in 0..seq * hd {
-                        hidden[i] += inter_out[i];
+                    // Block boundary: inter-block attention.
+                    if self.is_block_boundary(layer_idx) {
+                        let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
+                        let inter_out = self.inter_block_attention(&hidden, &means, seq);
+                        for i in 0..seq * hd {
+                            hidden[i] += inter_out[i];
+                        }
                     }
                 }
             }
@@ -952,7 +1002,7 @@ impl CpuBlockAttnResModel {
 
         // 4. Final norm + LM head
         hidden = rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = matmul(&hidden, &self.lm_head, seq, hd, vs);
+        let mut logits = self.head_logits(&hidden, seq);
 
         // 5. Final logit softcapping
         if let Some(cap) = self.final_logit_softcapping {
@@ -1011,7 +1061,6 @@ impl CpuBlockAttnResModel {
 
         let seq = token_ids.len();
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
 
         // Store token IDs for PLE recomputation during decode
         cache.cached_token_ids = token_ids.to_vec();
@@ -1063,22 +1112,27 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
         cache.block_token_count = seq;
+        self.ensure_visit_cache(cache);
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let ple_slice = ple_precomputed.as_ref().map(|pre| {
-                let mut slice = vec![0.0f32; seq * ple_dim];
-                for t in 0..seq {
-                    let src = t * self.num_layers * ple_dim + layer_idx * ple_dim;
-                    let dst = t * ple_dim;
-                    for d in 0..ple_dim {
-                        slice[dst + d] = pre[src + d];
+        for visit in 0..self.visits.max(1) {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let cache_idx = visit * self.layers.len() + layer_idx;
+                let ple_slice = ple_precomputed.as_ref().map(|pre| {
+                    let mut slice = vec![0.0f32; seq * ple_dim];
+                    for t in 0..seq {
+                        let src = t * self.num_layers * ple_dim + layer_idx * ple_dim;
+                        let dst = t * ple_dim;
+                        for d in 0..ple_dim {
+                            slice[dst + d] = pre[src + d];
+                        }
                     }
-                }
-                slice
-            });
+                    slice
+                });
 
-            let (kv, should_store) =
-                if layer_idx >= first_shared_layer && first_shared_layer > 0 && layer.kv_shared {
+                let (kv, should_store) = if layer_idx >= first_shared_layer
+                    && first_shared_layer > 0
+                    && layer.kv_shared
+                {
                     let kv_source =
                         Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
                     if let Some((sk, sv)) = shared_kv.get(&kv_source) {
@@ -1090,40 +1144,41 @@ impl CpuBlockAttnResModel {
                     (None, true)
                 };
 
-            // `forward_full` is `forward` (attention) + `forward_ffn`; call them
-            // separately so the profile can attribute the attention and FFN
-            // stages. The result is identical: `forward_full` delegates to the
-            // same two calls when no LoRA manager is active.
-            let (k_states, v_states) = timed!(attention, {
-                layer.forward(&mut hidden, ple_slice.as_ref().map(|s| s.as_slice()), kv)
-            });
-            timed!(ffn, {
-                layer.forward_ffn(&mut hidden, ple_slice.as_ref().map(|s| s.as_slice()))
-            });
-
-            // Cache K/V for this layer. Move the buffers into `shared_kv` (no
-            // per-layer clone); the cache append borrows them first.
-            if !k_states.is_empty() {
-                timed!(kv_cache, {
-                    cache.layers[layer_idx].append_batch(&k_states, &v_states, seq);
+                // `forward_full` is `forward` (attention) + `forward_ffn`; call them
+                // separately so the profile can attribute the attention and FFN
+                // stages. The result is identical: `forward_full` delegates to the
+                // same two calls when no LoRA manager is active.
+                let (k_states, v_states) = timed!(attention, {
+                    layer.forward(&mut hidden, ple_slice.as_ref().map(|s| s.as_slice()), kv)
                 });
-                if should_store {
-                    shared_kv.insert(layer_idx, (k_states, v_states));
-                }
-            }
+                timed!(ffn, {
+                    layer.forward_ffn(&mut hidden, ple_slice.as_ref().map(|s| s.as_slice()))
+                });
 
-            if has_blocks {
-                let bi = block_index_of_layer(boundaries, layer_idx);
-                add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
-
-                if self.is_block_boundary(layer_idx) {
-                    timed!(inter_block, {
-                        let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
-                        let inter_out = self.inter_block_attention(&hidden, &means, seq);
-                        for i in 0..seq * hd {
-                            hidden[i] += inter_out[i];
-                        }
+                // Cache K/V for this layer. Move the buffers into `shared_kv` (no
+                // per-layer clone); the cache append borrows them first.
+                if !k_states.is_empty() {
+                    timed!(kv_cache, {
+                        cache.layers[cache_idx].append_batch(&k_states, &v_states, seq);
                     });
+                    if should_store {
+                        shared_kv.insert(layer_idx, (k_states, v_states));
+                    }
+                }
+
+                if has_blocks {
+                    let bi = block_index_of_layer(boundaries, layer_idx);
+                    add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
+
+                    if self.is_block_boundary(layer_idx) {
+                        timed!(inter_block, {
+                            let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
+                            let inter_out = self.inter_block_attention(&hidden, &means, seq);
+                            for i in 0..seq * hd {
+                                hidden[i] += inter_out[i];
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1139,7 +1194,7 @@ impl CpuBlockAttnResModel {
         // 4. Final norm + LM head
         let logits = timed!(lm_head, {
             let normed = rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-            let mut logits = matmul(&normed, &self.lm_head, seq, hd, vs);
+            let mut logits = self.head_logits(&normed, seq);
             if let Some(cap) = self.final_logit_softcapping {
                 for l in logits.iter_mut() {
                     *l = (*l / cap).tanh() * cap;
@@ -1162,7 +1217,6 @@ impl CpuBlockAttnResModel {
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
         let pos = cache.seq_len(); // Current position before appending
 
         cache.cached_token_ids.push(new_token_id);
@@ -1195,186 +1249,191 @@ impl CpuBlockAttnResModel {
 
         // 3. Per-layer decode
         let first_shared_layer = self.num_layers.saturating_sub(self.num_kv_shared_layers);
+        self.ensure_visit_cache(cache);
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            // PLE for this layer, single token
-            let ple_input = cache.ple_prefix.as_ref().and_then(|pre| {
-                // Recompute PLE for this single token at this layer
-                // PLE index: token_pos * num_layers * ple_dim + layer_idx * ple_dim
-                let all_tokens = &cache.cached_token_ids;
-                let t = all_tokens.len() - 1; // Last token
-                let idx = t * self.num_layers * ple_dim + layer_idx * ple_dim;
-                if idx + ple_dim <= pre.len() {
-                    Some(pre[idx..idx + ple_dim].to_vec())
-                } else {
-                    None
-                }
-            });
+        for visit in 0..self.visits.max(1) {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let cache_idx = visit * self.layers.len() + layer_idx;
+                // PLE for this layer, single token
+                let ple_input = cache.ple_prefix.as_ref().and_then(|pre| {
+                    // Recompute PLE for this single token at this layer
+                    // PLE index: token_pos * num_layers * ple_dim + layer_idx * ple_dim
+                    let all_tokens = &cache.cached_token_ids;
+                    let t = all_tokens.len() - 1; // Last token
+                    let idx = t * self.num_layers * ple_dim + layer_idx * ple_dim;
+                    if idx + ple_dim <= pre.len() {
+                        Some(pre[idx..idx + ple_dim].to_vec())
+                    } else {
+                        None
+                    }
+                });
 
-            let kv_dim = layer.num_kv_heads * layer.head_dim;
-            let q_dim = layer.num_heads * layer.head_dim;
+                let kv_dim = layer.num_kv_heads * layer.head_dim;
+                let q_dim = layer.num_heads * layer.head_dim;
 
-            // === Attention for single new token ===
-            let residual = hidden.clone();
-            let normed = layer.attn_norm.forward_single(&hidden);
+                // === Attention for single new token ===
+                let residual = hidden.clone();
+                let normed = layer.attn_norm.forward_single(&hidden);
 
-            // Q for new token (packed parallel — 4× less memory bandwidth)
-            let mut q = layer.q_proj.forward_packed_parallel(&normed, 1);
-            q = crate::model::gemma_mapper::per_head_rms_norm(
-                &q,
-                layer.q_norm.weight(),
-                1,
-                layer.num_heads,
-                layer.head_dim,
-            );
-            apply_rope(
-                &mut q,
-                1,
-                layer.num_heads,
-                layer.head_dim,
-                pos,
-                layer.rope_theta,
-                layer.partial_rotary_factor,
-            );
-
-            // K/V for new token
-            let is_shared =
-                layer_idx >= first_shared_layer && first_shared_layer > 0 && layer.kv_shared;
-            let (new_k, new_v) = if is_shared {
-                // Use shared K/V — get from source layer cache
-                let kv_source =
-                    Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
-                if let Some(source_kv) = cache.layers.get(kv_source) {
-                    let (_sk, _sv) = source_kv.get();
-                    // Still need to compute new K/V for this position
-                    let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
-                    let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
-                    k_new = crate::model::gemma_mapper::per_head_rms_norm(
-                        &k_new,
-                        layer.k_norm.weight(),
-                        1,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                    );
-                    apply_rope_gqa(
-                        &mut k_new,
-                        1,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                        pos,
-                        layer.rope_theta,
-                        layer.partial_rotary_factor,
-                    );
-                    // But use source layer's full cache for attention
-                    // Actually for shared layers, the spec says they reuse source K/V entirely
-                    // So we use source_kv for attention but still append to our cache
-                    (k_new, v_new)
-                } else {
-                    let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
-                    let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
-                    k_new = crate::model::gemma_mapper::per_head_rms_norm(
-                        &k_new,
-                        layer.k_norm.weight(),
-                        1,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                    );
-                    apply_rope_gqa(
-                        &mut k_new,
-                        1,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                        pos,
-                        layer.rope_theta,
-                        layer.partial_rotary_factor,
-                    );
-                    (k_new, v_new)
-                }
-            } else {
-                let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
-                let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
-                k_new = crate::model::gemma_mapper::per_head_rms_norm(
-                    &k_new,
-                    layer.k_norm.weight(),
+                // Q for new token (packed parallel — 4× less memory bandwidth)
+                let mut q = layer.q_proj.forward_packed_parallel(&normed, 1);
+                q = crate::model::gemma_mapper::per_head_rms_norm(
+                    &q,
+                    layer.q_norm.weight(),
                     1,
-                    layer.num_kv_heads,
+                    layer.num_heads,
                     layer.head_dim,
                 );
-                apply_rope_gqa(
-                    &mut k_new,
+                apply_rope(
+                    &mut q,
                     1,
-                    layer.num_kv_heads,
+                    layer.num_heads,
                     layer.head_dim,
                     pos,
                     layer.rope_theta,
                     layer.partial_rotary_factor,
                 );
-                let v_normed = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
-                    &v_new,
+
+                // K/V for new token
+                let is_shared =
+                    layer_idx >= first_shared_layer && first_shared_layer > 0 && layer.kv_shared;
+                let (new_k, new_v) = if is_shared {
+                    // Use shared K/V — get from source layer cache
+                    let kv_source =
+                        Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
+                    if let Some(source_kv) = cache.layers.get(kv_source) {
+                        let (_sk, _sv) = source_kv.get();
+                        // Still need to compute new K/V for this position
+                        let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
+                        let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
+                        k_new = crate::model::gemma_mapper::per_head_rms_norm(
+                            &k_new,
+                            layer.k_norm.weight(),
+                            1,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                        );
+                        apply_rope_gqa(
+                            &mut k_new,
+                            1,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                            pos,
+                            layer.rope_theta,
+                            layer.partial_rotary_factor,
+                        );
+                        // But use source layer's full cache for attention
+                        // Actually for shared layers, the spec says they reuse source K/V entirely
+                        // So we use source_kv for attention but still append to our cache
+                        (k_new, v_new)
+                    } else {
+                        let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
+                        let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
+                        k_new = crate::model::gemma_mapper::per_head_rms_norm(
+                            &k_new,
+                            layer.k_norm.weight(),
+                            1,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                        );
+                        apply_rope_gqa(
+                            &mut k_new,
+                            1,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                            pos,
+                            layer.rope_theta,
+                            layer.partial_rotary_factor,
+                        );
+                        (k_new, v_new)
+                    }
+                } else {
+                    let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
+                    let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
+                    k_new = crate::model::gemma_mapper::per_head_rms_norm(
+                        &k_new,
+                        layer.k_norm.weight(),
+                        1,
+                        layer.num_kv_heads,
+                        layer.head_dim,
+                    );
+                    apply_rope_gqa(
+                        &mut k_new,
+                        1,
+                        layer.num_kv_heads,
+                        layer.head_dim,
+                        pos,
+                        layer.rope_theta,
+                        layer.partial_rotary_factor,
+                    );
+                    let v_normed = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                        &v_new,
+                        1,
+                        layer.num_kv_heads,
+                        layer.head_dim,
+                    );
+                    (k_new, v_normed)
+                };
+
+                // Append new K/V to cache
+                cache.layers[cache_idx].append(&new_k, &new_v);
+
+                // Get full cached K/V for attention
+                let (full_k, full_v) = if is_shared {
+                    let kv_source =
+                        Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
+                    let kv_source = visit * self.layers.len() + kv_source;
+                    if let Some(source_kv) = cache.layers.get(kv_source) {
+                        source_kv.get()
+                    } else {
+                        cache.layers[cache_idx].get()
+                    }
+                } else {
+                    cache.layers[cache_idx].get()
+                };
+                let _total_seq = full_k.len() / kv_dim;
+
+                // Attention: Q[1, heads, head_dim] × K[total_seq, kv_heads, head_dim]
+                let kv_len = full_k.len() / kv_dim;
+                let attn_out = layer.cpu_attention_packed_parallel(
+                    &q,
+                    full_k,
+                    full_v,
                     1,
+                    kv_len,
+                    layer.num_heads,
                     layer.num_kv_heads,
                     layer.head_dim,
+                    q_dim,
+                    kv_dim,
                 );
-                (k_new, v_normed)
-            };
 
-            // Append new K/V to cache
-            cache.layers[layer_idx].append(&new_k, &new_v);
-
-            // Get full cached K/V for attention
-            let (full_k, full_v) = if is_shared {
-                let kv_source =
-                    Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
-                if let Some(source_kv) = cache.layers.get(kv_source) {
-                    source_kv.get()
-                } else {
-                    cache.layers[layer_idx].get()
-                }
-            } else {
-                cache.layers[layer_idx].get()
-            };
-            let _total_seq = full_k.len() / kv_dim;
-
-            // Attention: Q[1, heads, head_dim] × K[total_seq, kv_heads, head_dim]
-            let kv_len = full_k.len() / kv_dim;
-            let attn_out = layer.cpu_attention_packed_parallel(
-                &q,
-                full_k,
-                full_v,
-                1,
-                kv_len,
-                layer.num_heads,
-                layer.num_kv_heads,
-                layer.head_dim,
-                q_dim,
-                kv_dim,
-            );
-
-            // Post-attention norm + residual
-            let attn_out = layer.post_attn_norm.forward_single(&attn_out);
-            for i in 0..hd {
-                hidden[i] = residual[i] + attn_out[i];
-            }
-
-            // === FFN for single token (parallel) ===
-            layer.forward_ffn_parallel(&mut hidden, ple_input.as_ref().map(|p| p.as_slice()));
-
-            // Block tracking: extend every block's running sum with this
-            // position's layer output, then apply causal inter-block attention
-            // at a boundary.
-            if has_blocks {
-                let bi = block_index_of_layer(boundaries, layer_idx);
-                let entry = bi + 1;
-                for d in 0..hd {
-                    cache.block_reps[entry][d] += hidden[d];
+                // Post-attention norm + residual
+                let attn_out = layer.post_attn_norm.forward_single(&attn_out);
+                for i in 0..hd {
+                    hidden[i] = residual[i] + attn_out[i];
                 }
 
-                if self.is_block_boundary(layer_idx) {
-                    let means =
-                        running_means(&cache.block_reps, entry, cache.block_token_count, lpb);
-                    let inter_out = self.inter_block_attention_single(&hidden, &means);
+                // === FFN for single token (parallel) ===
+                layer.forward_ffn_parallel(&mut hidden, ple_input.as_ref().map(|p| p.as_slice()));
+
+                // Block tracking: extend every block's running sum with this
+                // position's layer output, then apply causal inter-block attention
+                // at a boundary.
+                if has_blocks {
+                    let bi = block_index_of_layer(boundaries, layer_idx);
+                    let entry = bi + 1;
                     for d in 0..hd {
-                        hidden[d] += inter_out[d];
+                        cache.block_reps[entry][d] += hidden[d];
+                    }
+
+                    if self.is_block_boundary(layer_idx) {
+                        let means =
+                            running_means(&cache.block_reps, entry, cache.block_token_count, lpb);
+                        let inter_out = self.inter_block_attention_single(&hidden, &means);
+                        for d in 0..hd {
+                            hidden[d] += inter_out[d];
+                        }
                     }
                 }
             }
@@ -1382,7 +1441,7 @@ impl CpuBlockAttnResModel {
 
         // 4. Final norm + LM head
         hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = matmul(&hidden, &self.lm_head, 1, hd, vs);
+        let mut logits = self.head_logits(&hidden, 1);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
@@ -1448,7 +1507,6 @@ impl CpuBlockAttnResModel {
     ) -> Vec<f32> {
         let seq = token_ids.len();
         let hd = self.hidden_dim;
-        let vs = self.vocab_size;
 
         // 1. Embedding (CPU — just a lookup)
         let mut hidden = vec![0.0f32; seq * hd];
@@ -1486,21 +1544,24 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let ple_slice = ple_precomputed.as_ref().map(|pre| {
-                let mut slice = vec![0.0f32; seq * ple_dim];
-                for t in 0..seq {
-                    let src = t * self.num_layers * ple_dim + layer_idx * ple_dim;
-                    let dst = t * ple_dim;
-                    for d in 0..ple_dim {
-                        slice[dst + d] = pre[src + d];
+        for _visit in 0..self.visits.max(1) {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let ple_slice = ple_precomputed.as_ref().map(|pre| {
+                    let mut slice = vec![0.0f32; seq * ple_dim];
+                    for t in 0..seq {
+                        let src = t * self.num_layers * ple_dim + layer_idx * ple_dim;
+                        let dst = t * ple_dim;
+                        for d in 0..ple_dim {
+                            slice[dst + d] = pre[src + d];
+                        }
                     }
-                }
-                slice
-            });
+                    slice
+                });
 
-            let (kv, should_store) =
-                if layer_idx >= first_shared_layer && first_shared_layer > 0 && layer.kv_shared {
+                let (kv, should_store) = if layer_idx >= first_shared_layer
+                    && first_shared_layer > 0
+                    && layer.kv_shared
+                {
                     let kv_source =
                         Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
                     if let Some((sk, sv)) = shared_kv.get(&kv_source) {
@@ -1512,306 +1573,312 @@ impl CpuBlockAttnResModel {
                     (None, true)
                 };
 
-            // === Attention ===
-            let residual = hidden.clone();
-            let normed = layer.attn_norm.forward(&hidden);
-            let lora_m = self.lora_manager.as_ref();
+                // === Attention ===
+                let residual = hidden.clone();
+                let normed = layer.attn_norm.forward(&hidden);
+                let lora_m = self.lora_manager.as_ref();
 
-            // Q projection via GPU ternary matmul
-            let (q_packed, q_scales) = layer.q_proj.gpu_packed();
-            let mut q = Self::gpu_ternary_mm(
-                gpu,
-                &q_packed,
-                &q_scales,
-                &normed,
-                seq,
-                hd,
-                layer.q_proj.out_features(),
-            );
-            if let Some(ref lora_m) = lora_m {
-                if let Some(lora_out) = lora_m.forward(layer_idx, "q_proj", &normed, seq) {
-                    for (i, v) in lora_out.iter().enumerate() {
-                        q[i] += v;
+                // Q projection via GPU ternary matmul
+                let (q_packed, q_scales) = layer.q_proj.gpu_packed();
+                let mut q = Self::gpu_ternary_mm(
+                    gpu,
+                    &q_packed,
+                    &q_scales,
+                    &normed,
+                    seq,
+                    hd,
+                    layer.q_proj.out_features(),
+                );
+                if let Some(ref lora_m) = lora_m {
+                    if let Some(lora_out) = lora_m.forward(layer_idx, "q_proj", &normed, seq) {
+                        for (i, v) in lora_out.iter().enumerate() {
+                            q[i] += v;
+                        }
                     }
                 }
-            }
-            q = crate::model::gemma_mapper::per_head_rms_norm(
-                &q,
-                layer.q_norm.weight(),
-                seq,
-                layer.num_heads,
-                layer.head_dim,
-            );
-            apply_rope(
-                &mut q,
-                seq,
-                layer.num_heads,
-                layer.head_dim,
-                0,
-                layer.rope_theta,
-                layer.partial_rotary_factor,
-            );
+                q = crate::model::gemma_mapper::per_head_rms_norm(
+                    &q,
+                    layer.q_norm.weight(),
+                    seq,
+                    layer.num_heads,
+                    layer.head_dim,
+                );
+                apply_rope(
+                    &mut q,
+                    seq,
+                    layer.num_heads,
+                    layer.head_dim,
+                    0,
+                    layer.rope_theta,
+                    layer.partial_rotary_factor,
+                );
 
-            // K/V via GPU ternary matmul
-            let (k, v) = match kv {
-                Some((sk, sv)) => (sk.to_vec(), sv.to_vec()),
-                None => {
-                    let (k_packed, k_scales) = layer.k_proj.gpu_packed();
-                    let (v_packed, v_scales) = layer.v_proj.gpu_packed();
-                    let mut k = Self::gpu_ternary_mm(
-                        gpu,
-                        &k_packed,
-                        &k_scales,
-                        &normed,
-                        seq,
-                        hd,
-                        layer.k_proj.out_features(),
-                    );
-                    let mut v_raw = Self::gpu_ternary_mm(
-                        gpu,
-                        &v_packed,
-                        &v_scales,
-                        &normed,
-                        seq,
-                        hd,
-                        layer.v_proj.out_features(),
-                    );
-                    if let Some(ref lora_m) = lora_m {
-                        if let Some(lora_out) = lora_m.forward(layer_idx, "v_proj", &normed, seq) {
-                            for (i, l) in v_raw.iter_mut().enumerate() {
-                                *l += lora_out[i];
+                // K/V via GPU ternary matmul
+                let (k, v) = match kv {
+                    Some((sk, sv)) => (sk.to_vec(), sv.to_vec()),
+                    None => {
+                        let (k_packed, k_scales) = layer.k_proj.gpu_packed();
+                        let (v_packed, v_scales) = layer.v_proj.gpu_packed();
+                        let mut k = Self::gpu_ternary_mm(
+                            gpu,
+                            &k_packed,
+                            &k_scales,
+                            &normed,
+                            seq,
+                            hd,
+                            layer.k_proj.out_features(),
+                        );
+                        let mut v_raw = Self::gpu_ternary_mm(
+                            gpu,
+                            &v_packed,
+                            &v_scales,
+                            &normed,
+                            seq,
+                            hd,
+                            layer.v_proj.out_features(),
+                        );
+                        if let Some(ref lora_m) = lora_m {
+                            if let Some(lora_out) =
+                                lora_m.forward(layer_idx, "v_proj", &normed, seq)
+                            {
+                                for (i, l) in v_raw.iter_mut().enumerate() {
+                                    *l += lora_out[i];
+                                }
+                            }
+                        }
+                        k = crate::model::gemma_mapper::per_head_rms_norm(
+                            &k,
+                            layer.k_norm.weight(),
+                            seq,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                        );
+                        let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                            &v_raw,
+                            seq,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                        );
+                        apply_rope_gqa(
+                            &mut k,
+                            seq,
+                            layer.num_kv_heads,
+                            layer.head_dim,
+                            0,
+                            layer.rope_theta,
+                            layer.partial_rotary_factor,
+                        );
+                        (k, v)
+                    }
+                };
+
+                // Attention (CPU — small matrices)
+                let attn_raw = layer.cpu_attention_raw(
+                    &q,
+                    &k,
+                    &v,
+                    seq,
+                    layer.num_heads,
+                    layer.num_kv_heads,
+                    layer.head_dim,
+                    layer.q_proj.out_features(),
+                    layer.v_proj.out_features(),
+                );
+                // O projection via GPU ternary matmul
+                let (o_packed, o_scales) = layer.out_proj.gpu_packed();
+                let mut attn_out = Self::gpu_ternary_mm(
+                    gpu,
+                    &o_packed,
+                    &o_scales,
+                    &attn_raw,
+                    seq,
+                    layer.q_proj.out_features(),
+                    layer.out_proj.out_features(),
+                );
+                if let Some(ref lora_m) = lora_m {
+                    if let Some(lora_out) = lora_m.forward(layer_idx, "o_proj", &attn_raw, seq) {
+                        for (i, l) in attn_out.iter_mut().enumerate() {
+                            *l += lora_out[i];
+                        }
+                    }
+                }
+                let attn_out = layer.post_attn_norm.forward(&attn_out);
+                for i in 0..hidden.len() {
+                    hidden[i] = residual[i] + attn_out[i];
+                }
+
+                if should_store && first_shared_layer > 0 && !k.is_empty() {
+                    shared_kv.insert(layer_idx, (k, v));
+                }
+
+                // === FFN / MoE ===
+                let ffn_residual = hidden.clone();
+                let normed2 = layer.pre_ffn_norm.forward(&hidden);
+
+                if let Some(ref moe) = layer.moe {
+                    // Router (CPU — small)
+                    let mut router_out = vec![0.0f32; seq * moe.num_experts];
+                    for t in 0..seq {
+                        for e in 0..moe.num_experts {
+                            let mut dot = 0.0f32;
+                            for d in 0..hd {
+                                dot += normed2[t * hd + d] * moe.gate_weights[e * hd + d];
+                            }
+                            router_out[t * moe.num_experts + e] = dot;
+                        }
+                    }
+                    let mut expert_outputs = vec![0.0f32; seq * hd];
+                    for t in 0..seq {
+                        let r_off = t * moe.num_experts;
+                        let max_r = (0..moe.num_experts)
+                            .map(|e| router_out[r_off + e])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum_e = 0.0f32;
+                        for e in 0..moe.num_experts {
+                            router_out[r_off + e] = (router_out[r_off + e] - max_r).exp();
+                            sum_e += router_out[r_off + e];
+                        }
+                        for e in 0..moe.num_experts {
+                            router_out[r_off + e] /= sum_e;
+                        }
+                        let mut indices: Vec<usize> = (0..moe.num_experts).collect();
+                        indices.sort_by(|&a, &b| {
+                            router_out[r_off + b]
+                                .partial_cmp(&router_out[r_off + a])
+                                .unwrap()
+                        });
+                        let top_k_sum: f32 = indices[..moe.top_k]
+                            .iter()
+                            .map(|&e| router_out[r_off + e])
+                            .sum();
+                        for &ei in &indices[..moe.top_k] {
+                            let w = router_out[r_off + ei] / top_k_sum;
+                            let input_t = &normed2[t * hd..(t + 1) * hd];
+                            // Expert via GPU ternary matmul
+                            let (g_packed, g_scales) = moe.expert_gate[ei].gpu_packed();
+                            let (u_packed, u_scales) = moe.expert_up[ei].gpu_packed();
+                            let (d_packed, d_scales) = moe.expert_down[ei].gpu_packed();
+                            let gated = Self::gpu_ternary_mm(
+                                gpu,
+                                &g_packed,
+                                &g_scales,
+                                input_t,
+                                1,
+                                hd,
+                                moe.intermediate_dim,
+                            );
+                            let upped = Self::gpu_ternary_mm(
+                                gpu,
+                                &u_packed,
+                                &u_scales,
+                                input_t,
+                                1,
+                                hd,
+                                moe.intermediate_dim,
+                            );
+                            let gated: Vec<f32> = if moe.use_gelu {
+                                gated
+                                    .iter()
+                                    .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                                    .collect()
+                            } else {
+                                gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
+                            };
+                            let combined: Vec<f32> = gated
+                                .iter()
+                                .zip(upped.iter())
+                                .map(|(&g, &u)| g * u)
+                                .collect();
+                            let down = Self::gpu_ternary_mm(
+                                gpu,
+                                &d_packed,
+                                &d_scales,
+                                &combined,
+                                1,
+                                moe.intermediate_dim,
+                                hd,
+                            );
+                            for d in 0..hd {
+                                expert_outputs[t * hd + d] += w * down[d];
                             }
                         }
                     }
-                    k = crate::model::gemma_mapper::per_head_rms_norm(
-                        &k,
-                        layer.k_norm.weight(),
-                        seq,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                    );
-                    let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
-                        &v_raw,
-                        seq,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                    );
-                    apply_rope_gqa(
-                        &mut k,
-                        seq,
-                        layer.num_kv_heads,
-                        layer.head_dim,
-                        0,
-                        layer.rope_theta,
-                        layer.partial_rotary_factor,
-                    );
-                    (k, v)
-                }
-            };
-
-            // Attention (CPU — small matrices)
-            let attn_raw = layer.cpu_attention_raw(
-                &q,
-                &k,
-                &v,
-                seq,
-                layer.num_heads,
-                layer.num_kv_heads,
-                layer.head_dim,
-                layer.q_proj.out_features(),
-                layer.v_proj.out_features(),
-            );
-            // O projection via GPU ternary matmul
-            let (o_packed, o_scales) = layer.out_proj.gpu_packed();
-            let mut attn_out = Self::gpu_ternary_mm(
-                gpu,
-                &o_packed,
-                &o_scales,
-                &attn_raw,
-                seq,
-                layer.q_proj.out_features(),
-                layer.out_proj.out_features(),
-            );
-            if let Some(ref lora_m) = lora_m {
-                if let Some(lora_out) = lora_m.forward(layer_idx, "o_proj", &attn_raw, seq) {
-                    for (i, l) in attn_out.iter_mut().enumerate() {
-                        *l += lora_out[i];
-                    }
-                }
-            }
-            let attn_out = layer.post_attn_norm.forward(&attn_out);
-            for i in 0..hidden.len() {
-                hidden[i] = residual[i] + attn_out[i];
-            }
-
-            if should_store && first_shared_layer > 0 && !k.is_empty() {
-                shared_kv.insert(layer_idx, (k, v));
-            }
-
-            // === FFN / MoE ===
-            let ffn_residual = hidden.clone();
-            let normed2 = layer.pre_ffn_norm.forward(&hidden);
-
-            if let Some(ref moe) = layer.moe {
-                // Router (CPU — small)
-                let mut router_out = vec![0.0f32; seq * moe.num_experts];
-                for t in 0..seq {
-                    for e in 0..moe.num_experts {
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += normed2[t * hd + d] * moe.gate_weights[e * hd + d];
-                        }
-                        router_out[t * moe.num_experts + e] = dot;
-                    }
-                }
-                let mut expert_outputs = vec![0.0f32; seq * hd];
-                for t in 0..seq {
-                    let r_off = t * moe.num_experts;
-                    let max_r = (0..moe.num_experts)
-                        .map(|e| router_out[r_off + e])
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum_e = 0.0f32;
-                    for e in 0..moe.num_experts {
-                        router_out[r_off + e] = (router_out[r_off + e] - max_r).exp();
-                        sum_e += router_out[r_off + e];
-                    }
-                    for e in 0..moe.num_experts {
-                        router_out[r_off + e] /= sum_e;
-                    }
-                    let mut indices: Vec<usize> = (0..moe.num_experts).collect();
-                    indices.sort_by(|&a, &b| {
-                        router_out[r_off + b]
-                            .partial_cmp(&router_out[r_off + a])
-                            .unwrap()
-                    });
-                    let top_k_sum: f32 = indices[..moe.top_k]
-                        .iter()
-                        .map(|&e| router_out[r_off + e])
-                        .sum();
-                    for &ei in &indices[..moe.top_k] {
-                        let w = router_out[r_off + ei] / top_k_sum;
-                        let input_t = &normed2[t * hd..(t + 1) * hd];
-                        // Expert via GPU ternary matmul
-                        let (g_packed, g_scales) = moe.expert_gate[ei].gpu_packed();
-                        let (u_packed, u_scales) = moe.expert_up[ei].gpu_packed();
-                        let (d_packed, d_scales) = moe.expert_down[ei].gpu_packed();
-                        let gated = Self::gpu_ternary_mm(
-                            gpu,
-                            &g_packed,
-                            &g_scales,
-                            input_t,
-                            1,
-                            hd,
-                            moe.intermediate_dim,
-                        );
-                        let upped = Self::gpu_ternary_mm(
-                            gpu,
-                            &u_packed,
-                            &u_scales,
-                            input_t,
-                            1,
-                            hd,
-                            moe.intermediate_dim,
-                        );
-                        let gated: Vec<f32> = if moe.use_gelu {
-                            gated
-                                .iter()
-                                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
-                                .collect()
-                        } else {
-                            gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
-                        };
-                        let combined: Vec<f32> = gated
-                            .iter()
-                            .zip(upped.iter())
-                            .map(|(&g, &u)| g * u)
-                            .collect();
-                        let down = Self::gpu_ternary_mm(
-                            gpu,
-                            &d_packed,
-                            &d_scales,
-                            &combined,
-                            1,
-                            moe.intermediate_dim,
-                            hd,
-                        );
-                        for d in 0..hd {
-                            expert_outputs[t * hd + d] += w * down[d];
-                        }
-                    }
-                }
-                let normed_ffn = layer.post_ffn_norm.forward(&expert_outputs);
-                for i in 0..hidden.len() {
-                    hidden[i] = ffn_residual[i] + normed_ffn[i] * layer.layer_scalar;
-                }
-            } else if let (Some(gate), Some(up), Some(down)) =
-                (&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down)
-            {
-                let id = layer.intermediate_dim;
-                let (g_packed, g_scales) = gate.gpu_packed();
-                let (u_packed, u_scales) = up.gpu_packed();
-                let (d_packed, d_scales) = down.gpu_packed();
-                let gated = Self::gpu_ternary_mm(gpu, &g_packed, &g_scales, &normed2, seq, hd, id);
-                let upped = Self::gpu_ternary_mm(gpu, &u_packed, &u_scales, &normed2, seq, hd, id);
-                let gated: Vec<f32> = if layer.use_gelu {
-                    gated
-                        .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
-                        .collect()
-                } else {
-                    gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
-                };
-                let combined: Vec<f32> = gated
-                    .iter()
-                    .zip(upped.iter())
-                    .map(|(&g, &u)| g * u)
-                    .collect();
-                let ffn_out =
-                    Self::gpu_ternary_mm(gpu, &d_packed, &d_scales, &combined, seq, id, hd);
-                let normed_ffn = layer.post_ffn_norm.forward(&ffn_out);
-                for i in 0..hidden.len() {
-                    hidden[i] = ffn_residual[i] + normed_ffn[i] * layer.layer_scalar;
-                }
-            }
-
-            // PLE residual
-            if let Some(ref ple_s) = ple_slice {
-                if let (Some(ref gate), Some(ref proj), Some(ref norm)) = (
-                    &layer.ple_input_gate,
-                    &layer.ple_projection,
-                    &layer.ple_post_norm,
-                ) {
-                    let ple_dim = ple_s.len() / seq;
-                    let (pg_packed, pg_scales) = gate.gpu_packed();
-                    let (pp_packed, pp_scales) = proj.gpu_packed();
-                    let gate_out = Self::gpu_ternary_mm(
-                        gpu, &pg_packed, &pg_scales, &hidden, seq, hd, ple_dim,
-                    );
-                    let gate_gelu: Vec<f32> = gate_out
-                        .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
-                        .collect();
-                    let mut gated = vec![0.0f32; seq * ple_dim];
-                    for i in 0..seq * ple_dim {
-                        gated[i] = gate_gelu[i] * ple_s[i];
-                    }
-                    let proj_out =
-                        Self::gpu_ternary_mm(gpu, &pp_packed, &pp_scales, &gated, seq, ple_dim, hd);
-                    let ple_final = norm.forward(&proj_out);
+                    let normed_ffn = layer.post_ffn_norm.forward(&expert_outputs);
                     for i in 0..hidden.len() {
-                        hidden[i] += ple_final[i];
+                        hidden[i] = ffn_residual[i] + normed_ffn[i] * layer.layer_scalar;
+                    }
+                } else if let (Some(gate), Some(up), Some(down)) =
+                    (&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down)
+                {
+                    let id = layer.intermediate_dim;
+                    let (g_packed, g_scales) = gate.gpu_packed();
+                    let (u_packed, u_scales) = up.gpu_packed();
+                    let (d_packed, d_scales) = down.gpu_packed();
+                    let gated =
+                        Self::gpu_ternary_mm(gpu, &g_packed, &g_scales, &normed2, seq, hd, id);
+                    let upped =
+                        Self::gpu_ternary_mm(gpu, &u_packed, &u_scales, &normed2, seq, hd, id);
+                    let gated: Vec<f32> = if layer.use_gelu {
+                        gated
+                            .iter()
+                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .collect()
+                    } else {
+                        gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
+                    };
+                    let combined: Vec<f32> = gated
+                        .iter()
+                        .zip(upped.iter())
+                        .map(|(&g, &u)| g * u)
+                        .collect();
+                    let ffn_out =
+                        Self::gpu_ternary_mm(gpu, &d_packed, &d_scales, &combined, seq, id, hd);
+                    let normed_ffn = layer.post_ffn_norm.forward(&ffn_out);
+                    for i in 0..hidden.len() {
+                        hidden[i] = ffn_residual[i] + normed_ffn[i] * layer.layer_scalar;
                     }
                 }
-            }
 
-            if has_blocks {
-                let bi = block_index_of_layer(boundaries, layer_idx);
-                add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
-                if self.is_block_boundary(layer_idx) {
-                    let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
-                    let inter_out = self.inter_block_attention(&hidden, &means, seq);
-                    for i in 0..seq * hd {
-                        hidden[i] += inter_out[i];
+                // PLE residual
+                if let Some(ref ple_s) = ple_slice {
+                    if let (Some(ref gate), Some(ref proj), Some(ref norm)) = (
+                        &layer.ple_input_gate,
+                        &layer.ple_projection,
+                        &layer.ple_post_norm,
+                    ) {
+                        let ple_dim = ple_s.len() / seq;
+                        let (pg_packed, pg_scales) = gate.gpu_packed();
+                        let (pp_packed, pp_scales) = proj.gpu_packed();
+                        let gate_out = Self::gpu_ternary_mm(
+                            gpu, &pg_packed, &pg_scales, &hidden, seq, hd, ple_dim,
+                        );
+                        let gate_gelu: Vec<f32> = gate_out
+                            .iter()
+                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .collect();
+                        let mut gated = vec![0.0f32; seq * ple_dim];
+                        for i in 0..seq * ple_dim {
+                            gated[i] = gate_gelu[i] * ple_s[i];
+                        }
+                        let proj_out = Self::gpu_ternary_mm(
+                            gpu, &pp_packed, &pp_scales, &gated, seq, ple_dim, hd,
+                        );
+                        let ple_final = norm.forward(&proj_out);
+                        for i in 0..hidden.len() {
+                            hidden[i] += ple_final[i];
+                        }
+                    }
+                }
+
+                if has_blocks {
+                    let bi = block_index_of_layer(boundaries, layer_idx);
+                    add_layer_prefix(&mut prefix_sums[bi + 1], &hidden, seq, hd);
+                    if self.is_block_boundary(layer_idx) {
+                        let means = prefix_means(&prefix_sums, bi + 1, seq, hd, lpb);
+                        let inter_out = self.inter_block_attention(&hidden, &means, seq);
+                        for i in 0..seq * hd {
+                            hidden[i] += inter_out[i];
+                        }
                     }
                 }
             }
@@ -1819,7 +1886,7 @@ impl CpuBlockAttnResModel {
 
         // 4. Final norm + LM head (CPU — too large for GPU buffer)
         hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = matmul(&hidden, &self.lm_head, seq, hd, vs);
+        let mut logits = self.head_logits(&hidden, seq);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
@@ -4366,6 +4433,7 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
         hidden_dim: hd,
         vocab_size: vs,
         num_layers: config.num_layers,
+        visits: 1,
         final_logit_softcapping: config.final_logit_softcapping,
 
         // PLE model-level weights

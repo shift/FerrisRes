@@ -128,6 +128,10 @@ pub struct CpuMoELayer {
     pub intermediate_dim: usize,
     pub num_experts: usize,
     pub top_k: usize,
+    /// Divide the selected weights by the top-k sum. The reference trainer
+    /// scales a top-1 expert by its raw softmax probability, so exports of a
+    /// trainer checkpoint set this to false; existing models default to true.
+    pub renormalize_topk: bool,
     pub use_gelu: bool,
 }
 
@@ -161,6 +165,7 @@ impl CpuMoELayer {
             intermediate_dim,
             num_experts,
             top_k,
+            renormalize_topk: true,
             use_gelu: false,
         }
     }
@@ -572,7 +577,7 @@ impl CpuMoELayer {
                 selected[t * tk + k] = indexed[k].0;
                 weights[t * tk + k] = exp_val;
             }
-            if top_sum > 0.0 {
+            if self.renormalize_topk && top_sum > 0.0 {
                 for k in 0..tk.min(ne) {
                     weights[t * tk + k] /= top_sum;
                 }
