@@ -22,6 +22,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -49,7 +50,7 @@ LOG_EVERY = int(os.environ.get("LOG_EVERY", "10"))
 # serving limit is 12 h; leave >1 h for a 250-step checkpoint wait plus export.
 RUN_BUDGET_SEC = float(os.environ.get("RUN_BUDGET_SEC", str(10 * 3600)))
 HARD_STOP_SEC = float(os.environ.get("HARD_STOP_SEC", str(11 * 3600 + 20 * 60)))
-PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "420"))
+PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "900"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -534,15 +535,33 @@ def probe_batch(batch_size):
         cmd += ["--resume", str(resume_path)]
     log(f"PROBE batch-size={batch_size}: " + " ".join(cmd))
     started = time.time()
+    # Read the child through a thread so a deadline kill still leaves the
+    # partial log, and a bytes/str mix cannot abort the summary path.
+    lines = []
+
+    def _pump(stream):
+        for raw in stream:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", "replace")
+            lines.append(clean(raw.rstrip("\n")))
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=ENV
+    )
+    pump = threading.Thread(target=_pump, args=(proc.stdout,), daemon=True)
+    pump.start()
     try:
-        proc = subprocess.run(
-            cmd, env=ENV, capture_output=True, text=True, timeout=PROBE_SECONDS
-        )
-        text = clean(proc.stdout + proc.stderr)
+        proc.wait(timeout=PROBE_SECONDS)
         rc = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        text = clean((exc.stdout or "") + (exc.stderr or ""))
+    except subprocess.TimeoutExpired:
         rc = "timeout"
+        proc.terminate()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    pump.join(10)
+    text = "\n".join(lines)
     (LOG_DIR / f"probe-b{batch_size}.log").write_text(text)
     losses = [row for row in (parse_loss(line) for line in text.splitlines()) if row]
     timings = [row for row in (parse_timing(line) for line in text.splitlines()) if row]
@@ -553,6 +572,8 @@ def probe_batch(batch_size):
         f"probe batch={batch_size} rc={rc} ok={ok} steps={len(timings)} "
         f"s/step={summary['s_per_step']} tokens/s={summary['tokens_per_s']}"
     )
+    if not ok:
+        print(text[-4000:], flush=True)
     return {
         "batch_size": batch_size,
         "rc": rc,
