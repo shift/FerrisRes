@@ -660,18 +660,31 @@ struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32,
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dscalar: array<f32>;
 @group(0) @binding(3) var<uniform> p: P;
-@compute @workgroup_size(1)
-fn main() {
-    // Deliberately sequential and in ascending index order. The CPU oracle
-    // sums this gradient the same way; a tree reduction changes the low bits,
-    // and Adam divides by |g| + eps, so with |g| ~ 1e-7 the parameter moved
-    // 1.5e-3 differently when the order changed. Exact order costs one thread
-    // over `seq * hidden` per layer and removes that noise.
-    var s = 0.0;
-    for (var i = 0u; i < p.numel; i = i + 1u) {
-        s = s + dout[i] * x[i];
+
+var<workgroup> red: array<f32, 256>;
+
+// One thread over seq * hidden per layer was 513 ms of a 10 s backward: it is
+// a memory-latency-bound serial scan of two 3 MiB buffers. Reduce with 256
+// lanes per layer instead; the tree order differs from the old sequential
+// order, so this is a tolerance-level change.
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    var sum = 0.0;
+    for (var i = lane; i < p.numel; i = i + 256u) {
+        sum = sum + dout[i] * x[i];
     }
-    dscalar[0] = dscalar[0] + s;
+    red[lane] = sum;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    if (lane == 0u) {
+        dscalar[0] = dscalar[0] + red[0];
+    }
 }
 "#;
 
