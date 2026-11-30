@@ -137,9 +137,18 @@ enum Commands {
         target_params: Option<usize>,
         #[arg(long, default_value_t = 0.05)]
         target_tolerance: f64,
-        /// Epochs to run from the resume point.
-        #[arg(long, default_value_t = 1)]
+        /// Epochs to run from the resume point. One epoch is one pass over
+        /// the corpus (`ceil(windows / batch_size)` steps). Prefer --tokens for
+        /// unattended runs; an epoch-based schedule larger than the safety cap
+        /// is refused.
+        #[arg(long, default_value_t = 0)]
         epochs: u32,
+        /// Target tokens for this run, over the resume point. Takes precedence
+        /// over --epochs: steps = ceil(tokens / (batch_size * seq_len)). This
+        /// is the knob that keeps a 5M-token job 1,221 steps instead of four
+        /// epochs of a 205M-token shard.
+        #[arg(long)]
+        tokens: Option<u64>,
         /// Windows averaged into one optimizer step.
         #[arg(long, default_value_t = 32)]
         batch_size: u32,
@@ -148,7 +157,9 @@ enum Commands {
         /// Text or JSONL corpus. Required: there is no built-in corpus.
         #[arg(long)]
         data: Option<String>,
-        /// Training-data format: `auto`, `text` or `jsonl` (see `distill`).
+        /// Training-data format: `auto`, `text`, `jsonl` or `tokens`.
+        /// `tokens` reads a packed `shards/*.bin` stream of little-endian
+        /// `u16` ids from `corpus build`, with `--vocab` as the vocabulary.
         #[arg(long, default_value = "auto")]
         data_format: DataFormat,
         /// Chat template for structured examples (see `distill`).
@@ -192,6 +203,17 @@ enum Commands {
         /// Unused unless `--precision ternary`.
         #[arg(long, default_value_t = 64)]
         ternary_group_size: usize,
+        /// Refresh the ternary/bf16 forward copy every N optimizer steps.
+        /// `1` reproduces the historical per-step refresh; the default lets the
+        /// quantised copy lag while the f32 master still receives every
+        /// gradient. The final step always refreshes.
+        #[arg(long, default_value_t = 10)]
+        ternary_refresh_every: u64,
+        /// Where to rebuild the ternary forward copy: `device` (a WGSL pass,
+        /// default, no PCIe readback) or `host` (read the master back and
+        /// quantise on the CPU; the fallback path).
+        #[arg(long, default_value = "device")]
+        ternary_quantise: String,
         /// A HuggingFace `tokenizer.json`. Without it the built-in byte
         /// tokenizer (259 ids) is used. The model vocabulary follows this file.
         #[arg(long)]
@@ -523,6 +545,7 @@ async fn main() -> anyhow::Result<()> {
             target_params,
             target_tolerance,
             epochs,
+            tokens,
             batch_size,
             learning_rate,
             data,
@@ -539,6 +562,8 @@ async fn main() -> anyhow::Result<()> {
             device,
             precision,
             ternary_group_size,
+            ternary_refresh_every,
+            ternary_quantise,
             tokenizer,
         } => {
             cmd_train(
@@ -557,6 +582,7 @@ async fn main() -> anyhow::Result<()> {
                 target_params,
                 target_tolerance,
                 epochs,
+                tokens,
                 batch_size,
                 learning_rate,
                 data,
@@ -573,6 +599,8 @@ async fn main() -> anyhow::Result<()> {
                 device,
                 precision,
                 ternary_group_size,
+                ternary_refresh_every,
+                ternary_quantise,
                 tokenizer,
             )
             .await
@@ -901,6 +929,7 @@ async fn cmd_train(
     target_params: Option<usize>,
     target_tolerance: f64,
     epochs: u32,
+    token_target: Option<u64>,
     batch_size: u32,
     learning_rate: f64,
     data: Option<String>,
@@ -917,6 +946,8 @@ async fn cmd_train(
     device: String,
     precision: String,
     ternary_group_size: usize,
+    ternary_refresh_every: u64,
+    ternary_quantise: String,
     tokenizer_path: Option<String>,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
@@ -944,6 +975,14 @@ async fn cmd_train(
     );
 
     let precision: Precision = precision.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
+    let ternary_quantise_device = match ternary_quantise.as_str() {
+        "device" => true,
+        "host" => false,
+        other => anyhow::bail!(
+            "--ternary-quantise must be `device` or `host`, got {:?}",
+            other
+        ),
+    };
     if precision == Precision::Ternary {
         TernaryConfig::with_group_size(ternary_group_size)
             .validate()
@@ -953,59 +992,104 @@ async fn cmd_train(
         event = "training_precision",
         precision = precision.as_str(),
         ternary_group_size,
-        "Training precision: {} (group size {} for ternary)",
+        ternary_refresh_every,
+        "Training precision: {} (group size {} for ternary, refresh every {} step(s))",
         precision,
-        ternary_group_size
+        ternary_group_size,
+        ternary_refresh_every
     );
 
     let data_path = data
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--data is required: pass a text or JSONL corpus"))?;
 
-    let mut text = String::new();
-    let mut examples = 0usize;
-    for example in load_dataset_with(
-        std::path::Path::new(data_path),
-        data_format,
-        &DatasetOptions::default(),
-    )? {
-        let example = example?;
-        text.push_str(&example.render(chat_template));
-        text.push('\n');
-        examples += 1;
-    }
-    // A 32k BPE corpus cannot be trained with the 259-id byte tokenizer: the ids
-    // would be meaningless and the head would be the wrong size. A supplied
-    // tokenizer.json defines both the ids and the vocabulary.
-    let (tokens, vocab) = match tokenizer_path.as_deref() {
-        Some(path) => {
-            let hf = ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
-                std::path::Path::new(path),
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
-            let v = hf.vocab_size();
-            anyhow::ensure!(
-                v <= 65536,
-                "tokenizer vocabulary {} exceeds the 65536 ids the model head supports",
-                v
-            );
-            info!(
-                event = "hf_tokenizer_used_for_training",
-                path = path,
-                vocab_size = v,
-                "Training ids come from the supplied tokenizer.json"
-            );
-            (hf.encode(&text), v)
+    let resolved_format = data_format
+        .resolve(std::path::Path::new(data_path))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    // A packed `shards/*.bin` file is already a token stream from the corpus
+    // builder; re-tokenizing it would be wrong. The caller declares the
+    // vocabulary the ids were produced with.
+    let (tokens, vocab) = if resolved_format == DataFormat::Tokens {
+        anyhow::ensure!(
+            tokenizer_path.is_none(),
+            "--tokenizer is not used with --data-format tokens: the shard is already tokenized"
+        );
+        anyhow::ensure!(
+            vocab > 0 && vocab <= 65536,
+            "--vocab must be in 1..=65536 with --data-format tokens"
+        );
+        let bytes = std::fs::read(data_path)
+            .map_err(|e| anyhow::anyhow!("read token shard {}: {e}", data_path))?;
+        anyhow::ensure!(
+            bytes.len() % 2 == 0,
+            "token shard {} has an odd byte length {}; expected u16 LE ids",
+            data_path,
+            bytes.len()
+        );
+        let ids: Vec<u32> = bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]) as u32)
+            .collect();
+        anyhow::ensure!(
+            ids.iter().all(|&id| (id as usize) < vocab),
+            "token shard {} holds an id >= --vocab {}",
+            data_path,
+            vocab
+        );
+        info!(
+            event = "packed_token_shard_used_for_training",
+            path = data_path,
+            tokens = ids.len(),
+            vocab,
+            "Training ids come from a packed u16 token shard"
+        );
+        (ids, vocab)
+    } else {
+        let mut text = String::new();
+        let mut examples = 0usize;
+        for example in load_dataset_with(
+            std::path::Path::new(data_path),
+            resolved_format,
+            &DatasetOptions::default(),
+        )? {
+            let example = example?;
+            text.push_str(&example.render(chat_template));
+            text.push('\n');
+            examples += 1;
         }
-        None => (SimpleTokenizer::new().encode(&text), vocab),
+        // A 32k BPE corpus cannot be trained with the 259-id byte tokenizer: the
+        // ids would be meaningless and the head would be the wrong size. A
+        // supplied tokenizer.json defines both the ids and the vocabulary.
+        let (tokens, vocab) = match tokenizer_path.as_deref() {
+            Some(path) => {
+                let hf = ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
+                    std::path::Path::new(path),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+                let v = hf.vocab_size();
+                anyhow::ensure!(
+                    v <= 65536,
+                    "tokenizer vocabulary {} exceeds the 65536 ids the model head supports",
+                    v
+                );
+                info!(
+                    event = "hf_tokenizer_used_for_training",
+                    path = path,
+                    vocab_size = v,
+                    "Training ids come from the supplied tokenizer.json"
+                );
+                (hf.encode(&text), v)
+            }
+            None => (SimpleTokenizer::new().encode(&text), vocab),
+        };
+        info!(
+            event = "tokenized_dataset_examples_tokens",
+            "Tokenized {} example(s) into {} token(s)",
+            examples,
+            tokens.len()
+        );
+        (tokens, vocab)
     };
-
-    info!(
-        event = "tokenized_dataset_examples_tokens",
-        "Tokenized {} example(s) into {} token(s)",
-        examples,
-        tokens.len()
-    );
     if tokens.len() < seq_len + 1 {
         anyhow::bail!(
             "corpus has {} tokens but one window needs {}: pass a longer --data or a smaller --seq-len",
@@ -1124,6 +1208,7 @@ async fn cmd_train(
         seq_len,
         batch_size: batch_size as usize,
         epochs,
+        tokens: token_target,
         learning_rate: learning_rate as f32,
         seed,
         checkpoint_every,
@@ -1132,6 +1217,8 @@ async fn cmd_train(
         log_every,
         precision,
         ternary_group_size,
+        ternary_refresh_every,
+        ternary_quantise_device,
     };
 
     let report = match device.as_str() {

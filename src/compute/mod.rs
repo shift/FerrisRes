@@ -6,6 +6,7 @@ pub mod distributed;
 pub mod hardware;
 pub mod kernels;
 pub mod memory;
+pub mod params_pool;
 pub mod pipeline;
 pub mod transport;
 pub mod turboquant;

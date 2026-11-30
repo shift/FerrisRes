@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{FerrisResError, Result};
 
+use super::checkpoint::{
+    ensure_finite_checkpoint, ensure_finite_loss, ensure_finite_state, ensure_step_finite,
+};
 use super::f32_trainer::{Adam, F32BlockConfig, F32Config, F32Model, Gradients};
 use super::ternary::{self, Precision, TernaryConfig, TernaryTensor};
 
@@ -32,9 +35,17 @@ pub struct TrainOptions {
     pub seq_len: usize,
     /// Windows averaged into a single Adam step.
     pub batch_size: usize,
-    /// Epochs to run *from the resume point*. A fresh run and a resumed run
-    /// therefore both train for this many passes over the data.
+    /// Epochs to run *from the resume point*. One epoch is one pass over the
+    /// corpus: `ceil(windows_per_epoch / batch_size)` optimizer steps, because
+    /// one step consumes `batch_size` windows.
     pub epochs: u32,
+    /// Explicit token target for this run, over the resume point. When set it
+    /// takes precedence over `epochs` and computes
+    /// `ceil(tokens / (batch_size * seq_len))` optimizer steps. This is the
+    /// knob unattended runs should use: `steps` is otherwise a function of the
+    /// corpus size, which made a 5M-token job schedule four epochs of a 205M
+    /// token shard.
+    pub tokens: Option<u64>,
     pub learning_rate: f32,
     pub seed: u64,
     /// Save a checkpoint every N optimizer steps. Zero disables periodic
@@ -52,6 +63,14 @@ pub struct TrainOptions {
     pub precision: Precision,
     /// Weights sharing one ternary scale (64 or 128). Unused for f32/bf16.
     pub ternary_group_size: usize,
+    /// Refresh the shipping-precision forward copy every N optimizer steps.
+    /// `1` reproduces the historical per-step refresh. Larger values let the
+    /// quantised copy lag the f32 master; the STE master still receives every
+    /// gradient. The final step always refreshes.
+    pub ternary_refresh_every: u64,
+    /// Ternary refresh path: quantise on the device (true, default) or read
+    /// the master back and quantise on the host (false, the fallback).
+    pub ternary_quantise_device: bool,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -127,7 +146,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     };
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
-    let total_step = start_step + options.epochs as u64 * windows_per_epoch as u64;
+    let total_step = total_steps(start_step, windows_per_epoch, options)?;
     let before = params_fingerprint(&model);
 
     let mut initial_loss = f32::NAN;
@@ -157,6 +176,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let compute_model = forward_model.as_ref().unwrap_or(&model);
         let should_log =
             options.log_every > 0 && (step % options.log_every == 0 || step == total_step);
+        let capture_norms = options.precision == Precision::Ternary;
         let mut layer_output_norms: Vec<f32> = Vec::new();
 
         for b in 0..options.batch_size {
@@ -167,7 +187,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             let t = std::time::Instant::now();
             let (logits, cache) = compute_model.forward(input);
             ms_forward += t.elapsed().as_secs_f64() * 1e3;
-            if should_log && b + 1 == options.batch_size {
+            if capture_norms && b + 1 == options.batch_size {
                 layer_output_norms = cache
                     .layers
                     .iter()
@@ -179,12 +199,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             // gradient and the logged loss predict two tokens ahead.
             let (loss, d_logits) = F32Model::cross_entropy(&logits, input, cfg.vocab);
             ms_cross_entropy += t.elapsed().as_secs_f64() * 1e3;
-            if !loss.is_finite() {
-                return Err(FerrisResError::Shape(format!(
-                    "non-finite loss at step {}: {}",
-                    step, loss
-                )));
-            }
+            ensure_finite_loss(step, loss)?;
             step_loss += loss;
             let t = std::time::Instant::now();
             let gradients = compute_model.backward(&cache, &d_logits);
@@ -198,6 +213,21 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         }
         final_loss = mean_loss;
 
+        let guard_stats: Vec<(usize, f32, f32)> = layer_output_norms
+            .iter()
+            .enumerate()
+            .map(|(layer, &norm)| (layer, 0.0, norm))
+            .collect();
+        ensure_step_finite(
+            step,
+            mean_loss,
+            if capture_norms {
+                Some(&guard_stats)
+            } else {
+                None
+            },
+        )?;
+
         let t = std::time::Instant::now();
         adam.step(
             &mut model,
@@ -210,14 +240,25 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
         // Refresh the quantised copy from the updated master so the next
         // forward pass sees the optimizer's result (STE, not post-hoc
-        // conversion).
+        // conversion). `--ternary-refresh-every` may let the copy lag.
         if let Some(copy) = forward_model.as_mut() {
-            *copy = precision_copy(&model, options.precision, ternary_config);
+            if should_refresh(step, total_step, options.ternary_refresh_every) {
+                let t = std::time::Instant::now();
+                *copy = precision_copy(&model, options.precision, ternary_config);
+                ms_optimizer += t.elapsed().as_secs_f64() * 1e3;
+            }
         }
 
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
-            save_checkpoint(&options.output, &model, &adam, step, options.precision)?;
+            save_checkpoint(
+                &options.output,
+                &model,
+                &adam,
+                step,
+                mean_loss,
+                options.precision,
+            )?;
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
             tracing::info!(
                 event = "checkpoint_saved_step_path",
@@ -229,7 +270,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
 
         let total_ms = step_started.elapsed().as_secs_f64() * 1e3;
         let tokens = (options.batch_size as u64) * (options.seq_len as u64);
-        if options.log_every > 0 && (step % options.log_every == 0 || step == total_step) {
+        if should_log {
             tracing::info!(
                 event = "train_step_loss",
                 "step {}/{} loss={:.6}",
@@ -271,6 +312,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         &model,
         &adam,
         total_step,
+        final_loss,
         options.precision,
     )?;
 
@@ -294,6 +336,59 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     Ok(report)
 }
 
+/// The GPU loop's `should_refresh`, for the CPU reference path.
+fn should_refresh(step: u64, total_step: u64, refresh_every: u64) -> bool {
+    refresh_every <= 1 || step % refresh_every == 0 || step == total_step
+}
+
+/// An epoch-based run may not silently schedule more than this many optimizer
+/// steps. At the measured 122 s/step that is about 28 days; a run that really
+/// needs more must say so with `--tokens`, which is an explicit target rather
+/// than a side effect of corpus size and batch size.
+pub(crate) const MAX_EPOCH_SCHEDULED_STEPS: u64 = 20_000;
+
+/// Number of optimizer steps this invocation will run.
+///
+/// `--tokens N` is the explicit knob: one step consumes
+/// `batch_size * seq_len` tokens, so `N` tokens is
+/// `ceil(N / (batch_size * seq_len))` steps. Without it, one epoch means one
+/// pass over the corpus (`ceil(windows_per_epoch / batch_size)` steps); the
+/// batch factor is divided out because each step already consumes that many
+/// windows. The old formula multiplied by `batch_size`, which is why a 205M
+/// token shard and `--epochs 1 --batch-size 4` scheduled four epochs.
+pub(crate) fn total_steps(
+    start_step: u64,
+    windows_per_epoch: usize,
+    options: &TrainOptions,
+) -> Result<u64> {
+    let tokens_per_step = (options.batch_size as u64)
+        .saturating_mul(options.seq_len as u64)
+        .max(1);
+    let scheduled = match options.tokens {
+        Some(target) => {
+            if target == 0 {
+                return Err(FerrisResError::Shape("--tokens must be > 0".to_string()));
+            }
+            target.div_ceil(tokens_per_step)
+        }
+        None => {
+            let windows = (options.epochs as u64).saturating_mul(windows_per_epoch as u64);
+            windows.div_ceil(options.batch_size as u64)
+        }
+    };
+    if options.tokens.is_none() && scheduled > MAX_EPOCH_SCHEDULED_STEPS {
+        return Err(FerrisResError::Shape(format!(
+            "refusing an epoch-based run of {} optimizer steps ({} tokens at {} tokens/step); \
+             a run this long is almost certainly a corpus-size accident. Pass --tokens N to \
+             state the target explicitly",
+            scheduled,
+            scheduled.saturating_mul(tokens_per_step),
+            tokens_per_step
+        )));
+    }
+    Ok(start_step.saturating_add(scheduled))
+}
+
 pub(crate) fn validate(options: &TrainOptions, tokens: &[u32]) -> Result<()> {
     if options.seq_len == 0 || options.seq_len > options.config.max_seq {
         return Err(FerrisResError::Shape(format!(
@@ -304,8 +399,10 @@ pub(crate) fn validate(options: &TrainOptions, tokens: &[u32]) -> Result<()> {
     if options.batch_size == 0 {
         return Err(FerrisResError::Shape("batch_size must be > 0".to_string()));
     }
-    if options.epochs == 0 {
-        return Err(FerrisResError::Shape("epochs must be > 0".to_string()));
+    if options.epochs == 0 && options.tokens.is_none() {
+        return Err(FerrisResError::Shape(
+            "pass --tokens N (preferred) or --epochs N: neither was given".to_string(),
+        ));
     }
     if options.config.visits == 0 {
         return Err(FerrisResError::Shape("visits must be > 0".to_string()));
@@ -476,11 +573,16 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
 // The header duplicates `num_layers`/`visits`/`experts`/`tie_embeddings` so a
 // resume refuses a mismatch before it rebuilds a tensor layout.
 
+/// Write a checkpoint only when the loss, every parameter and every Adam
+/// moment are finite. The file is written to a sibling temporary path and
+/// renamed into place, so an abort or a refused write leaves the previous
+/// good checkpoint byte-for-byte intact.
 pub(crate) fn save_checkpoint(
     path: &Path,
     model: &F32Model,
     adam: &Adam,
     step: u64,
+    loss: f32,
     precision: Precision,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -488,39 +590,57 @@ pub(crate) fn save_checkpoint(
             fs::create_dir_all(parent)?;
         }
     }
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
-
-    w.write_all(CHECKPOINT_MAGIC)?;
-    write_u32(&mut w, CHECKPOINT_VERSION)?;
-    write_u64(&mut w, step)?;
-    write_u32(&mut w, precision.code())?;
-    // Architecture metadata. `num_layers` is repeated from the config so a
-    // reader can check it before allocating a tensor layout.
-    write_u64(&mut w, model.config.num_layers as u64)?;
-    write_u64(&mut w, model.config.visits as u64)?;
-    write_u64(&mut w, model.config.experts as u64)?;
-    write_u32(&mut w, u32::from(model.config.tie_embeddings))?;
-    write_config(&mut w, &model.config)?;
-    write_u64(&mut w, model.block_config.num_blocks as u64)?;
-    write_u64(&mut w, model.block_config.layers_per_block as u64)?;
-    write_u64(&mut w, model.block_config.boundary_layers.len() as u64)?;
-    for &boundary in &model.block_config.boundary_layers {
-        write_u64(&mut w, boundary as u64)?;
-    }
-
     let tensors = model.tensors();
-    write_u64(&mut w, tensors.len() as u64)?;
-    for (name, values) in tensors {
-        write_u64(&mut w, name.len() as u64)?;
-        w.write_all(name.as_bytes())?;
-        write_f32_slice(&mut w, values)?;
-    }
+    ensure_finite_checkpoint(step, loss, &tensors, adam)?;
 
-    write_u32(&mut w, adam.t)?;
-    write_f32_slice(&mut w, &adam.m)?;
-    write_f32_slice(&mut w, &adam.v)?;
-    w.flush()?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("checkpoint");
+    let tmp = path.with_file_name(format!(".{}.tmp", file_name));
+
+    let write = |tmp: &Path| -> Result<()> {
+        let file = File::create(tmp)?;
+        let mut w = BufWriter::new(file);
+
+        w.write_all(CHECKPOINT_MAGIC)?;
+        write_u32(&mut w, CHECKPOINT_VERSION)?;
+        write_u64(&mut w, step)?;
+        write_u32(&mut w, precision.code())?;
+        // Architecture metadata. `num_layers` is repeated from the config so a
+        // reader can check it before allocating a tensor layout.
+        write_u64(&mut w, model.config.num_layers as u64)?;
+        write_u64(&mut w, model.config.visits as u64)?;
+        write_u64(&mut w, model.config.experts as u64)?;
+        write_u32(&mut w, u32::from(model.config.tie_embeddings))?;
+        write_config(&mut w, &model.config)?;
+        write_u64(&mut w, model.block_config.num_blocks as u64)?;
+        write_u64(&mut w, model.block_config.layers_per_block as u64)?;
+        write_u64(&mut w, model.block_config.boundary_layers.len() as u64)?;
+        for &boundary in &model.block_config.boundary_layers {
+            write_u64(&mut w, boundary as u64)?;
+        }
+
+        write_u64(&mut w, tensors.len() as u64)?;
+        for (name, values) in &tensors {
+            write_u64(&mut w, name.len() as u64)?;
+            w.write_all(name.as_bytes())?;
+            write_f32_slice(&mut w, values)?;
+        }
+
+        write_u32(&mut w, adam.t)?;
+        write_f32_slice(&mut w, &adam.m)?;
+        write_f32_slice(&mut w, &adam.v)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        Ok(())
+    };
+
+    if let Err(error) = write(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -635,6 +755,10 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Preci
     read_f32_slice(&mut r, &mut v, "adam.v")?;
 
     let adam = Adam { m, v, t: adam_t };
+    // A checkpoint from an older trainer may already contain NaN. Refuse it
+    // here so a resume cannot start from a model that this run's guard would
+    // immediately reject.
+    ensure_finite_state(step, &model.tensors(), &adam)?;
     Ok((model, adam, step, precision))
 }
 
@@ -734,4 +858,79 @@ fn read_f32_slice<R: Read>(r: &mut R, values: &mut [f32], label: &str) -> Result
         *value = read_f32(r)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    fn options(
+        batch_size: usize,
+        seq_len: usize,
+        epochs: u32,
+        tokens: Option<u64>,
+    ) -> TrainOptions {
+        TrainOptions {
+            config: F32Config {
+                hidden: 16,
+                num_layers: 1,
+                num_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 16,
+                intermediate: 32,
+                vocab: 32,
+                max_seq: seq_len,
+                rope_theta: 10_000.0,
+                eps: 1e-6,
+                visits: 1,
+                experts: 1,
+                tie_embeddings: false,
+            },
+            seq_len,
+            batch_size,
+            epochs,
+            tokens,
+            learning_rate: 1e-3,
+            seed: 1,
+            checkpoint_every: 0,
+            output: PathBuf::from("unused.bin"),
+            resume: None,
+            log_every: 0,
+            precision: Precision::F32,
+            ternary_group_size: 64,
+            ternary_refresh_every: 10,
+            ternary_quantise_device: true,
+        }
+    }
+
+    #[test]
+    fn five_million_tokens_is_1221_steps_not_200762() {
+        let steps = total_steps(0, 200_762, &options(4, 1024, 1, Some(5_000_000))).unwrap();
+        assert_eq!(steps, 1_221);
+    }
+
+    #[test]
+    fn one_epoch_divides_the_batch_out_of_the_step_count() {
+        // 80,000 windows at four windows per step is one pass, not four.
+        let steps = total_steps(0, 80_000, &options(4, 1024, 1, None)).unwrap();
+        assert_eq!(steps, 20_000);
+    }
+
+    #[test]
+    fn the_old_four_epoch_schedule_is_refused_without_tokens() {
+        let error = total_steps(0, 200_762, &options(4, 1024, 1, None))
+            .expect_err("the 205M-token one-epoch schedule must be refused");
+        assert!(error.to_string().contains("--tokens"));
+        let steps = total_steps(0, 200_762, &options(4, 1024, 1, Some(5_000_000))).unwrap();
+        assert_eq!(steps, 1_221);
+    }
+
+    #[test]
+    fn an_epoch_run_that_would_take_months_is_refused() {
+        let mut opts = options(1, 1024, 1, None);
+        let error = total_steps(0, 50_000, &opts).expect_err("50k epoch steps must be refused");
+        assert!(error.to_string().contains("--tokens"));
+        opts.tokens = Some(5_000_000);
+        assert_eq!(total_steps(0, 50_000, &opts).unwrap(), 4_883);
+    }
 }

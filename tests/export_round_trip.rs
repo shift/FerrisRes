@@ -54,6 +54,7 @@ fn train_tiny(dir: &Path) -> PathBuf {
         seq_len: 8,
         batch_size: 1,
         epochs: 1,
+        tokens: None,
         learning_rate: 1e-2,
         seed: 7,
         checkpoint_every: 0,
@@ -62,6 +63,8 @@ fn train_tiny(dir: &Path) -> PathBuf {
         log_every: 0,
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
@@ -355,6 +358,7 @@ fn export_refuses_unrepresentable_eps_with_a_named_error() {
         seq_len: 8,
         batch_size: 1,
         epochs: 1,
+        tokens: None,
         learning_rate: 1e-2,
         seed: 3,
         checkpoint_every: 0,
@@ -363,6 +367,8 @@ fn export_refuses_unrepresentable_eps_with_a_named_error() {
         log_every: 0,
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     };
     options.config.eps = 1e-5;
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 3) % 32).collect();
@@ -397,6 +403,7 @@ fn looped_moe_tied_checkpoint_exports_and_loads() {
         seq_len: 8,
         batch_size: 1,
         epochs: 1,
+        tokens: None,
         learning_rate: 1e-2,
         seed: 11,
         checkpoint_every: 0,
@@ -405,6 +412,8 @@ fn looped_moe_tied_checkpoint_exports_and_loads() {
         log_every: 0,
         precision: Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny looped training run");
 
