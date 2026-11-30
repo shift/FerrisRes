@@ -1,9 +1,9 @@
 # Looped inference: memory model and the decisions behind it
 
-Status: **design, adopted in part**. The per-visit KV behaviour described here is
-what the code does today; the shared-across-visits mode is a training-time
-architecture change that this document specifies and that is **not yet
-implemented**.
+Status: **the decode half is implemented; the training half is not.** As of
+`feat/kv-sharing` (`bf48fa2`) the mode exists on the cached prefill/decode path
+with bit-identical per-visit default behaviour. The trainer still runs per-visit
+attention, so a model cannot yet be *trained* shared — see §5a.
 
 This document exists because two separate questions were being answered as one:
 *how much memory does a looped model need at inference*, and *which looped-model
@@ -99,6 +99,26 @@ Acceptance criteria, in order:
 3. A training run at 5–20 M tokens with each mode records validation loss at the
    same visit count, and the delta is reported. Memory without a loss number is
    not a result.
+
+## 5a. What `feat/kv-sharing` actually delivers
+
+Implemented: `KvSharing::{PerVisit, FirstVisitShared}` with `local_window`,
+persisted in the checkpoint, with a named `KvSharingMismatch` on a
+mode that differs from the saved one. Slot count is
+`layers × (1 + local_window)` in shared mode and `layers × visits` per-visit.
+The per-visit default is bit-identical to the pre-change logits (SHA-256 of raw
+f32, verified against the parent commit).
+
+Two limitations, stated because they bound the claim:
+
+1. **The window is per layer, not per visit.** The allocation contract gives one
+   ring per layer, so with `visits > 2` later visits overwrite each other's ring
+   rows within a step. A per-visit window needs
+   `layers × (1 + (visits-1) × local_window)`. A window of 0 is unaffected.
+2. **The trainer is not wired.** Only the cached prefill/decode path consumes a
+   shared cache; `forward()` and `f32_trainer.rs` still run an attention pass per
+   visit. So acceptance criterion 3 — a validation-loss delta at 5–20 M tokens —
+   is **not delivered**, and nothing here is a loss number.
 
 ## 6. Rejected, with reasons
 
