@@ -2,7 +2,7 @@ use crate::autodiff::gpu_ops::TrainOps;
 use crate::autodiff::graph::{ComputationGraph, NodeId, NodeKind};
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
-use crate::compute::kernels::sgemm::SgemmOp;
+use crate::compute::kernels::sgemm4::Sgemm4Op;
 use crate::error::{FerrisResError, Result};
 use std::sync::Arc;
 use wgpu::{Device, Queue};
@@ -243,10 +243,9 @@ pub struct BackwardPass {
     matmul_grad_a_layout: wgpu::BindGroupLayout,
     matmul_grad_b_pipeline: wgpu::ComputePipeline,
     matmul_grad_b_layout: wgpu::BindGroupLayout,
-    /// Register-blocked products for the MatMul node (forward stays in
-    /// `MatMulOp`). The scalar grad_a/grad_b kernels above are kept for
-    /// reference and for the parity tests that name them.
-    sgemm: SgemmOp,
+    /// 4x4-register-blocked products for the MatMul node. Forward stays on the
+    /// 2x2 `MatMulOp`; backward is where the blocked kernel is measured.
+    sgemm: Sgemm4Op,
     softmax_grad_pipeline: wgpu::ComputePipeline,
     softmax_grad_layout: wgpu::BindGroupLayout,
     relu_grad_pipeline: wgpu::ComputePipeline,
@@ -269,7 +268,7 @@ impl BackwardPass {
         );
 
         let elementwise = ElementWiseOp::new(&device, &queue);
-        let sgemm = SgemmOp::new(&device, &queue).expect("SGEMM pipelines");
+        let sgemm = Sgemm4Op::new(&device, &queue).expect("SGEMM4 pipelines");
 
         let matmul_grad_a_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul Grad A Shader"),

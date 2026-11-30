@@ -17,6 +17,7 @@ pub mod prefill_attn;
 pub mod rmsnorm;
 pub mod rope;
 pub mod sgemm;
+pub mod sgemm4;
 pub mod softmax;
 pub mod sparse_ternary;
 pub mod ternary_matmul;
