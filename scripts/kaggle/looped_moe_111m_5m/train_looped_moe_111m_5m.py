@@ -51,6 +51,9 @@ LOG_EVERY = int(os.environ.get("LOG_EVERY", "10"))
 RUN_BUDGET_SEC = float(os.environ.get("RUN_BUDGET_SEC", str(10 * 3600)))
 HARD_STOP_SEC = float(os.environ.get("HARD_STOP_SEC", str(11 * 3600 + 20 * 60)))
 PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "900"))
+# When the token target or the budget asks us to stop, wait at most this long
+# for a periodic checkpoint, then stop on the last one that exists.
+CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -482,12 +485,12 @@ if resume_path is not None:
     except Exception as exc:
         fail("resume", f"cannot read {resume_path}: {exc}")
 
-prior_tokens = int(prior.get("tokens_trained_cumulative", 0)) if prior else 0
-if prior and prior_tokens == 0 and start_step:
-    prior_tokens = start_step * int(prior.get("tokens_per_step", 0))
+# Tokens already *persisted* are the checkpoint's step times that session's
+# tokens/step. The previous run-state may count steps after its last
+# checkpoint; those are retrained and must not be credited twice.
+prior_tokens_per_step = int(prior.get("tokens_per_step", 0)) if prior else 0
 STATE["resume_from"] = str(resume_path) if resume_path else None
 STATE["resume_step"] = start_step
-STATE["prior_tokens"] = prior_tokens
 
 # ---------------------------------------------------------------------------
 # Batch probe: 4, then 2, then 1; the first that trains wins
@@ -598,8 +601,10 @@ if chosen is None:
 STATE["chosen_batch_size"] = chosen
 STATE["chosen_probe"] = next(p for p in probes if p["batch_size"] == chosen)
 tokens_per_step = chosen * SEQ_LEN
+prior_tokens = start_step * (prior_tokens_per_step or tokens_per_step) if start_step else 0
 STATE["tokens_per_step"] = tokens_per_step
-log(f"chosen batch {chosen}: {tokens_per_step} tokens/step")
+STATE["prior_tokens"] = prior_tokens
+log(f"chosen batch {chosen}: {tokens_per_step} tokens/step; {prior_tokens} tokens persisted before this session")
 
 # ---------------------------------------------------------------------------
 # Long run
@@ -631,6 +636,7 @@ train_started = time.time()
 deadline = train_started + RUN_BUDGET_SEC
 hard_deadline = T0 + HARD_STOP_SEC
 budget_reason = None
+stop_deadline = None
 
 proc = subprocess.Popen(
     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=ENV
@@ -685,8 +691,17 @@ with train_log_path.open("w") as lf:
         if stop_requested is None and now >= deadline:
             stop_requested = "session_budget"
             log("session budget reached; waiting for the next checkpoint to stop cleanly")
+        if stop_requested is not None and stop_deadline is None:
+            # A checkpoint can be hours away at 120 s/step. Wait at most
+            # CHECKPOINT_WAIT_SEC for it, then stop on the last one on disk.
+            stop_deadline = now + CHECKPOINT_WAIT_SEC
         if stop_requested and checkpoints and checkpoints[-1]["step"] >= last_step:
             log(f"stopping after checkpoint {checkpoints[-1]['step']} ({stop_requested})")
+            budget_reason = stop_requested
+            proc.terminate()
+            break
+        if stop_requested is not None and stop_deadline is not None and now >= stop_deadline:
+            log(f"no checkpoint within {CHECKPOINT_WAIT_SEC:.0f}s of the stop request; stopping on the last one")
             budget_reason = stop_requested
             proc.terminate()
             break
