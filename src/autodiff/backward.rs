@@ -580,14 +580,15 @@ impl BackwardPass {
                 bind_group_layouts: &[Some(&loss_stats_layout)],
                 immediate_size: 16,
             });
-        let loss_stats_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Loss Stats Pipeline"),
-            layout: Some(&loss_stats_pipeline_layout),
-            module: &loss_stats_shader,
-            entry_point: Some("loss_stats"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let loss_stats_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Loss Stats Pipeline"),
+                layout: Some(&loss_stats_pipeline_layout),
+                module: &loss_stats_shader,
+                entry_point: Some("loss_stats"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
         let loss_grad_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -720,21 +721,29 @@ impl BackwardPass {
         for (output_id, op, inputs) in tape_snapshot.iter().rev() {
             match op {
                 NodeKind::MatMul { m, k, n } => {
-                    let mut enc = self.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_da") },
-                    );
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bwd_split_da"),
+                            });
                     let t = std::time::Instant::now();
-                    self.matmul_grad_a(graph, &mut enc, *output_id, inputs[0], inputs[1], *m, *n, *k)?;
+                    self.matmul_grad_a(
+                        graph, &mut enc, *output_id, inputs[0], inputs[1], *m, *n, *k,
+                    )?;
                     self.queue.submit(std::iter::once(enc.finish()));
                     self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
                     stats.da_ms += t.elapsed().as_secs_f64() * 1e3;
                     stats.da_calls += 1;
 
-                    let mut enc = self.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_dw") },
-                    );
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bwd_split_dw"),
+                            });
                     let t = std::time::Instant::now();
-                    self.matmul_grad_b(graph, &mut enc, inputs[0], inputs[1], *output_id, *m, *k, *n)?;
+                    self.matmul_grad_b(
+                        graph, &mut enc, inputs[0], inputs[1], *output_id, *m, *k, *n,
+                    )?;
                     self.queue.submit(std::iter::once(enc.finish()));
                     self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
                     stats.dw_ms += t.elapsed().as_secs_f64() * 1e3;
@@ -755,9 +764,11 @@ impl BackwardPass {
                         NodeKind::Scale { .. } => "scale",
                         _ => "other",
                     };
-                    let mut enc = self.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_other") },
-                    );
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bwd_split_other"),
+                            });
                     let t = std::time::Instant::now();
                     self.backward_entry(graph, &mut enc, *output_id, op, inputs)?;
                     self.queue.submit(std::iter::once(enc.finish()));

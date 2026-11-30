@@ -36,8 +36,13 @@ fn values(n: usize, seed: u32) -> Vec<f32> {
 }
 
 fn buf(device: &wgpu::Device, queue: &wgpu::Queue, data: &[f32]) -> GpuBuffer {
-    GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(data), Some("sgemm4_test"))
-        .expect("buffer")
+    GpuBuffer::new_device_local(
+        device,
+        queue,
+        bytemuck::cast_slice(data),
+        Some("sgemm4_test"),
+    )
+    .expect("buffer")
 }
 
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, b: &GpuBuffer, len: usize) -> Vec<f32> {
@@ -68,9 +73,15 @@ fn run_case(
         label: Some("sgemm4_parity_old"),
     });
     match product {
-        "nn" => old.dispatch_nn(&mut enc, &a_g, &b_g, &old_c, m, k, n).unwrap(),
-        "nt" => old.dispatch_nt(&mut enc, &a_g, &b_g, &old_c, m, k, n).unwrap(),
-        "tn" => old.dispatch_tn(&mut enc, &a_g, &b_g, &old_c, m, k, n).unwrap(),
+        "nn" => old
+            .dispatch_nn(&mut enc, &a_g, &b_g, &old_c, m, k, n)
+            .unwrap(),
+        "nt" => old
+            .dispatch_nt(&mut enc, &a_g, &b_g, &old_c, m, k, n)
+            .unwrap(),
+        "tn" => old
+            .dispatch_tn(&mut enc, &a_g, &b_g, &old_c, m, k, n)
+            .unwrap(),
         _ => unreachable!(),
     }
     queue.submit(std::iter::once(enc.finish()));
@@ -79,9 +90,15 @@ fn run_case(
         label: Some("sgemm4_parity_new"),
     });
     match product {
-        "nn" => new.dispatch_nn(&mut enc, &a_g, &b_g, &new_c, m, k, n).unwrap(),
-        "nt" => new.dispatch_nt(&mut enc, &a_g, &b_g, &new_c, m, k, n).unwrap(),
-        "tn" => new.dispatch_tn(&mut enc, &a_g, &b_g, &new_c, m, k, n).unwrap(),
+        "nn" => new
+            .dispatch_nn(&mut enc, &a_g, &b_g, &new_c, m, k, n)
+            .unwrap(),
+        "nt" => new
+            .dispatch_nt(&mut enc, &a_g, &b_g, &new_c, m, k, n)
+            .unwrap(),
+        "tn" => new
+            .dispatch_tn(&mut enc, &a_g, &b_g, &new_c, m, k, n)
+            .unwrap(),
         _ => unreachable!(),
     }
     queue.submit(std::iter::once(enc.finish()));
