@@ -1,0 +1,16 @@
+{
+  "id": "sectionme/ferrisres-looped-moe-111m-5m",
+  "title": "FerrisRes looped MoE 111M 5M tokens",
+  "code_file": "train_looped_moe_111m_5m.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "sectionme/ferrisres-corpus-208m-32k"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
