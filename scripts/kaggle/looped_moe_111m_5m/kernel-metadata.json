@@ -1,5 +1,5 @@
 {
-  "id": "sectionme/ferrisres-looped-moe-111m-5m",
+  "id": "sectionme/ferrisres-looped-moe-111m-5m-tokens",
   "title": "FerrisRes looped MoE 111M 5M tokens",
   "code_file": "train_looped_moe_111m_5m.py",
   "language": "python",
