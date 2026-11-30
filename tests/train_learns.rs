@@ -50,6 +50,7 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         seq_len: 16,
         batch_size: 1,
         epochs,
+        tokens: None,
         learning_rate: 1e-2,
         seed: 42,
         checkpoint_every: 0,
@@ -58,6 +59,8 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         log_every: 0,
         precision: ferrisres::training::ternary::Precision::F32,
         ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     }
 }
 
@@ -93,6 +96,84 @@ fn train_loop_reduces_loss_and_changes_parameters() {
 }
 
 #[test]
+fn ternary_refresh_every_lags_the_copy_but_still_trains() {
+    use ferrisres::training::ternary::Precision;
+
+    let output_a = temp_checkpoint("ternary-refresh-1");
+    let mut every_step = options(20, output_a.clone());
+    every_step.precision = Precision::Ternary;
+    every_step.ternary_refresh_every = 1;
+    let a = run(&every_step, &fixed_tokens()).expect("refresh-every-1 run failed");
+
+    let output_b = temp_checkpoint("ternary-refresh-10");
+    let mut lagging = options(20, output_b.clone());
+    lagging.precision = Precision::Ternary;
+    lagging.ternary_refresh_every = 10;
+    let b = run(&lagging, &fixed_tokens()).expect("refresh-every-10 run failed");
+
+    // The first step reads the copy built at construction, so the refresh
+    // cadence cannot change the first loss.
+    assert_eq!(
+        a.initial_loss.to_bits(),
+        b.initial_loss.to_bits(),
+        "refresh cadence changed the first step, which it must not"
+    );
+    assert!(b.final_loss.is_finite());
+    assert!(b.params_changed, "the lagging run moved no parameter");
+    // Lagging the quantised copy must not stop the run from learning.
+    assert!(
+        b.final_loss < b.initial_loss,
+        "loss rose with refresh_every=10: initial={} final={}",
+        b.initial_loss,
+        b.final_loss
+    );
+
+    let _ = std::fs::remove_dir_all(output_a.parent().expect("checkpoint has a parent"));
+    let _ = std::fs::remove_dir_all(output_b.parent().expect("checkpoint has a parent"));
+}
+
+#[test]
+fn divergence_aborts_with_named_error_and_keeps_last_finite_checkpoint() {
+    use ferrisres::training::export::read_checkpoint;
+
+    let output = temp_checkpoint("divergence");
+    let first = run(&options(5, output.clone()), &fixed_tokens()).expect("first run failed");
+    assert_eq!(first.total_step, 5);
+    let before = read_checkpoint(&output).expect("first checkpoint must be readable");
+    assert_eq!(before.step, 5, "first run should checkpoint at step 5");
+
+    // Resume with an infinite learning rate. The first optimizer update after
+    // the resume produces non-finite parameters (or a non-finite loss on the
+    // following step), whichever the guard sees first. Both are divergence.
+    let mut diverging = options(50, output.clone());
+    diverging.resume = Some(output.clone());
+    diverging.checkpoint_every = 1;
+    diverging.learning_rate = f32::INFINITY;
+
+    let error = run(&diverging, &fixed_tokens()).expect_err("infinite LR must diverge");
+    let text = error.to_string();
+    assert!(
+        text.contains("training diverged"),
+        "expected a named TrainingDiverged error, got: {text}"
+    );
+
+    let after = read_checkpoint(&output).expect("last good checkpoint must remain readable");
+    assert_eq!(
+        after.step, before.step,
+        "the diverged run overwrote the last finite checkpoint"
+    );
+    assert!(
+        after
+            .tensors
+            .iter()
+            .all(|(_, values)| values.iter().all(|value| value.is_finite())),
+        "the surviving checkpoint contains a non-finite parameter"
+    );
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+#[test]
 fn resume_restores_the_recorded_step() {
     let output = temp_checkpoint("resume");
     let first = run(&options(5, output.clone()), &fixed_tokens()).expect("first run failed");
@@ -103,6 +184,9 @@ fn resume_restores_the_recorded_step() {
     // Batch of two exercises gradient accumulation, which a single-window
     // step never reaches.
     resumed_options.batch_size = 2;
+    // Five steps of two 16-token windows each. Using --tokens also exercises
+    // the explicit knob: 160 / (2 * 16) = 5 steps from the resume point.
+    resumed_options.tokens = Some(160);
     let resumed = run(&resumed_options, &fixed_tokens()).expect("resume failed");
 
     println!(

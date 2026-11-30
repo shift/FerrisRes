@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use wgpu::{BindGroupLayout, BufferDescriptor, BufferUsages, ComputePipeline, Device, Queue};
+use wgpu::{BindGroupLayout, ComputePipeline, Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
 use crate::error::Result;
@@ -124,17 +124,21 @@ fn grid(groups: u32) -> (u32, u32) {
 // ---------------------------------------------------------------------------
 
 const RMSNORM_FWD: &str = r#"
-struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+// `grid_x` flattens the 2-D workgroup grid: a row index above 65,535 (seq
+// 8192 x 12 KV heads = 98,304) cannot be dispatched in one dimension, so the
+// host folds it and this shader recovers the row.
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> y: array<f32>;
 @group(0) @binding(2) var<uniform> p: P;
 var<workgroup> sh: array<f32, 256>;
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * p.grid_x + wg.x;
     let c = lid.x;
     var ss = 0.0;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let v = x[row.x * p.dim + i];
+        let v = x[row * p.dim + i];
         ss = ss + v * v;
     }
     sh[c] = ss;
@@ -147,14 +151,14 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row
     }
     let inv = inverseSqrt(sh[0] / f32(p.dim) + p.eps);
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         y[idx] = x[idx] * inv;
     }
 }
 "#;
 
 const RMSNORM_BWD: &str = r#"
-struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> dy: array<f32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dx: array<f32>;
@@ -164,12 +168,13 @@ var<workgroup> sdx: array<f32, 256>;
 var<workgroup> inv_shared: f32;
 var<workgroup> c_shared: f32;
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * p.grid_x + wg.x;
     let c = lid.x;
     var a = 0.0;
     var b = 0.0;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         let v = x[idx];
         a = a + v * v;
         b = b + dy[idx] * v;
@@ -196,7 +201,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row
     let inv = inv_shared;
     let cc = c_shared;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         dx[idx] = dx[idx] + inv * dy[idx] - cc * x[idx];
     }
 }
@@ -389,53 +394,61 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(2) var<storage, read> v: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @group(0) @binding(4) var<uniform> p: P;
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = gid.x;
-    let h = gid.y;
+
+// One workgroup per (t, h), 64 lanes. The QK dot and the weighted V sum are
+// reductions over d, so every lane owns a strided slice of d; earlier versions
+// ran the whole row on one invocation, which left 63 of 64 lanes idle at seq
+// 1024. `scores` holds the normalised row so the V pass reads it instead of
+// recomputing the dot a third time.
+var<workgroup> scores: array<f32, 8192>;
+var<workgroup> red: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
     let base = (t * p.heads + h) * p.head_dim;
-    var mx = -1.0e30;
+
     for (var s = 0u; s <= t; s = s + 1u) {
         let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + q[base + d] * k[kb + d];
+        var partial = 0.0;
+        for (var d = lane; d < p.head_dim; d = d + 64u) {
+            partial = partial + q[base + d] * k[kb + d];
         }
-        mx = max(mx, dot * p.scale);
-    }
-    var sum = 0.0;
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + q[base + d] * k[kb + d];
+        red[lane] = partial;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
         }
-        sum = sum + exp(dot * p.scale - mx);
+        if (lane == 0u) { scores[s] = red[0] * p.scale; }
+        workgroupBarrier();
     }
-    // The dot product is loop-invariant in `d`. Computing it inside the
-    // output-dimension loop made this pass O(seq * head_dim^2) instead of
-    // O(seq * head_dim); at head_dim 64 that is 64x the work and was ~8 of the
-    // 10 seconds in a forward step. Accumulate into a per-lane array (the
-    // largest head_dim in the models is 256) so the `s` reduction order is
-    // unchanged.
-    var acc: array<f32, 256>;
-    for (var d = 0u; d < p.head_dim; d = d + 1u) {
-        acc[d] = 0.0;
-    }
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var i = 0u; i < p.head_dim; i = i + 1u) {
-            dot = dot + q[base + i] * k[kb + i];
+
+    if (lane == 0u) {
+        var mx = -1.0e30;
+        for (var s = 0u; s <= t; s = s + 1u) { mx = max(mx, scores[s]); }
+        var sum = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let e = exp(scores[s] - mx);
+            scores[s] = e;
+            sum = sum + e;
         }
-        let prob = exp(dot * p.scale - mx) / sum;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            acc[d] = acc[d] + prob * v[kb + d];
-        }
+        for (var s = 0u; s <= t; s = s + 1u) { scores[s] = scores[s] / sum; }
     }
-    for (var d = 0u; d < p.head_dim; d = d + 1u) {
-        out[base + d] = acc[d];
+    workgroupBarrier();
+
+    for (var d = lane; d < p.head_dim; d = d + 64u) {
+        var acc = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            acc = acc + scores[s] * v[kb + d];
+        }
+        out[base + d] = acc;
     }
 }
 "#;
@@ -450,6 +463,14 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(5) var<storage, read_write> probs: array<f32>;
 @group(0) @binding(6) var<storage, read_write> ds: array<f32>;
 @group(0) @binding(7) var<uniform> p: P;
+
+// One workgroup per (t, h). QK scores and the DO*V dots are reductions over d,
+// so all 64 lanes work; only the row scalars (max, sum, weighted) stay on
+// lane 0. The previous version computed both dots on one invocation, twice for
+// QK, which is what made backward the largest phase.
+var<workgroup> probs_s: array<f32, 8192>;
+var<workgroup> red: array<f32, 64>;
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = wid.x;
@@ -458,64 +479,72 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (t >= p.seq || h >= p.heads) { return; }
     let base = (t * p.heads + h) * p.head_dim;
     let row = (h * p.seq + t) * p.seq;
-    // `probs` and `ds` are shared by the whole row, and computing them needs
-    // the QK and DO*V dots (reductions over d), so one lane computes them
-    // exactly as the previous single-invocation kernel did: the s order and
-    // the d order are unchanged. The other lanes wait at the barrier.
+
+    // Pass 1: raw QK scores, then normalise on lane 0.
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var partial = 0.0;
+        for (var d = lane; d < p.head_dim; d = d + 64u) {
+            partial = partial + q[base + d] * k[kb + d];
+        }
+        red[lane] = partial;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        if (lane == 0u) { probs_s[s] = red[0] * p.scale; }
+        workgroupBarrier();
+    }
     if (lane == 0u) {
         var mx = -1.0e30;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + q[base + d] * k[kb + d];
-            }
-            mx = max(mx, dot * p.scale);
-        }
-        // Keep the unnormalised exp values in `probs` so the next pass does
-        // not recompute the QK dot. Dividing `e` by `sum` gives the same f32
-        // value as the old `exp(dot * scale - mx) / sum`.
+        for (var s = 0u; s <= t; s = s + 1u) { mx = max(mx, probs_s[s]); }
         var sum = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + q[base + d] * k[kb + d];
-            }
-            let e = exp(dot * p.scale - mx);
-            probs[row + s] = e;
+            let e = exp(probs_s[s] - mx);
+            probs_s[s] = e;
             sum = sum + e;
         }
-        // First pass: normalise p, and accumulate sum_s(p * dp) for the
-        // softmax Jacobian. `ds` temporarily holds dp, so the second pass does
-        // not recompute the DO*V dot either. Both keep the same s order and
-        // therefore the same f32 result as before.
-        var weighted = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            let prob = probs[row + s] / sum;
-            probs[row + s] = prob;
-            var dpv = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dpv = dpv + dout[base + d] * v[kb + d];
-            }
-            ds[row + s] = dpv;
-            weighted = weighted + prob * dpv;
+            probs_s[s] = probs_s[s] / sum;
+            probs[row + s] = probs_s[s];
         }
-        for (var s = 0u; s <= t; s = s + 1u) {
-            ds[row + s] = probs[row + s] * (ds[row + s] - weighted);
-        }
-        for (var s = t + 1u; s < p.seq; s = s + 1u) {
-            probs[row + s] = 0.0;
-            ds[row + s] = 0.0;
-        }
+        for (var s = t + 1u; s < p.seq; s = s + 1u) { probs[row + s] = 0.0; }
     }
     workgroupBarrier();
+
+    // Pass 2: dpv[s] = dout . v[s], reduced over d, kept in ds for pass 3.
+    for (var s = 0u; s <= t; s = s + 1u) {
+        let kb = (s * p.heads + h) * p.head_dim;
+        var partial = 0.0;
+        for (var d = lane; d < p.head_dim; d = d + 64u) {
+            partial = partial + dout[base + d] * v[kb + d];
+        }
+        red[lane] = partial;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        if (lane == 0u) { ds[row + s] = red[0]; }
+        workgroupBarrier();
+    }
     storageBarrier();
-    // dq[t,h,d] only sums over s, so every lane owns a distinct d. Chunking
-    // by 64 keeps head_dim 128/256 correct without truncating any dimension.
-    // The s order is the same as the old per-lane loop, so each output element
-    // is bit-comparable with the previous kernel.
+    if (lane == 0u) {
+        var weighted = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) { weighted = weighted + probs_s[s] * ds[row + s]; }
+        for (var s = 0u; s <= t; s = s + 1u) {
+            ds[row + s] = probs_s[s] * (ds[row + s] - weighted);
+        }
+        for (var s = t + 1u; s < p.seq; s = s + 1u) { ds[row + s] = 0.0; }
+    }
+    storageBarrier();
+
+    // Pass 3: dq[t,h,d] = sum_s ds[t,s] * scale * k[s,h,d].
     for (var d = lane; d < p.head_dim; d = d + 64u) {
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
@@ -582,20 +611,34 @@ const EMBEDDING_BWD: &str = r#"
 struct P { seq: u32, vocab: u32, hidden: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> ids: array<u32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dtable: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dtable: array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> p: P;
+
+// Scatter, not gather. The old kernel dispatched over the whole vocab x hidden
+// table (25.2M elements) and looped over all seq tokens inside each element:
+// 25.8 billion comparisons per step at seq 1024. Scatter each token position
+// once and add into the table with a CAS float atomic. Duplicate tokens in the
+// window therefore accumulate instead of racing.
+fn atomic_add_f32(idx: u32, value: f32) {
+    var old = atomicLoad(&dtable[idx]);
+    loop {
+        let current = bitcast<f32>(old);
+        let next = bitcast<u32>(current + value);
+        let result = atomicCompareExchangeWeak(&dtable[idx], old, next);
+        if (result.exchanged) { break; }
+        old = result.old_value;
+    }
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let total = p.vocab * p.hidden;
+    let total = p.seq * p.hidden;
     let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
     if (i >= total) { return; }
-    let v = i / p.hidden;
+    let t = i / p.hidden;
     let d = i % p.hidden;
-    var s = 0.0;
-    for (var t = 0u; t < p.seq; t = t + 1u) {
-        if (ids[t] == v) { s = s + dout[t * p.hidden + d]; }
-    }
-    dtable[i] = dtable[i] + s;
+    let v = ids[t];
+    atomic_add_f32(v * p.hidden + d, dout[i]);
 }
 "#;
 
@@ -865,11 +908,14 @@ pub struct TrainOps {
     tied_head_fwd: Kernel,
     tied_head_grad_a: Kernel,
     tied_head_grad_b: Kernel,
+    params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl TrainOps {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
         let d = device.as_ref();
+        let params_pool = crate::compute::params_pool::ParamsPool::new(&device, &queue, 32, 4096)
+            .expect("train ops params pool");
         Self {
             rmsnorm_fwd: kernel(
                 d,
@@ -1083,6 +1129,7 @@ impl TrainOps {
             ),
             device,
             queue,
+            params_pool,
         }
     }
 
@@ -1091,17 +1138,7 @@ impl TrainOps {
     }
 
     fn params(&self, bytes: &[u8]) -> GpuBuffer {
-        let size = bytes.len().max(16);
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("train_op_params"),
-            size: size as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut padded = bytes.to_vec();
-        padded.resize(size, 0);
-        self.queue.write_buffer(&buffer, 0, &padded);
-        GpuBuffer::from_existing(buffer, size)
+        self.params_pool.write(bytes)
     }
 
     fn dispatch(
@@ -1162,15 +1199,9 @@ impl TrainOps {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        let p = params_rms(dim, rows, eps);
-        self.dispatch(
-            &self.rmsnorm_fwd,
-            enc,
-            &[x, y],
-            &p,
-            rows * dim,
-            (rows, 1, 1),
-        )
+        let (gx, gy) = grid(rows);
+        let p = params_rms(dim, rows, eps, gx);
+        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (gx, gy, 1))
     }
 
     pub fn rmsnorm_backward(
@@ -1183,14 +1214,15 @@ impl TrainOps {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        let p = params_rms(dim, rows, eps);
+        let (gx, gy) = grid(rows);
+        let p = params_rms(dim, rows, eps, gx);
         self.dispatch(
             &self.rmsnorm_bwd,
             enc,
             &[dy, x, dx],
             &p,
             rows * dim,
-            (rows, 1, 1),
+            (gx, gy, 1),
         )
     }
 
@@ -1480,7 +1512,7 @@ impl TrainOps {
         vocab: u32,
         hidden: u32,
     ) -> Result<()> {
-        let total = vocab * hidden;
+        let total = seq * hidden;
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_emb(seq, vocab, hidden, gx);
@@ -1768,11 +1800,15 @@ fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
     .concat()
 }
 
-fn params_rms(dim: u32, rows: u32, eps: f32) -> Vec<u8> {
+fn params_rms(dim: u32, rows: u32, eps: f32, grid_x: u32) -> Vec<u8> {
     [
         dim.to_le_bytes(),
         rows.to_le_bytes(),
         eps.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
         0u32.to_le_bytes(),
     ]
     .concat()
@@ -1868,6 +1904,29 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{grid, MAX_WORKGROUPS};
+
+    /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
+    /// the 65,535-per-dimension cap. Folding over two dimensions must cover
+    /// every row exactly once.
+    #[test]
+    fn rmsnorm_rows_above_the_grid_cap_fold_into_two_dimensions() {
+        let rows = 8192u32 * 12;
+        assert!(rows > MAX_WORKGROUPS);
+        let (gx, gy) = grid(rows);
+        assert_eq!(gx, MAX_WORKGROUPS);
+        assert_eq!(gy, 2);
+        let mut seen = vec![false; rows as usize];
+        for y in 0..gy {
+            for x in 0..gx {
+                let row = y * gx + x;
+                if row < rows {
+                    assert!(!seen[row as usize], "row {row} dispatched twice");
+                    seen[row as usize] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "some rows were never dispatched");
+    }
 
     #[test]
     fn grid_arithmetic_covers_every_element() {

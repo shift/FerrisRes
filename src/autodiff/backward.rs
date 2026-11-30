@@ -2,6 +2,7 @@ use crate::autodiff::gpu_ops::TrainOps;
 use crate::autodiff::graph::{ComputationGraph, NodeId, NodeKind};
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
+use crate::compute::kernels::sgemm::SgemmOp;
 use crate::error::{FerrisResError, Result};
 use std::sync::Arc;
 use wgpu::{Device, Queue};
@@ -229,6 +230,10 @@ pub struct BackwardPass {
     matmul_grad_a_layout: wgpu::BindGroupLayout,
     matmul_grad_b_pipeline: wgpu::ComputePipeline,
     matmul_grad_b_layout: wgpu::BindGroupLayout,
+    /// Register-blocked products for the MatMul node (forward stays in
+    /// `MatMulOp`). The scalar grad_a/grad_b kernels above are kept for
+    /// reference and for the parity tests that name them.
+    sgemm: SgemmOp,
     softmax_grad_pipeline: wgpu::ComputePipeline,
     softmax_grad_layout: wgpu::BindGroupLayout,
     relu_grad_pipeline: wgpu::ComputePipeline,
@@ -251,6 +256,7 @@ impl BackwardPass {
         );
 
         let elementwise = ElementWiseOp::new(&device, &queue);
+        let sgemm = SgemmOp::new(&device, &queue).expect("SGEMM pipelines");
 
         let matmul_grad_a_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul Grad A Shader"),
@@ -493,6 +499,7 @@ impl BackwardPass {
             matmul_grad_a_layout,
             matmul_grad_b_pipeline,
             matmul_grad_b_layout,
+            sgemm,
             softmax_grad_pipeline,
             softmax_grad_layout,
             relu_grad_pipeline,
@@ -613,83 +620,25 @@ impl BackwardPass {
                 let a_id = inputs[0];
                 let b_id = inputs[1];
 
-                let (grad_buf, _grad_size) = Self::node_grad_info(graph, output_id)?;
-                let (a_buf, _) = Self::node_buf_info(graph, a_id)?;
-                let (a_grad, _) = Self::node_grad_info(graph, a_id)?;
-                let (b_buf, _) = Self::node_buf_info(graph, b_id)?;
-                let (b_grad, _) = Self::node_grad_info(graph, b_id)?;
+                let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
+                let (a_buf, a_size) = Self::node_buf_info(graph, a_id)?;
+                let (a_grad, a_grad_size) = Self::node_grad_info(graph, a_id)?;
+                let (b_buf, b_size) = Self::node_buf_info(graph, b_id)?;
+                let (b_grad, b_grad_size) = Self::node_grad_info(graph, b_id)?;
+                let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
+                let a_ref = GpuBuffer::from_existing(a_buf, a_size);
+                let a_grad_ref = GpuBuffer::from_existing(a_grad, a_grad_size);
+                let b_ref = GpuBuffer::from_existing(b_buf, b_size);
+                let b_grad_ref = GpuBuffer::from_existing(b_grad, b_grad_size);
 
-                // 8x8 workgroup: `gid.y` is the column, so a 1-D 64-thread
-                // group left every column but 0 unwritten.
-                let wg_x = (*m + 7) / 8;
-                let wg_y = (*k + 7) / 8;
-
-                let bg_a = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("MatMul Grad A Bind Group"),
-                    layout: &self.matmul_grad_a_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: grad_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: b_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: a_grad.as_entire_binding(),
-                        },
-                    ],
-                });
-
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("MatMul Grad A"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.matmul_grad_a_pipeline);
-                pass.set_bind_group(0, &bg_a, &[]);
-                pass.set_immediates(
-                    0,
-                    &[m.to_le_bytes(), k.to_le_bytes(), n.to_le_bytes()].concat(),
-                );
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-                drop(pass);
-
-                let wg_x_b = (*k + 7) / 8;
-                let wg_y_b = (*n + 7) / 8;
-
-                let bg_b = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("MatMul Grad B Bind Group"),
-                    layout: &self.matmul_grad_b_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: a_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: grad_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: b_grad.as_entire_binding(),
-                        },
-                    ],
-                });
-
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("MatMul Grad B"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.matmul_grad_b_pipeline);
-                pass.set_bind_group(0, &bg_b, &[]);
-                pass.set_immediates(
-                    0,
-                    &[m.to_le_bytes(), k.to_le_bytes(), n.to_le_bytes()].concat(),
-                );
-                pass.dispatch_workgroups(wg_x_b, wg_y_b, 1);
-                drop(pass);
+                // dA[m,k] = dC[m,n] . W[k,n]^T. The weight is stored [out, in],
+                // so this is the transposed-B product.
+                self.sgemm
+                    .dispatch_nt(encoder, &grad_ref, &b_ref, &a_grad_ref, *m, *n, *k)?;
+                // dW[k,n] = A[m,k]^T . dC[m,n]: the reduction runs over rows
+                // of both operands, which the TN product handles.
+                self.sgemm
+                    .dispatch_tn(encoder, &a_ref, &grad_ref, &b_grad_ref, *m, *k, *n)?;
 
                 tracing::debug!(
                     event = "backward_matmul_grad_done_m_k",

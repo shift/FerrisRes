@@ -143,6 +143,10 @@ pub enum DataFormat {
     Text,
     /// One JSON object per line.
     Jsonl,
+    /// Little-endian `u16` token ids, as written by `corpus build` under
+    /// `shards/`. No tokenizer is applied: the caller supplies the vocabulary
+    /// the ids were produced with.
+    Tokens,
 }
 
 impl DataFormat {
@@ -168,6 +172,7 @@ impl DataFormat {
         match self {
             DataFormat::Auto => match ext.as_str() {
                 "jsonl" | "json" => Ok(DataFormat::Jsonl),
+                "bin" => Ok(DataFormat::Tokens),
                 _ => Ok(DataFormat::Text),
             },
             other => Ok(other),
@@ -180,6 +185,7 @@ impl DataFormat {
             DataFormat::Auto => "auto",
             DataFormat::Text => "text",
             DataFormat::Jsonl => "jsonl",
+            DataFormat::Tokens => "tokens",
         }
     }
 }
@@ -192,8 +198,9 @@ impl FromStr for DataFormat {
             "auto" => Ok(DataFormat::Auto),
             "text" | "txt" | "raw" => Ok(DataFormat::Text),
             "jsonl" => Ok(DataFormat::Jsonl),
+            "tokens" | "bin" | "packed" => Ok(DataFormat::Tokens),
             other => Err(format!(
-                "unknown data format `{}`; expected one of: auto, text, jsonl",
+                "unknown data format `{}`; expected one of: auto, text, jsonl, tokens",
                 other
             )),
         }
@@ -561,6 +568,15 @@ pub fn load_dataset_with(
         })?;
 
     let inner = match format {
+        DataFormat::Tokens => {
+            return Err(DatasetError::InvalidExample {
+                line: 0,
+                message: format!(
+                    "`{}` is a packed token shard; read it with `train --data-format tokens`",
+                    path.display()
+                ),
+            })
+        }
         DataFormat::Auto => unreachable!("resolve() never returns Auto"),
         DataFormat::Text => {
             let mut text = String::new();

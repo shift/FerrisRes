@@ -37,6 +37,16 @@ pub enum FerrisResError {
     /// different architecture.
     #[error("kv sharing mismatch: {0}")]
     KvSharingMismatch(String),
+
+    /// Training produced a non-finite metric. This is a terminal condition:
+    /// the run stops here rather than spending more compute on a model whose
+    /// loss or activations already contain NaN or infinity.
+    #[error("training diverged at step {step}: {metric} = {value}")]
+    TrainingDiverged {
+        step: u64,
+        metric: String,
+        value: f32,
+    },
 }
 
 impl From<std::io::Error> for FerrisResError {

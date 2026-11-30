@@ -16,9 +16,11 @@ pub mod paged_attention;
 pub mod prefill_attn;
 pub mod rmsnorm;
 pub mod rope;
+pub mod sgemm;
 pub mod softmax;
 pub mod sparse_ternary;
 pub mod ternary_matmul;
+pub mod ternary_quantise;
 pub mod tome_merge;
 pub mod turboquant_kernels;
 
