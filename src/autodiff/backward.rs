@@ -221,6 +221,19 @@ fn loss_grad(
 }
 "#;
 
+/// Wall-clock split of one profiling backward pass. Times include the
+/// per-op submit/poll overhead, so they compare products against each other
+/// rather than predicting a normal step exactly.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackwardSplit {
+    pub da_ms: f64,
+    pub dw_ms: f64,
+    pub other_ms: f64,
+    pub da_calls: usize,
+    pub dw_calls: usize,
+    pub other_calls: usize,
+}
+
 pub struct BackwardPass {
     device: Arc<Device>,
     #[allow(dead_code)]
@@ -558,6 +571,81 @@ impl BackwardPass {
         Ok(())
     }
 
+    /// Profile one backward pass by submitting each product separately and
+    /// waiting for it, so `dA` and `dW` are attributed rather than summed.
+    ///
+    /// This is deliberately slow (one submit/poll per op) and is only used on
+    /// the first step when `FERRISRES_PROFILE_BWD_SPLIT` is set. It computes the
+    /// same gradients as [`Self::run`].
+    pub fn profile_split(
+        &self,
+        graph: &mut ComputationGraph,
+        loss_id: NodeId,
+    ) -> Result<BackwardSplit> {
+        let mut stats = BackwardSplit::default();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bwd_split_zero"),
+            });
+        graph.zero_all_grads(&mut enc)?;
+        let loss_node = graph
+            .get_node(loss_id)
+            .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", loss_id)))?;
+        self.elementwise.dispatch_scale(
+            &mut enc,
+            &loss_node.grad,
+            &loss_node.grad,
+            1.0,
+            loss_node.buf.size() as u32 / std::mem::size_of::<f32>() as u32,
+        )?;
+        self.queue.submit(std::iter::once(enc.finish()));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+        let tape_snapshot: Vec<(NodeId, NodeKind, Vec<NodeId>)> = graph
+            .tape()
+            .iter()
+            .map(|e| (e.output_id(), e.op().clone(), e.inputs().to_vec()))
+            .collect();
+        for (output_id, op, inputs) in tape_snapshot.iter().rev() {
+            match op {
+                NodeKind::MatMul { m, k, n } => {
+                    let mut enc = self.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_da") },
+                    );
+                    let t = std::time::Instant::now();
+                    self.matmul_grad_a(graph, &mut enc, *output_id, inputs[0], inputs[1], *m, *n, *k)?;
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                    stats.da_ms += t.elapsed().as_secs_f64() * 1e3;
+                    stats.da_calls += 1;
+
+                    let mut enc = self.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_dw") },
+                    );
+                    let t = std::time::Instant::now();
+                    self.matmul_grad_b(graph, &mut enc, inputs[0], inputs[1], *output_id, *m, *k, *n)?;
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                    stats.dw_ms += t.elapsed().as_secs_f64() * 1e3;
+                    stats.dw_calls += 1;
+                }
+                _ => {
+                    let mut enc = self.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some("bwd_split_other") },
+                    );
+                    let t = std::time::Instant::now();
+                    self.backward_entry(graph, &mut enc, *output_id, op, inputs)?;
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                    stats.other_ms += t.elapsed().as_secs_f64() * 1e3;
+                    stats.other_calls += 1;
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     /// Backpropagate from an explicit seed gradient on `output_id` instead of
     /// from a scalar loss. Used by visit-level checkpointing: a rebuilt visit
     /// is seeded with `dL/dx_out` from the next visit.
@@ -607,6 +695,52 @@ impl BackwardPass {
         Ok((node.grad.buffer().clone(), node.grad.size()))
     }
 
+    /// dA[m,k] = dC[m,n] . W[k,n]^T. Kept separate from dW so the profiling
+    /// path can time the two products independently.
+    fn matmul_grad_a(
+        &self,
+        graph: &ComputationGraph,
+        encoder: &mut wgpu::CommandEncoder,
+        output_id: NodeId,
+        a_id: NodeId,
+        b_id: NodeId,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
+        let (a_grad, a_grad_size) = Self::node_grad_info(graph, a_id)?;
+        let (b_buf, b_size) = Self::node_buf_info(graph, b_id)?;
+        let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
+        let a_grad_ref = GpuBuffer::from_existing(a_grad, a_grad_size);
+        let b_ref = GpuBuffer::from_existing(b_buf, b_size);
+        self.sgemm
+            .dispatch_nt(encoder, &grad_ref, &b_ref, &a_grad_ref, m, n, k)
+    }
+
+    /// dW[k,n] = A[m,k]^T . dC[m,n]: the reduction runs over rows of both
+    /// operands, which the TN product handles.
+    fn matmul_grad_b(
+        &self,
+        graph: &ComputationGraph,
+        encoder: &mut wgpu::CommandEncoder,
+        a_id: NodeId,
+        b_id: NodeId,
+        output_id: NodeId,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
+        let (a_buf, a_size) = Self::node_buf_info(graph, a_id)?;
+        let (b_grad, b_grad_size) = Self::node_grad_info(graph, b_id)?;
+        let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
+        let a_ref = GpuBuffer::from_existing(a_buf, a_size);
+        let b_grad_ref = GpuBuffer::from_existing(b_grad, b_grad_size);
+        self.sgemm
+            .dispatch_tn(encoder, &a_ref, &grad_ref, &b_grad_ref, m, k, n)
+    }
+
     fn backward_entry(
         &self,
         graph: &mut ComputationGraph,
@@ -617,36 +751,8 @@ impl BackwardPass {
     ) -> Result<()> {
         match op {
             NodeKind::MatMul { m, k, n } => {
-                let a_id = inputs[0];
-                let b_id = inputs[1];
-
-                let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
-                let (a_buf, a_size) = Self::node_buf_info(graph, a_id)?;
-                let (a_grad, a_grad_size) = Self::node_grad_info(graph, a_id)?;
-                let (b_buf, b_size) = Self::node_buf_info(graph, b_id)?;
-                let (b_grad, b_grad_size) = Self::node_grad_info(graph, b_id)?;
-                let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
-                let a_ref = GpuBuffer::from_existing(a_buf, a_size);
-                let a_grad_ref = GpuBuffer::from_existing(a_grad, a_grad_size);
-                let b_ref = GpuBuffer::from_existing(b_buf, b_size);
-                let b_grad_ref = GpuBuffer::from_existing(b_grad, b_grad_size);
-
-                // dA[m,k] = dC[m,n] . W[k,n]^T. The weight is stored [out, in],
-                // so this is the transposed-B product.
-                self.sgemm
-                    .dispatch_nt(encoder, &grad_ref, &b_ref, &a_grad_ref, *m, *n, *k)?;
-                // dW[k,n] = A[m,k]^T . dC[m,n]: the reduction runs over rows
-                // of both operands, which the TN product handles.
-                self.sgemm
-                    .dispatch_tn(encoder, &a_ref, &grad_ref, &b_grad_ref, *m, *k, *n)?;
-
-                tracing::debug!(
-                    event = "backward_matmul_grad_done_m_k",
-                    "Backward: matmul grad done M={} K={} N={}",
-                    m,
-                    k,
-                    n
-                );
+                self.matmul_grad_a(graph, encoder, output_id, inputs[0], inputs[1], *m, *n, *k)?;
+                self.matmul_grad_b(graph, encoder, inputs[0], inputs[1], output_id, *m, *k, *n)?;
             }
 
             NodeKind::Add { numel } => {

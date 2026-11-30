@@ -117,6 +117,9 @@ ENV["VK_DRIVER_FILES"] = icds[0]
 ENV["VK_ICD_FILENAMES"] = icds[0]
 ENV["RUST_LOG"] = "info"
 ENV["WGPU_BACKEND"] = "vulkan"
+# One-shot split of the first backward into dA / dW / other. Only step 1 of
+# each run takes this path; the steady-state medians exclude it.
+ENV["FERRISRES_PROFILE_BWD_SPLIT"] = "1"
 
 if not subprocess.run(["bash", "-lc", "command -v cargo"]).returncode == 0:
     r = run(

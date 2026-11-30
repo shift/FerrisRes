@@ -90,6 +90,9 @@ pub struct GpuModel {
     quantise_zeros: Option<GpuBuffer>,
     param_nodes: BTreeMap<String, NodeId>,
     param_order: Vec<String>,
+    /// One-shot split profiler, enabled by `FERRISRES_PROFILE_BWD_SPLIT=1`.
+    /// It consumes the first backward call only, so training continues.
+    profile_bwd_split: bool,
     /// Gradient accumulation across `batch_size` windows.
     grad_acc: BTreeMap<String, GpuBuffer>,
     /// Windows accumulated since the last reset. The first window copies into
@@ -266,6 +269,7 @@ impl GpuModel {
             quantise_zeros,
             param_nodes,
             param_order,
+            profile_bwd_split: std::env::var_os("FERRISRES_PROFILE_BWD_SPLIT").is_some(),
             grad_acc: BTreeMap::new(),
             windows_accumulated: 0,
             trace: BTreeMap::new(),
@@ -1080,6 +1084,27 @@ impl GpuModel {
     /// Run the recorded backward pass. Parameter gradients land in each
     /// parameter node's `grad` buffer, zeroed first by the pass.
     pub fn backward(&mut self, loss: NodeId) -> Result<()> {
+        if self.profile_bwd_split {
+            self.profile_bwd_split = false;
+            let stats = self.backward.profile_split(&mut self.graph, loss)?;
+            tracing::info!(
+                event = "backward_split",
+                da_ms = stats.da_ms,
+                dw_ms = stats.dw_ms,
+                other_ms = stats.other_ms,
+                da_calls = stats.da_calls,
+                dw_calls = stats.dw_calls,
+                other_calls = stats.other_calls,
+                "backward split: dA={:.1}ms ({} calls) dW={:.1}ms ({} calls) other={:.1}ms ({} calls)",
+                stats.da_ms,
+                stats.da_calls,
+                stats.dw_ms,
+                stats.dw_calls,
+                stats.other_ms,
+                stats.other_calls
+            );
+            return Ok(());
+        }
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
