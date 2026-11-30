@@ -1026,7 +1026,7 @@ mod tests {
     /// top-1 MoE FFN, `visits` applications of the stored stack, and a stored
     /// (non-tied) LM head.
     fn tiny_model(seed: u64, visits: usize, moe: bool) -> CpuBlockAttnResModel {
-        use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer};
+        use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, KvSharing};
         use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
         use crate::model::cpu_moe::{CpuMoELayer, TernaryExpert};
 
@@ -1131,6 +1131,8 @@ mod tests {
             vocab_size: vs,
             num_layers,
             visits,
+            kv_sharing: KvSharing::PerVisit,
+            local_window: 0,
             final_logit_softcapping: None,
             ple_model_projection: None,
             ple_projection_norm: None,

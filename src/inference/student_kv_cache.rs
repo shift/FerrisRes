@@ -84,6 +84,24 @@ impl LayerKVCache {
         (&self.k[..end], &self.v[..end])
     }
 
+    /// Overwrite ring slot `slot` and mark `valid` slots as readable.
+    ///
+    /// Used by the shared-KV local window: the buffer has at most `valid` rows,
+    /// and a wrapped write replaces the oldest. Keys carry RoPE at their
+    /// absolute position, so the row order inside the ring is irrelevant.
+    pub fn write_ring_slot(&mut self, slot: usize, k: &[f32], v: &[f32], valid: usize) {
+        let kv_dim = self.kv_dim;
+        let need = (slot + 1).max(valid) * kv_dim;
+        if self.k.len() < need {
+            self.k.resize(need, 0.0);
+            self.v.resize(need, 0.0);
+        }
+        let offset = slot * kv_dim;
+        self.k[offset..offset + kv_dim].copy_from_slice(&k[..kv_dim]);
+        self.v[offset..offset + kv_dim].copy_from_slice(&v[..kv_dim]);
+        self.len = valid;
+    }
+
     /// Number of cached positions.
     pub fn seq_len(&self) -> usize {
         self.len
