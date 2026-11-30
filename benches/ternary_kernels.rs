@@ -428,6 +428,7 @@ fn build_model() -> CpuBlockAttnResModel {
         vocab_size: MODEL_VOCAB,
         num_layers: MODEL_LAYERS,
         visits: 1,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         final_logit_softcapping: None,

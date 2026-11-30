@@ -55,7 +55,7 @@ use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 3;
+const CHECKPOINT_VERSION: u32 = 4;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -106,7 +106,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
     let version = read_u32(&mut r)?;
-    if version != 1 && version != 2 && version != CHECKPOINT_VERSION {
+    if !(1..=CHECKPOINT_VERSION).contains(&version) {
         return Err(export_error(
             "checkpoint_version",
             format!(
@@ -129,7 +129,27 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         let _experts = read_u64(&mut r)?;
         let _tied = read_u32(&mut r)?;
     }
+    // Version 4 header carries the attention pattern, which read_config also
+    // reads. Nothing here needs it; export refuses hybrid models below.
+    if version >= 4 {
+        let code = read_u32(&mut r)?;
+        if crate::model::linear_attention::AttentionPattern::from_code(code).is_none() {
+            return Err(export_error(
+                "checkpoint_attention",
+                format!("unknown attention code {code}"),
+            ));
+        }
+    }
     let config = read_config(&mut r, version)?;
+    if config.attention != crate::model::linear_attention::AttentionPattern::Full {
+        return Err(export_error(
+            "hybrid_attention_not_exportable",
+            format!(
+                "{} is a training-side architecture; the CPU inference checkpoint has no constant-state linear layers",
+                config.attention.name()
+            ),
+        ));
+    }
     let block_config = F32BlockConfig {
         num_blocks: read_u64(&mut r)? as usize,
         layers_per_block: read_u64(&mut r)? as usize,
@@ -687,11 +707,22 @@ fn read_config<R: Read>(r: &mut R, version: u32) -> Result<F32Config> {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: crate::model::linear_attention::AttentionPattern::Full,
     };
     if version >= 3 {
         cfg.visits = read_u64(r)? as usize;
         cfg.experts = read_u64(r)? as usize;
         cfg.tie_embeddings = read_u32(r)? != 0;
+    }
+    if version >= 4 {
+        let code = read_u32(r)?;
+        cfg.attention = crate::model::linear_attention::AttentionPattern::from_code(code)
+            .ok_or_else(|| {
+                export_error(
+                    "checkpoint_attention",
+                    format!("unknown attention code {code}"),
+                )
+            })?;
     }
     Ok(cfg)
 }

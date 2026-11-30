@@ -299,6 +299,7 @@ mod tests {
             vocab_size: vs,
             num_layers,
             visits: 1,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
             local_window: 0,
             final_logit_softcapping: Some(30.0),
