@@ -47,6 +47,9 @@ fn no_dispatch_exceeds_the_spec_limit() {
         max_seq: 8,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     };
     let mut model =
         GpuModel::new(Arc::clone(&device), Arc::clone(&queue), config, 7).expect("upload model");
@@ -105,6 +108,9 @@ fn the_loss_gradient_at_a_real_sequence_fits_the_dispatch_limit() {
         max_seq: 513,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     };
     let mut model =
         GpuModel::new(Arc::clone(&device), Arc::clone(&queue), config, 7).expect("upload model");

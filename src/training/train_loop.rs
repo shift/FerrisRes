@@ -70,12 +70,14 @@ pub struct TrainReport {
     pub total_step: u64,
     /// Whether at least one parameter tensor changed.
     pub params_changed: bool,
+    /// Exact scalar-parameter count of the trained architecture.
+    pub parameter_count: usize,
     /// Path of the final checkpoint.
     pub checkpoint: PathBuf,
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -94,6 +96,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         Some(path) => {
             let (model, adam, step, checkpoint_precision) = load_checkpoint(path)?;
             ensure_precision(path, checkpoint_precision, options.precision)?;
+            ensure_architecture(path, &model.config, &cfg)?;
             if model.config != cfg {
                 return Err(FerrisResError::Shape(format!(
                     "checkpoint {} has config {:?} but the CLI flags build {:?}",
@@ -278,6 +281,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         resumed_from: start_step,
         total_step,
         params_changed: params_fingerprint(&model) != before,
+        parameter_count: model.param_count(),
         checkpoint: options.output.clone(),
     };
     tracing::info!(
@@ -302,6 +306,12 @@ pub(crate) fn validate(options: &TrainOptions, tokens: &[u32]) -> Result<()> {
     }
     if options.epochs == 0 {
         return Err(FerrisResError::Shape("epochs must be > 0".to_string()));
+    }
+    if options.config.visits == 0 {
+        return Err(FerrisResError::Shape("visits must be > 0".to_string()));
+    }
+    if options.config.experts == 0 {
+        return Err(FerrisResError::Shape("experts must be > 0".to_string()));
     }
     if tokens.len() < options.seq_len + 1 {
         return Err(FerrisResError::Shape(format!(
@@ -359,7 +369,7 @@ fn log_ternary_stats(
     layer_output_norms: &[f32],
 ) {
     for (layer, params) in model.layers.iter().enumerate() {
-        let weights: [&[f32]; 7] = [
+        let mut weights: Vec<&[f32]> = vec![
             &params.q,
             &params.k,
             &params.v,
@@ -368,6 +378,11 @@ fn log_ternary_stats(
             &params.up,
             &params.down,
         ];
+        for expert in &params.extra_experts {
+            weights.push(&expert.gate);
+            weights.push(&expert.up);
+            weights.push(&expert.down);
+        }
         let mut zeros = 0usize;
         let mut total = 0usize;
         for values in weights {
@@ -410,26 +425,56 @@ fn ensure_precision(path: &Path, checkpoint: Precision, requested: Precision) ->
     Ok(())
 }
 
+/// Refuse to resume when the loop/MoE shape differs. The stored weights would
+/// otherwise be interpreted as a different model: a checkpoint with 8 stored
+/// layers and 10 visits is not an 8-visit checkpoint, and a 2-expert block is
+/// not a dense block with extra tensors lying around.
+fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Config) -> Result<()> {
+    let fields = [
+        ("stored layers", checkpoint.num_layers, requested.num_layers),
+        ("visits", checkpoint.visits, requested.visits),
+        ("experts", checkpoint.experts, requested.experts),
+    ];
+    for (name, have, want) in fields {
+        if have != want {
+            return Err(FerrisResError::ArchitectureMismatch(format!(
+                "checkpoint {} has {} {} but this run uses {}; refusing to reinterpret the weights",
+                path.display(),
+                have,
+                name,
+                want
+            )));
+        }
+    }
+    if checkpoint.tie_embeddings != requested.tie_embeddings {
+        return Err(FerrisResError::ArchitectureMismatch(format!(
+            "checkpoint {} has tie_embeddings={} but this run uses {}; refusing to reinterpret the weights",
+            path.display(),
+            checkpoint.tie_embeddings,
+            requested.tie_embeddings
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint format
 // ---------------------------------------------------------------------------
 //
-// Version 2, little-endian throughout:
+// Version 3, little-endian throughout:
 //
-//   magic[8] = "FRTRAIN1", version u32, step u64, precision u32
+//   magic[8] = "FRTRAIN1", version u32, step u64, precision u32,
+//   stored_layers u64, visits u64, experts u64, tie_embeddings u32
 //   config: 8 x u64 (hidden, layers, heads, kv_heads, head_dim, intermediate,
 //           vocab, max_seq) + rope_theta f32 + eps f32
 //   block: num_blocks u64, layers_per_block u64, boundary count u64, boundaries
 //   tensors: count u64, then name (len u64 + UTF-8), element count u64, f32s
 //   adam: t u32, m (len u64 + f32s), v (len u64 + f32s)
 //
-// Version 1 had no precision field; it is read as `f32`. Version 2 writes the
-// `Precision::code()` and still stores the full-precision master weights, so a
-// ternary run can be resumed without re-quantising a quantised checkpoint.
-//
-// The GPU [`super::checkpointing::CheckpointStore`] is activation
-// checkpointing for the wgpu model, so it does not fit this CPU trainer; the
-// parameter layout below is the same stable one `F32Model::tensors` exposes.
+// Version 2 added the precision code. Version 3 adds the loop/MoE/tied-head
+// metadata; a version 1 or 2 checkpoint is read as 1 visit, 1 expert, untied.
+// The header duplicates `num_layers`/`visits`/`experts`/`tie_embeddings` so a
+// resume refuses a mismatch before it rebuilds a tensor layout.
 
 pub(crate) fn save_checkpoint(
     path: &Path,
@@ -450,6 +495,12 @@ pub(crate) fn save_checkpoint(
     write_u32(&mut w, CHECKPOINT_VERSION)?;
     write_u64(&mut w, step)?;
     write_u32(&mut w, precision.code())?;
+    // Architecture metadata. `num_layers` is repeated from the config so a
+    // reader can check it before allocating a tensor layout.
+    write_u64(&mut w, model.config.num_layers as u64)?;
+    write_u64(&mut w, model.config.visits as u64)?;
+    write_u64(&mut w, model.config.experts as u64)?;
+    write_u32(&mut w, u32::from(model.config.tie_embeddings))?;
     write_config(&mut w, &model.config)?;
     write_u64(&mut w, model.block_config.num_blocks as u64)?;
     write_u64(&mut w, model.block_config.layers_per_block as u64)?;
@@ -486,9 +537,9 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Preci
         )));
     }
     let version = read_u32(&mut r)?;
-    if version != 1 && version != CHECKPOINT_VERSION {
+    if version != 1 && version != 2 && version != CHECKPOINT_VERSION {
         return Err(FerrisResError::Unsupported(format!(
-            "checkpoint version {} is not supported (expected 1 or {})",
+            "checkpoint version {} is not supported (expected 1, 2 or {})",
             version, CHECKPOINT_VERSION
         )));
     }
@@ -506,7 +557,37 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Preci
         // Version 1 predates precision selection: its weights are f32.
         Precision::F32
     };
-    let config = read_config(&mut r)?;
+    let (header_layers, header_visits, header_experts, header_tied) = if version >= 3 {
+        (
+            read_u64(&mut r)? as usize,
+            read_u64(&mut r)? as usize,
+            read_u64(&mut r)? as usize,
+            read_u32(&mut r)? != 0,
+        )
+    } else {
+        // Versions 1 and 2 are dense, single-visit, untied.
+        (0, 1, 1, false)
+    };
+    let config = read_config(&mut r, version)?;
+    if version >= 3
+        && (header_layers != config.num_layers
+            || header_visits != config.visits
+            || header_experts != config.experts
+            || header_tied != config.tie_embeddings)
+    {
+        return Err(FerrisResError::ArchitectureMismatch(format!(
+            "checkpoint {} header says layers={} visits={} experts={} tied={} but its config says layers={} visits={} experts={} tied={}",
+            path.display(),
+            header_layers,
+            header_visits,
+            header_experts,
+            header_tied,
+            config.num_layers,
+            config.visits,
+            config.experts,
+            config.tie_embeddings
+        )));
+    }
     let block_config = F32BlockConfig {
         num_blocks: read_u64(&mut r)? as usize,
         layers_per_block: read_u64(&mut r)? as usize,
@@ -571,11 +652,14 @@ fn write_config<W: Write>(w: &mut W, cfg: &F32Config) -> std::io::Result<()> {
         write_u64(w, value as u64)?;
     }
     write_f32(w, cfg.rope_theta)?;
-    write_f32(w, cfg.eps)
+    write_f32(w, cfg.eps)?;
+    write_u64(w, cfg.visits as u64)?;
+    write_u64(w, cfg.experts as u64)?;
+    write_u32(w, u32::from(cfg.tie_embeddings))
 }
 
-fn read_config<R: Read>(r: &mut R) -> Result<F32Config> {
-    Ok(F32Config {
+fn read_config<R: Read>(r: &mut R, version: u32) -> Result<F32Config> {
+    let mut config = F32Config {
         hidden: read_u64(r)? as usize,
         num_layers: read_u64(r)? as usize,
         num_heads: read_u64(r)? as usize,
@@ -586,7 +670,16 @@ fn read_config<R: Read>(r: &mut R) -> Result<F32Config> {
         max_seq: read_u64(r)? as usize,
         rope_theta: read_f32(r)?,
         eps: read_f32(r)?,
-    })
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+    };
+    if version >= 3 {
+        config.visits = read_u64(r)? as usize;
+        config.experts = read_u64(r)? as usize;
+        config.tie_embeddings = read_u32(r)? != 0;
+    }
+    Ok(config)
 }
 
 fn write_u32<W: Write>(w: &mut W, value: u32) -> std::io::Result<()> {

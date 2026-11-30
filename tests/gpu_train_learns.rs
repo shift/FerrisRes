@@ -36,6 +36,9 @@ fn loss_falls_below_half_and_parameters_change() {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     };
     let tokens: Vec<u32> = (0..cfg.max_seq)
         .map(|i| (i * 7 + 3) as u32 % cfg.vocab as u32)
@@ -107,6 +110,9 @@ fn batched_training_still_learns() {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
     };
     // Four distinct windows, so the mean of their gradients differs from the
     // last one.
@@ -151,4 +157,78 @@ fn batched_training_still_learns() {
         "batched training did not learn: initial={initial:.6} final={final_loss:.6} \
          (a step that ignores the accumulated mean behaves like lr * {WINDOWS})"
     );
+}
+
+/// End-to-end gate for the real Small shape: looped depth (2), top-1 MoE (2)
+/// and a tied head must all train together and the resulting `GpuModel` must
+/// round-trip through the `FRTRAIN1` tensor layout (`to_f32_model`) unchanged.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn looped_moe_tied_trains_and_round_trips() {
+    let compute = pollster::block_on(WgpuCompute::new()).expect("GPU device");
+    let device = Arc::new(compute.device().clone());
+    let queue = Arc::new(compute.queue().clone());
+
+    let cfg = F32Config {
+        hidden: 32,
+        num_layers: 2,
+        num_heads: 4,
+        num_kv_heads: 1,
+        head_dim: 8,
+        intermediate: 64,
+        vocab: 32,
+        max_seq: 8,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 2,
+        experts: 2,
+        tie_embeddings: true,
+    };
+    let tokens: Vec<u32> = (0..cfg.max_seq)
+        .map(|i| ((i * 5 + 2) % cfg.vocab) as u32)
+        .collect();
+    let mut model = GpuModel::new(Arc::clone(&device), Arc::clone(&queue), cfg, 9).expect("model");
+    let before = model.read_param("embed").expect("embed");
+
+    let mut initial = f32::NAN;
+    let mut final_loss = f32::NAN;
+    for step in 0..60 {
+        let (logits, loss_node) = model.forward(&tokens).expect("forward");
+        let logits = model
+            .read_logits(logits, cfg.max_seq * cfg.vocab)
+            .expect("logits");
+        let loss = F32Model::cross_entropy(&logits, &tokens, cfg.vocab).0;
+        if step == 0 {
+            initial = loss;
+        }
+        final_loss = loss;
+        model.backward(loss_node).expect("backward");
+        model.accumulate_grads().expect("accumulate");
+        model.step_accumulated(0.01, 1).expect("step");
+        model.reset_accumulators().expect("reset");
+    }
+    let after = model.read_param("embed").expect("embed");
+    eprintln!("LEARN looped_moe_tied initial={initial:.6} final={final_loss:.6}");
+    assert!(
+        final_loss < initial,
+        "loss did not fall: {initial} -> {final_loss}"
+    );
+    assert!(before != after, "tied embedding did not change");
+
+    // Checkpoint path: every tensor the CPU layout expects must be readable and
+    // finite, including both experts and the router.
+    let cpu = model.to_f32_model().expect("to_f32_model");
+    assert_eq!(cpu.param_count(), cfg.param_count());
+    for (name, values) in cpu.tensors() {
+        assert!(
+            values.iter().all(|v| v.is_finite()),
+            "non-finite tensor {name}"
+        );
+    }
+    assert!(cpu.tensors().iter().any(|(n, _)| n == "layer0.router"));
+    assert!(cpu
+        .tensors()
+        .iter()
+        .any(|(n, _)| n == "layer1.expert1.down"));
+    assert!(cpu.tensors().iter().all(|(n, _)| n != "lm_head"));
 }
