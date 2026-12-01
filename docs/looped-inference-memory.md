@@ -1,5 +1,10 @@
 # Looped inference: memory model and the decisions behind it
 
+> The KV memory model, the visit cost and the shared-KV decision were merged into
+> `context-management.md` (2026-12-02), §2 and §4.5. The rejected-paper table
+> there is the surviving copy. This file is kept only until its inbound links are
+> repointed; do not extend it.
+
 Status: **design, adopted in part**. The per-visit KV behaviour described here is
 what the code does today; the shared-across-visits mode is a training-time
 architecture change that this document specifies and that is **not yet

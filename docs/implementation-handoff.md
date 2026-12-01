@@ -30,6 +30,7 @@ up one task at a time without making design decisions. If a task needs a decisio
 
 | task | doc | base | size |
 |---|---|---|---|
+| **durable retention store** (first: `context-management.md` §4) | `tasks/retention-durable-store.md` | `main` | S |
 | 32k tokenizer | `tasks/tokenizer-32k.md` | `feat/train-cli` | S |
 | GGUF export | `tasks/gguf-export.md` | `feat/train-export` | M |
 | content export for self-generated data | `tasks/selfplay-export.md` | agentic-loop `origin/main` | M |

@@ -45,7 +45,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | data | `source-index.md`, `corpus-manifest.md`, `corpus-builder.md`, `dataset-formats.md`, `data-plan.md` |
 | tokenizer | `tokenizer.md` |
 | training | `train-and-export.md`, `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
-| runtime | `runtime-caches.md`, `long-running.md`, `subagents.md`, `quantization.md` |
+| runtime | `context-management.md`, `subagents.md`, `quantization.md` |
 | evaluation | `eval-plan.md`, `eval-runner.md`, `token-economics.md` |
 | release | `release-runbook.md`, `model-card-template.md`, `naming.md`, `model-licensing.md`, `provenance-register.md` |
 | safety | `model-safety-card.md`, `security.md` |
@@ -63,6 +63,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `api-reference.md` | the Rust module/API reference (older than the CLI surface) |
 | `architecture.md` | the engine's structure |
 | `cli-surface.md` | commands and flags by branch; release vs planned |
+| `context-management.md` | the window and the KV: policy, substrate, trained compaction |
 | `corpus-builder.md` | sources → licensed, deduped, tokenised shards |
 | `corpus-distribution.md` | parameters against data subjects; tokens per parameter |
 | `corpus-manifest.md` | token targets per source family |
@@ -85,7 +86,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `kaggle-readiness.md` | GPU-only smoke vs real-run blockers |
 | `kaggle-runbook.md` | notebooks, quota, datasets |
 | `learning-theory.md` | child tutor: learning science, hint ladder, integrity |
-| `long-running.md` | compaction, handoff, recovery |
+| `long-running.md` | merged into `context-management.md` |
 | `loop-policy.md` | how the development loop runs |
 | `model-card-template.md` | the required release card |
 | `model-catalogue.md` | model lookup and routing, not memorisation |
@@ -107,7 +108,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `reproducibility.md` | pinned hashes, determinism, run records |
 | `research/` | research notes |
 | `response-modes.md` | instant/balanced/deliberate |
-| `runtime-caches.md` | what to cache and how to invalidate |
+| `runtime-caches.md` | merged into `context-management.md` §6 |
 | `security-training.md` | secure development and vuln finding as theory + tools |
 | `security.md` | the harness threat model |
 | `self-generated-data.md` | harness-generated verified trajectories |
