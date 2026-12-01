@@ -45,6 +45,8 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         batch_size: 1,
         epochs: 1,
         tokens: None,
+        val_data: None,
+        val_every: 250,
         learning_rate: 1e-2,
         seed: 42,
         checkpoint_every: 0,

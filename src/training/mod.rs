@@ -16,10 +16,12 @@ pub mod optimizer_adamem;
 pub mod optimizer_scale;
 pub mod partial_backprop;
 pub mod qlora;
+pub mod sampler;
 pub mod shadow_weights;
 pub mod ternary;
 pub mod tool_triggered_lora;
 pub mod train_loop;
+pub mod validation;
 
 pub use async_offload::AsyncGradientOffload;
 pub use checkpointing::CheckpointStore;

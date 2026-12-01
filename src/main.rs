@@ -154,6 +154,20 @@ enum Commands {
         /// epochs of a 205M-token shard.
         #[arg(long)]
         tokens: Option<u64>,
+        /// Packed validation shard, same u16 LE format as `--data-format
+        /// tokens`. When set, held-out loss is measured every `--val-every`
+        /// steps and written to `<output>.loss_curve.csv`. The file must not
+        /// be the training shard, by path or by SHA-256.
+        #[arg(long)]
+        val_data: Option<String>,
+        /// Steps between held-out validation passes. The final step is always
+        /// validated when `--val-data` is set.
+        #[arg(long, default_value_t = 250)]
+        val_every: u64,
+        /// Fixed number of validation windows to score per pass. The same
+        /// windows are used every time so the curve is comparable.
+        #[arg(long, default_value_t = 32)]
+        val_windows: usize,
         /// Windows averaged into one optimizer step.
         #[arg(long, default_value_t = 32)]
         batch_size: u32,
@@ -552,6 +566,9 @@ async fn main() -> anyhow::Result<()> {
             target_tolerance,
             epochs,
             tokens,
+            val_data,
+            val_every,
+            val_windows,
             batch_size,
             learning_rate,
             data,
@@ -590,6 +607,9 @@ async fn main() -> anyhow::Result<()> {
                 target_tolerance,
                 epochs,
                 tokens,
+                val_data,
+                val_every,
+                val_windows,
                 batch_size,
                 learning_rate,
                 data,
@@ -938,6 +958,9 @@ async fn cmd_train(
     target_tolerance: f64,
     epochs: u32,
     token_target: Option<u64>,
+    val_data: Option<String>,
+    val_every: u64,
+    val_windows: usize,
     batch_size: u32,
     learning_rate: f64,
     data: Option<String>,
@@ -1098,6 +1121,48 @@ async fn cmd_train(
         );
         (tokens, vocab)
     };
+    let validation = match val_data.as_deref() {
+        Some(val_path) => {
+            // The validation shard is always packed u16, independent of the
+            // training file's format. Refuse the training shard here, before
+            // the model allocates, so val_loss can never be a training loss.
+            ferrisres::training::validation::ensure_distinct_shards(
+                std::path::Path::new(data_path),
+                std::path::Path::new(val_path),
+            )
+            .map_err(|error| anyhow::anyhow!("{}", error))?;
+            let ids = ferrisres::training::validation::read_packed_tokens(
+                std::path::Path::new(val_path),
+                vocab,
+            )
+            .map_err(|error| anyhow::anyhow!("{}", error))?;
+            anyhow::ensure!(
+                ids.len() >= seq_len + 1,
+                "--val-data has {} tokens but one validation window needs {}; \
+                 pass a longer shard or a smaller --seq-len",
+                ids.len(),
+                seq_len + 1
+            );
+            anyhow::ensure!(
+                val_windows > 0,
+                "--val-windows must be > 0 when --val-data is set"
+            );
+            info!(
+                event = "packed_token_shard_used_for_validation",
+                path = val_path,
+                tokens = ids.len(),
+                windows = val_windows,
+                every = val_every,
+                "Held-out validation ids come from a packed u16 token shard"
+            );
+            Some(ferrisres::training::validation::ValidationData::new(
+                ids,
+                val_windows,
+            ))
+        }
+        None => None,
+    };
+
     if tokens.len() < seq_len + 1 {
         anyhow::bail!(
             "corpus has {} tokens but one window needs {}: pass a longer --data or a smaller --seq-len",
@@ -1222,6 +1287,8 @@ async fn cmd_train(
         batch_size: batch_size as usize,
         epochs,
         tokens: token_target,
+        val_data: validation,
+        val_every,
         learning_rate: learning_rate as f32,
         seed,
         checkpoint_every,
@@ -1242,14 +1309,20 @@ async fn cmd_train(
 
     info!(
         event = "training_summary_steps_lr",
-        "Training summary: resumed_from={} steps={} total_step={} parameters={} initial_loss={:.6} final_loss={:.6} params_changed={} checkpoint={}",
+        "Training summary: resumed_from={} steps={} total_step={} parameters={} initial_loss={:.6} final_loss={:.6} val_loss={:?} windows_seen={} unique_windows={} token_passes={} unique_tokens={} params_changed={} checkpoint={} loss_csv={}.loss_curve.csv",
         report.resumed_from,
         report.steps_run,
         report.total_step,
         report.parameter_count,
         report.initial_loss,
         report.final_loss,
+        report.final_val_loss,
+        report.windows_seen,
+        report.unique_windows,
+        report.token_passes,
+        report.unique_tokens,
         report.params_changed,
+        report.checkpoint.display(),
         report.checkpoint.display()
     );
     Ok(())

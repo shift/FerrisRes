@@ -52,6 +52,8 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         batch_size: 1,
         epochs,
         tokens: None,
+        val_data: None,
+        val_every: 250,
         learning_rate: 1e-2,
         seed: 42,
         checkpoint_every: 0,
@@ -265,6 +267,53 @@ fn looped_moe_training_reduces_loss() {
             text
         );
     }
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// A validation pass must actually run on a tiny model and produce a finite
+/// held-out loss, and that loss must reach both the CSV and the run summary.
+#[test]
+fn validation_pass_produces_a_finite_held_out_loss() {
+    use ferrisres::training::validation::ValidationData;
+
+    let output = temp_checkpoint("validation");
+    let mut opts = options(20, output.clone());
+    // Three fixed 16-token windows: 49 tokens, not a copy of the training
+    // stream. The periodic pass runs at steps 10 and 20.
+    let val_tokens: Vec<u32> = (0..49u32).map(|i| (i % 4) + 1).collect();
+    opts.val_data = Some(ValidationData::new(val_tokens, 3));
+    opts.val_every = 10;
+
+    let report = run(&opts, &fixed_tokens()).expect("validation run failed");
+    let val_loss = report
+        .final_val_loss
+        .expect("the final step must produce a val_loss");
+    assert!(
+        val_loss.is_finite() && val_loss > 0.0,
+        "val_loss must be a finite positive NLL, got {val_loss}"
+    );
+    assert!(report.final_loss.is_finite());
+
+    let csv_path = std::path::PathBuf::from(format!("{}.loss_curve.csv", output.display()));
+    let csv = std::fs::read_to_string(&csv_path).expect("loss CSV must exist");
+    assert_eq!(csv.lines().next(), Some("step,train_loss,val_loss"));
+    let step_10 = csv
+        .lines()
+        .find(|line| line.starts_with("10,"))
+        .expect("step 10 row");
+    let step_20 = csv
+        .lines()
+        .find(|line| line.starts_with("20,"))
+        .expect("step 20 row");
+    assert!(
+        step_10.split(',').nth(2).is_some_and(|v| !v.is_empty()),
+        "step 10 has no validation column: {step_10}"
+    );
+    assert!(
+        step_20.split(',').nth(2).is_some_and(|v| !v.is_empty()),
+        "step 20 has no validation column: {step_20}"
+    );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }
