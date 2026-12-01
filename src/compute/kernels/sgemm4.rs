@@ -391,7 +391,7 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 0, m, n)
+        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 0, m, n, "sgemm4_nn")
     }
 
     pub fn dispatch_nt(
@@ -404,7 +404,7 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1 | 2, m, n)
+        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1 | 2, m, n, "sgemm4_nt_da")
     }
 
     /// `C[M,N] = A[M,K] · B[N,K]^T`, overwriting `C`. The tied LM head is this
@@ -419,7 +419,7 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1, m, n)
+        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1, m, n, "sgemm4_nt_head")
     }
 
     pub fn dispatch_tn(
@@ -432,7 +432,7 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.tn_pipeline, enc, a, b, c, m, k, n, 2, k, n)
+        self.dispatch(&self.tn_pipeline, enc, a, b, c, m, k, n, 2, k, n, "sgemm4_tn_dw")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -449,6 +449,7 @@ impl Sgemm4Op {
         flags: u32,
         rows: u32,
         cols: u32,
+        label: &'static str,
     ) -> Result<()> {
         let params: [u32; 4] = [m, k, n, flags];
         let params_buffer = self.params_pool.write(bytemuck::cast_slice(&params));
@@ -476,13 +477,6 @@ impl Sgemm4Op {
         });
         let gx = rows.div_ceil(64);
         let gy = cols.div_ceil(64);
-        let label = if flags & 1 == 0 {
-            "sgemm4_tn_dw"
-        } else if flags & 2 != 0 {
-            "sgemm4_nt_da"
-        } else {
-            "sgemm4_nn"
-        };
         let token = crate::compute::profile::begin(label, (m, k, n), true);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sgemm4"),

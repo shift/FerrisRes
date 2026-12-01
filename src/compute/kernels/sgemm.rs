@@ -289,7 +289,7 @@ impl SgemmOp {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 0, m)
+        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 0, m, "sgemm_nn_fwd")
     }
 
     /// `C[M,N] = A[M,K] · B[N,K]^T` (weights are `[out, in]`), adding into `C`.
@@ -303,7 +303,7 @@ impl SgemmOp {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1 | 2, m)
+        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1 | 2, m, "sgemm_nt_da")
     }
 
     /// `C[K,N] = A[M,K]^T · B[M,N]`, adding into `C`.
@@ -317,7 +317,7 @@ impl SgemmOp {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.tn_pipeline, enc, a, b, c, m, k, n, 2, k)
+        self.dispatch(&self.tn_pipeline, enc, a, b, c, m, k, n, 2, k, "sgemm_tn_dw")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -333,6 +333,7 @@ impl SgemmOp {
         n: u32,
         flags: u32,
         gx_rows: u32,
+        label: &'static str,
     ) -> Result<()> {
         let params: [u32; 4] = [m, k, n, flags];
         let params_buffer = self.params_pool.write(bytemuck::cast_slice(&params));
@@ -360,12 +361,6 @@ impl SgemmOp {
         });
         let gx = gx_rows.div_ceil(32);
         let gy = n.div_ceil(32);
-        let is_tn = flags & 1 == 0;
-        let label = if is_tn { "sgemm_tn_dw" } else if flags & 2 != 0 {
-            "sgemm_nt_da"
-        } else {
-            "sgemm_nn_fwd"
-        };
         // For the transposed product the reported shape is still M x K x N of
         // the multiply as written: TN computes C[K,N] from A[M,K] and B[M,N].
         let token = crate::compute::profile::begin(label, (m, k, n), true);
