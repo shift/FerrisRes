@@ -5,19 +5,25 @@
 //! tokenizer. Near-dedupe and the shipped 32k tokenizer are still to come.
 
 pub mod build;
+pub mod generate;
 pub mod inspect;
 pub mod plan;
 pub mod secret;
 pub mod sources;
 pub mod stats;
+pub mod teacher;
 
 pub use build::{build, BuildSummary, Index, Manifest, ShardRecord};
+pub use generate::{
+    describe, describe_materialise, generate, materialise, GenerateOptions, GenerateSummary,
+    MaterialiseSummary,
+};
 pub use inspect::{sample, stats, verify, SampleOutput, VerifySummary};
 pub use plan::{classify_split, Plan, SourceKind, SourceSpec, Split};
 pub use sources::{acquire, AcquiredFile, AcquiredSource, Source};
 pub use stats::Stats;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use std::path::PathBuf;
 
@@ -62,10 +68,53 @@ pub enum CorpusCommand {
         #[arg(long)]
         decode: bool,
     },
+    /// Generate training records from an OpenAI-compatible chat endpoint,
+    /// then materialise the accepted answers.
+    ///
+    /// The endpoint comes from `--base-url` / `OPENAI_BASE_URL` /
+    /// `OLLAMA_BASE_URL` and `--model` / `OPENAI_MODEL` / `OLLAMA_MODEL`. The
+    /// bearer token comes from `OPENAI_API_KEY` only. Successful responses are
+    /// cached under the spec's `teacher.cache_dir`, so a repeat run issues no
+    /// request. The cache does not make the server deterministic.
+    Generate {
+        /// Path to the generation spec.
+        #[arg(long)]
+        spec: PathBuf,
+        /// Chat endpoint root, e.g. `https://host/v1`. Appended with
+        /// `/chat/completions` after trimming one trailing slash.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Model id to request. No id is assumed.
+        #[arg(long)]
+        model: Option<String>,
+        /// Cap the rows per shape below the spec's `n`.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Requests in flight. Defaults to `teacher.max_concurrent`.
+        ///
+        /// The endpoint allows 2 concurrent requests per IP address, and the
+        /// limit counts the whole machine, not one process: two agents sharing
+        /// this host share the limit. A value above the spec's
+        /// `max_concurrent` is honoured but warned about, because the server
+        /// answers 429 beyond it.
+        #[arg(long)]
+        concurrency: Option<usize>,
+        /// Ask the endpoint and print the first accepted row per shape.
+        /// Writes no cache entry and no attempt row.
+        #[arg(long)]
+        dry_run: bool,
+        /// Render accepted attempts into JSONL instead of calling the endpoint.
+        #[arg(long)]
+        materialise: bool,
+        /// Output file for `--materialise`. The meta file is written beside it
+        /// with `.jsonl` replaced by `.meta.json`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Execute a corpus subcommand.
-pub fn run(command: CorpusCommand) -> Result<()> {
+pub async fn run(command: CorpusCommand) -> Result<()> {
     match command {
         CorpusCommand::Build { plan, out, resume } => {
             let summary = build(&plan, &out, resume)?;
@@ -130,6 +179,50 @@ pub fn run(command: CorpusCommand) -> Result<()> {
                 }
             } else {
                 println!("{:?}", output.ids);
+            }
+            Ok(())
+        }
+        CorpusCommand::Generate {
+            spec,
+            base_url,
+            model,
+            limit,
+            concurrency,
+            dry_run,
+            materialise,
+            out,
+        } => {
+            if materialise && dry_run {
+                bail!("--materialise and --dry-run cannot be combined");
+            }
+            if materialise {
+                let out = generate::require_out(&out)?;
+                let summary = generate::materialise(&spec, &out)?;
+                println!("{}", generate::describe_materialise(&summary));
+                return Ok(());
+            }
+            if out.is_some() {
+                bail!("--out is only used with --materialise");
+            }
+            let options = GenerateOptions {
+                spec,
+                base_url,
+                model,
+                token: generate::api_token(),
+                limit,
+                concurrency,
+                dry_run,
+            };
+            let summary = generate::generate(&options).await?;
+            for warning in &summary.warnings {
+                eprintln!("warning: {warning}");
+            }
+            println!("{}", generate::describe(&summary));
+            for sample in &summary.samples {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(sample).context("cannot serialize sample")?
+                );
             }
             Ok(())
         }

@@ -1,0 +1,21 @@
+{
+  "status_code": 429,
+  "headers": {
+    "content-type": "application/json",
+    "retry-after": "7"
+  },
+  "body": {
+    "error": {
+      "message": "Rate limit reached for requests per minute.",
+      "type": "rate_limit_error",
+      "param": null,
+      "code": "rate_limit_exceeded"
+    }
+  },
+  "client_expectation": {
+    "should_retry": true,
+    "wait_seconds": 7,
+    "wait_source": "retry-after header, not a client default",
+    "note": "The spec sets retry_on_429 true and max_prompts_per_minute 40; the header value outranks the local pacing."
+  }
+}

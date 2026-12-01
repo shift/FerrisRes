@@ -1,0 +1,1700 @@
+//! `corpus generate`: spec expansion, teacher calls, attempt log and
+//! materialise.
+//!
+//! The flow is:
+//!
+//! 1. read the spec and expand each shape into variables (deterministic);
+//! 2. render `system` and `prompt`, hash the prompt, and skip prompts that
+//!    the attempt log already holds;
+//! 3. ask the teacher for every remaining prompt (cache first) with bounded
+//!    concurrency and rate;
+//! 4. append one line per attempt to `<cache_dir>/attempts/<slice>.jsonl`;
+//! 5. optionally materialise the accepted attempts into training records.
+//!
+//! Substitution happens on strings, never on serialized JSON, so a quote or a
+//! newline in model output cannot corrupt a record. Only `{name}` where `name`
+//! is one or more ASCII word characters is a placeholder: static JSON such as
+//! `{"tool": "read_file"}` is literal text.
+
+use crate::corpus::plan::sha256_hex;
+use crate::corpus::teacher::{
+    cache_key, classify, default_retry_config, CachedResponse, ClientConfig, ResponseCache,
+    Sampling, TeacherClient,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Separator between the rendered system prompt and the rendered prompt.
+pub const PROMPT_SEPARATOR: &str = "\n\n---\n\n";
+
+/// Minimum accepted answer length, in characters, when materialising.
+pub const MIN_RECORD_CHARS: usize = 40;
+
+/// One sentence recorded in every derivation, because it is measured, not
+/// assumed: this endpoint ignores the seed.
+pub const DERIVATION_NOTE: &str = "The endpoint was measured on 2026-12-02 to ignore the seed: two calls with the same seed and sampling returned different text, so the on-disk cache, not the seed, is what makes a repeat run reproducible.";
+
+/// Characters of the prompt hash kept in an attempt row.
+pub const PROMPT_HASH_CHARS: usize = 24;
+
+// ---------------------------------------------------------------------------
+// Spec
+// ---------------------------------------------------------------------------
+
+/// Ordered axes: the declared key order is kept because serde visits a map in
+/// document order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Axes(pub Vec<(String, Vec<String>)>);
+
+impl<'de> Deserialize<'de> for Axes {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AxesVisitor;
+
+        impl<'de> Visitor<'de> for AxesVisitor {
+            type Value = Axes;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of axis name to a non-empty list of strings")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Axes, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut axes = Vec::new();
+                while let Some((key, values)) = map.next_entry::<String, Vec<String>>()? {
+                    if values.is_empty() {
+                        return Err(de::Error::custom(format!("axis '{key}' has no values")));
+                    }
+                    if axes
+                        .iter()
+                        .any(|(seen, _): &(String, Vec<String>)| seen == &key)
+                    {
+                        return Err(de::Error::custom(format!("axis '{key}' is repeated")));
+                    }
+                    axes.push((key, values));
+                }
+                Ok(Axes(axes))
+            }
+        }
+
+        deserializer.deserialize_map(AxesVisitor)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Spec {
+    pub slice: String,
+    pub seed: u64,
+    #[serde(default)]
+    pub licence: Vec<String>,
+    #[serde(default = "default_use_scope")]
+    pub use_scope: String,
+    #[serde(default)]
+    pub grounding: String,
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub teacher: TeacherSpec,
+    pub shapes: Vec<ShapeSpec>,
+}
+
+fn default_use_scope() -> String {
+    "release".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeacherSpec {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_temperature")]
+    pub temperature: f64,
+    #[serde(default = "default_top_p")]
+    pub top_p: f64,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: usize,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    #[serde(default = "default_max_prompts_per_minute")]
+    pub max_prompts_per_minute: u32,
+    #[serde(default = "default_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f64,
+    #[serde(default = "default_retry_on_429")]
+    pub retry_on_429: bool,
+    #[serde(default = "default_cache_dir")]
+    pub cache_dir: PathBuf,
+}
+
+impl Default for TeacherSpec {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            model: None,
+            temperature: default_temperature(),
+            top_p: default_top_p(),
+            max_tokens: default_max_tokens(),
+            max_concurrent: default_max_concurrent(),
+            max_prompts_per_minute: default_max_prompts_per_minute(),
+            timeout_seconds: default_timeout_seconds(),
+            repeat_penalty: default_repeat_penalty(),
+            retry_on_429: default_retry_on_429(),
+            cache_dir: default_cache_dir(),
+        }
+    }
+}
+
+fn default_temperature() -> f64 {
+    0.7
+}
+fn default_top_p() -> f64 {
+    0.95
+}
+fn default_max_tokens() -> usize {
+    700
+}
+fn default_max_concurrent() -> usize {
+    2
+}
+fn default_max_prompts_per_minute() -> u32 {
+    40
+}
+fn default_timeout_seconds() -> u64 {
+    180
+}
+fn default_repeat_penalty() -> f64 {
+    1.08
+}
+fn default_retry_on_429() -> bool {
+    true
+}
+fn default_cache_dir() -> PathBuf {
+    PathBuf::from(".cache/teacher")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShapeSpec {
+    pub name: String,
+    pub n: usize,
+    #[serde(default)]
+    pub axes: Axes,
+    pub prompt: String,
+    #[serde(default = "default_record")]
+    pub record: Value,
+}
+
+fn default_record() -> Value {
+    serde_json::json!({
+        "messages": [
+            {"role": "system", "content": "{system}"},
+            {"role": "user", "content": "{user_prompt}"},
+            {"role": "assistant", "content": "{text}"}
+        ]
+    })
+}
+
+impl Spec {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes =
+            fs::read(path).with_context(|| format!("cannot read spec {}", path.display()))?;
+        let spec: Spec = serde_json::from_slice(&bytes)
+            .with_context(|| format!("spec {} is not valid JSON", path.display()))?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.slice.trim().is_empty() {
+            bail!("spec slice must not be empty");
+        }
+        if !self
+            .slice
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            bail!(
+                "spec slice '{}' must contain only ASCII letters, digits, '.', '-' or '_'",
+                self.slice
+            );
+        }
+        if self.shapes.is_empty() {
+            bail!("spec '{}' declares no shapes", self.slice);
+        }
+        let mut names = BTreeSet::new();
+        for shape in &self.shapes {
+            if shape.name.trim().is_empty() {
+                bail!("spec '{}' has a shape with an empty name", self.slice);
+            }
+            if !names.insert(shape.name.clone()) {
+                bail!(
+                    "spec '{}' declares shape '{}' twice",
+                    self.slice,
+                    shape.name
+                );
+            }
+        }
+        if !self.teacher.temperature.is_finite() || self.teacher.temperature < 0.0 {
+            bail!("teacher.temperature must be a finite, non-negative number");
+        }
+        if !self.teacher.top_p.is_finite() || !(0.0..=1.0).contains(&self.teacher.top_p) {
+            bail!("teacher.top_p must be between 0 and 1");
+        }
+        if self.teacher.max_prompts_per_minute == 0 {
+            bail!("teacher.max_prompts_per_minute must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/// True when `{name}` starts at `start`: an opening brace, one or more ASCII
+/// word characters, then a closing brace. Anything else, including literal
+/// JSON such as `{"tool": ...}`, is not a placeholder.
+fn placeholder_at(template: &str, start: usize) -> Option<(usize, &str)> {
+    let bytes = template.as_bytes();
+    debug_assert_eq!(bytes[start], b'{');
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    if end == start + 1 || end >= bytes.len() || bytes[end] != b'}' {
+        return None;
+    }
+    Some((end + 1, &template[start + 1..end]))
+}
+
+/// Replace `{key}` in one template.
+///
+/// The scan is single pass over the template, so a substituted value is never
+/// re-read: a brace in model output stays literal text. Static JSON braces are
+/// left alone because they do not spell `{name}`.
+pub fn render(template: &str, vars: &BTreeMap<String, String>) -> Result<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut index = 0;
+    while index < template.len() {
+        let ch = template[index..]
+            .chars()
+            .next()
+            .expect("index is a character boundary");
+        if ch == '{' {
+            if let Some((next, name)) = placeholder_at(template, index) {
+                match vars.get(name) {
+                    Some(value) => out.push_str(value),
+                    None => bail!("unknown placeholder {{{name}}} in template"),
+                }
+                index = next;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+/// Render every string inside a JSON value. Objects and arrays are rebuilt;
+/// numbers, booleans and nulls are copied unchanged.
+pub fn substitute_value(value: &Value, vars: &BTreeMap<String, String>) -> Result<Value> {
+    Ok(match value {
+        Value::String(text) => Value::String(render(text, vars)?),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| substitute_value(item, vars))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, item) in map {
+                out.insert(key.clone(), substitute_value(item, vars)?);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Expansion
+// ---------------------------------------------------------------------------
+
+/// Cartesian product in declared axis order. The first axis varies slowest.
+pub fn cartesian_product(axes: &Axes) -> Vec<Vec<(String, String)>> {
+    let mut product: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for (key, values) in &axes.0 {
+        let mut next = Vec::with_capacity(product.len() * values.len());
+        for prefix in &product {
+            for value in values {
+                let mut row = prefix.clone();
+                row.push((key.clone(), value.clone()));
+                next.push(row);
+            }
+        }
+        product = next;
+    }
+    product
+}
+
+/// Seed for one shape, derived from the spec seed and the shape name.
+pub fn shape_seed(seed: u64, name: &str) -> u64 {
+    let digest = sha256_hex(format!("{seed}:{name}").as_bytes());
+    u64::from_str_radix(&digest[..16], 16).unwrap_or(seed)
+}
+
+/// Deterministic variable rows for one shape.
+///
+/// The product is built in cartesian order, shuffled with a seed derived from
+/// `"{seed}:{shape.name}"`, then cut to `n` rows, cycling when the product is
+/// smaller than `n`. A shape without axes gets `{"i": "0".."n"}`.
+pub fn expand_variables(
+    shape: &ShapeSpec,
+    seed: u64,
+    limit: Option<usize>,
+) -> Result<Vec<BTreeMap<String, String>>> {
+    let n = match limit {
+        Some(limit) => shape.n.min(limit),
+        None => shape.n,
+    };
+    if shape.axes.0.is_empty() {
+        return Ok((0..n)
+            .map(|i| BTreeMap::from([("i".to_string(), i.to_string())]))
+            .collect());
+    }
+    let mut product = cartesian_product(&shape.axes);
+    if product.is_empty() {
+        bail!("shape '{}' expands to an empty product", shape.name);
+    }
+    let mut rng = StdRng::seed_from_u64(shape_seed(seed, &shape.name));
+    product.shuffle(&mut rng);
+    let mut rows = Vec::with_capacity(n);
+    for index in 0..n {
+        rows.push(product[index % product.len()].iter().cloned().collect());
+    }
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Attempts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    pub prompt_sha256: String,
+    pub shape: String,
+    pub variables: BTreeMap<String, String>,
+    /// The model the server reports it used, when it reports one.
+    pub model: String,
+    /// The model id this run asked for.
+    pub requested_model: String,
+    #[serde(default)]
+    pub system_fingerprint: Option<String>,
+    /// `timings.predicted_per_second` when the endpoint reports it.
+    #[serde(default)]
+    pub predicted_per_second: Option<f64>,
+    pub ok: bool,
+    pub text: String,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Value>,
+    pub error: Option<String>,
+}
+
+/// Drop counts reported by materialise.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Dropped {
+    pub not_ok: u64,
+    pub too_short: u64,
+    pub duplicate: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MaterialiseSummary {
+    pub rows: u64,
+    pub chars: u64,
+    pub kept_by_shape: BTreeMap<String, u64>,
+    pub dropped: Dropped,
+    pub out: PathBuf,
+    pub meta: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerateSummary {
+    pub slice: String,
+    pub attempts: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+    pub skipped: usize,
+    pub aborted: usize,
+    pub cache_hits: usize,
+    pub calls: u64,
+    pub dry_run: bool,
+    pub samples: Vec<Value>,
+    pub warnings: Vec<String>,
+}
+
+pub struct GenerateOptions {
+    pub spec: PathBuf,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    /// Bearer token, already resolved by the caller. `None` is a hard error.
+    pub token: Option<String>,
+    pub limit: Option<usize>,
+    pub concurrency: Option<usize>,
+    pub dry_run: bool,
+}
+
+fn attempts_path(spec: &Spec) -> PathBuf {
+    spec.teacher
+        .cache_dir
+        .join("attempts")
+        .join(format!("{}.jsonl", spec.slice))
+}
+
+fn read_attempts(path: &Path) -> Result<Vec<AttemptRecord>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut rows = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: AttemptRecord = serde_json::from_str(line).with_context(|| {
+            format!(
+                "{} line {} is not an attempt record",
+                path.display(),
+                index + 1
+            )
+        })?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn append_attempts(path: &Path, rows: &[AttemptRecord]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&serde_json::to_string(row).context("cannot serialize attempt")?);
+        text.push('\n');
+    }
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("cannot append to {}", path.display()))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Generation
+// ---------------------------------------------------------------------------
+
+struct Task {
+    shape: String,
+    variables: BTreeMap<String, String>,
+    prompt: String,
+    prompt_sha256: String,
+}
+
+fn build_tasks(spec: &Spec, limit: Option<usize>) -> Result<Vec<Task>> {
+    let system = render(&spec.system, &BTreeMap::new())
+        .context("the spec system prompt has an unknown placeholder")?;
+    let mut tasks = Vec::new();
+    for shape in &spec.shapes {
+        for mut variables in expand_variables(shape, spec.seed, limit)? {
+            variables.insert("system".to_string(), system.clone());
+            let user_prompt = render(&shape.prompt, &variables).with_context(|| {
+                format!(
+                    "shape '{}' has an unknown placeholder in its prompt",
+                    shape.name
+                )
+            })?;
+            variables.insert("user_prompt".to_string(), user_prompt.clone());
+            // One user message keeps one code path: the system prompt and the
+            // rendered prompt are joined with a fixed separator.
+            let prompt = format!("{system}{PROMPT_SEPARATOR}{user_prompt}");
+            let hash_material = format!("{0}\0{1}\0{2}", shape.name, system, user_prompt);
+            let prompt_sha256 =
+                sha256_hex(hash_material.as_bytes())[..PROMPT_HASH_CHARS].to_string();
+            tasks.push(Task {
+                shape: shape.name.clone(),
+                variables,
+                prompt,
+                prompt_sha256,
+            });
+        }
+    }
+    Ok(tasks)
+}
+
+fn resolve(
+    value: Option<String>,
+    env_names: &[&str],
+    spec_value: &Option<String>,
+    name: &str,
+    flag: &str,
+    spec_key: &str,
+) -> Result<String> {
+    let mut candidates = vec![value];
+    for env in env_names {
+        candidates.push(std::env::var(env).ok());
+    }
+    candidates.push(spec_value.clone());
+    if let Some(candidate) = first_set(&candidates) {
+        return Ok(candidate);
+    }
+    let envs = env_names.join(" or ");
+    bail!(
+        "teacher {name} is not set: pass --{flag}, set {envs}, or set teacher.{spec_key} in the spec"
+    )
+}
+
+/// First non-empty value, trimmed. Order is the caller's precedence order.
+fn first_set(candidates: &[Option<String>]) -> Option<String> {
+    candidates
+        .iter()
+        .flatten()
+        .map(|candidate| candidate.trim())
+        .find(|candidate| !candidate.is_empty())
+        .map(str::to_string)
+}
+
+/// Read the bearer token from the environment only. A key is never read from a
+/// file, an argument or the spec.
+pub fn api_token() -> Option<String> {
+    std::env::var("OPENAI_API_KEY")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn attempt_from(
+    task: &Task,
+    requested_model: &str,
+    response: &CachedResponse,
+    ok: bool,
+    error: Option<String>,
+) -> AttemptRecord {
+    AttemptRecord {
+        prompt_sha256: task.prompt_sha256.clone(),
+        shape: task.shape.clone(),
+        variables: task.variables.clone(),
+        model: response
+            .model
+            .clone()
+            .unwrap_or_else(|| requested_model.to_string()),
+        requested_model: requested_model.to_string(),
+        system_fingerprint: response.system_fingerprint.clone(),
+        predicted_per_second: response.predicted_per_second,
+        ok,
+        text: response.content.clone(),
+        finish_reason: response.finish_reason.clone(),
+        usage: response.usage.clone(),
+        error,
+    }
+}
+
+fn failed_attempt(task: &Task, requested_model: &str, error: String) -> AttemptRecord {
+    AttemptRecord {
+        prompt_sha256: task.prompt_sha256.clone(),
+        shape: task.shape.clone(),
+        variables: task.variables.clone(),
+        model: requested_model.to_string(),
+        requested_model: requested_model.to_string(),
+        system_fingerprint: None,
+        predicted_per_second: None,
+        ok: false,
+        text: String::new(),
+        finish_reason: None,
+        usage: None,
+        error: Some(error),
+    }
+}
+
+/// One prompt, cache first. The flag is true when the answer came from disk.
+async fn attempt_one(
+    client: &TeacherClient,
+    cache: &ResponseCache,
+    task: &Task,
+    sampling: &Sampling,
+    dry_run: bool,
+) -> (AttemptRecord, bool) {
+    let key = cache_key(
+        client.model(),
+        sampling.seed,
+        sampling.temperature,
+        &task.prompt,
+    );
+    match cache.get(&key) {
+        Ok(Some(response)) => {
+            let verdict = classify(&response);
+            let record = attempt_from(task, client.model(), &response, verdict.ok, verdict.error);
+            (record, true)
+        }
+        Ok(None) => match client.complete(&task.prompt, sampling).await {
+            Ok(response) => {
+                if !dry_run {
+                    if let Err(error) = cache.put(&key, &response) {
+                        eprintln!("warning: cache write failed: {error}");
+                    }
+                }
+                let verdict = classify(&response);
+                (
+                    attempt_from(task, client.model(), &response, verdict.ok, verdict.error),
+                    false,
+                )
+            }
+            Err(error) => (
+                failed_attempt(task, client.model(), error.to_string()),
+                false,
+            ),
+        },
+        Err(error) => (
+            failed_attempt(task, client.model(), format!("cache read failed: {error}")),
+            false,
+        ),
+    }
+}
+
+/// Generate one attempt per task, cache first, then append the new rows.
+pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
+    let spec = Spec::load(&options.spec)?;
+    let base_url = resolve(
+        options.base_url.clone(),
+        &["OPENAI_BASE_URL", "OLLAMA_BASE_URL"],
+        &spec.teacher.base_url,
+        "base URL",
+        "base-url",
+        "base_url",
+    )?;
+    let model = resolve(
+        options.model.clone(),
+        &["OPENAI_MODEL", "OLLAMA_MODEL"],
+        &spec.teacher.model,
+        "model",
+        "model",
+        "model",
+    )?;
+    let mut warnings = Vec::new();
+    if let Some(requested) = options.concurrency {
+        if requested > spec.teacher.max_concurrent {
+            warnings.push(format!(
+                "--concurrency {requested} is above teacher.max_concurrent {}; the endpoint allows \
+                 at most that many requests per IP address and will answer 429 beyond it",
+                spec.teacher.max_concurrent
+            ));
+        }
+    }
+    let concurrency = options
+        .concurrency
+        .unwrap_or(spec.teacher.max_concurrent)
+        .max(1);
+    let tasks = build_tasks(&spec, options.limit)?;
+
+    let log_path = attempts_path(&spec);
+    let done: BTreeSet<String> = if options.dry_run {
+        BTreeSet::new()
+    } else {
+        read_attempts(&log_path)?
+            .into_iter()
+            .map(|row| row.prompt_sha256)
+            .collect()
+    };
+
+    let client = Arc::new(TeacherClient::new(ClientConfig {
+        base_url,
+        model,
+        token: options.token.clone(),
+        timeout_secs: spec.teacher.timeout_seconds,
+        max_prompts_per_minute: spec.teacher.max_prompts_per_minute,
+        retry: default_retry_config(),
+    })?);
+    let cache = Arc::new(ResponseCache::new(&spec.teacher.cache_dir));
+    let tasks = Arc::new(tasks);
+    let sampling = Sampling {
+        seed: spec.seed,
+        temperature: spec.teacher.temperature,
+        top_p: spec.teacher.top_p,
+        max_tokens: spec.teacher.max_tokens,
+        repeat_penalty: spec.teacher.repeat_penalty,
+    };
+
+    let skipped = tasks
+        .iter()
+        .filter(|task| done.contains(&task.prompt_sha256))
+        .count();
+    let queue: Vec<usize> = (0..tasks.len())
+        .filter(|index| !done.contains(&tasks[*index].prompt_sha256))
+        .collect();
+
+    let mut results: Vec<Option<AttemptRecord>> = (0..tasks.len()).map(|_| None).collect();
+    let mut next = 0usize;
+    let mut in_flight = 0usize;
+    let mut cache_hits = 0usize;
+    let mut set = tokio::task::JoinSet::new();
+    let dry_run = options.dry_run;
+
+    loop {
+        // One spawn per permit: never more than `concurrency` requests in
+        // flight, and every permit applies the same rate limiter.
+        while in_flight < concurrency && next < queue.len() && !client.is_dead() {
+            let index = queue[next];
+            next += 1;
+            let client = Arc::clone(&client);
+            let cache = Arc::clone(&cache);
+            let tasks = Arc::clone(&tasks);
+            set.spawn(async move {
+                let (record, hit) =
+                    attempt_one(&client, &cache, &tasks[index], &sampling, dry_run).await;
+                (index, record, hit)
+            });
+            in_flight += 1;
+        }
+        if in_flight == 0 {
+            break;
+        }
+        match set.join_next().await {
+            Some(Ok((index, record, hit))) => {
+                if hit {
+                    cache_hits += 1;
+                }
+                results[index] = Some(record);
+                in_flight -= 1;
+            }
+            Some(Err(error)) => bail!("teacher worker failed: {error}"),
+            None => break,
+        }
+    }
+
+    let aborted = queue
+        .iter()
+        .filter(|index| results[**index].is_none())
+        .count();
+    let rows: Vec<AttemptRecord> = results.into_iter().flatten().collect();
+
+    if !options.dry_run {
+        append_attempts(&log_path, &rows)?;
+    }
+
+    let accepted = rows.iter().filter(|row| row.ok).count();
+    let rejected = rows.len() - accepted;
+    let mut samples = Vec::new();
+    if options.dry_run {
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            if row.ok && seen.insert(row.shape.clone()) {
+                if let Some(value) = dry_run_sample(&spec, row)? {
+                    samples.push(value);
+                }
+            }
+        }
+    }
+
+    Ok(GenerateSummary {
+        slice: spec.slice.clone(),
+        attempts: rows.len(),
+        accepted,
+        rejected,
+        skipped,
+        aborted,
+        cache_hits,
+        calls: client.requests(),
+        dry_run: options.dry_run,
+        samples,
+        warnings,
+    })
+}
+
+fn dry_run_sample(spec: &Spec, row: &AttemptRecord) -> Result<Option<Value>> {
+    let Some(shape) = spec.shapes.iter().find(|shape| shape.name == row.shape) else {
+        return Ok(None);
+    };
+    let mut vars = row.variables.clone();
+    vars.insert("text".to_string(), row.text.clone());
+    Ok(Some(substitute_value(&shape.record, &vars)?))
+}
+
+// ---------------------------------------------------------------------------
+// Materialise
+// ---------------------------------------------------------------------------
+
+fn meta_path(out: &Path) -> PathBuf {
+    if out.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        out.with_extension("meta.json")
+    } else {
+        let mut value = out.as_os_str().to_os_string();
+        value.push(".meta.json");
+        PathBuf::from(value)
+    }
+}
+
+/// Render the accepted attempts into training records.
+pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
+    let spec = Spec::load(spec_path)?;
+    let log_path = attempts_path(&spec);
+    let attempts = read_attempts(&log_path)?;
+    // `model` is the requested id for the meta file, not what answered: each
+    // row names the served model in its own derivation.
+    let model = first_set(&[
+        std::env::var("OPENAI_MODEL").ok(),
+        std::env::var("OLLAMA_MODEL").ok(),
+        spec.teacher.model.clone(),
+        attempts.first().map(|row| row.requested_model.clone()),
+    ])
+    .unwrap_or_else(|| "unknown".to_string());
+
+    let mut dropped = Dropped::default();
+    let mut kept_by_shape: BTreeMap<String, u64> = BTreeMap::new();
+    let mut seen_text = BTreeSet::new();
+    let mut chars = 0u64;
+    let mut records: Vec<Value> = Vec::new();
+
+    for row in &attempts {
+        if !row.ok {
+            dropped.not_ok += 1;
+            continue;
+        }
+        if row.text.chars().count() < MIN_RECORD_CHARS {
+            dropped.too_short += 1;
+            continue;
+        }
+        let text_hash = sha256_hex(row.text.as_bytes());
+        if !seen_text.insert(text_hash) {
+            dropped.duplicate += 1;
+            continue;
+        }
+        let Some(shape) = spec.shapes.iter().find(|shape| shape.name == row.shape) else {
+            bail!(
+                "attempt log {} names shape '{}' but the spec does not",
+                log_path.display(),
+                row.shape
+            );
+        };
+        let mut vars = row.variables.clone();
+        vars.insert("text".to_string(), row.text.clone());
+        let mut record = substitute_value(&shape.record, &vars)?;
+        let Some(object) = record.as_object_mut() else {
+            bail!(
+                "shape '{}' record template is not a JSON object",
+                shape.name
+            );
+        };
+        object.insert("shape".to_string(), Value::String(row.shape.clone()));
+        object.insert(
+            "licence".to_string(),
+            serde_json::to_value(&spec.licence).context("cannot serialize licence")?,
+        );
+        object.insert(
+            "use_scope".to_string(),
+            Value::String(spec.use_scope.clone()),
+        );
+        object.insert(
+            "release_ok".to_string(),
+            Value::Bool(spec.use_scope == "release"),
+        );
+        object.insert(
+            "derivation".to_string(),
+            serde_json::json!({
+                "kind": "model-generated",
+                "model": row.requested_model,
+                "served_model": row.model,
+                "prompt_sha256": row.prompt_sha256,
+                "seed": spec.seed,
+                "temperature": spec.teacher.temperature,
+                "grounding": spec.grounding,
+                "note": DERIVATION_NOTE,
+            }),
+        );
+        chars += row.text.chars().count() as u64;
+        *kept_by_shape.entry(row.shape.clone()).or_insert(0) += 1;
+        records.push(record);
+    }
+
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+    }
+    let mut body = String::new();
+    for record in &records {
+        body.push_str(&serde_json::to_string(record).context("cannot serialize record")?);
+        body.push('\n');
+    }
+    fs::write(out, body.as_bytes()).with_context(|| format!("cannot write {}", out.display()))?;
+
+    let meta_path = meta_path(out);
+    let meta = serde_json::json!({
+        "slice": spec.slice,
+        "rows": records.len(),
+        "chars": chars,
+        "kept_by_shape": kept_by_shape,
+        "dropped": dropped,
+        "seed": spec.seed,
+        "spec": spec_path.display().to_string(),
+        "model": model,
+    });
+    let text = serde_json::to_string_pretty(&meta).context("cannot serialize meta")?;
+    fs::write(&meta_path, text.as_bytes())
+        .with_context(|| format!("cannot write {}", meta_path.display()))?;
+
+    Ok(MaterialiseSummary {
+        rows: records.len() as u64,
+        chars,
+        kept_by_shape,
+        dropped,
+        out: out.to_path_buf(),
+        meta: meta_path,
+    })
+}
+
+/// A summary line for the CLI.
+pub fn describe(summary: &GenerateSummary) -> String {
+    format!(
+        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls{}",
+        summary.slice,
+        summary.attempts,
+        summary.accepted,
+        summary.rejected,
+        summary.skipped,
+        summary.aborted,
+        summary.cache_hits,
+        summary.calls,
+        if summary.dry_run { ", dry run (nothing written)" } else { "" }
+    )
+}
+
+/// Materialise summary line, with per-shape counts.
+pub fn describe_materialise(summary: &MaterialiseSummary) -> String {
+    let mut shapes: Vec<String> = Vec::new();
+    for (shape, count) in &summary.kept_by_shape {
+        shapes.push(format!("{shape}={count}"));
+    }
+    format!(
+        "materialised {} rows, {} chars to {} (kept: {}; dropped: not_ok={}, too_short={}, duplicate={})",
+        summary.rows,
+        summary.chars,
+        summary.out.display(),
+        if shapes.is_empty() { "none".to_string() } else { shapes.join(", ") },
+        summary.dropped.not_ok,
+        summary.dropped.too_short,
+        summary.dropped.duplicate
+    )
+}
+
+/// Validate that `--materialise` got an output path.
+pub fn require_out(out: &Option<PathBuf>) -> Result<PathBuf> {
+    out.clone()
+        .ok_or_else(|| anyhow!("--materialise requires --out <file.jsonl>"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
+    const FIXTURE_OK: &str = include_str!("testdata/teacher-response-ok.json");
+    const SPEC_DE: &str = include_str!("testdata/de-register.json");
+    const SPEC_TOOL: &str = include_str!("testdata/harness-toolcall.json");
+    const EXPECTED_ROWS: &str = include_str!("testdata/expected-rows.json");
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "ferrisres-corpus-generate-{tag}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    fn spec_json(slice: &str, seed: u64, cache_dir: &Path) -> String {
+        serde_json::json!({
+            "slice": slice,
+            "seed": seed,
+            "licence": ["synthetic, generated by this build (no third-party text)"],
+            "use_scope": "release",
+            "grounding": "prompt-only",
+            "system": "You are a careful teacher.",
+            "teacher": {
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "max_tokens": 64,
+                "max_concurrent": 2,
+                "max_prompts_per_minute": 6000,
+                "timeout_seconds": 5,
+                "retry_on_429": true,
+                "cache_dir": cache_dir.display().to_string()
+            },
+            "shapes": [{
+                "name": "explain",
+                "n": 3,
+                "axes": {"topic": ["alpha", "beta", "gamma"]},
+                "prompt": "Explain {topic} for a learner.",
+                "record": {
+                    "messages": [
+                        {"role": "system", "content": "{system}"},
+                        {"role": "user", "content": "{user_prompt}"},
+                        {"role": "assistant", "content": "{text}"}
+                    ]
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    fn write_spec(dir: &Path, slice: &str, seed: u64) -> PathBuf {
+        fs::create_dir_all(dir).expect("create spec dir");
+        let path = dir.join("spec.json");
+        fs::write(&path, spec_json(slice, seed, &dir.join("cache"))).expect("write spec");
+        path
+    }
+
+    fn parse_shape(value: Value) -> ShapeSpec {
+        serde_json::from_value(value).expect("shape parses")
+    }
+
+    fn sample_shape(axes: Value, n: usize) -> ShapeSpec {
+        parse_shape(serde_json::json!({
+            "name": "shape",
+            "n": n,
+            "axes": axes,
+            "prompt": "p {a} {b}",
+        }))
+    }
+
+    #[test]
+    fn expansion_is_deterministic_and_seeded() {
+        let shape = sample_shape(
+            serde_json::json!({
+                "a": ["a1", "a2", "a3"],
+                "b": ["b1", "b2"],
+            }),
+            6,
+        );
+        let first = expand_variables(&shape, 20261201, None).expect("expand");
+        let second = expand_variables(&shape, 20261201, None).expect("expand");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 6);
+        let other = expand_variables(&shape, 7, None).expect("expand");
+        assert_ne!(
+            first.iter().map(|row| row["a"].clone()).collect::<Vec<_>>(),
+            other.iter().map(|row| row["a"].clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn product_order_is_cartesian_before_shuffle() {
+        let shape = sample_shape(
+            serde_json::json!({
+                "a": ["a1", "a2"],
+                "b": ["b1", "b2"],
+            }),
+            4,
+        );
+        let product = cartesian_product(&shape.axes);
+        let compact: Vec<String> = product
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(_, value)| value.clone())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        assert_eq!(compact, vec!["a1/b1", "a1/b2", "a2/b1", "a2/b2"]);
+    }
+
+    #[test]
+    fn expansion_cycles_when_the_product_is_small() {
+        let shape = sample_shape(serde_json::json!({"a": ["only"]}), 5);
+        let rows = expand_variables(&shape, 1, None).expect("expand");
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| row["a"] == "only"));
+    }
+
+    #[test]
+    fn expansion_without_axes_uses_index_axis() {
+        let shape = parse_shape(serde_json::json!({
+            "name": "plain",
+            "n": 3,
+            "prompt": "p",
+        }));
+        let rows = expand_variables(&shape, 1, Some(2)).expect("expand");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["i"], "0");
+        assert_eq!(rows[1]["i"], "1");
+    }
+
+    #[test]
+    fn shipped_specs_expand_to_the_declared_row_counts() {
+        let der: Spec = serde_json::from_str(SPEC_DE).expect("shipped spec parses");
+        let tool: Spec = serde_json::from_str(SPEC_TOOL).expect("shipped spec parses");
+        assert_eq!(der.shapes.len(), 4);
+        assert_eq!(tool.shapes.len(), 4);
+        assert_eq!(build_tasks(&der, None).expect("expand").len(), 24);
+        assert_eq!(build_tasks(&tool, None).expect("expand").len(), 18);
+        assert!(der.teacher.base_url.is_none());
+        assert!(der.teacher.model.is_none());
+    }
+
+    #[test]
+    fn substitution_keeps_static_json_and_model_output_intact() {
+        let text = "he said \"stop\" and {left} a newline\nhere \\ and a tab\t.";
+        let mut vars = BTreeMap::new();
+        vars.insert("system".to_string(), "system text".to_string());
+        vars.insert("user_prompt".to_string(), "ask".to_string());
+        vars.insert("text".to_string(), text.to_string());
+        let record = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "{system}"},
+                {"role": "user", "content": "{user_prompt}"},
+                {"role": "assistant", "content": "{text}"},
+            ]
+        });
+        let rendered = substitute_value(&record, &vars).expect("render");
+        let parsed: Value =
+            serde_json::from_str(&serde_json::to_string(&rendered).expect("serialize"))
+                .expect("record is valid JSON");
+        assert_eq!(
+            parsed["messages"][2]["content"],
+            Value::String(text.to_string())
+        );
+        assert_eq!(
+            parsed["messages"][1]["content"],
+            Value::String("ask".to_string())
+        );
+    }
+
+    #[test]
+    fn static_json_braces_are_not_placeholders() {
+        let mut vars = BTreeMap::new();
+        vars.insert("query".to_string(), "retry_after".to_string());
+        vars.insert("observation".to_string(), "ok".to_string());
+        let template =
+            r#"{"tool": "search", "arguments": {"query": "{query}", "scope": "filenames"}}"#;
+        let rendered = render(template, &vars).expect("literal braces survive");
+        assert_eq!(
+            rendered,
+            r#"{"tool": "search", "arguments": {"query": "retry_after", "scope": "filenames"}}"#
+        );
+        // An unknown placeholder is still an error.
+        assert!(render("value {missing}", &vars).is_err());
+        assert_eq!(
+            render("brace { open", &vars).expect("literal"),
+            "brace { open"
+        );
+    }
+
+    #[test]
+    fn prompt_hash_is_stable_and_shape_specific() {
+        let dir = unique_dir("hash");
+        let path = write_spec(&dir, "hash", 5);
+        let spec = Spec::load(&path).expect("load");
+        let first = build_tasks(&spec, None).expect("tasks");
+        let second = build_tasks(&spec, None).expect("tasks");
+        assert_eq!(
+            first
+                .iter()
+                .map(|task| task.prompt_sha256.clone())
+                .collect::<Vec<_>>(),
+            second
+                .iter()
+                .map(|task| task.prompt_sha256.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(first
+            .iter()
+            .all(|task| task.prompt_sha256.len() == PROMPT_HASH_CHARS));
+        assert!(first
+            .iter()
+            .all(|task| task.prompt.contains(PROMPT_SEPARATOR)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal one-thread HTTP/1.1 server used by the generate tests.
+    struct MockServer {
+        base_url: String,
+        requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+        bodies: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl MockServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            listener.set_nonblocking(true).expect("non-blocking");
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let counter = Arc::clone(&requests);
+            let flag = Arc::clone(&stop);
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&bodies);
+            let handle = thread::spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                            let mut length = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).is_err()
+                                    || line == "\r\n"
+                                    || line == "\n"
+                                {
+                                    break;
+                                }
+                                if let Some(value) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            if length > 0 {
+                                let mut raw = vec![0u8; length];
+                                let _ = reader.read_exact(&mut raw);
+                                if let Ok(body) = serde_json::from_slice::<Value>(&raw) {
+                                    if let Ok(mut seen) = seen.lock() {
+                                        seen.push(body);
+                                    }
+                                }
+                            }
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                FIXTURE_OK.len(),
+                                FIXTURE_OK
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                stop,
+                handle: Some(handle),
+                bodies,
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.bodies
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn options(spec: PathBuf, server: &MockServer) -> GenerateOptions {
+        GenerateOptions {
+            spec,
+            base_url: Some(server.base_url.clone()),
+            model: Some("test-model".to_string()),
+            token: Some("test-token".to_string()),
+            limit: None,
+            concurrency: Some(2),
+            dry_run: false,
+        }
+    }
+
+    fn attempt_lines(path: &Path) -> Vec<AttemptRecord> {
+        let text = fs::read_to_string(path).expect("attempts readable");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("attempt parses"))
+            .collect()
+    }
+
+    #[test]
+    fn endpoint_sources_are_tried_in_order() {
+        let flag = Some("flag-value".to_string());
+        let first_env = Some("first-env".to_string());
+        let second_env = Some("second-env".to_string());
+        let spec = Some("spec-value".to_string());
+        assert_eq!(
+            first_set(&[
+                flag.clone(),
+                first_env.clone(),
+                second_env.clone(),
+                spec.clone()
+            ]),
+            Some("flag-value".to_string())
+        );
+        assert_eq!(
+            first_set(&[None, first_env.clone(), second_env.clone(), spec.clone()]),
+            Some("first-env".to_string())
+        );
+        assert_eq!(
+            first_set(&[None, None, second_env.clone(), spec.clone()]),
+            Some("second-env".to_string())
+        );
+        assert_eq!(
+            first_set(&[None, None, None, spec]),
+            Some("spec-value".to_string())
+        );
+        // Blank values never win, so an exported-but-empty variable is ignored.
+        assert_eq!(first_set(&[Some("  ".to_string()), None]), None);
+    }
+
+    #[tokio::test]
+    async fn a_concurrency_override_above_the_spec_warns() {
+        let server = MockServer::start();
+        let dir = unique_dir("warn");
+        let spec_path = write_spec(&dir, "warn", 4);
+        let mut opts = options(spec_path, &server);
+        opts.concurrency = Some(4);
+        opts.dry_run = true;
+        let summary = generate(&opts).await.expect("dry run");
+        assert_eq!(summary.warnings.len(), 1);
+        assert!(summary.warnings[0].contains("max_concurrent 2"));
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn second_run_resumes_from_the_attempt_log() {
+        let server = MockServer::start();
+        let dir = unique_dir("resume");
+        let spec_path = write_spec(&dir, "resume", 20261201);
+        let spec = Spec::load(&spec_path).expect("load");
+        let log = attempts_path(&spec);
+        let options = options(spec_path.clone(), &server);
+
+        let first = generate(&options).await.expect("first run");
+        assert_eq!(first.attempts, 3);
+        assert_eq!(first.accepted, 3);
+        assert_eq!(first.calls, 3);
+        assert_eq!(server.requests(), 3);
+        let rows = attempt_lines(&log);
+        assert_eq!(rows.len(), 3);
+        // The attempt records the model the server reported, not the request.
+        assert!(rows.iter().all(|row| row.model == "fixture-model"));
+        assert!(rows.iter().all(|row| row.requested_model == "test-model"));
+        let body = &server.bodies()[0];
+        assert_eq!(body["model"], "test-model");
+        // The provider's canonical builder omits `stream` when it is false,
+        // which is the protocol default; it never sends `true` here.
+        assert!(body.get("stream").is_none());
+        assert_eq!(body["repeat_penalty"], 1.08);
+        assert!(body.get("stop").is_none());
+        assert!(body.get("n_predict").is_none());
+        assert!(body["seed"].is_number());
+
+        let second = generate(&options).await.expect("second run");
+        assert_eq!(second.skipped, 3);
+        assert_eq!(second.attempts, 0);
+        assert_eq!(second.calls, 0);
+        assert_eq!(server.requests(), 3);
+        assert_eq!(attempt_lines(&log).len(), 3);
+
+        // A run with a cold log and a warm cache comes from disk.
+        fs::remove_file(&log).expect("remove attempt log");
+        let third = generate(&options).await.expect("third run");
+        assert_eq!(third.skipped, 0);
+        assert_eq!(third.attempts, 3);
+        assert_eq!(third.cache_hits, 3);
+        assert_eq!(third.calls, 0);
+        assert_eq!(server.requests(), 3);
+        assert_eq!(attempt_lines(&log).len(), 3);
+
+        // Remove the response cache but keep the attempt log: resume alone
+        // must skip every prompt and issue no request.
+        for entry in fs::read_dir(&spec.teacher.cache_dir).expect("cache dir") {
+            let path = entry.expect("entry").path();
+            if path.is_file() {
+                fs::remove_file(&path).expect("remove cache entry");
+            }
+        }
+        let fourth = generate(&options).await.expect("fourth run");
+        assert_eq!(fourth.skipped, 3);
+        assert_eq!(fourth.calls, 0);
+        assert_eq!(server.requests(), 3);
+        assert_eq!(attempt_lines(&log).len(), 3);
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_writes_nothing() {
+        let server = MockServer::start();
+        let dir = unique_dir("dry");
+        let spec_path = write_spec(&dir, "dry", 3);
+        let spec = Spec::load(&spec_path).expect("load");
+        let log = attempts_path(&spec);
+
+        let mut opts = options(spec_path, &server);
+        opts.dry_run = true;
+        opts.limit = Some(1);
+        let summary = generate(&opts).await.expect("dry run");
+        assert_eq!(summary.attempts, 1);
+        assert_eq!(summary.samples.len(), 1);
+        assert_eq!(server.requests(), 1);
+        assert!(!log.exists());
+        assert!(!spec.teacher.cache_dir.exists());
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialise_keeps_only_accepted_and_unique_text() {
+        let dir = unique_dir("mat");
+        let spec_path = write_spec(&dir, "mat", 11);
+        let spec = Spec::load(&spec_path).expect("load");
+        let log = attempts_path(&spec);
+        let long = "A".repeat(60);
+        let mut rows = Vec::new();
+        for (index, (text, ok)) in [
+            (long.clone(), true),
+            (long.clone(), true),
+            ("short".to_string(), true),
+            (
+                "rejected text that is long enough to pass the length check but was not accepted"
+                    .to_string(),
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rows.push(AttemptRecord {
+                prompt_sha256: format!("{index:024}"),
+                shape: "explain".to_string(),
+                variables: BTreeMap::from([
+                    ("system".to_string(), "s".to_string()),
+                    ("user_prompt".to_string(), "u".to_string()),
+                ]),
+                model: "test-model".to_string(),
+                requested_model: "test-model".to_string(),
+                system_fingerprint: None,
+                predicted_per_second: None,
+                ok,
+                text,
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                error: None,
+            });
+        }
+        append_attempts(&log, &rows).expect("append");
+
+        let out = dir.join("out.jsonl");
+        let summary = materialise(&spec_path, &out).expect("materialise");
+        assert_eq!(summary.rows, 1);
+        assert_eq!(summary.chars, 60);
+        assert_eq!(summary.dropped.duplicate, 1);
+        assert_eq!(summary.dropped.too_short, 1);
+        assert_eq!(summary.dropped.not_ok, 1);
+        assert_eq!(summary.kept_by_shape.get("explain"), Some(&1));
+
+        let line = fs::read_to_string(&out).expect("output");
+        let record: Value =
+            serde_json::from_str(line.lines().next().expect("one row")).expect("json");
+        assert_eq!(record["shape"], "explain");
+        assert_eq!(
+            record["licence"][0],
+            "synthetic, generated by this build (no third-party text)"
+        );
+        assert_eq!(record["use_scope"], "release");
+        assert_eq!(record["release_ok"], true);
+        assert_eq!(record["derivation"]["kind"], "model-generated");
+        assert_eq!(record["derivation"]["temperature"], 0.0);
+        assert_eq!(record["derivation"]["seed"], 11);
+        assert_eq!(record["messages"][2]["content"], long);
+
+        let meta = dir.join("out.meta.json");
+        assert!(meta.exists());
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(&meta).expect("meta")).expect("meta json");
+        assert_eq!(meta["rows"], 1);
+        assert_eq!(meta["slice"], "mat");
+        assert_eq!(meta["kept_by_shape"]["explain"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The row contract from `expected-rows.json`, applied to the shipped
+    /// `harness-toolcall` spec, whose record template carries static JSON.
+    #[test]
+    fn materialised_rows_match_the_expected_contract() {
+        let expected: Value = serde_json::from_str(EXPECTED_ROWS).expect("expected-rows fixture");
+        let dir = unique_dir("contract");
+        let spec_path = dir.join("harness-toolcall.json");
+        fs::create_dir_all(&dir).expect("dir");
+        let spec_text = SPEC_TOOL.replace(
+            "/home/shift/corpus/build/.cache/teacher",
+            &dir.join("cache").display().to_string(),
+        );
+        fs::write(&spec_path, spec_text).expect("spec");
+        let spec = Spec::load(&spec_path).expect("load");
+
+        let shape = spec
+            .shapes
+            .iter()
+            .find(|shape| shape.name == "tool_call_then_answer")
+            .expect("shape present");
+        let text = "The observation says the retry policy allows three attempts in total.";
+        let variables = BTreeMap::from([
+            ("system".to_string(), spec.system.clone()),
+            ("user_prompt".to_string(), "ask".to_string()),
+            ("query".to_string(), "retry_after".to_string()),
+            (
+                "observation".to_string(),
+                "The retry policy allows 3 attempts in total.".to_string(),
+            ),
+        ]);
+        append_attempts(
+            &attempts_path(&spec),
+            &[AttemptRecord {
+                prompt_sha256: "0123456789abcdef01234567".to_string(),
+                shape: shape.name.clone(),
+                variables,
+                model: "/models/served-fixture.gguf".to_string(),
+                requested_model: "requested-model".to_string(),
+                system_fingerprint: Some("fp_fixture".to_string()),
+                predicted_per_second: Some(9.5),
+                ok: true,
+                text: text.to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                error: None,
+            }],
+        )
+        .expect("append");
+
+        let out = dir.join("rows.jsonl");
+        materialise(&spec_path, &out).expect("materialise");
+        let record: Value = serde_json::from_str(
+            fs::read_to_string(&out)
+                .expect("rows")
+                .lines()
+                .next()
+                .expect("one row"),
+        )
+        .expect("row json");
+
+        let contract = expected["specs"]
+            .as_array()
+            .expect("specs")
+            .iter()
+            .find(|entry| entry["shape"] == "tool_call_then_answer")
+            .expect("contract for the shape");
+        for field in contract["required_fields"].as_array().expect("fields") {
+            let name = field.as_str().expect("field name");
+            assert!(record.get(name).is_some(), "row is missing {name}");
+        }
+        let derivation = record["derivation"].as_object().expect("derivation");
+        for key in contract["derivation_keys"].as_array().expect("keys") {
+            let name = key.as_str().expect("key name");
+            assert!(
+                derivation.contains_key(name),
+                "derivation is missing {name}"
+            );
+        }
+        assert_eq!(record["derivation"]["model"], "requested-model");
+        assert_eq!(
+            record["derivation"]["served_model"],
+            "/models/served-fixture.gguf"
+        );
+        assert!(record["derivation"]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("2026-12-02"));
+        let expected_values = contract["expected_values"].as_object().expect("values");
+        assert_eq!(
+            record["derivation"]["kind"],
+            expected_values["derivation.kind"]
+        );
+        assert_eq!(
+            record["derivation"]["temperature"],
+            expected_values["derivation.temperature"]
+        );
+        assert_eq!(
+            record["derivation"]["seed"],
+            expected_values["derivation.seed"]
+        );
+        assert_eq!(record["shape"], expected_values["shape"]);
+        assert_eq!(record["licence"], expected_values["licence"]);
+        assert_eq!(record["use_scope"], expected_values["use_scope"]);
+        assert_eq!(record["release_ok"], expected_values["release_ok"]);
+        assert!(record.get("licence_class").is_none());
+
+        let messages = record["messages"].as_array().expect("messages");
+        for message in messages {
+            let keys: BTreeSet<&String> = message.as_object().expect("message").keys().collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from([&"role".to_string(), &"content".to_string()])
+            );
+        }
+        // The static tool-call JSON in the assistant turn survives rendering
+        // and only its own placeholder was substituted.
+        assert_eq!(
+            messages[2]["content"],
+            Value::String(
+                r#"{"tool": "search", "arguments": {"query": "retry_after"}}"#.to_string()
+            )
+        );
+        assert_eq!(
+            messages[3]["content"],
+            Value::String("The retry policy allows 3 attempts in total.".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

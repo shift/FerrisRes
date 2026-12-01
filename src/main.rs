@@ -461,7 +461,7 @@ async fn main() -> anyhow::Result<()> {
             model_path, config, model_format, tokenizer,
             host, port, model_name, armor, cognitive, concepts_path,
         } => cmd_serve(model_path, config, model_format, tokenizer, host, port, model_name, armor, cognitive, concepts_path).await,
-        Commands::Corpus { command } => ferrisres::corpus::run(command),
+        Commands::Corpus { command } => ferrisres::corpus::run(command).await,
     }
 }
 

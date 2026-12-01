@@ -12,7 +12,7 @@ rust-version = "1.75"
 wgpu = "29"
 naga = "29"
 bytemuck = "1.15"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wasmi = "0.40"
@@ -34,6 +34,7 @@ matrixmultiply = "0.3"
 regex = "1"
 tokenizers = "0.21"
 sha2 = "0.10"
+vincents-llm = { git = "https://github.com/vincents-ai/llm.git", branch = "main", default-features = false, features = ["openai"] }
 
 [dev-dependencies]
 assert_matches = "1"
