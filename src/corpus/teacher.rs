@@ -111,14 +111,43 @@ pub fn classify(response: &CachedResponse) -> Verdict {
 // Cache key and cache
 // ---------------------------------------------------------------------------
 
+/// Every input that reaches the request body, plus the endpoint.
+///
+/// A struct rather than positional arguments: a mis-ordered call cannot be
+/// written, and a new field is a compile error at every call site until it is
+/// supplied.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheKeyInputs<'a> {
+    pub base_url: &'a str,
+    pub model: &'a str,
+    pub seed: u64,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub max_tokens: usize,
+    pub repeat_penalty: f64,
+    pub prompt: &'a str,
+}
+
 /// Stable cache key for one request.
 ///
-/// `temperature` is formatted with its shortest round-trip representation, so
-/// the same spec always produces the same key. The seed is part of the key
-/// because the request carries it; a server may ignore it, so a cache hit is a
-/// statement about this machine's cache, not a claim about model determinism.
-pub fn cache_key(model: &str, seed: u64, temperature: f64, prompt: &str) -> String {
-    let material = format!("{model}|{seed}|{temperature}|{prompt}");
+/// Floats are formatted with their shortest round-trip representation, so the
+/// same spec always produces the same key. The seed is part of the key because
+/// the request carries it; a server may ignore it, so a cache hit is a statement
+/// about this machine's cache, not a claim about model determinism. The endpoint
+/// is part of the key because two servers exposing the same model id must not
+/// share entries: `served_model` is the only evidence of which one answered.
+pub fn cache_key(inputs: &CacheKeyInputs<'_>) -> String {
+    let material = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        inputs.base_url,
+        inputs.model,
+        inputs.seed,
+        inputs.temperature,
+        inputs.top_p,
+        inputs.max_tokens,
+        inputs.repeat_penalty,
+        inputs.prompt
+    );
     sha256_hex(material.as_bytes())[..CACHE_KEY_CHARS].to_string()
 }
 
@@ -253,6 +282,7 @@ pub fn retry_delay(policy: &mut RetryPolicy, error: &LLMError) -> Option<Duratio
 /// The endpoint client. One instance is shared by all workers.
 pub struct TeacherClient {
     provider: OpenAIProvider,
+    base_url: String,
     model: String,
     timeout: Duration,
     limiter: RateLimiter,
@@ -281,11 +311,12 @@ impl TeacherClient {
             bail!("teacher.max_prompts_per_minute must be greater than zero");
         }
 
+        let base_url = config.base_url.trim_end_matches('/').to_string();
         let provider = OpenAIProvider::with_config(OpenAIConfig {
             api_key,
             organization_id: None,
             project_id: None,
-            base_url: Some(config.base_url.trim_end_matches('/').to_string()),
+            base_url: Some(base_url.clone()),
             default_model: Some(config.model.clone()),
             timeout_secs: Some(config.timeout_secs),
             default_service_tier: None,
@@ -294,6 +325,7 @@ impl TeacherClient {
 
         Ok(Self {
             provider,
+            base_url,
             model: config.model,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             limiter: RateLimiter::new(config.max_prompts_per_minute as u64),
@@ -305,6 +337,11 @@ impl TeacherClient {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// The endpoint root the client sends to, without a trailing slash.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// HTTP requests issued so far, retries included.
@@ -611,18 +648,68 @@ mod tests {
         http_response(status, &borrowed, &body)
     }
 
+    /// One baseline; each test below flips exactly one field.
+    fn key_inputs<'a>(prompt: &'a str) -> CacheKeyInputs<'a> {
+        CacheKeyInputs {
+            base_url: "http://127.0.0.1:1/v1",
+            model: "m",
+            seed: 1,
+            temperature: 0.7,
+            top_p: 0.95,
+            max_tokens: 80,
+            repeat_penalty: 1.08,
+            prompt,
+        }
+    }
+
     #[test]
-    fn cache_key_is_stable_and_sensitive() {
-        let key = cache_key("m", 1, 0.7, "prompt");
+    fn cache_key_changes_with_every_sampling_input() {
+        let base = key_inputs("prompt");
+        let key = cache_key(&base);
         assert_eq!(key.len(), CACHE_KEY_CHARS);
         assert!(key
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
-        assert_eq!(key, cache_key("m", 1, 0.7, "prompt"));
-        assert_ne!(key, cache_key("other", 1, 0.7, "prompt"));
-        assert_ne!(key, cache_key("m", 2, 0.7, "prompt"));
-        assert_ne!(key, cache_key("m", 1, 0.1, "prompt"));
-        assert_ne!(key, cache_key("m", 1, 0.7, "another prompt"));
+        // Two identical requests share one entry.
+        assert_eq!(key, cache_key(&key_inputs("prompt")));
+
+        let mut changed = base;
+        changed.base_url = "http://127.0.0.1:2/v1";
+        assert_ne!(key, cache_key(&changed), "base_url must key the entry");
+
+        let mut changed = base;
+        changed.model = "other";
+        assert_ne!(key, cache_key(&changed), "model must key the entry");
+
+        let mut changed = base;
+        changed.seed = 2;
+        assert_ne!(key, cache_key(&changed), "seed must key the entry");
+
+        let mut changed = base;
+        changed.temperature = 0.1;
+        assert_ne!(key, cache_key(&changed), "temperature must key the entry");
+
+        let mut changed = base;
+        changed.top_p = 0.5;
+        assert_ne!(key, cache_key(&changed), "top_p must key the entry");
+
+        let mut changed = base;
+        changed.max_tokens = 81;
+        assert_ne!(key, cache_key(&changed), "max_tokens must key the entry");
+
+        let mut changed = base;
+        changed.repeat_penalty = 1.2;
+        assert_ne!(
+            key,
+            cache_key(&changed),
+            "repeat_penalty must key the entry"
+        );
+
+        assert_ne!(
+            key,
+            cache_key(&key_inputs("another prompt")),
+            "prompt must key the entry"
+        );
     }
 
     #[test]
@@ -776,12 +863,16 @@ mod tests {
         assert_eq!(server.requests(), 2);
         assert_eq!(client.requests(), 2);
 
-        let key = cache_key(
-            client.model(),
-            sampling().seed,
-            sampling().temperature,
-            "a prompt",
-        );
+        let key = cache_key(&CacheKeyInputs {
+            base_url: client.base_url(),
+            model: client.model(),
+            seed: sampling().seed,
+            temperature: sampling().temperature,
+            top_p: sampling().top_p,
+            max_tokens: sampling().max_tokens,
+            repeat_penalty: sampling().repeat_penalty,
+            prompt: "a prompt",
+        });
         cache.put(&key, &response).expect("cache write");
         let hit = cache.get(&key).expect("cache read").expect("entry present");
         assert_eq!(hit, response);

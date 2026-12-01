@@ -18,8 +18,8 @@
 
 use crate::corpus::plan::sha256_hex;
 use crate::corpus::teacher::{
-    cache_key, classify, default_retry_config, CachedResponse, ClientConfig, ResponseCache,
-    Sampling, TeacherClient,
+    cache_key, classify, default_retry_config, CacheKeyInputs, CachedResponse, ClientConfig,
+    ResponseCache, Sampling, TeacherClient,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use rand::rngs::StdRng;
@@ -649,12 +649,16 @@ async fn attempt_one(
     sampling: &Sampling,
     dry_run: bool,
 ) -> (AttemptRecord, bool) {
-    let key = cache_key(
-        client.model(),
-        sampling.seed,
-        sampling.temperature,
-        &task.prompt,
-    );
+    let key = cache_key(&CacheKeyInputs {
+        base_url: client.base_url(),
+        model: client.model(),
+        seed: sampling.seed,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        max_tokens: sampling.max_tokens,
+        repeat_penalty: sampling.repeat_penalty,
+        prompt: &task.prompt,
+    });
     match cache.get(&key) {
         Ok(Some(response)) => {
             let verdict = classify(&response);
