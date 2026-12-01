@@ -74,6 +74,44 @@ do not guess while waiting, summarise with evidence on arrival.** A model that
 answers from memory instead of delegating, or that speaks a result without its
 evidence, breaks the product in a way no latency improvement compensates.
 
+## The auto-summarising context window
+
+A realtime conversation with an 8k window and a job that returns minutes later has
+one structural problem: the question that started the job must still be *in context*
+when the answer arrives. Prose summaries lose that. So the conversation state is
+structured, not a paragraph:
+
+```
+recent_turns     last K turns, verbatim, bounded (e.g. 6 turns)
+summary          rolling prose of everything older, bounded (e.g. 800 tokens)
+open_jobs[]      { job_id, question, accepted_at, expected_kind, pinned }
+preferences      mode, persona, register (Sie/du), language mix
+pinned_facts[]   facts the user asserted or confirmed, with evidence refs
+```
+
+Rules that make it a context window rather than a memory hole:
+
+1. **Trigger, do not guess.** Summarise when the prompt crosses X % of the window
+   (e.g. 75 %), or every N turns, whichever comes first. Record the trigger and the
+   token counts on the summary itself.
+2. **Pin what is pending.** A turn whose job is still open is **never** summarised
+   away; it moves to `open_jobs` with its question intact, so the arrival handler
+   knows what it answers.
+3. **Evidence survives by reference.** A summarised fact keeps its claim id, span
+   id or URL — the summary may compress the prose, never the citation. That is the
+   same rule as typed evidence: counts and verdicts, not prose.
+4. **Reconstruct on arrival.** When a job result lands, the handler attaches it to
+   `open_jobs[job_id]`, and the assistant turn is built from the pinned question +
+   the result + its evidence — not from whatever the model remembers.
+5. **Deterministic and inspectable.** The summary is stored with its inputs (turn
+   ids) so it can be regenerated; a compacted conversation must be replayable.
+6. **Retention.** In `kid` mode the summary is memory-only; it is not written, and
+   a resumed session starts empty rather than restoring a child's conversation.
+
+`compact_context` already exists as a tool; this is the policy that decides *when*
+it runs and *what must survive* it. Without `pinned_facts` and `open_jobs`, an
+automatic summary is how a pending answer gets orphaned.
+
 ## Why the small model can do this
 
 Its job is narrow, and every part is procedural:
