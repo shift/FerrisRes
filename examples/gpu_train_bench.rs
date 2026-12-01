@@ -166,9 +166,7 @@ fn main() {
         row.accumulate_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        model
-            .step_accumulated(0.001, 1)
-            .expect("optimizer step");
+        model.step_accumulated(0.001, 1).expect("optimizer step");
         row.optimizer_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();

@@ -118,9 +118,7 @@ fn attention_ref(
             }
             for s in 0..=t {
                 let kb = (s * heads + h) * head_dim;
-                dp[s] = (0..head_dim)
-                    .map(|d| dout[base + d] * v[kb + d])
-                    .sum();
+                dp[s] = (0..head_dim).map(|d| dout[base + d] * v[kb + d]).sum();
             }
             let weighted: f32 = (0..=t).map(|s| probs[row + s] * dp[s]).sum();
             for s in 0..=t {
@@ -220,12 +218,7 @@ fn attention_real_shape_matches_cpu() {
     );
     // Relative L2. The GPU sums the softmax denominator in a different order
     // than the CPU (tile reductions), so this is not bit-exact by design.
-    for (name, e) in [
-        ("fwd", fwd),
-        ("dq", e_dq),
-        ("dk", e_dk),
-        ("dv", e_dv),
-    ] {
+    for (name, e) in [("fwd", fwd), ("dq", e_dq), ("dk", e_dk), ("dv", e_dv)] {
         assert!(e < 1e-5, "{name} relative L2 {e:.3e} exceeds 1e-5");
     }
 }
@@ -286,26 +279,10 @@ fn tied_head_and_gradients_match_cpu() {
     let dembedb = GpuBuffer::zeros(&device, &queue, n * k * 4, Some("dembed")).unwrap();
 
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    ops.tied_head_forward(
-        &mut enc,
-        &hb,
-        &eb,
-        &logitsb,
-        m as u32,
-        k as u32,
-        n as u32,
-    )
-    .unwrap();
+    ops.tied_head_forward(&mut enc, &hb, &eb, &logitsb, m as u32, k as u32, n as u32)
+        .unwrap();
     ops.tied_head_backward(
-        &mut enc,
-        &db,
-        &eb,
-        &hb,
-        &dhb,
-        &dembedb,
-        m as u32,
-        k as u32,
-        n as u32,
+        &mut enc, &db, &eb, &hb, &dhb, &dembedb, m as u32, k as u32, n as u32,
     )
     .unwrap();
     queue.submit([enc.finish()]);
@@ -314,9 +291,7 @@ fn tied_head_and_gradients_match_cpu() {
     let e_logits = rel_err(&read(&device, &queue, &logitsb, m * n), &logits);
     let e_dh = rel_err(&read(&device, &queue, &dhb, m * k), &dh);
     let e_dembed = rel_err(&read(&device, &queue, &dembedb, n * k), &dembed);
-    eprintln!(
-        "tied head {m}x{k}x{n}: logits={e_logits:.2e} dh={e_dh:.2e} dembed={e_dembed:.2e}"
-    );
+    eprintln!("tied head {m}x{k}x{n}: logits={e_logits:.2e} dh={e_dh:.2e} dembed={e_dembed:.2e}");
     assert!(e_logits < 1e-5, "logits relative L2 {e_logits:.3e}");
     // dh and dembed sum n (1024) terms; the blocked kernel reduces in a
     // different order, so allow the same 1e-5 relative bound.
@@ -351,22 +326,30 @@ fn blocked_sgemm_matches_2x2_on_training_shapes() {
             let b = values((k * n) as usize, 92 + n);
             let a_g = buf(&device, &queue, &a);
             let b_g = buf(&device, &queue, &b);
-            let old_c = GpuBuffer::zeros(&device, &queue, (rows * cols * 4) as usize, Some("c")).unwrap();
-            let new_c = GpuBuffer::zeros(&device, &queue, (rows * cols * 4) as usize, Some("c")).unwrap();
+            let old_c =
+                GpuBuffer::zeros(&device, &queue, (rows * cols * 4) as usize, Some("c")).unwrap();
+            let new_c =
+                GpuBuffer::zeros(&device, &queue, (rows * cols * 4) as usize, Some("c")).unwrap();
             let mut enc =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             match product {
                 "nn" => {
-                    old.dispatch_nn(&mut enc, &a_g, &b_g, &old_c, m, k, n).unwrap();
-                    new.dispatch_nn(&mut enc, &a_g, &b_g, &new_c, m, k, n).unwrap();
+                    old.dispatch_nn(&mut enc, &a_g, &b_g, &old_c, m, k, n)
+                        .unwrap();
+                    new.dispatch_nn(&mut enc, &a_g, &b_g, &new_c, m, k, n)
+                        .unwrap();
                 }
                 "nt" => {
-                    old.dispatch_nt(&mut enc, &a_g, &b_g, &old_c, m, k, n).unwrap();
-                    new.dispatch_nt(&mut enc, &a_g, &b_g, &new_c, m, k, n).unwrap();
+                    old.dispatch_nt(&mut enc, &a_g, &b_g, &old_c, m, k, n)
+                        .unwrap();
+                    new.dispatch_nt(&mut enc, &a_g, &b_g, &new_c, m, k, n)
+                        .unwrap();
                 }
                 _ => {
-                    old.dispatch_tn(&mut enc, &a_g, &b_g, &old_c, m, k, n).unwrap();
-                    new.dispatch_tn(&mut enc, &a_g, &b_g, &new_c, m, k, n).unwrap();
+                    old.dispatch_tn(&mut enc, &a_g, &b_g, &old_c, m, k, n)
+                        .unwrap();
+                    new.dispatch_tn(&mut enc, &a_g, &b_g, &new_c, m, k, n)
+                        .unwrap();
                 }
             }
             queue.submit([enc.finish()]);

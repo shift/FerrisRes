@@ -989,7 +989,9 @@ impl BackwardPass {
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ReLU Grad"),
-                    timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_relu_grad", (0, 0, 0), false)),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_relu_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.relu_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -1038,7 +1040,9 @@ impl BackwardPass {
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Softmax Grad"),
-                    timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_softmax_grad", (0, 0, 0), false)),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_softmax_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.softmax_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -1094,7 +1098,9 @@ impl BackwardPass {
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("RmsNorm Grad"),
-                    timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_rmsnorm_grad", (0, 0, 0), false)),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_rmsnorm_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.rmsnorm_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -1224,7 +1230,9 @@ impl BackwardPass {
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Loss Stats"),
-                    timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_loss_stats", (0, 0, 0), false)),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_loss_stats", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.loss_stats_pipeline);
                 pass.set_bind_group(0, &stats_bg, &[]);
@@ -1266,7 +1274,9 @@ impl BackwardPass {
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Loss Grad"),
-                    timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_loss_grad", (0, 0, 0), false)),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_loss_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.loss_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -1424,7 +1434,9 @@ impl BackwardPass {
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Embedding Grad Scatter"),
-                    timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_embed_scatter", (0, 0, 0), false)),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_embed_scatter", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&emb_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -1898,7 +1910,11 @@ impl BackwardPass {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("MatMul Grad A"),
-            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_matmul_grad_a", (0, 0, 0), false)),
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "bwd_matmul_grad_a",
+                (0, 0, 0),
+                false,
+            )),
         });
         pass.set_pipeline(&self.matmul_grad_a_pipeline);
         pass.set_bind_group(0, &bg, &[]);
@@ -1946,7 +1962,11 @@ impl BackwardPass {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("MatMul Grad B"),
-            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_matmul_grad_b", (0, 0, 0), false)),
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "bwd_matmul_grad_b",
+                (0, 0, 0),
+                false,
+            )),
         });
         pass.set_pipeline(&self.matmul_grad_b_pipeline);
         pass.set_bind_group(0, &bg, &[]);
@@ -2063,7 +2083,11 @@ impl BackwardPass {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Bias Grad Sum"),
-            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("bwd_bias_grad", (0, 0, 0), false)),
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "bwd_bias_grad",
+                (0, 0, 0),
+                false,
+            )),
         });
         pass.set_pipeline(&bias_grad_pipeline);
         pass.set_bind_group(0, &bg, &[]);

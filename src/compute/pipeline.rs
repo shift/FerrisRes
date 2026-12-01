@@ -300,8 +300,8 @@ impl WgpuCompute {
         {
             // `create_query_set` checks the base feature by name even though
             // the passes feature implies it; request both.
-            required_features |= wgpu::Features::TIMESTAMP_QUERY
-                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+            required_features |=
+                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         }
 
         let (device, queue) = adapter

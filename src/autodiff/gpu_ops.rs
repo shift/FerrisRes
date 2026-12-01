@@ -1716,7 +1716,8 @@ impl TrainOps {
         // with one invocation per logit and a strided global read per FMA; at
         // the real shape it was the second largest forward term. It is the
         // blocked NT product, so the tiled kernel runs it.
-        self.sgemm.dispatch_nt_overwrite(enc, hidden, embed, out, m, k, n)
+        self.sgemm
+            .dispatch_nt_overwrite(enc, hidden, embed, out, m, k, n)
     }
 
     pub fn tied_head_backward(
@@ -1732,15 +1733,13 @@ impl TrainOps {
         n: u32,
     ) -> Result<()> {
         // dh[M,K] = dlogits[M,N] · embed[N,K]   (NN; embed is already [K,N])
-        self.sgemm
-            .dispatch_nn(enc, dlogits, embed, dh, m, n, k)?;
+        self.sgemm.dispatch_nn(enc, dlogits, embed, dh, m, n, k)?;
         // dembed[N,K] += dlogits[M,N]^T · hidden[M,K]   (TN, accumulating:
         // the token-gather scatter writes the same table).
         self.sgemm
             .dispatch_tn(enc, dlogits, hidden, dembed, m, n, k)
     }
 }
-
 
 fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
     [

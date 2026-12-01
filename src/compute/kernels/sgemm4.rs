@@ -391,7 +391,20 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 0, m, n, "sgemm4_nn")
+        self.dispatch(
+            &self.nn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            0,
+            m,
+            n,
+            "sgemm4_nn",
+        )
     }
 
     pub fn dispatch_nt(
@@ -404,7 +417,20 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1 | 2, m, n, "sgemm4_nt_da")
+        self.dispatch(
+            &self.nn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            1 | 2,
+            m,
+            n,
+            "sgemm4_nt_da",
+        )
     }
 
     /// `C[M,N] = A[M,K] · B[N,K]^T`, overwriting `C`. The tied LM head is this
@@ -419,7 +445,20 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1, m, n, "sgemm4_nt_head")
+        self.dispatch(
+            &self.nn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            1,
+            m,
+            n,
+            "sgemm4_nt_head",
+        )
     }
 
     pub fn dispatch_tn(
@@ -432,7 +471,20 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.tn_pipeline, enc, a, b, c, m, k, n, 2, k, n, "sgemm4_tn_dw")
+        self.dispatch(
+            &self.tn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            2,
+            k,
+            n,
+            "sgemm4_tn_dw",
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
