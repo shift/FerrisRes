@@ -42,6 +42,38 @@ Serving constraint: GPU decode is correct only at `visits = 1`, so the realtime
 path serves at one visit with packed weights. The looped depth stays a quality knob
 for the delegated work, not for conversation.
 
+## Asynchronous delivery into a live session
+
+The job takes minutes; the conversation must not. So the turn ends with a spoken
+acknowledgement and the result is injected later, into the **same session**, not
+into a new request:
+
+```
+user:   "what is the current Kita-Gutschein income limit?"
+Ferris: "I don't know - let me check."        ← spoken now, turn ends
+        └─ delegate_job(Kita-Gutschein income limit, verify: cite §) → job_id
+            …job runs (seconds to minutes)…
+job done → session event {kind: job_result, job_id, evidence}
+Ferris: "<answer> [source]"                    ← spoken into the live stream
+```
+
+Requirements this creates, none of which exist today:
+
+| requirement | why |
+|---|---|
+| **a session event type** | turns are currently request/response pairs; there is no way to append an external event and have the assistant take a turn unprompted |
+| **a job registry scoped to the session** | correlate `job_id` → session → delivery state; survive a reconnect if the result is not yet spoken |
+| **delivery policy** | speak immediately if idle; wait for the end of the user's utterance if they are talking; hold if another answer is streaming; notify (Telegram) if disconnected |
+| **bounded summarisation** | the job may return a long report; the spoken answer is a summary *with* its evidence, not the report |
+| **honest failure** | if the job fails or times out, say so and name why — the same not-found discipline as a web check |
+| **barge-in** | if the user speaks, stop speaking; the pending result stays available |
+| **retention** | `kid` mode writes nothing, so a pending result may be delivered but not persisted; the registry must distinguish "in memory" from "stored" |
+
+The model's contract is therefore three-part and all learnable: **acknowledge now,
+do not guess while waiting, summarise with evidence on arrival.** A model that
+answers from memory instead of delegating, or that speaks a result without its
+evidence, breaks the product in a way no latency improvement compensates.
+
 ## Why the small model can do this
 
 Its job is narrow, and every part is procedural:
