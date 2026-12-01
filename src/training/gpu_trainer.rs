@@ -20,7 +20,7 @@ use wgpu::{Device, Queue};
 use crate::autodiff::gpu_ops::TrainOps;
 use crate::autodiff::{BackwardPass, ComputationGraph, NodeId};
 use crate::compute::kernels::elementwise::ElementWiseOp;
-use crate::compute::kernels::sgemm::SgemmOp;
+use crate::compute::kernels::sgemm4::Sgemm4Op;
 use crate::compute::kernels::ternary_quantise::TernaryQuantiseOp;
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
@@ -67,7 +67,7 @@ pub struct GpuModel {
     graph: ComputationGraph,
     ops: TrainOps,
     /// Register-blocked products for the training graph.
-    sgemm: SgemmOp,
+    sgemm: Sgemm4Op,
     elementwise: ElementWiseOp,
     backward: BackwardPass,
     /// One buffer per parameter, in `F32Model::tensors` order. The graph holds
@@ -200,7 +200,7 @@ impl GpuModel {
             ));
         }
         let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
-        let sgemm = SgemmOp::new(&device, &queue)?;
+        let sgemm = Sgemm4Op::new(&device, &queue)?;
         let elementwise = ElementWiseOp::new(&device, &queue);
         let backward = BackwardPass::new(Arc::clone(&device), Arc::clone(&queue));
         let mut graph = ComputationGraph::new(Arc::clone(&device), Arc::clone(&queue));
@@ -390,15 +390,17 @@ impl GpuModel {
     /// when the next graph edge depends on a value that has to be read back
     /// (top-1 routing); the rest of the forward pass stays one submission.
     fn flush_encoder(&mut self, enc: &mut wgpu::CommandEncoder) -> Result<()> {
-        let finished = std::mem::replace(
+        let mut finished = std::mem::replace(
             enc,
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("gpu_train_forward_resume"),
                 }),
         );
+        crate::compute::profile::resolve(&mut finished);
         self.queue.submit(std::iter::once(finished.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        crate::compute::profile::drain(&self.device, &self.queue);
         Ok(())
     }
 
@@ -1071,8 +1073,10 @@ impl GpuModel {
             cfg.vocab as u32,
         )?;
 
+        crate::compute::profile::resolve(&mut enc);
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        crate::compute::profile::drain(&self.device, &self.queue);
         Ok((logits, loss))
     }
 
@@ -1140,8 +1144,10 @@ impl GpuModel {
             });
         if !self.checkpoint_visits {
             self.backward.run(&mut self.graph, &mut enc, loss)?;
+            crate::compute::profile::resolve(&mut enc);
             self.queue.submit(std::iter::once(enc.finish()));
             self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+            crate::compute::profile::drain(&self.device, &self.queue);
             return Ok(());
         }
 
@@ -1260,28 +1266,21 @@ impl GpuModel {
             }
         }
         self.windows_accumulated += 1;
+        crate::compute::profile::resolve(&mut enc);
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        crate::compute::profile::drain(&self.device, &self.queue);
         Ok(())
     }
 
     pub fn reset_accumulators(&mut self) -> Result<()> {
-        // One encoder, one scale-to-zero kernel per accumulator. The previous
-        // version allocated a host zero buffer of each accumulator's size and
-        // copied it over PCIe on every step.
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu_train_reset_acc"),
-            });
-        for buf in self.grad_acc.values() {
-            let numel = (buf.size() / std::mem::size_of::<f32>()) as u32;
-            self.elementwise
-                .dispatch_scale(&mut enc, buf, buf, 0.0, numel)?;
-        }
+        // The next step's first window **copies** into each accumulator
+        // (`windows_accumulated == 0`), so a zero fill here would rewrite
+        // every parameter's accumulator — 444 MB at the Small shape — only for
+        // the copy to overwrite it. Reset the counter and nothing else. The
+        // previous version wrote zero into each accumulator with a scale
+        // kernel, and before that copied a host zero buffer over PCIe.
         self.windows_accumulated = 0;
-        self.queue.submit(std::iter::once(enc.finish()));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         Ok(())
     }
 
@@ -1327,8 +1326,10 @@ impl GpuModel {
             })
             .collect();
         adam.step_all(&mut enc, &items)?;
+        crate::compute::profile::resolve(&mut enc);
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        crate::compute::profile::drain(&self.device, &self.queue);
         Ok(())
     }
 
@@ -1472,8 +1473,10 @@ impl GpuModel {
                 stats.device_bytes += u64::from(numel) * 8;
             }
         }
+        crate::compute::profile::resolve(&mut enc);
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        crate::compute::profile::drain(&self.device, &self.queue);
 
         let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         if zeros_len > 0 {

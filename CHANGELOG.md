@@ -44,6 +44,13 @@ Pre-1.0 minor versions may contain breaking changes.
   (`.engram/agents/`)
 
 ### Changed
+- GPU training kernels, measured with `FERRISRES_KERNEL_PROFILE=1` and
+  `examples/gpu_train_bench.rs` at the 111M Small shape (`docs/gpu-kernel-efficiency.md`):
+  attention forward/backward recompute each row in 64-key tiles (24×/35× on the
+  local adapter at seq 128), the tied LM head and its two gradients use the
+  blocked SGEMM instead of scalar kernels (21×/6×), the forward matmul uses the
+  4×4-blocked kernel, and the accumulator reset no longer rewrites 111M
+  parameters. Step total 79.8 s → 15.6 s at seq 512 on the Intel HD 530.
 - `compute/kernels/mod.rs` — exposes `fused_patch_embed` module
 - `compute/mod.rs` — re-exports `FusedPatchEmbedOp` and `MatMulDoubleBufferOp`
 - `lib.rs` — adds `FusedPatchEmbedOp`, `MatMulDoubleBufferOp`, `ElasticRagStore`,

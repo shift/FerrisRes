@@ -112,17 +112,28 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
         workgroupBarrier();
 
-        let r0 = lid.x * 4u;
-        let c0 = lid.y * 4u;
+        // A thread owns rows {x, x+16, x+32, x+48} and columns {y, y+16,
+        // y+32, y+48} rather than four adjacent of each. Inside a warp the 16
+        // x-lanes then read 16 distinct banks and the two y-values read the
+        // same two addresses (a broadcast), instead of the four-way conflict
+        // the adjacent mapping caused on every one of the eight loads.
+        let r0 = lid.x;
+        let c0 = lid.y;
+        let r1 = lid.x + 16u;
+        let r2 = lid.x + 32u;
+        let r3 = lid.x + 48u;
+        let c1 = lid.y + 16u;
+        let c2 = lid.y + 32u;
+        let c3 = lid.y + 48u;
         for (var kk = 0u; kk < 32u; kk = kk + 1u) {
-            let a0 = a_t[kk * 65u + r0 + 0u];
-            let a1 = a_t[kk * 65u + r0 + 1u];
-            let a2 = a_t[kk * 65u + r0 + 2u];
-            let a3 = a_t[kk * 65u + r0 + 3u];
-            let b0 = b_t[kk * 65u + c0 + 0u];
-            let b1 = b_t[kk * 65u + c0 + 1u];
-            let b2 = b_t[kk * 65u + c0 + 2u];
-            let b3 = b_t[kk * 65u + c0 + 3u];
+            let a0 = a_t[kk * 65u + r0];
+            let a1 = a_t[kk * 65u + r1];
+            let a2 = a_t[kk * 65u + r2];
+            let a3 = a_t[kk * 65u + r3];
+            let b0 = b_t[kk * 65u + c0];
+            let b1 = b_t[kk * 65u + c1];
+            let b2 = b_t[kk * 65u + c2];
+            let b3 = b_t[kk * 65u + c3];
             acc00 = acc00 + a0 * b0; acc01 = acc01 + a0 * b1;
             acc02 = acc02 + a0 * b2; acc03 = acc03 + a0 * b3;
             acc10 = acc10 + a1 * b0; acc11 = acc11 + a1 * b1;
@@ -136,24 +147,30 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     }
 
     let accumulate = (p.flags & 2u) != 0u;
-    let r0 = lid.x * 4u;
-    let c0 = lid.y * 4u;
-    store(m0 + r0 + 0u, n0 + c0 + 0u, acc00, accumulate);
-    store(m0 + r0 + 0u, n0 + c0 + 1u, acc01, accumulate);
-    store(m0 + r0 + 0u, n0 + c0 + 2u, acc02, accumulate);
-    store(m0 + r0 + 0u, n0 + c0 + 3u, acc03, accumulate);
-    store(m0 + r0 + 1u, n0 + c0 + 0u, acc10, accumulate);
-    store(m0 + r0 + 1u, n0 + c0 + 1u, acc11, accumulate);
-    store(m0 + r0 + 1u, n0 + c0 + 2u, acc12, accumulate);
-    store(m0 + r0 + 1u, n0 + c0 + 3u, acc13, accumulate);
-    store(m0 + r0 + 2u, n0 + c0 + 0u, acc20, accumulate);
-    store(m0 + r0 + 2u, n0 + c0 + 1u, acc21, accumulate);
-    store(m0 + r0 + 2u, n0 + c0 + 2u, acc22, accumulate);
-    store(m0 + r0 + 2u, n0 + c0 + 3u, acc23, accumulate);
-    store(m0 + r0 + 3u, n0 + c0 + 0u, acc30, accumulate);
-    store(m0 + r0 + 3u, n0 + c0 + 1u, acc31, accumulate);
-    store(m0 + r0 + 3u, n0 + c0 + 2u, acc32, accumulate);
-    store(m0 + r0 + 3u, n0 + c0 + 3u, acc33, accumulate);
+    let r0 = lid.x;
+    let c0 = lid.y;
+    let r1 = lid.x + 16u;
+    let r2 = lid.x + 32u;
+    let r3 = lid.x + 48u;
+    let c1 = lid.y + 16u;
+    let c2 = lid.y + 32u;
+    let c3 = lid.y + 48u;
+    store(m0 + r0, n0 + c0, acc00, accumulate);
+    store(m0 + r0, n0 + c1, acc01, accumulate);
+    store(m0 + r0, n0 + c2, acc02, accumulate);
+    store(m0 + r0, n0 + c3, acc03, accumulate);
+    store(m0 + r1, n0 + c0, acc10, accumulate);
+    store(m0 + r1, n0 + c1, acc11, accumulate);
+    store(m0 + r1, n0 + c2, acc12, accumulate);
+    store(m0 + r1, n0 + c3, acc13, accumulate);
+    store(m0 + r2, n0 + c0, acc20, accumulate);
+    store(m0 + r2, n0 + c1, acc21, accumulate);
+    store(m0 + r2, n0 + c2, acc22, accumulate);
+    store(m0 + r2, n0 + c3, acc23, accumulate);
+    store(m0 + r3, n0 + c0, acc30, accumulate);
+    store(m0 + r3, n0 + c1, acc31, accumulate);
+    store(m0 + r3, n0 + c2, acc32, accumulate);
+    store(m0 + r3, n0 + c3, acc33, accumulate);
 }
 
 fn store(row: u32, col: u32, value: f32, accumulate: bool) {
@@ -226,17 +243,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
         workgroupBarrier();
 
-        let kk0 = lid.x * 4u;
-        let nn0 = lid.y * 4u;
+        // Strided 4x4 ownership, as in the NN kernel: a warp reads distinct
+        // banks for the four k values and a broadcast for the four n values.
+        let kk0 = lid.x;
+        let nn0 = lid.y;
+        let kk1 = lid.x + 16u;
+        let kk2 = lid.x + 32u;
+        let kk3 = lid.x + 48u;
+        let nn1 = lid.y + 16u;
+        let nn2 = lid.y + 32u;
+        let nn3 = lid.y + 48u;
         for (var mm = 0u; mm < 32u; mm = mm + 1u) {
-            let a0 = a_t[mm * 65u + kk0 + 0u];
-            let a1 = a_t[mm * 65u + kk0 + 1u];
-            let a2 = a_t[mm * 65u + kk0 + 2u];
-            let a3 = a_t[mm * 65u + kk0 + 3u];
-            let b0 = b_t[mm * 65u + nn0 + 0u];
-            let b1 = b_t[mm * 65u + nn0 + 1u];
-            let b2 = b_t[mm * 65u + nn0 + 2u];
-            let b3 = b_t[mm * 65u + nn0 + 3u];
+            let a0 = a_t[mm * 65u + kk0];
+            let a1 = a_t[mm * 65u + kk1];
+            let a2 = a_t[mm * 65u + kk2];
+            let a3 = a_t[mm * 65u + kk3];
+            let b0 = b_t[mm * 65u + nn0];
+            let b1 = b_t[mm * 65u + nn1];
+            let b2 = b_t[mm * 65u + nn2];
+            let b3 = b_t[mm * 65u + nn3];
             acc00 = acc00 + a0 * b0; acc01 = acc01 + a0 * b1;
             acc02 = acc02 + a0 * b2; acc03 = acc03 + a0 * b3;
             acc10 = acc10 + a1 * b0; acc11 = acc11 + a1 * b1;
@@ -250,24 +275,30 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     }
 
     let accumulate = (p.flags & 2u) != 0u;
-    let kk0 = lid.x * 4u;
-    let nn0 = lid.y * 4u;
-    store(k0 + kk0 + 0u, n0 + nn0 + 0u, acc00, accumulate);
-    store(k0 + kk0 + 0u, n0 + nn0 + 1u, acc01, accumulate);
-    store(k0 + kk0 + 0u, n0 + nn0 + 2u, acc02, accumulate);
-    store(k0 + kk0 + 0u, n0 + nn0 + 3u, acc03, accumulate);
-    store(k0 + kk0 + 1u, n0 + nn0 + 0u, acc10, accumulate);
-    store(k0 + kk0 + 1u, n0 + nn0 + 1u, acc11, accumulate);
-    store(k0 + kk0 + 1u, n0 + nn0 + 2u, acc12, accumulate);
-    store(k0 + kk0 + 1u, n0 + nn0 + 3u, acc13, accumulate);
-    store(k0 + kk0 + 2u, n0 + nn0 + 0u, acc20, accumulate);
-    store(k0 + kk0 + 2u, n0 + nn0 + 1u, acc21, accumulate);
-    store(k0 + kk0 + 2u, n0 + nn0 + 2u, acc22, accumulate);
-    store(k0 + kk0 + 2u, n0 + nn0 + 3u, acc23, accumulate);
-    store(k0 + kk0 + 3u, n0 + nn0 + 0u, acc30, accumulate);
-    store(k0 + kk0 + 3u, n0 + nn0 + 1u, acc31, accumulate);
-    store(k0 + kk0 + 3u, n0 + nn0 + 2u, acc32, accumulate);
-    store(k0 + kk0 + 3u, n0 + nn0 + 3u, acc33, accumulate);
+    let kk0 = lid.x;
+    let nn0 = lid.y;
+    let kk1 = lid.x + 16u;
+    let kk2 = lid.x + 32u;
+    let kk3 = lid.x + 48u;
+    let nn1 = lid.y + 16u;
+    let nn2 = lid.y + 32u;
+    let nn3 = lid.y + 48u;
+    store(k0 + kk0, n0 + nn0, acc00, accumulate);
+    store(k0 + kk0, n0 + nn1, acc01, accumulate);
+    store(k0 + kk0, n0 + nn2, acc02, accumulate);
+    store(k0 + kk0, n0 + nn3, acc03, accumulate);
+    store(k0 + kk1, n0 + nn0, acc10, accumulate);
+    store(k0 + kk1, n0 + nn1, acc11, accumulate);
+    store(k0 + kk1, n0 + nn2, acc12, accumulate);
+    store(k0 + kk1, n0 + nn3, acc13, accumulate);
+    store(k0 + kk2, n0 + nn0, acc20, accumulate);
+    store(k0 + kk2, n0 + nn1, acc21, accumulate);
+    store(k0 + kk2, n0 + nn2, acc22, accumulate);
+    store(k0 + kk2, n0 + nn3, acc23, accumulate);
+    store(k0 + kk3, n0 + nn0, acc30, accumulate);
+    store(k0 + kk3, n0 + nn1, acc31, accumulate);
+    store(k0 + kk3, n0 + nn2, acc32, accumulate);
+    store(k0 + kk3, n0 + nn3, acc33, accumulate);
 }
 
 fn store(row: u32, col: u32, value: f32, accumulate: bool) {
@@ -339,6 +370,7 @@ impl Sgemm4Op {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             })
         };
+        crate::compute::profile::init(device);
         Ok(Self {
             nn_pipeline: make("SGEMM4 NN Pipeline", &nn_shader),
             tn_pipeline: make("SGEMM4 TN Pipeline", &tn_shader),
@@ -359,7 +391,20 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 0, m, n)
+        self.dispatch(
+            &self.nn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            0,
+            m,
+            n,
+            "sgemm4_nn",
+        )
     }
 
     pub fn dispatch_nt(
@@ -372,7 +417,48 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.nn_pipeline, enc, a, b, c, m, k, n, 1 | 2, m, n)
+        self.dispatch(
+            &self.nn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            1 | 2,
+            m,
+            n,
+            "sgemm4_nt_da",
+        )
+    }
+
+    /// `C[M,N] = A[M,K] · B[N,K]^T`, overwriting `C`. The tied LM head is this
+    /// product: `hidden[M,K] · embed[N,K]^T`.
+    pub fn dispatch_nt_overwrite(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        a: &GpuBuffer,
+        b: &GpuBuffer,
+        c: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        self.dispatch(
+            &self.nn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            1,
+            m,
+            n,
+            "sgemm4_nt_head",
+        )
     }
 
     pub fn dispatch_tn(
@@ -385,7 +471,20 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        self.dispatch(&self.tn_pipeline, enc, a, b, c, m, k, n, 2, k, n)
+        self.dispatch(
+            &self.tn_pipeline,
+            enc,
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            2,
+            k,
+            n,
+            "sgemm4_tn_dw",
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,6 +501,7 @@ impl Sgemm4Op {
         flags: u32,
         rows: u32,
         cols: u32,
+        label: &'static str,
     ) -> Result<()> {
         let params: [u32; 4] = [m, k, n, flags];
         let params_buffer = self.params_pool.write(bytemuck::cast_slice(&params));
@@ -429,9 +529,10 @@ impl Sgemm4Op {
         });
         let gx = rows.div_ceil(64);
         let gy = cols.div_ceil(64);
+        let token = crate::compute::profile::begin(label, (m, k, n), true);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sgemm4"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(token),
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
