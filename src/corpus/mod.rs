@@ -5,6 +5,7 @@
 //! tokenizer. Near-dedupe and the shipped 32k tokenizer are still to come.
 
 pub mod build;
+pub mod eval;
 pub mod generate;
 pub mod inspect;
 pub mod plan;
@@ -14,6 +15,7 @@ pub mod stats;
 pub mod teacher;
 
 pub use build::{build, BuildSummary, Index, Manifest, ShardRecord};
+pub use eval::{describe as describe_eval, run as run_eval, EvalOptions, Report as EvalReport};
 pub use generate::{
     describe, describe_materialise, generate, materialise, GenerateOptions, GenerateSummary,
     MaterialiseSummary,
@@ -67,6 +69,35 @@ pub enum CorpusCommand {
         /// Decode the sampled ids back to text.
         #[arg(long)]
         decode: bool,
+    },
+    /// Run a model-agnostic eval suite against one endpoint and write a JSON
+    /// report.
+    ///
+    /// The suite is the closed vocabulary in `build/evals/README.md`. Transport
+    /// is the same `TeacherClient` as `corpus generate`: flags and
+    /// `OPENAI_BASE_URL` / `OLLAMA_BASE_URL`, `OPENAI_MODEL` / `OLLAMA_MODEL`,
+    /// and `OPENAI_API_KEY` for the bearer token. The report records the model
+    /// the server says answered, so an alias is proven rather than assumed.
+    Eval {
+        /// Path to the `.eval.json` suite.
+        #[arg(long)]
+        suite: PathBuf,
+        /// Chat endpoint root, e.g. `https://host/v1`.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Model id to request. No id is assumed.
+        #[arg(long)]
+        model: Option<String>,
+        /// Requests in flight. Defaults to 1; the endpoint allows 2 per IP for
+        /// the whole machine.
+        #[arg(long, default_value_t = crate::corpus::eval::DEFAULT_CONCURRENCY)]
+        concurrency: usize,
+        /// Run only the first N cases.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Report path. Defaults to `build/eval-reports/<suite>.<model>.json`.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Generate training records from an OpenAI-compatible chat endpoint,
     /// then materialise the accepted answers.
@@ -180,6 +211,28 @@ pub async fn run(command: CorpusCommand) -> Result<()> {
             } else {
                 println!("{:?}", output.ids);
             }
+            Ok(())
+        }
+        CorpusCommand::Eval {
+            suite,
+            base_url,
+            model,
+            concurrency,
+            limit,
+            out,
+        } => {
+            let options = EvalOptions {
+                suite,
+                base_url,
+                model,
+                token: generate::api_token(),
+                concurrency,
+                limit,
+                out,
+            };
+            let (report, path) = run_eval(options).await?;
+            println!("{}", describe_eval(&report));
+            println!("report written to {}", path.display());
             Ok(())
         }
         CorpusCommand::Generate {

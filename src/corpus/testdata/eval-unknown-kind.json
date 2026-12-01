@@ -1,0 +1,18 @@
+{
+  "suite": "eval-unknown-kind",
+  "version": 1,
+  "purpose": "A suite with a check outside the closed vocabulary; the runner must refuse it.",
+  "system": "Answer briefly.",
+  "global_forbid": [],
+  "scale": {"max_points": 1, "rule": "one case"},
+  "cases": [
+    {
+      "id": "broken_case",
+      "weight": 1,
+      "prompt": "Say anything.",
+      "checks": [
+        {"kind": "spelling", "max_mistakes": 0, "why": "not in the closed vocabulary"}
+      ]
+    }
+  ]
+}
