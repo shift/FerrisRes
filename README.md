@@ -1,10 +1,41 @@
 # FerrisRes
 
-FerrisRes is a Rust-native AI inference and training engine built around **Block AttnRes** — a novel linear-time transformer architecture that replaces the quadratic attention bottleneck of standard transformers. It runs on any GPU or iGPU via [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12, WebGPU), adapts automatically to the hardware it finds, and is written entirely in safe Rust with no Python dependency.
+FerrisRes implements a **110.7M-parameter language model** with ternary weights, 8 stored
+layers arranged as 2 looped blocks (2–4 passes at inference), 2 routed experts with top-1
+selection, and a 32k context window extended with YaRN. A single Rust binary handles training
+over packed shards, export and inference on [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan,
+Metal, DX12, WebGPU) with no Python or PyTorch in the loop.
 
-> ⚠️ **v0.2.3 — near-production grade, not yet 1.0.** FerrisRes has 1574 passing tests (~106K lines across 181 modules), a Block-MoE-Res architecture with inter-block attention, 1.58-bit ternary quantization, 2:4 sparse ternary, TurboQuant 3-bit KV cache, expert mmap loading, and recurrent block summaries for unlimited context length. a full cognitive architecture with 5 layers, a verified Gemma 4 distillation pipeline, five output modalities, a 4-layer security proxy (FerrisRes Armor), and profile-driven GPU dispatch that adapts from Intel iGPUs to H100s. Public APIs follow `0.x` semver — breaking changes may occur before 1.0.0.
+Kernels include barrier-free tiled attention (a 64-key tile, one lane per key's dot, replacing
+a barrier per key) and a blocked GEMM for the tied output head, which was previously one
+invocation per logit. A packed 2-bit ternary matmul, which removes the multiplies entirely,
+is in progress and not yet on the training path.
+
+> ⚠️ **Status: experimental. No validated checkpoint exists.**
+> The most recent training run produced a checkpoint at step 500 with training loss 0.98, but
+> that run's data sampler advanced one window per step while averaging four, so it saw ~0.5M
+> unique tokens replayed 4× from a single highly templated slice. Its **held-out perplexity was
+> 57,495 against a uniform baseline of 32,768** — better than chance only at memorising that
+> slice. The sampler was fixed on 2026-12-01 and validation loss is now measured during
+> training, so the next run will report both numbers. Until then, treat every loss figure in
+> this repository as training loss on a corpus with 11% distinct 32-token shingles in the
+> region that was actually trained.
+
+### What is implemented, and what is not
+
+| area | state |
+|---|---|
+| training (CPU f32 reference, GPU wgpu) | works; 34 tok/s measured on a T4 for this shape |
+| looped 3:1 hybrid linear attention | **CPU forward/backward only**; GPU, decode and export **refuse it by name** |
+| ternary export | writes **f32** today (445–483 MB); packed ~21 MiB export is not built |
+| inference | CPU generator for the looped shape; GPU decode is correct only at `visits = 1` |
+| attention | quadratic in the default configuration; the linear-time claim this README used to make was false |
+| context | 32k via YaRN; 128k is a documented ladder, not a delivered feature |
+| multimodal, vision, audio, cognitive layers | modules exist and are tested; none are exercised by training or served |
+| weights | personal use; not distributed |
 
 ---
+
 
 ## Multimodal City of Experts
 
