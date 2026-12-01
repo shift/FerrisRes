@@ -1,8 +1,9 @@
 //! CLI/daemon policy for the GPU training path.
 //!
-//! Mirrors [`crate::training::train_loop`] step for step — windows in order,
-//! `batch_size` windows averaged into one Adam step, the same checkpoint cadence
-//! — but the forward, backward and optimizer run on the GPU graph. The
+//! Mirrors [`crate::training::train_loop`] step for step — the same seeded
+//! shuffled window sampler, `batch_size` new windows averaged into one Adam
+//! step, the same checkpoint cadence — but the forward, backward and optimizer
+//! run on the GPU graph. The
 //! checkpoint is still `FRTRAIN1`: GPU weights and Adam moments are read back
 //! into an [`F32Model`] and written by the existing writer. There is no second
 //! format, so `--device cpu` can resume a GPU run and vice versa.
@@ -14,10 +15,12 @@ use crate::error::{FerrisResError, Result};
 use crate::training::checkpoint::{ensure_finite_loss, ensure_step_finite};
 use crate::training::f32_trainer::{Adam, F32BlockConfig, F32Model};
 use crate::training::gpu_trainer::GpuModel;
+use crate::training::sampler::WindowSampler;
 use crate::training::ternary::{Precision, TernaryConfig};
 use crate::training::train_loop::{
     load_checkpoint, save_checkpoint, total_steps, validate, TrainOptions, TrainReport,
 };
+use crate::training::validation::{write_loss_csv, LossRow, ValidationData};
 
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
@@ -42,9 +45,10 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     let device = std::sync::Arc::new(compute.device().clone());
     let queue = std::sync::Arc::new(compute.queue().clone());
 
-    let (mut model, start_step) = match &options.resume {
+    let (mut model, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
-            let (cpu_model, cpu_adam, step, checkpoint_precision) = load_checkpoint(path)?;
+            let (cpu_model, cpu_adam, step, checkpoint_precision, checkpoint_seed) =
+                load_checkpoint(path)?;
             if checkpoint_precision != options.precision {
                 return Err(FerrisResError::PrecisionMismatch(format!(
                     "checkpoint {} was trained with --precision {} but this run uses --precision {}; refusing to mix precisions",
@@ -81,7 +85,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 path.display(),
                 step
             );
-            (model, step)
+            (model, step, checkpoint_seed.unwrap_or(options.seed))
         }
         None => (
             GpuModel::new_with_precision(
@@ -93,15 +97,27 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 ternary_config,
             )?,
             0,
+            options.seed,
         ),
     };
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
+    if let Some(val) = &options.val_data {
+        if options.val_every == 0 {
+            return Err(FerrisResError::Shape(
+                "--val-data needs --val-every > 0".to_string(),
+            ));
+        }
+        val.validate(options.seq_len, cfg.vocab)?;
+    }
+    let sampler = WindowSampler::new(sampler_seed, windows_per_epoch, options.batch_size);
     let total_step = total_steps(start_step, windows_per_epoch, options)?;
     let before = model.read_param("embed")?;
 
     let mut initial_loss = f32::NAN;
     let mut final_loss = f32::NAN;
+    let mut final_val_loss: Option<f32> = None;
+    let mut loss_rows: Vec<LossRow> = Vec::new();
 
     for step in (start_step + 1)..=total_step {
         let step_started = std::time::Instant::now();
@@ -115,12 +131,11 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         let mut ms_refresh = 0.0f64;
         let mut refresh_stats = crate::training::gpu_trainer::RefreshStats::default();
         let mut ms_checkpoint = 0.0f64;
-        let first_window = ((step - 1) % windows_per_epoch as u64) as usize;
+        let windows = sampler.windows_for_step(step);
         let mut step_loss = 0.0f32;
         let mut step_layer_stats: Option<Vec<(usize, f32, f32)>> = None;
 
-        for b in 0..options.batch_size {
-            let window = (first_window + b) % windows_per_epoch;
+        for (b, &window) in windows.iter().enumerate() {
             let begin = window * options.seq_len;
             let input = &tokens[begin..begin + options.seq_len];
 
@@ -201,11 +216,43 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
         ms_refresh += t.elapsed().as_secs_f64() * 1e3;
 
+        let should_validate = options.val_data.is_some()
+            && options.val_every > 0
+            && (step % options.val_every == 0 || step == total_step);
+        let val_loss = if should_validate {
+            let data = options.val_data.as_ref().expect("checked above");
+            let value = validation_loss(&mut model, data, options, step)?;
+            final_val_loss = Some(value);
+            tracing::info!(
+                event = "val_step_loss",
+                step,
+                val_loss = value,
+                windows = data.window_count(options.seq_len),
+                "step {}/{} val_loss={:.6}",
+                step,
+                total_step,
+                value
+            );
+            Some(value)
+        } else {
+            None
+        };
+        loss_rows.push(LossRow {
+            step,
+            train_loss: mean_loss,
+            val_loss,
+        });
+
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
-            if let Err(error) =
-                save_gpu_checkpoint(&options.output, &model, step, mean_loss, options.precision)
-            {
+            if let Err(error) = save_gpu_checkpoint(
+                &options.output,
+                &model,
+                step,
+                mean_loss,
+                options.precision,
+                sampler.seed(),
+            ) {
                 note_last_finite_checkpoint(&options.output);
                 return Err(error);
             }
@@ -291,16 +338,26 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         total_step,
         final_loss,
         options.precision,
+        sampler.seed(),
     ) {
         note_last_finite_checkpoint(&options.output);
         return Err(error);
     }
+    write_loss_csv(&options.output, &loss_rows)?;
 
     let after = model.read_param("embed")?;
+    let steps_run = total_step - start_step;
+    let windows_seen = steps_run.saturating_mul(options.batch_size as u64);
+    let unique_windows = sampler.unique_windows_after(steps_run);
     let report = TrainReport {
         initial_loss,
         final_loss,
-        steps_run: total_step - start_step,
+        final_val_loss,
+        steps_run,
+        windows_seen,
+        unique_windows,
+        token_passes: windows_seen.saturating_mul(options.seq_len as u64),
+        unique_tokens: unique_windows.saturating_mul(options.seq_len as u64),
         resumed_from: start_step,
         total_step,
         params_changed: before != after,
@@ -309,12 +366,47 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     };
     tracing::info!(
         event = "training_complete_initial_final_loss",
-        "Training complete: steps={} initial_loss={:.6} final_loss={:.6}",
+        "Training complete: steps={} initial_loss={:.6} final_loss={:.6} val_loss={:?} unique_windows={}/{} token_passes={} unique_tokens={}",
         report.steps_run,
         report.initial_loss,
-        report.final_loss
+        report.final_loss,
+        report.final_val_loss,
+        report.unique_windows,
+        report.windows_seen,
+        report.token_passes,
+        report.unique_tokens
     );
     Ok(report)
+}
+
+/// Mean held-out NLL on the GPU path.
+///
+/// Runs a forward pass per fixed validation window, reads the logits back and
+/// scores them on the CPU exactly as training does. It never calls `backward`
+/// and drops the activations immediately, so no validation gradient can reach
+/// the optimizer.
+fn validation_loss(
+    model: &mut GpuModel,
+    data: &ValidationData,
+    options: &TrainOptions,
+    step: u64,
+) -> Result<f32> {
+    let mut total = 0.0f32;
+    let mut count = 0u32;
+    for window in data.windows(options.seq_len) {
+        let (logits_node, _loss_node) = model.forward(window)?;
+        let logits = model.read_logits(logits_node, options.seq_len * options.config.vocab)?;
+        let (loss, _) = F32Model::cross_entropy(&logits, window, options.config.vocab);
+        ensure_finite_loss(step, loss)?;
+        model.clear_activations();
+        total += loss;
+        count += 1;
+    }
+    assert!(
+        count > 0,
+        "validation data was validated to have one window"
+    );
+    Ok(total / count as f32)
 }
 
 /// On divergence, say which on-disk checkpoint is the usable one. The writer
@@ -322,7 +414,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 /// a rollback: the previous good file was never overwritten.
 fn note_last_finite_checkpoint(path: &PathBuf) {
     match load_checkpoint(path) {
-        Ok((_, _, step, _)) => tracing::error!(
+        Ok((_, _, step, _, _)) => tracing::error!(
             event = "training_diverged_kept_checkpoint",
             step,
             path = %path.display(),
@@ -348,6 +440,7 @@ fn save_gpu_checkpoint(
     step: u64,
     loss: f32,
     precision: Precision,
+    sampler_seed: u64,
 ) -> Result<()> {
     let cpu = model.to_f32_model()?;
     let mut m = Vec::with_capacity(cpu.param_count());
@@ -362,7 +455,7 @@ fn save_gpu_checkpoint(
         v,
         t: model.adam.timestep(),
     };
-    save_checkpoint(path, &cpu, &adam, step, loss, precision)?;
+    save_checkpoint(path, &cpu, &adam, step, loss, precision, sampler_seed)?;
     tracing::info!(
         event = "checkpoint_saved_step_path",
         "Checkpoint saved: step={} path={}",

@@ -7,8 +7,10 @@
 //!
 //! The forward pass has no batch axis, so `batch_size` means "windows whose
 //! gradients are averaged into one Adam step". Training is deterministic for a
-//! fixed seed and a fixed token stream: windows are visited in order, with no
-//! shuffling.
+//! fixed seed and a fixed token stream: [`super::sampler::WindowSampler`] walks
+//! a seeded per-epoch permutation and advances by `batch_size` *new* windows
+//! per step, so consecutive steps never overlap. The sampler seed is stored in
+//! the checkpoint so a resume continues the same permutation.
 //!
 //! Block AttnRes boundaries are not used here. `F32BlockConfig::plain()` keeps
 //! the path identical to the verified reference trainer; the block+LoRA path
@@ -24,7 +26,9 @@ use super::checkpoint::{
     ensure_finite_checkpoint, ensure_finite_loss, ensure_finite_state, ensure_step_finite,
 };
 use super::f32_trainer::{Adam, F32BlockConfig, F32Config, F32Model, Gradients};
+use super::sampler::WindowSampler;
 use super::ternary::{self, Precision, TernaryConfig, TernaryTensor};
+use super::validation::{write_loss_csv, LossRow, ValidationData};
 
 /// Everything the loop needs that is not the token stream itself.
 #[derive(Debug, Clone)]
@@ -46,6 +50,13 @@ pub struct TrainOptions {
     /// corpus size, which made a 5M-token job schedule four epochs of a 205M
     /// token shard.
     pub tokens: Option<u64>,
+    /// Held-out token windows evaluated every `val_every` optimizer steps.
+    /// `None` means the run logs training loss only, which is how the
+    /// 2.048M-token run missed that it had memorised the corpus.
+    pub val_data: Option<ValidationData>,
+    /// Steps between validation passes. The final step is always validated
+    /// when validation data is present.
+    pub val_every: u64,
     pub learning_rate: f32,
     pub seed: u64,
     /// Save a checkpoint every N optimizer steps. Zero disables periodic
@@ -81,8 +92,18 @@ pub struct TrainReport {
     pub initial_loss: f32,
     /// Mean loss of the last step, before its update.
     pub final_loss: f32,
+    /// Mean held-out NLL of the last validation pass, when validation ran.
+    pub final_val_loss: Option<f32>,
     /// Optimizer steps run by this invocation.
     pub steps_run: u64,
+    /// Window visits by this invocation (`steps_run * batch_size`).
+    pub windows_seen: u64,
+    /// Distinct global windows behind those visits, bounded by one epoch.
+    pub unique_windows: u64,
+    /// Tokens read by the forward passes, including replayed windows.
+    pub token_passes: u64,
+    /// Distinct training tokens the run actually covered.
+    pub unique_tokens: u64,
     /// Step restored from the checkpoint (0 when training from scratch).
     pub resumed_from: u64,
     /// Step the run finished at.
@@ -96,7 +117,7 @@ pub struct TrainReport {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 4;
+const CHECKPOINT_VERSION: u32 = 5;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -111,9 +132,9 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 
-    let (mut model, mut adam, start_step) = match &options.resume {
+    let (mut model, mut adam, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
-            let (model, adam, step, checkpoint_precision) = load_checkpoint(path)?;
+            let (model, adam, step, checkpoint_precision, checkpoint_seed) = load_checkpoint(path)?;
             ensure_precision(path, checkpoint_precision, options.precision)?;
             ensure_architecture(path, &model.config, &cfg)?;
             if model.config != cfg {
@@ -136,21 +157,32 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                 path.display(),
                 step
             );
-            (model, adam, step)
+            (model, adam, step, checkpoint_seed.unwrap_or(options.seed))
         }
         None => {
             let model = F32Model::new_random(cfg, options.seed);
             let adam = Adam::new(&model);
-            (model, adam, 0)
+            (model, adam, 0, options.seed)
         }
     };
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
+    if let Some(val) = &options.val_data {
+        if options.val_every == 0 {
+            return Err(FerrisResError::Shape(
+                "--val-data needs --val-every > 0".to_string(),
+            ));
+        }
+        val.validate(options.seq_len, cfg.vocab)?;
+    }
+    let sampler = WindowSampler::new(sampler_seed, windows_per_epoch, options.batch_size);
     let total_step = total_steps(start_step, windows_per_epoch, options)?;
     let before = params_fingerprint(&model);
 
     let mut initial_loss = f32::NAN;
     let mut final_loss = f32::NAN;
+    let mut final_val_loss: Option<f32> = None;
+    let mut loss_rows: Vec<LossRow> = Vec::new();
     // The shipping-precision copy is rebuilt from the master after every
     // optimizer step. f32 keeps no copy at all, so the historical path pays
     // nothing.
@@ -167,7 +199,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let mut ms_backward = 0.0f64;
         let mut ms_optimizer = 0.0f64;
         let mut ms_checkpoint = 0.0f64;
-        let window = ((step - 1) % windows_per_epoch as u64) as usize;
+        let windows = sampler.windows_for_step(step);
         let mut grads = Gradients::zeros(&cfg);
         let mut step_loss = 0.0f32;
         // The master weights stay full precision; the forward/backward pass
@@ -179,8 +211,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let capture_norms = options.precision == Precision::Ternary;
         let mut layer_output_norms: Vec<f32> = Vec::new();
 
-        for b in 0..options.batch_size {
-            let window = (window + b) % windows_per_epoch;
+        for (b, &window) in windows.iter().enumerate() {
             let begin = window * options.seq_len;
             let input = &tokens[begin..begin + options.seq_len];
 
@@ -249,6 +280,33 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             }
         }
 
+        let should_validate = options.val_data.is_some()
+            && options.val_every > 0
+            && (step % options.val_every == 0 || step == total_step);
+        let val_loss = if should_validate {
+            let data = options.val_data.as_ref().expect("checked above");
+            let value = validation_loss(&model, forward_model.as_ref(), data, options, step)?;
+            final_val_loss = Some(value);
+            tracing::info!(
+                event = "val_step_loss",
+                step,
+                val_loss = value,
+                windows = data.window_count(options.seq_len),
+                "step {}/{} val_loss={:.6}",
+                step,
+                total_step,
+                value
+            );
+            Some(value)
+        } else {
+            None
+        };
+        loss_rows.push(LossRow {
+            step,
+            train_loss: mean_loss,
+            val_loss,
+        });
+
         if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
             let t = std::time::Instant::now();
             save_checkpoint(
@@ -258,6 +316,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                 step,
                 mean_loss,
                 options.precision,
+                sampler.seed(),
             )?;
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
             tracing::info!(
@@ -314,12 +373,22 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         total_step,
         final_loss,
         options.precision,
+        sampler.seed(),
     )?;
+    write_loss_csv(&options.output, &loss_rows)?;
 
+    let steps_run = total_step - start_step;
+    let windows_seen = steps_run.saturating_mul(options.batch_size as u64);
+    let unique_windows = sampler.unique_windows_after(steps_run);
     let report = TrainReport {
         initial_loss,
         final_loss,
-        steps_run: total_step - start_step,
+        final_val_loss,
+        steps_run,
+        windows_seen,
+        unique_windows,
+        token_passes: windows_seen.saturating_mul(options.seq_len as u64),
+        unique_tokens: unique_windows.saturating_mul(options.seq_len as u64),
         resumed_from: start_step,
         total_step,
         params_changed: params_fingerprint(&model) != before,
@@ -328,12 +397,46 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     };
     tracing::info!(
         event = "training_complete_initial_final_loss",
-        "Training complete: steps={} initial_loss={:.6} final_loss={:.6}",
+        "Training complete: steps={} initial_loss={:.6} final_loss={:.6} val_loss={:?} unique_windows={}/{} token_passes={} unique_tokens={}",
         report.steps_run,
         report.initial_loss,
-        report.final_loss
+        report.final_loss,
+        report.final_val_loss,
+        report.unique_windows,
+        report.windows_seen,
+        report.token_passes,
+        report.unique_tokens
     );
     Ok(report)
+}
+
+/// Mean NLL over the fixed validation windows.
+///
+/// Reads no gradients and mutates no model state. `forward_model` is the
+/// shipping-precision copy when one exists; `master` is only a fallback for the
+/// f32 path.
+fn validation_loss(
+    master: &F32Model,
+    forward_model: Option<&F32Model>,
+    data: &ValidationData,
+    options: &TrainOptions,
+    step: u64,
+) -> Result<f32> {
+    let model = forward_model.unwrap_or(master);
+    let mut total = 0.0f32;
+    let mut count = 0u32;
+    for window in data.windows(options.seq_len) {
+        let (logits, _cache) = model.forward(window);
+        let (loss, _) = F32Model::cross_entropy(&logits, window, options.config.vocab);
+        ensure_finite_loss(step, loss)?;
+        total += loss;
+        count += 1;
+    }
+    assert!(
+        count > 0,
+        "validation data was validated to have one window"
+    );
+    Ok(total / count as f32)
 }
 
 /// The GPU loop's `should_refresh`, for the CPU reference path.
@@ -575,11 +678,13 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
 //   block: num_blocks u64, layers_per_block u64, boundary count u64, boundaries
 //   tensors: count u64, then name (len u64 + UTF-8), element count u64, f32s
 //   adam: t u32, m (len u64 + f32s), v (len u64 + f32s)
+//   sampler_seed u64 (version 5 onwards)
 //
 // Version 2 added the precision code. Version 3 adds the loop/MoE/tied-head
 // metadata; a version 1 or 2 checkpoint is read as 1 visit, 1 expert, untied.
 // Version 4 adds the per-layer attention pattern; versions 1-3 are read as
-// full attention. The header duplicates
+// full attention. Version 5 adds the window-sampler seed, so a resume continues
+// the same shuffled permutation instead of restarting it. The header duplicates
 // `num_layers`/`visits`/`experts`/`tie_embeddings`/`attention` so a resume
 // refuses a mismatch before it rebuilds a tensor layout.
 
@@ -594,6 +699,7 @@ pub(crate) fn save_checkpoint(
     step: u64,
     loss: f32,
     precision: Precision,
+    sampler_seed: u64,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -642,6 +748,7 @@ pub(crate) fn save_checkpoint(
         write_u32(&mut w, adam.t)?;
         write_f32_slice(&mut w, &adam.m)?;
         write_f32_slice(&mut w, &adam.v)?;
+        write_u64(&mut w, sampler_seed)?;
         w.flush()?;
         w.get_ref().sync_all()?;
         Ok(())
@@ -655,7 +762,9 @@ pub(crate) fn save_checkpoint(
     Ok(())
 }
 
-pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Precision)> {
+pub(crate) fn load_checkpoint(
+    path: &Path,
+) -> Result<(F32Model, Adam, u64, Precision, Option<u64>)> {
     let file = File::open(path)?;
     let mut r = BufReader::new(file);
 
@@ -788,11 +897,19 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<(F32Model, Adam, u64, Preci
     read_f32_slice(&mut r, &mut v, "adam.v")?;
 
     let adam = Adam { m, v, t: adam_t };
+    // Version 5 stores the sampler seed after the Adam state. Older
+    // checkpoints predate shuffled sampling; the caller falls back to its
+    // requested seed, which is the only order that checkpoint can have had.
+    let sampler_seed = if version >= 5 {
+        Some(read_u64(&mut r)?)
+    } else {
+        None
+    };
     // A checkpoint from an older trainer may already contain NaN. Refuse it
     // here so a resume cannot start from a model that this run's guard would
     // immediately reject.
     ensure_finite_state(step, &model.tensors(), &adam)?;
-    Ok((model, adam, step, precision))
+    Ok((model, adam, step, precision, sampler_seed))
 }
 
 fn write_config<W: Write>(w: &mut W, cfg: &F32Config) -> std::io::Result<()> {
@@ -933,6 +1050,8 @@ mod schedule_tests {
             batch_size,
             epochs,
             tokens,
+            val_data: None,
+            val_every: 250,
             learning_rate: 1e-3,
             seed: 1,
             checkpoint_every: 0,
@@ -990,10 +1109,11 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-hybrid-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32)
+        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32, 0x5EED)
             .expect("hybrid checkpoint saves");
-        let (loaded, loaded_adam, step, _) = load_checkpoint(&path).unwrap();
+        let (loaded, loaded_adam, step, _, sampler_seed) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 1);
+        assert_eq!(sampler_seed, Some(0x5EED));
         assert_eq!(
             loaded.config.attention,
             crate::model::linear_attention::AttentionPattern::Hybrid3To1
