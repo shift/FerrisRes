@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 REPO_URL = "https://github.com/shift/ferrisres.git"
-BRANCH = "perf/backward-sgemm"
+BRANCH = "main"
 WORK = Path("/kaggle/working")
 REPO = WORK / "ferrisres-src"
 LOG_DIR = WORK / "logs"
