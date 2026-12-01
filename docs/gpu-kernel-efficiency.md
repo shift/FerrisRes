@@ -70,7 +70,10 @@ Two facts decided the work:
    kernel cost seconds.
 
 The matmuls were already 4×4-blocked in backward (`sgemm4`) and 2×2-blocked in
-forward; 32–36 GFLOP/s, and ~9 % of the adapter's f32 peak.
+forward; 32–36 GFLOP/s. The adapter's nominal f32 rate is about 0.37 TFLOP/s
+(24 EUs × 8 lanes × 2 FLOP per clock at ~0.95 GHz), so that is roughly a tenth
+of it — the peak is nominal, not measured, and the T4 run is what should
+replace this estimate.
 
 ## Changes
 
@@ -141,6 +144,22 @@ over the reduction index in ascending order; only the tiling changed, not the
 summation order. The attention kernels are *not* bit-identical: the softmax
 denominator is reduced in tile order, which is why the gate is 1e-5 relative
 rather than exact.
+
+## Verification record
+
+- `cargo test --release --no-fail-fast`: **1750 passed, 0 failed, 2 ignored** in
+  the library suite (the baseline count), plus 106 passed across the other
+  binaries.
+- `ternary_quantise_parity::device_and_host_quantise_agree_elementwise` failed
+  once with a 1-ULP host/device difference (`-0.9039138` vs `-0.90391386` at a
+  group boundary) in two whole-suite runs and passed 10/10 when run alone. That
+  kernel and its test are unmodified by this branch (`git diff origin/main` is
+  empty for both), so the flake predates this work; it is recorded here rather
+  than rounded off.
+- Ignored GPU gates, all run explicitly: `gpu_train_parity` (3),
+  `gpu_train_learns` (3, loss 3.56 → 0.0026 over 200 steps, so the accumulator
+  change did not break the update), `gpu_train_ops` (7), `kernel_efficiency_parity`
+  (3), `sgemm4_parity` (1).
 
 ## What is left, and what it would take
 
