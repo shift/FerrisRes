@@ -1274,24 +1274,13 @@ impl GpuModel {
     }
 
     pub fn reset_accumulators(&mut self) -> Result<()> {
-        // One encoder, one scale-to-zero kernel per accumulator. The previous
-        // version allocated a host zero buffer of each accumulator's size and
-        // copied it over PCIe on every step.
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu_train_reset_acc"),
-            });
-        for buf in self.grad_acc.values() {
-            let numel = (buf.size() / std::mem::size_of::<f32>()) as u32;
-            self.elementwise
-                .dispatch_scale(&mut enc, buf, buf, 0.0, numel)?;
-        }
+        // The next step's first window **copies** into each accumulator
+        // (`windows_accumulated == 0`), so a zero fill here would rewrite
+        // every parameter's accumulator — 444 MB at the Small shape — only for
+        // the copy to overwrite it. Reset the counter and nothing else. The
+        // previous version wrote zero into each accumulator with a scale
+        // kernel, and before that copied a host zero buffer over PCIe.
         self.windows_accumulated = 0;
-        crate::compute::profile::resolve(&mut enc);
-        self.queue.submit(std::iter::once(enc.finish()));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-        crate::compute::profile::drain(&self.device, &self.queue);
         Ok(())
     }
 
