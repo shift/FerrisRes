@@ -21,13 +21,15 @@ use crate::autodiff::gpu_ops::TrainOps;
 use crate::autodiff::{BackwardPass, ComputationGraph, NodeId};
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::compute::kernels::sgemm4::Sgemm4Op;
+use crate::compute::kernels::ternary_matmul::TernaryMatMulOp;
+use crate::compute::kernels::ternary_pack::TernaryPackOp;
 use crate::compute::kernels::ternary_quantise::TernaryQuantiseOp;
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
 use crate::model::linear_attention::AttentionPattern;
 use crate::training::f32_trainer::{F32Config, F32Model};
 use crate::training::optimizer::AdamOptimizer;
-use crate::training::ternary::{self, Precision, TernaryConfig};
+use crate::training::ternary::{self, PackedTernary, Precision, TernaryConfig};
 
 /// Reads a buffer back as f32. The controller needs logits and checkpoints on
 /// the CPU; no activation leaves the device during a training step.
@@ -60,6 +62,72 @@ pub struct RefreshStats {
     pub device_bytes: u64,
 }
 
+/// One parameter's packed ternary weights: 2-bit words plus flat group scales.
+#[derive(Clone)]
+struct PackedWeightBuffers {
+    packed: GpuBuffer,
+    scales: GpuBuffer,
+    rows: u32,
+    cols: u32,
+    group_size: u32,
+    /// Bytes of the f32 forward copy this replaces (removed, not duplicated).
+    replaced_f32_bytes: u64,
+}
+
+/// Packed bytes for one parameter, and the f32 forward copy they replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedMemory {
+    pub name: String,
+    pub packed_bytes: u64,
+    pub scale_bytes: u64,
+    pub replaced_f32_bytes: u64,
+}
+
+/// The stored shape `[rows, cols]` of a training linear. The f32 trainer keeps
+/// every projection as `[in, out]`, so `rows` is the input width (the
+/// reduction dimension of the forward product).
+fn linear_shape(name: &str, cfg: &F32Config) -> Result<(usize, usize)> {
+    let h = cfg.hidden;
+    match name.rsplit('.').next() {
+        Some("q") => Ok((h, cfg.q_dim())),
+        Some("k") | Some("v") => Ok((h, cfg.kv_dim())),
+        Some("o") => Ok((cfg.q_dim(), h)),
+        Some("gate") | Some("up") => Ok((h, cfg.intermediate)),
+        Some("down") => Ok((cfg.intermediate, h)),
+        other => Err(FerrisResError::Unsupported(format!(
+            "no packed ternary shape for tensor suffix {other:?} of {name}"
+        ))),
+    }
+}
+
+fn alloc_packed(
+    device: &Arc<Device>,
+    queue: &Arc<Queue>,
+    name: &str,
+    packed: &PackedTernary,
+) -> Result<PackedWeightBuffers> {
+    let packed_buf = GpuBuffer::new_device_local(
+        device,
+        queue,
+        bytemuck::cast_slice(&packed.packed),
+        Some(&format!("param_packed_{}", name)),
+    )?;
+    let scales_buf = GpuBuffer::new_device_local(
+        device,
+        queue,
+        bytemuck::cast_slice(&packed.scales),
+        Some(&format!("param_scales_{}", name)),
+    )?;
+    Ok(PackedWeightBuffers {
+        packed: packed_buf,
+        scales: scales_buf,
+        rows: packed.rows as u32,
+        cols: packed.cols as u32,
+        group_size: packed.group_size as u32,
+        replaced_f32_bytes: (packed.numel() * std::mem::size_of::<f32>()) as u64,
+    })
+}
+
 pub struct GpuModel {
     pub config: F32Config,
     device: Arc<Device>,
@@ -87,6 +155,17 @@ pub struct GpuModel {
     /// Device quantiser for `--precision ternary`; `None` for f32/bf16 and for
     /// a host-only build. The host path remains the fallback.
     ternary_quantise: Option<TernaryQuantiseOp>,
+    /// Group-scaled packed product for forward and dA when `packed_ternary`.
+    ternary_matmul: Option<TernaryMatMulOp>,
+    /// Device packer for the refresh. `None` when not packing ternary.
+    ternary_pack: Option<TernaryPackOp>,
+    /// Packed views of every quantised linear, by parameter name. When present
+    /// these *replace* the f32 forward copy: the master is the graph parameter
+    /// node (for Adam and STE) and the packed words are what the matmul reads.
+    packed_weights: BTreeMap<String, PackedWeightBuffers>,
+    /// Whether this model uses the packed ternary path. Tests set it false to
+    /// reproduce the f32-forward-copy path for a parity comparison.
+    packed_ternary: bool,
     /// One `atomic<u32>` zero counter per parameter, read once per refresh.
     quantise_zeros: Option<GpuBuffer>,
     param_nodes: BTreeMap<String, NodeId>,
@@ -147,8 +226,38 @@ impl GpuModel {
         precision: Precision,
         ternary_config: TernaryConfig,
     ) -> Result<Self> {
+        Self::new_with_precision_and_packing(
+            device,
+            queue,
+            config,
+            seed,
+            precision,
+            ternary_config,
+            true,
+        )
+    }
+
+    /// As [`Self::new_with_precision`], with an explicit packed-path switch.
+    /// Production always packs; the parity test builds one model with packing
+    /// off to get the current f32-forward-copy path from the same seed.
+    pub fn new_with_precision_and_packing(
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        config: F32Config,
+        seed: u64,
+        precision: Precision,
+        ternary_config: TernaryConfig,
+        packed_ternary: bool,
+    ) -> Result<Self> {
         let model = F32Model::new_random(config, seed);
-        Self::from_f32_model_with_precision(device, queue, &model, precision, ternary_config)
+        Self::from_f32_model_with_precision_and_packing(
+            device,
+            queue,
+            &model,
+            precision,
+            ternary_config,
+            packed_ternary,
+        )
     }
 
     /// Upload a CPU model's parameters. Both paths therefore start from the
@@ -193,6 +302,25 @@ impl GpuModel {
         precision: Precision,
         ternary_config: TernaryConfig,
     ) -> Result<Self> {
+        Self::from_f32_model_with_precision_and_packing(
+            device,
+            queue,
+            model,
+            precision,
+            ternary_config,
+            true,
+        )
+    }
+
+    /// As [`Self::from_f32_model_with_precision`], with the packed switch.
+    pub fn from_f32_model_with_precision_and_packing(
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        model: &F32Model,
+        precision: Precision,
+        ternary_config: TernaryConfig,
+        packed_ternary: bool,
+    ) -> Result<Self> {
         Self::ensure_supported_attention(&model.config)?;
         if model.block_config != crate::training::f32_trainer::F32BlockConfig::plain() {
             return Err(FerrisResError::Unsupported(
@@ -221,6 +349,7 @@ impl GpuModel {
             1e-8,
         );
 
+        let mut packed_weights: BTreeMap<String, PackedWeightBuffers> = BTreeMap::new();
         for (name, values) in model.tensors() {
             let master = GpuBuffer::new_device_local(
                 &device,
@@ -228,22 +357,48 @@ impl GpuModel {
                 bytemuck::cast_slice(values),
                 Some(&format!("param_master_{}", name)),
             )?;
-            let param_buf = match ternary::forward_weight(&name, values, precision, ternary_config)
-            {
-                Some(transformed) => {
-                    let buf = GpuBuffer::new_device_local(
-                        &device,
-                        &queue,
-                        bytemuck::cast_slice(&transformed),
-                        Some(&format!("param_forward_{}", name)),
-                    )?;
-                    forward_weights.insert(name.clone(), buf.clone());
-                    buf
+            let pack_this = packed_ternary
+                && precision == Precision::Ternary
+                && ternary::should_quantise_tensor(&name);
+            let param_buf = if pack_this {
+                // The master stays the graph parameter node: backward needs its
+                // gradient buffer for STE, and Adam updates it. The forward
+                // matmul reads the packed words, so no f32 forward copy exists.
+                let (rows, cols) = linear_shape(&name, &model.config)?;
+                let tensor = ternary::TernaryTensor::quantise(values, ternary_config);
+                let packed = PackedTernary::from_ternary(&tensor, rows, cols);
+                let buffers = alloc_packed(&device, &queue, &name, &packed)?;
+                packed_weights.insert(name.clone(), buffers);
+                master.clone()
+            } else {
+                match ternary::forward_weight(&name, values, precision, ternary_config) {
+                    Some(transformed) => {
+                        let buf = GpuBuffer::new_device_local(
+                            &device,
+                            &queue,
+                            bytemuck::cast_slice(&transformed),
+                            Some(&format!("param_forward_{}", name)),
+                        )?;
+                        forward_weights.insert(name.clone(), buf.clone());
+                        buf
+                    }
+                    None => master.clone(),
                 }
-                None => master.clone(),
             };
             let numel = values.len();
             let id = graph.add_parameter(&name, param_buf)?;
+            if let Some(buffers) = packed_weights.get(&name) {
+                graph.register_packed_weight(
+                    id,
+                    crate::autodiff::graph::PackedWeight {
+                        packed: buffers.packed.clone(),
+                        scales: buffers.scales.clone(),
+                        rows: buffers.rows,
+                        cols: buffers.cols,
+                        group_size: buffers.group_size,
+                    },
+                );
+            }
             adam.register_param(&name, numel)?;
             param_nodes.insert(name.clone(), id);
             param_order.push(name.clone());
@@ -258,6 +413,14 @@ impl GpuModel {
             Some(TernaryQuantiseOp::new(&device, &queue)?)
         } else {
             None
+        };
+        let (ternary_matmul, ternary_pack) = if !packed_weights.is_empty() {
+            (
+                Some(TernaryMatMulOp::new(&device, &queue)?),
+                Some(TernaryPackOp::new(&device, &queue)?),
+            )
+        } else {
+            (None, None)
         };
         let quantise_zeros = if precision == Precision::Ternary {
             Some(GpuBuffer::zeros(
@@ -285,6 +448,10 @@ impl GpuModel {
             precision,
             ternary_config,
             ternary_quantise,
+            ternary_matmul,
+            ternary_pack,
+            packed_weights,
+            packed_ternary,
             quantise_zeros,
             param_nodes,
             param_order,
@@ -315,6 +482,49 @@ impl GpuModel {
 
     pub fn param_numel(&self, name: &str) -> usize {
         self.weights[name].size() / std::mem::size_of::<f32>()
+    }
+
+    pub fn packed_ternary_enabled(&self) -> bool {
+        self.packed_ternary && !self.packed_weights.is_empty()
+    }
+
+    /// Read back a packed parameter's words, scales and shape. Used by the
+    /// packing parity test; no training code reads these buffers on the host.
+    pub fn read_packed(&self, name: &str) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+        let Some(packed) = self.packed_weights.get(name) else {
+            return Ok(None);
+        };
+        let mut word_bytes = vec![0u8; packed.packed.size()];
+        packed
+            .packed
+            .read(&self.device, &self.queue, &mut word_bytes)?;
+        let mut scale_bytes = vec![0u8; packed.scales.size()];
+        packed
+            .scales
+            .read(&self.device, &self.queue, &mut scale_bytes)?;
+        Ok(Some((
+            bytemuck::cast_slice(&word_bytes).to_vec(),
+            bytemuck::cast_slice(&scale_bytes).to_vec(),
+        )))
+    }
+
+    /// Per-tensor packed bytes, scale bytes, and the f32 forward bytes the
+    /// packed view replaces. The f32 *master* is not in this list because Adam
+    /// still needs it.
+    pub fn packed_memory(&self) -> Vec<PackedMemory> {
+        self.packed_weights
+            .iter()
+            .map(|(name, packed)| {
+                let packed_bytes = (packed.packed.size() as u64)
+                    .max(packed.rows as u64 * (packed.cols as u64).div_ceil(16) * 4);
+                PackedMemory {
+                    name: name.clone(),
+                    packed_bytes,
+                    scale_bytes: packed.scales.size() as u64,
+                    replaced_f32_bytes: packed.replaced_f32_bytes,
+                }
+            })
+            .collect()
     }
 
     /// Copy every parameter back into `F32Model::tensors` order.
@@ -436,15 +646,34 @@ impl GpuModel {
         label: &str,
     ) -> Result<NodeId> {
         let out = self.alloc(m * n, label)?;
-        self.sgemm.dispatch_nn(
-            enc,
-            &self.node_buf(input),
-            self.weight_buf(weight),
-            &out,
-            m as u32,
-            k as u32,
-            n as u32,
-        )?;
+        if let Some(packed) = self.packed_weights.get(weight) {
+            self.ternary_matmul
+                .as_ref()
+                .expect("packed ternary matmul op")
+                .dispatch_grouped_nn(
+                    enc,
+                    &packed.packed,
+                    &packed.scales,
+                    &self.node_buf(input),
+                    &out,
+                    m as u32,
+                    k as u32,
+                    n as u32,
+                    packed.rows,
+                    packed.cols,
+                    packed.group_size,
+                )?;
+        } else {
+            self.sgemm.dispatch_nn(
+                enc,
+                &self.node_buf(input),
+                self.weight_buf(weight),
+                &out,
+                m as u32,
+                k as u32,
+                n as u32,
+            )?;
+        }
         let wid = self.param_id(weight);
         self.graph
             .record_matmul(input, wid, out, m as u32, k as u32, n as u32)
@@ -1361,6 +1590,9 @@ impl GpuModel {
     /// `read_ms`, `quantise_ms` and `upload_ms` are summed over every tensor in
     /// this refresh, so a step that refreshes none reports all zero.
     pub fn refresh_forward_weights_timed(&mut self, device_quantise: bool) -> Result<RefreshStats> {
+        if self.precision == Precision::Ternary && !self.packed_weights.is_empty() {
+            return self.refresh_packed_weights(device_quantise);
+        }
         if device_quantise
             && self.precision == Precision::Ternary
             && self.ternary_quantise.is_some()
@@ -1412,6 +1644,145 @@ impl GpuModel {
             stats.bytes_written += (transformed.len() * std::mem::size_of::<f32>()) as u64;
         }
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        self.ternary_zero_fractions = layer_zeros
+            .into_iter()
+            .map(|(layer, (zeros, total))| {
+                (
+                    layer,
+                    if total == 0 {
+                        0.0
+                    } else {
+                        zeros as f32 / total as f32
+                    },
+                )
+            })
+            .collect();
+        Ok(stats)
+    }
+
+    /// Packed refresh: the master never has to produce an f32 forward copy.
+    /// On the device the packer writes the 2-bit words and the group scales in
+    /// two passes and counts zeros; the host fallback reads the master back,
+    /// quantises, packs, and uploads, and its transfer is counted.
+    fn refresh_packed_weights(&mut self, device_quantise: bool) -> Result<RefreshStats> {
+        let zeros_len = self.quantise_zeros.as_ref().map(|b| b.size()).unwrap_or(0);
+        if zeros_len > 0 {
+            self.queue.write_buffer(
+                self.quantise_zeros.as_ref().unwrap().buffer(),
+                0,
+                &vec![0u8; zeros_len],
+            );
+        }
+        let max_abs = self.ternary_config.scale_rule == ternary::ScaleRule::MaxAbs;
+        let group_size = self.ternary_config.group_size as u32;
+        let mut stats = RefreshStats::default();
+        let mut layer_zeros: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+
+        if device_quantise && self.ternary_pack.is_some() {
+            stats.used_device = true;
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu_train_refresh_packed_device"),
+                });
+            {
+                let pack = self.ternary_pack.as_ref().expect("ternary packer");
+                let zeros = self.quantise_zeros.as_ref().expect("zero counters");
+                for (index, name) in self.param_order.iter().enumerate() {
+                    let Some(packed) = self.packed_weights.get(name) else {
+                        continue;
+                    };
+                    let master = &self.weights[name];
+                    let numel = (master.size() / std::mem::size_of::<f32>()) as u32;
+                    pack.dispatch(
+                        &mut enc,
+                        master,
+                        &packed.packed,
+                        &packed.scales,
+                        zeros,
+                        packed.rows,
+                        packed.cols,
+                        packed.group_size,
+                        max_abs,
+                        index as u32,
+                    )?;
+                    stats.tensors += 1;
+                    let groups = (packed.rows * packed.cols).div_ceil(group_size);
+                    stats.device_bytes += u64::from(numel) * 4
+                        + u64::from(packed.rows * packed.cols.div_ceil(16)) * 4
+                        + u64::from(groups) * 4;
+                }
+            }
+            crate::compute::profile::resolve(&mut enc);
+            self.queue.submit(std::iter::once(enc.finish()));
+            self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+            crate::compute::profile::drain(&self.device, &self.queue);
+
+            if zeros_len > 0 {
+                let t = std::time::Instant::now();
+                let mut raw = vec![0u8; zeros_len];
+                self.quantise_zeros
+                    .as_ref()
+                    .unwrap()
+                    .read(&self.device, &self.queue, &mut raw)?;
+                let counts: &[u32] = bytemuck::cast_slice(&raw);
+                stats.read_ms += t.elapsed().as_secs_f64() * 1e3;
+                stats.bytes_read += zeros_len as u64;
+                for (index, name) in self.param_order.iter().enumerate() {
+                    let Some(layer) = layer_index(name) else {
+                        continue;
+                    };
+                    let Some(packed) = self.packed_weights.get(name) else {
+                        continue;
+                    };
+                    let entry = layer_zeros.entry(layer).or_insert((0, 0));
+                    entry.0 += counts.get(index).copied().unwrap_or(0) as usize;
+                    entry.1 += (packed.rows * packed.cols) as usize;
+                }
+            }
+        } else {
+            for name in &self.param_order {
+                let Some(packed) = self.packed_weights.get(name) else {
+                    continue;
+                };
+                let rows = packed.rows as usize;
+                let cols = packed.cols as usize;
+                let t = std::time::Instant::now();
+                let master = self.read_param(name)?;
+                stats.read_ms += t.elapsed().as_secs_f64() * 1e3;
+                stats.bytes_read += (master.len() * std::mem::size_of::<f32>()) as u64;
+                stats.tensors += 1;
+
+                let t = std::time::Instant::now();
+                let tensor = ternary::TernaryTensor::quantise(&master, self.ternary_config);
+                let packed_values = PackedTernary::from_ternary(&tensor, rows, cols);
+                if let Some(layer) = layer_index(name) {
+                    let zeros = tensor.values.iter().filter(|&&v| v == 0).count();
+                    let entry = layer_zeros.entry(layer).or_insert((0, 0));
+                    entry.0 += zeros;
+                    entry.1 += tensor.values.len();
+                }
+                stats.quantise_ms += t.elapsed().as_secs_f64() * 1e3;
+
+                let packed = self.packed_weights.get(name).expect("packed weight");
+                let t = std::time::Instant::now();
+                self.queue.write_buffer(
+                    packed.packed.buffer(),
+                    0,
+                    bytemuck::cast_slice(&packed_values.packed),
+                );
+                self.queue.write_buffer(
+                    packed.scales.buffer(),
+                    0,
+                    bytemuck::cast_slice(&packed_values.scales),
+                );
+                stats.upload_ms += t.elapsed().as_secs_f64() * 1e3;
+                stats.bytes_written += ((packed_values.packed.len() + packed_values.scales.len())
+                    * std::mem::size_of::<u32>()) as u64;
+            }
+            self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        }
+
         self.ternary_zero_fractions = layer_zeros
             .into_iter()
             .map(|(layer, (zeros, total))| {

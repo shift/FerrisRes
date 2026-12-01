@@ -303,6 +303,9 @@ pub struct BackwardPass {
     /// 4x4-register-blocked products for the MatMul node. Forward stays on the
     /// 2x2 `MatMulOp`; backward is where the blocked kernel is measured.
     sgemm: Sgemm4Op,
+    /// Packed ternary product for dA when the weight parameter has a packed
+    /// view. dW never needs the weights, so it stays on `sgemm`.
+    ternary: crate::compute::kernels::ternary_matmul::TernaryMatMulOp,
     softmax_grad_pipeline: wgpu::ComputePipeline,
     softmax_grad_layout: wgpu::BindGroupLayout,
     relu_grad_pipeline: wgpu::ComputePipeline,
@@ -329,6 +332,9 @@ impl BackwardPass {
         crate::compute::profile::init(&device);
         let elementwise = ElementWiseOp::new(&device, &queue);
         let sgemm = Sgemm4Op::new(&device, &queue).expect("SGEMM4 pipelines");
+        let ternary =
+            crate::compute::kernels::ternary_matmul::TernaryMatMulOp::new(&device, &queue)
+                .expect("packed ternary pipelines");
 
         let matmul_grad_a_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul Grad A Shader"),
@@ -623,6 +629,7 @@ impl BackwardPass {
             matmul_grad_b_pipeline,
             matmul_grad_b_layout,
             sgemm,
+            ternary,
             softmax_grad_pipeline,
             softmax_grad_layout,
             relu_grad_pipeline,
@@ -851,6 +858,25 @@ impl BackwardPass {
         let (b_buf, b_size) = Self::node_buf_info(graph, b_id)?;
         let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
         let a_grad_ref = GpuBuffer::from_existing(a_grad, a_grad_size);
+        if let Some(packed) = graph.packed_weight(b_id) {
+            // Packed dA: reduction is the weight's column dimension, output is
+            // its row dimension; the stored tensor is `[out, in]` here because
+            // the f32 trainer stores every linear as `[in, out]` and dA needs
+            // its transpose.
+            return self.ternary.dispatch_grouped_nt(
+                encoder,
+                &packed.packed,
+                &packed.scales,
+                &grad_ref,
+                &a_grad_ref,
+                m,
+                n,
+                k,
+                packed.rows,
+                packed.cols,
+                packed.group_size,
+            );
+        }
         let b_ref = GpuBuffer::from_existing(b_buf, b_size);
         self.sgemm
             .dispatch_nt(encoder, &grad_ref, &b_ref, &a_grad_ref, m, n, k)
