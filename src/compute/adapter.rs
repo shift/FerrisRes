@@ -112,6 +112,10 @@ async fn try_adapter(
         Features::EXPERIMENTAL_COOPERATIVE_MATRIX,
         Features::SHADER_F16,
         Features::BUFFER_BINDING_ARRAY,
+        // Only used by `FERRISRES_KERNEL_PROFILE`; harmless (two commands per
+        // pass) when off because no pass asks for timestamps.
+        Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        Features::TIMESTAMP_QUERY,
     ];
 
     for feature in optional_features {

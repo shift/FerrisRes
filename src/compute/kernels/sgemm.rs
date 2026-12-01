@@ -266,6 +266,7 @@ impl SgemmOp {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             })
         };
+        crate::compute::profile::init(device);
         let params_pool = crate::compute::params_pool::ParamsPool::new(device, queue, 16, 4096)?;
         Ok(Self {
             nn_pipeline: make("SGEMM NN Pipeline", &nn_shader),
@@ -359,9 +360,18 @@ impl SgemmOp {
         });
         let gx = gx_rows.div_ceil(32);
         let gy = n.div_ceil(32);
+        let is_tn = flags & 1 == 0;
+        let label = if is_tn { "sgemm_tn_dw" } else if flags & 2 != 0 {
+            "sgemm_nt_da"
+        } else {
+            "sgemm_nn_fwd"
+        };
+        // For the transposed product the reported shape is still M x K x N of
+        // the multiply as written: TN computes C[K,N] from A[M,K] and B[M,N].
+        let token = crate::compute::profile::begin(label, (m, k, n), true);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sgemm"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(token),
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);

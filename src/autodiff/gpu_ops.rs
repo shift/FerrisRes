@@ -395,12 +395,12 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @group(0) @binding(4) var<uniform> p: P;
 
-// One workgroup per (t, h), 64 lanes. The QK dot and the weighted V sum are
-// reductions over d, so every lane owns a strided slice of d; earlier versions
-// ran the whole row on one invocation, which left 63 of 64 lanes idle at seq
-// 1024. `scores` holds the normalised row so the V pass reads it instead of
-// recomputing the dot a third time.
-var<workgroup> scores: array<f32, 8192>;
+// One key tile in shared memory, so the workgroup footprint is a few hundred
+// bytes instead of a seq-sized score row (32 KiB at seq 8192, which limited
+// occupancy to one or two workgroups per compute unit). Keys are visited twice
+// and the QK dot is recomputed for the second visit: two 48-FMA dots are much
+// cheaper than a memory-bound re-read, and it keeps the footprint constant.
+var<workgroup> tile: array<f32, 64>;
 var<workgroup> red: array<f32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
@@ -409,50 +409,97 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let h = wid.y;
     let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
+    let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
 
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var partial = 0.0;
-        for (var d = lane; d < p.head_dim; d = d + 64u) {
-            partial = partial + q[base + d] * k[kb + d];
+    // Pass 1: online max and normaliser, one tile of 64 keys at a time.
+    var m_run = -1.0e30;
+    var s_run = 0.0;
+    var k0 = 0u;
+    loop {
+        if (k0 > t) { break; }
+        let s = k0 + lane;
+        var score = -1.0e30;
+        if (s <= t) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var acc = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
+            score = acc * p.scale;
         }
-        red[lane] = partial;
+        red[lane] = score;
         workgroupBarrier();
         var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = max(red[lane], red[lane + stride]); }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let mt = red[0];
+        workgroupBarrier();
+        var e = 0.0;
+        if (s <= t) { e = exp(score - mt); }
+        red[lane] = e;
+        workgroupBarrier();
+        stride = 32u;
         while (stride > 0u) {
             if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
             workgroupBarrier();
             stride = stride / 2u;
         }
-        if (lane == 0u) { scores[s] = red[0] * p.scale; }
+        let st = red[0];
         workgroupBarrier();
+        let nm = max(m_run, mt);
+        s_run = s_run * exp(m_run - nm) + st * exp(mt - nm);
+        m_run = nm;
+        k0 = k0 + 64u;
     }
+    let inv = 1.0 / s_run;
 
-    if (lane == 0u) {
-        var mx = -1.0e30;
-        for (var s = 0u; s <= t; s = s + 1u) { mx = max(mx, scores[s]); }
-        var sum = 0.0;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let e = exp(scores[s] - mx);
-            scores[s] = e;
-            sum = sum + e;
-        }
-        for (var s = 0u; s <= t; s = s + 1u) { scores[s] = scores[s] / sum; }
-    }
-    workgroupBarrier();
-
-    for (var d = lane; d < p.head_dim; d = d + 64u) {
+    // Pass 2: recompute the tile, normalise, accumulate the weighted V.
+    // The output-element loop is bounded by a count every lane computes, not
+    // by `lane < dim`: a barrier (or `workgroupBarrier`) executed inside a
+    // lane-divergent loop deadlocks the workgroup, which is exactly what a
+    // head_dim below 64 did on the first version of this kernel.
+    let chunks = (dim + 63u) / 64u;
+    var di = 0u;
+    loop {
+        if (di >= chunks) { break; }
+        let d0 = di * 64u + lane;
         var acc = 0.0;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            acc = acc + scores[s] * v[kb + d];
+        var j0 = 0u;
+        loop {
+            if (j0 > t) { break; }
+            let s = j0 + lane;
+            var pv = 0.0;
+            if (s <= t) {
+                let kb = (s * p.heads + h) * p.head_dim;
+                var dot = 0.0;
+                for (var d = 0u; d < dim; d = d + 1u) { dot = dot + q[base + d] * k[kb + d]; }
+                pv = exp(dot * p.scale - m_run) * inv;
+            }
+            tile[lane] = pv;
+            workgroupBarrier();
+            if (d0 < dim) {
+                // `s` ascends, the CPU reference's accumulation order.
+                for (var j = 0u; j < 64u; j = j + 1u) {
+                    let key = j0 + j;
+                    if (key <= t) {
+                        acc = acc + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                    }
+                }
+            }
+            workgroupBarrier();
+            j0 = j0 + 64u;
         }
-        out[base + d] = acc;
+        if (d0 < dim) { out[base + d0] = acc; }
+        di = di + 1u;
     }
 }
 "#;
 
+// The backward pass recomputes the row instead of reading a stored score
+// matrix: same tile structure as the forward kernel, and it still writes the
+// probabilities and d(score) the dk/dv kernel transposes over.
 const ATTENTION_BWD_A: &str = r#"
 struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
@@ -464,11 +511,6 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(6) var<storage, read_write> ds: array<f32>;
 @group(0) @binding(7) var<uniform> p: P;
 
-// One workgroup per (t, h). QK scores and the DO*V dots are reductions over d,
-// so all 64 lanes work; only the row scalars (max, sum, weighted) stay on
-// lane 0. The previous version computed both dots on one invocation, twice for
-// QK, which is what made backward the largest phase.
-var<workgroup> probs_s: array<f32, 8192>;
 var<workgroup> red: array<f32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
@@ -477,81 +519,104 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let h = wid.y;
     let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
+    let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
     let row = (h * p.seq + t) * p.seq;
 
-    // Pass 1: raw QK scores, then normalise on lane 0.
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var partial = 0.0;
-        for (var d = lane; d < p.head_dim; d = d + 64u) {
-            partial = partial + q[base + d] * k[kb + d];
+    var m_run = -1.0e30;
+    var s_run = 0.0;
+    var k0 = 0u;
+    loop {
+        if (k0 > t) { break; }
+        let s = k0 + lane;
+        var score = -1.0e30;
+        if (s <= t) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var acc = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
+            score = acc * p.scale;
         }
-        red[lane] = partial;
+        red[lane] = score;
         workgroupBarrier();
         var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = max(red[lane], red[lane + stride]); }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let mt = red[0];
+        workgroupBarrier();
+        var e = 0.0;
+        if (s <= t) { e = exp(score - mt); }
+        red[lane] = e;
+        workgroupBarrier();
+        stride = 32u;
         while (stride > 0u) {
             if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
             workgroupBarrier();
             stride = stride / 2u;
         }
-        if (lane == 0u) { probs_s[s] = red[0] * p.scale; }
+        let st = red[0];
         workgroupBarrier();
+        let nm = max(m_run, mt);
+        s_run = s_run * exp(m_run - nm) + st * exp(mt - nm);
+        m_run = nm;
+        k0 = k0 + 64u;
     }
-    if (lane == 0u) {
-        var mx = -1.0e30;
-        for (var s = 0u; s <= t; s = s + 1u) { mx = max(mx, probs_s[s]); }
-        var sum = 0.0;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let e = exp(probs_s[s] - mx);
-            probs_s[s] = e;
-            sum = sum + e;
+    let inv = 1.0 / s_run;
+
+    // Recompute the probabilities, and dp[s] = dout[t] . v[s] in the same
+    // pass. weighted = sum_s p[s] * dp[s] accumulates while the keys go by.
+    var weighted_run = 0.0;
+    var j0 = 0u;
+    loop {
+        if (j0 > t) { break; }
+        let s = j0 + lane;
+        if (s <= t) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var dot = 0.0;
+            var dp = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) {
+                dot = dot + q[base + d] * k[kb + d];
+                dp = dp + dout[base + d] * v[kb + d];
+            }
+            let pv = exp(dot * p.scale - m_run) * inv;
+            probs[row + s] = pv;
+            ds[row + s] = dp;
+            weighted_run = weighted_run + pv * dp;
         }
-        for (var s = 0u; s <= t; s = s + 1u) {
-            probs_s[s] = probs_s[s] / sum;
-            probs[row + s] = probs_s[s];
-        }
-        for (var s = t + 1u; s < p.seq; s = s + 1u) { probs[row + s] = 0.0; }
+        j0 = j0 + 64u;
     }
+    red[lane] = weighted_run;
+    workgroupBarrier();
+    var stride = 32u;
+    while (stride > 0u) {
+        if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    let w = red[0];
     workgroupBarrier();
 
-    // Pass 2: dpv[s] = dout . v[s], reduced over d, kept in ds for pass 3.
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var partial = 0.0;
-        for (var d = lane; d < p.head_dim; d = d + 64u) {
-            partial = partial + dout[base + d] * v[kb + d];
+    // ds[s] = p[s] * (dp[s] - weighted), then dq from the finished row.
+    var s0 = 0u;
+    loop {
+        if (s0 > t) { break; }
+        let s = s0 + lane;
+        if (s <= t) {
+            ds[row + s] = probs[row + s] * (ds[row + s] - w);
         }
-        red[lane] = partial;
-        workgroupBarrier();
-        var stride = 32u;
-        while (stride > 0u) {
-            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
-            workgroupBarrier();
-            stride = stride / 2u;
-        }
-        if (lane == 0u) { ds[row + s] = red[0]; }
-        workgroupBarrier();
-    }
-    storageBarrier();
-    if (lane == 0u) {
-        var weighted = 0.0;
-        for (var s = 0u; s <= t; s = s + 1u) { weighted = weighted + probs_s[s] * ds[row + s]; }
-        for (var s = 0u; s <= t; s = s + 1u) {
-            ds[row + s] = probs_s[s] * (ds[row + s] - weighted);
-        }
-        for (var s = t + 1u; s < p.seq; s = s + 1u) { ds[row + s] = 0.0; }
+        s0 = s0 + 64u;
     }
     storageBarrier();
 
-    // Pass 3: dq[t,h,d] = sum_s ds[t,s] * scale * k[s,h,d].
-    for (var d = lane; d < p.head_dim; d = d + 64u) {
+    for (var d0 = lane; d0 < dim; d0 = d0 + 64u) {
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
             let kb = (s * p.heads + h) * p.head_dim;
-            acc = acc + ds[row + s] * p.scale * k[kb + d];
+            acc = acc + ds[row + s] * p.scale * k[kb + d0];
         }
-        dq[base + d] = dq[base + d] + acc;
+        dq[base + d0] = dq[base + d0] + acc;
     }
 }
 "#;
@@ -820,70 +885,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
-const TIED_HEAD_FWD: &str = r#"
-struct P { m: u32, k: u32, n: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
-@group(0) @binding(0) var<storage, read> hidden: array<f32>;
-@group(0) @binding(1) var<storage, read> embed: array<f32>;
-@group(0) @binding(2) var<storage, read_write> out: array<f32>;
-@group(0) @binding(3) var<uniform> p: P;
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
-    let total = p.m * p.n;
-    if (i >= total) { return; }
-    let row = i / p.n;
-    let col = i % p.n;
-    var acc: f32 = 0.0;
-    for (var c: u32 = 0u; c < p.k; c = c + 1u) {
-        acc = acc + hidden[row * p.k + c] * embed[col * p.k + c];
-    }
-    out[i] = acc;
-}
-"#;
-
-const TIED_HEAD_GRAD_A: &str = r#"
-struct P { m: u32, k: u32, n: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
-@group(0) @binding(0) var<storage, read> dlogits: array<f32>;
-@group(0) @binding(1) var<storage, read> embed: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dh: array<f32>;
-@group(0) @binding(3) var<uniform> p: P;
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
-    let total = p.m * p.k;
-    if (i >= total) { return; }
-    let row = i / p.k;
-    let col = i % p.k;
-    var acc: f32 = 0.0;
-    for (var j: u32 = 0u; j < p.n; j = j + 1u) {
-        // embed is [vocab=n, hidden=k].
-        acc = acc + dlogits[row * p.n + j] * embed[j * p.k + col];
-    }
-    dh[i] = dh[i] + acc;
-}
-"#;
-
-const TIED_HEAD_GRAD_B: &str = r#"
-struct P { m: u32, k: u32, n: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
-@group(0) @binding(0) var<storage, read> dlogits: array<f32>;
-@group(0) @binding(1) var<storage, read> hidden: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dembed: array<f32>;
-@group(0) @binding(3) var<uniform> p: P;
-@compute @workgroup_size(256)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
-    let total = p.n * p.k;
-    if (i >= total) { return; }
-    let j = i / p.k;
-    let col = i % p.k;
-    var acc: f32 = 0.0;
-    for (var t: u32 = 0u; t < p.m; t = t + 1u) {
-        acc = acc + dlogits[t * p.n + j] * hidden[t * p.k + col];
-    }
-    dembed[i] = dembed[i] + acc;
-}
-"#;
-
 // ---------------------------------------------------------------------------
 // TrainOps
 // ---------------------------------------------------------------------------
@@ -918,15 +919,15 @@ pub struct TrainOps {
     row_scatter_scale_bwd_a: Kernel,
     row_scatter_scale_bwd_s: Kernel,
     router_top1_bwd: Kernel,
-    tied_head_fwd: Kernel,
-    tied_head_grad_a: Kernel,
-    tied_head_grad_b: Kernel,
+    /// Tiled products for the LM head and its gradients.
+    sgemm: crate::compute::kernels::sgemm4::Sgemm4Op,
     params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl TrainOps {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
         let d = device.as_ref();
+        crate::compute::profile::init(d);
         let params_pool = crate::compute::params_pool::ParamsPool::new(&device, &queue, 32, 4096)
             .expect("train ops params pool");
         Self {
@@ -1116,30 +1117,8 @@ impl TrainOps {
                 &[true, true, true, false],
                 true,
             ),
-            tied_head_fwd: kernel(
-                d,
-                "tied_head_fwd",
-                TIED_HEAD_FWD,
-                "main",
-                &[true, true, false],
-                true,
-            ),
-            tied_head_grad_a: kernel(
-                d,
-                "tied_head_grad_a",
-                TIED_HEAD_GRAD_A,
-                "main",
-                &[true, true, false],
-                true,
-            ),
-            tied_head_grad_b: kernel(
-                d,
-                "tied_head_grad_b",
-                TIED_HEAD_GRAD_B,
-                "main",
-                &[true, true, false],
-                true,
-            ),
+            sgemm: crate::compute::kernels::sgemm4::Sgemm4Op::new(&device, &queue)
+                .expect("train ops sgemm"),
             device,
             queue,
             params_pool,
@@ -1192,9 +1171,10 @@ impl TrainOps {
             layout: &kernel.layout,
             entries: &entries,
         });
+        let token = crate::compute::profile::begin(kernel.label, (elements, 0, 0), false);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("train_op"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(token),
         });
         pass.set_pipeline(&kernel.pipeline);
         pass.set_bind_group(0, &bg, &[]);
@@ -1732,18 +1712,11 @@ impl TrainOps {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        let total = m * n;
-        let g = groups(total, 256);
-        let (gx, gy) = grid(g);
-        let p = params_tied(m, k, n, gx);
-        self.dispatch(
-            &self.tied_head_fwd,
-            enc,
-            &[hidden, embed, out],
-            &p,
-            total,
-            (gx, gy, 1),
-        )
+        // `logits[M,N] = hidden[M,K] · embed[N,K]^T`. This was a scalar kernel
+        // with one invocation per logit and a strided global read per FMA; at
+        // the real shape it was the second largest forward term. It is the
+        // blocked NT product, so the tiled kernel runs it.
+        self.sgemm.dispatch_nt_overwrite(enc, hidden, embed, out, m, k, n)
     }
 
     pub fn tied_head_backward(
@@ -1758,46 +1731,16 @@ impl TrainOps {
         k: u32,
         n: u32,
     ) -> Result<()> {
-        let a_total = m * k;
-        let ga = groups(a_total, 256);
-        let (gx, gy) = grid(ga);
-        let p = params_tied(m, k, n, gx);
-        self.dispatch(
-            &self.tied_head_grad_a,
-            enc,
-            &[dlogits, embed, dh],
-            &p,
-            a_total,
-            (gx, gy, 1),
-        )?;
-        let b_total = n * k;
-        let gb = groups(b_total, 256);
-        let (gx, gy) = grid(gb);
-        let p = params_tied(m, k, n, gx);
-        self.dispatch(
-            &self.tied_head_grad_b,
-            enc,
-            &[dlogits, hidden, dembed],
-            &p,
-            b_total,
-            (gx, gy, 1),
-        )
+        // dh[M,K] = dlogits[M,N] · embed[N,K]   (NN; embed is already [K,N])
+        self.sgemm
+            .dispatch_nn(enc, dlogits, embed, dh, m, n, k)?;
+        // dembed[N,K] += dlogits[M,N]^T · hidden[M,K]   (TN, accumulating:
+        // the token-gather scatter writes the same table).
+        self.sgemm
+            .dispatch_tn(enc, dlogits, hidden, dembed, m, n, k)
     }
 }
 
-fn params_tied(m: u32, k: u32, n: u32, grid_x: u32) -> Vec<u8> {
-    [
-        m.to_le_bytes(),
-        k.to_le_bytes(),
-        n.to_le_bytes(),
-        0u32.to_le_bytes(),
-        grid_x.to_le_bytes(),
-        0u32.to_le_bytes(),
-        0u32.to_le_bytes(),
-        0u32.to_le_bytes(),
-    ]
-    .concat()
-}
 
 fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
     [

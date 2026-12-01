@@ -99,6 +99,7 @@ impl ElementWiseOp {
             event = "creating_elementwiseop_compute_pipelines",
             "Creating ElementWiseOp compute pipelines"
         );
+        crate::compute::profile::init(device);
         let params_pool = crate::compute::params_pool::ParamsPool::new(device, queue, 16, 4096)
             .expect("elementwise params pool");
 
@@ -345,7 +346,7 @@ impl ElementWiseOp {
             let params_buffer = self.params(0, gx, "ElementWise Add Copy Params");
             let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ElementWise Add Copy Pass"),
-                timestamp_writes: None,
+                timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_add_tmp", (0, 0, 0), false)),
             });
             cp.set_pipeline(&self.copy_pipeline);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -432,7 +433,7 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Add Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_add", (0, 0, 0), false)),
         });
 
         pass.set_pipeline(&self.add_pipeline);
@@ -461,7 +462,7 @@ impl ElementWiseOp {
             let params_buffer = self.params(0, gx, "ElementWise Scale Copy Params");
             let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ElementWise Scale Copy Pass"),
-                timestamp_writes: None,
+                timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_scale_tmp", (0, 0, 0), false)),
             });
             cp.set_pipeline(&self.copy_pipeline);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -532,7 +533,7 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Scale Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_scale", (0, 0, 0), false)),
         });
 
         pass.set_pipeline(&self.scale_pipeline);
@@ -583,7 +584,7 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Copy Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_copy", (0, 0, 0), false)),
         });
 
         pass.set_pipeline(&self.copy_pipeline);
@@ -621,7 +622,7 @@ impl ElementWiseOp {
             let params_buffer = self.params(0, gx, "ElementWise ReLU Copy Params");
             let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ElementWise ReLU Copy Pass"),
-                timestamp_writes: None,
+                timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_relu_tmp", (0, 0, 0), false)),
             });
             cp.set_pipeline(&self.copy_pipeline);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -681,7 +682,7 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise ReLU Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_relu", (0, 0, 0), false)),
         });
 
         pass.set_pipeline(&self.relu_pipeline);
@@ -725,7 +726,7 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise GELU Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_gelu", (0, 0, 0), false)),
         });
 
         pass.set_pipeline(&self.gelu_pipeline);
@@ -774,7 +775,7 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Mul Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin("ew_mul", (0, 0, 0), false)),
         });
 
         pass.set_pipeline(&self.mul_pipeline);

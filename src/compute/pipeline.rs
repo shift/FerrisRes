@@ -286,11 +286,23 @@ impl WgpuCompute {
                 .map_err(|e| FerrisResError::Device(format!("Failed to find adapter: {}", e)))?,
         };
 
-        let required_features = if adapter.features().contains(wgpu::Features::IMMEDIATES) {
+        let mut required_features = if adapter.features().contains(wgpu::Features::IMMEDIATES) {
             wgpu::Features::IMMEDIATES
         } else {
             wgpu::Features::empty()
         };
+        // Profiling only; no pass requests timestamps unless
+        // `FERRISRES_KERNEL_PROFILE` is set, so enabling the feature costs
+        // nothing on a normal run.
+        if adapter
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+        {
+            // `create_query_set` checks the base feature by name even though
+            // the passes feature implies it; request both.
+            required_features |= wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        }
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
