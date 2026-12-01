@@ -74,6 +74,22 @@ fn main() {
         .unwrap_or(1024);
     let profiling = profile::requested();
     let mut profiled = false;
+    let precision = match std::env::var("FERRISRES_BENCH_PRECISION")
+        .unwrap_or_else(|_| "f32".to_string())
+        .as_str()
+    {
+        "ternary" => Precision::Ternary,
+        "bf16" => Precision::Bf16,
+        "f32" => Precision::F32,
+        other => panic!("FERRISRES_BENCH_PRECISION must be f32, bf16 or ternary, got {other}"),
+    };
+    let refresh_every: usize = std::env::var("FERRISRES_BENCH_REFRESH_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let use_packed = std::env::var("FERRISRES_BENCH_PACKED")
+        .map(|v| v != "0")
+        .unwrap_or(true);
 
     let cfg = real_config();
     let compute = pollster::block_on(WgpuCompute::new()).expect("GPU device");
@@ -104,7 +120,7 @@ fn main() {
 
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
-    let mut model = GpuModel::new_with_precision(
+    let mut model = GpuModel::new_with_precision_and_packing(
         Arc::clone(&device),
         Arc::clone(&queue),
         cfg,
@@ -112,10 +128,27 @@ fn main() {
         // init of this size costs seconds on the host and does not change the
         // kernel cost. Seed is fixed for reproducibility.
         7,
-        Precision::F32,
+        precision,
         TernaryConfig::default(),
+        use_packed,
     )
     .expect("gpu model");
+    if precision == Precision::Ternary {
+        model
+            .refresh_forward_weights_timed(true)
+            .expect("initial ternary refresh");
+        let rows = model.packed_memory();
+        let packed: u64 = rows.iter().map(|r| r.packed_bytes + r.scale_bytes).sum();
+        let replaced: u64 = rows.iter().map(|r| r.replaced_f32_bytes).sum();
+        println!(
+            "packed ternary: tensors={} packed_bytes={} scales_and_words={} f32_forward_replaced={} ratio={:.3}",
+            rows.len(),
+            rows.iter().map(|r| r.packed_bytes).sum::<u64>(),
+            packed,
+            replaced,
+            packed as f64 / replaced.max(1) as f64
+        );
+    }
 
     let input = tokens(seq, 12_345);
     let mut phase = Phase::default();
@@ -129,6 +162,14 @@ fn main() {
         if attribute {
             profile::reset_totals();
         }
+
+        let t = Instant::now();
+        if precision == Precision::Ternary && (step % refresh_every == 0) {
+            model
+                .refresh_forward_weights_timed(true)
+                .expect("ternary refresh");
+        }
+        row.refresh_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
         let (logits, loss) = model.forward(&input).expect("forward");
@@ -175,9 +216,10 @@ fn main() {
 
         row.total_ms = total.elapsed().as_secs_f64() * 1e3;
         println!(
-            "step {}: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} loss={:.4}",
+            "step {}: total={:.1}ms refresh={:.1} fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} loss={:.4}",
             step,
             row.total_ms,
+            row.refresh_ms,
             row.forward_ms,
             row.readback_ms,
             row.cross_entropy_ms,
@@ -194,9 +236,10 @@ fn main() {
 
     let n = steps.max(1) as f64;
     println!(
-        "mean over {} steps: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1}",
+        "mean over {} steps: total={:.1}ms refresh={:.1} fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1}",
         steps,
         phase.total_ms / n,
+        phase.refresh_ms / n,
         phase.forward_ms / n,
         phase.readback_ms / n,
         phase.cross_entropy_ms / n,
@@ -231,6 +274,7 @@ fn main() {
 
 #[derive(Default, Clone, Copy)]
 struct Phase {
+    refresh_ms: f64,
     forward_ms: f64,
     readback_ms: f64,
     cross_entropy_ms: f64,
@@ -243,6 +287,7 @@ struct Phase {
 
 impl Phase {
     fn add(&mut self, other: &Phase) {
+        self.refresh_ms += other.refresh_ms;
         self.forward_ms += other.forward_ms;
         self.readback_ms += other.readback_ms;
         self.cross_entropy_ms += other.cross_entropy_ms;

@@ -21,6 +21,7 @@ pub mod sgemm4;
 pub mod softmax;
 pub mod sparse_ternary;
 pub mod ternary_matmul;
+pub mod ternary_pack;
 pub mod ternary_quantise;
 pub mod tome_merge;
 pub mod turboquant_kernels;

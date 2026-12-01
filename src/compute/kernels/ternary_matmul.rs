@@ -80,9 +80,224 @@ const TERNARY_MATMUL_WGSL: &str = r#"
 
 pub struct TernaryMatMulOp {
     pipeline: wgpu::ComputePipeline,
+    /// Group-scale, row-major packed product. Same 4x4 tiling as `Sgemm4Op`;
+    /// the B tile is unpacked from 2-bit words and multiplied by the flat
+    /// group scale. `flags & 1` selects the transposed B tile (dA).
+    packed_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     device: Arc<Device>,
 }
+
+/// Group-scaled packed ternary product, tiled like `Sgemm4Op`.
+///
+/// Weight layout is the training tensor layout `[rows, cols]` (row-major), with
+/// 16 two-bit codes per `u32` along `cols`. The scale of element `(r, c)` is
+/// `scales[(r * cols + c) / group_size]`, which is exactly the flat grouping of
+/// `TernaryTensor::quantise`; for a tensor whose `cols` is a multiple of the
+/// group size it is the per-row-group array `scales[r * groups_per_row + g]`.
+///
+/// * `flags & 1 == 0` (NN):   `C[m, n] = A[m, k] * W[k, n]`
+/// * `flags & 1 == 1` (NT):   `C[m, n] = A[m, k] * W[n, k]^T`  (dA)
+///
+/// Both use the same B-tile loader and differ only in which tile coordinate is
+/// the stored row. The scale and the 2-bit multiply are folded into the shared
+/// weight tile, so the inner loop is the same FMA sequence as the f32 kernel
+/// and the result is bit-identical to it when the same tiling is used.
+const TERNARY_PACKED_WGSL: &str = r#"
+struct P {
+    m: u32,
+    k: u32,
+    n: u32,
+    flags: u32,
+    rows: u32,        // stored weight rows
+    cols: u32,        // stored weight cols
+    cols_packed: u32, // ceil(cols / 16)
+    group_size: u32,
+}
+
+@group(0) @binding(0) var<storage, read>       packed_w: array<u32>;
+@group(0) @binding(1) var<storage, read>       scales: array<f32>;
+@group(0) @binding(2) var<storage, read>       input: array<f32>;
+@group(0) @binding(3) var<storage, read_write> c: array<f32>;
+@group(0) @binding(4) var<uniform>             p: P;
+
+var<workgroup> a_t: array<f32, 32 * 65>;
+var<workgroup> b_t: array<f32, 32 * 65>;
+
+// W[r, c] = code * flat-group-scale, the dequantised weight the dense path
+// would have written to its f32 forward buffer.
+fn code_value(word: u32, lane: u32, scale: f32) -> f32 {
+    let code = (word >> (lane * 2u)) & 3u;
+    if (code == 0u) { return -scale; }
+    if (code == 2u) { return scale; }
+    return 0.0;
+}
+
+fn weight_value(r: u32, col: u32) -> f32 {
+    let word = packed_w[r * p.cols_packed + (col / 16u)];
+    let flat = r * p.cols + col;
+    let scale = scales[flat / p.group_size];
+    return code_value(word, col % 16u, scale);
+}
+
+// Four adjacent columns share one packed word and always one group: `col0` is
+// a multiple of 4 and a group is a multiple of 16, so no group boundary can
+// fall inside the vec4. One word load and one integer division per four
+// elements keeps the unpack cost below the FMA cost.
+fn weight_vec4(r: u32, col0: u32) -> vec4<f32> {
+    let word = packed_w[r * p.cols_packed + (col0 / 16u)];
+    let lane = col0 % 16u;
+    let flat = r * p.cols + col0;
+    let scale = scales[flat / p.group_size];
+    return vec4<f32>(
+        code_value(word, lane + 0u, scale),
+        code_value(word, lane + 1u, scale),
+        code_value(word, lane + 2u, scale),
+        code_value(word, lane + 3u, scale),
+    );
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let m0 = wg.x * 64u;
+    let n0 = wg.y * 64u;
+    let tid = lid.x + lid.y * 16u;
+    let transposed = (p.flags & 1u) != 0u;
+
+    var acc00 = 0.0; var acc01 = 0.0; var acc02 = 0.0; var acc03 = 0.0;
+    var acc10 = 0.0; var acc11 = 0.0; var acc12 = 0.0; var acc13 = 0.0;
+    var acc20 = 0.0; var acc21 = 0.0; var acc22 = 0.0; var acc23 = 0.0;
+    var acc30 = 0.0; var acc31 = 0.0; var acc32 = 0.0; var acc33 = 0.0;
+
+    let tiles = (p.k + 31u) / 32u;
+    for (var t = 0u; t < tiles; t = t + 1u) {
+        let k0 = t * 32u;
+        for (var r = 0u; r < 2u; r = r + 1u) {
+            let e = tid + r * 256u;
+            let row = e / 8u;       // 0..63
+            let c4 = e % 8u;        // vec4 index in the 32-wide reduction tile
+
+            let am = m0 + row;
+            let ak = k0 + c4 * 4u;
+            if (am < p.m && ak + 3u < p.k) {
+                let v = vec4<f32>(input[am * p.k + ak], input[am * p.k + ak + 1u],
+                                  input[am * p.k + ak + 2u], input[am * p.k + ak + 3u]);
+                a_t[(c4 * 4u + 0u) * 65u + row] = v.x;
+                a_t[(c4 * 4u + 1u) * 65u + row] = v.y;
+                a_t[(c4 * 4u + 2u) * 65u + row] = v.z;
+                a_t[(c4 * 4u + 3u) * 65u + row] = v.w;
+            } else {
+                for (var j = 0u; j < 4u; j = j + 1u) {
+                    let ok = am < p.m && ak + j < p.k;
+                    a_t[(c4 * 4u + j) * 65u + row] =
+                        select(0.0, input[am * p.k + ak + j], ok);
+                }
+            }
+
+            if (transposed) {
+                // W is [output, reduction] in the stored tensor; the B tile is
+                // [output][reduction].
+                let bn = n0 + row;
+                let bk = k0 + c4 * 4u;
+                if (bn < p.n && bk + 3u < p.k) {
+                    let v = weight_vec4(bn, bk);
+                    b_t[(c4 * 4u + 0u) * 65u + row] = v.x;
+                    b_t[(c4 * 4u + 1u) * 65u + row] = v.y;
+                    b_t[(c4 * 4u + 2u) * 65u + row] = v.z;
+                    b_t[(c4 * 4u + 3u) * 65u + row] = v.w;
+                } else {
+                    for (var j = 0u; j < 4u; j = j + 1u) {
+                        let ok = bn < p.n && bk + j < p.k;
+                        b_t[(c4 * 4u + j) * 65u + row] =
+                            select(0.0, weight_value(bn, bk + j), ok);
+                    }
+                }
+            } else {
+                // W is [reduction, output] in the stored tensor; the B tile is
+                // [reduction][output].
+                let brow = e / 16u;
+                let bc4 = e % 16u;
+                let bk = k0 + brow;
+                let bn = n0 + bc4 * 4u;
+                if (bk < p.k && bn + 3u < p.n) {
+                    let v = weight_vec4(bk, bn);
+                    b_t[brow * 65u + bc4 * 4u + 0u] = v.x;
+                    b_t[brow * 65u + bc4 * 4u + 1u] = v.y;
+                    b_t[brow * 65u + bc4 * 4u + 2u] = v.z;
+                    b_t[brow * 65u + bc4 * 4u + 3u] = v.w;
+                } else {
+                    for (var j = 0u; j < 4u; j = j + 1u) {
+                        let ok = bk < p.k && bn + j < p.n;
+                        b_t[brow * 65u + bc4 * 4u + j] =
+                            select(0.0, weight_value(bk, bn + j), ok);
+                    }
+                }
+            }
+        }
+        workgroupBarrier();
+
+        let r0 = lid.x;
+        let c0 = lid.y;
+        let r1 = lid.x + 16u;
+        let r2 = lid.x + 32u;
+        let r3 = lid.x + 48u;
+        let c1 = lid.y + 16u;
+        let c2 = lid.y + 32u;
+        let c3 = lid.y + 48u;
+        for (var kk = 0u; kk < 32u; kk = kk + 1u) {
+            let a0 = a_t[kk * 65u + r0];
+            let a1 = a_t[kk * 65u + r1];
+            let a2 = a_t[kk * 65u + r2];
+            let a3 = a_t[kk * 65u + r3];
+            let b0 = b_t[kk * 65u + c0];
+            let b1 = b_t[kk * 65u + c1];
+            let b2 = b_t[kk * 65u + c2];
+            let b3 = b_t[kk * 65u + c3];
+            acc00 = acc00 + a0 * b0; acc01 = acc01 + a0 * b1;
+            acc02 = acc02 + a0 * b2; acc03 = acc03 + a0 * b3;
+            acc10 = acc10 + a1 * b0; acc11 = acc11 + a1 * b1;
+            acc12 = acc12 + a1 * b2; acc13 = acc13 + a1 * b3;
+            acc20 = acc20 + a2 * b0; acc21 = acc21 + a2 * b1;
+            acc22 = acc22 + a2 * b2; acc23 = acc23 + a2 * b3;
+            acc30 = acc30 + a3 * b0; acc31 = acc31 + a3 * b1;
+            acc32 = acc32 + a3 * b2; acc33 = acc33 + a3 * b3;
+        }
+        workgroupBarrier();
+    }
+
+    let accumulate = (p.flags & 2u) != 0u;
+    let r0 = lid.x;
+    let c0 = lid.y;
+    let r1 = lid.x + 16u;
+    let r2 = lid.x + 32u;
+    let r3 = lid.x + 48u;
+    let c1 = lid.y + 16u;
+    let c2 = lid.y + 32u;
+    let c3 = lid.y + 48u;
+    store(m0 + r0, n0 + c0, acc00, accumulate);
+    store(m0 + r0, n0 + c1, acc01, accumulate);
+    store(m0 + r0, n0 + c2, acc02, accumulate);
+    store(m0 + r0, n0 + c3, acc03, accumulate);
+    store(m0 + r1, n0 + c0, acc10, accumulate);
+    store(m0 + r1, n0 + c1, acc11, accumulate);
+    store(m0 + r1, n0 + c2, acc12, accumulate);
+    store(m0 + r1, n0 + c3, acc13, accumulate);
+    store(m0 + r2, n0 + c0, acc20, accumulate);
+    store(m0 + r2, n0 + c1, acc21, accumulate);
+    store(m0 + r2, n0 + c2, acc22, accumulate);
+    store(m0 + r2, n0 + c3, acc23, accumulate);
+    store(m0 + r3, n0 + c0, acc30, accumulate);
+    store(m0 + r3, n0 + c1, acc31, accumulate);
+    store(m0 + r3, n0 + c2, acc32, accumulate);
+    store(m0 + r3, n0 + c3, acc33, accumulate);
+}
+
+fn store(row: u32, col: u32, value: f32, accumulate: bool) {
+    if (row >= p.m || col >= p.n) { return; }
+    let i = row * p.n + col;
+    if (accumulate) { c[i] = c[i] + value; } else { c[i] = value; }
+}
+"#;
 
 impl TernaryMatMulOp {
     pub fn new(device: &Arc<Device>, _queue: &Arc<Queue>) -> Result<Self> {
@@ -150,8 +365,28 @@ impl TernaryMatMulOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
+        let packed_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Packed Ternary MatMul Shader"),
+            source: wgpu::ShaderSource::Wgsl(TERNARY_PACKED_WGSL.into()),
+        });
+        let packed_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Packed Ternary MatMul Pipeline Layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let packed_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Packed Ternary MatMul Pipeline"),
+            layout: Some(&packed_layout),
+            module: &packed_shader,
+            entry_point: Some("main"),
+            cache: None,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        });
+
+        crate::compute::profile::init(device);
         Ok(Self {
             pipeline,
+            packed_pipeline,
             bind_group_layout: bgl,
             device: Arc::clone(device),
         })
@@ -242,6 +477,151 @@ impl TernaryMatMulOp {
             cols_packed
         );
 
+        Ok(())
+    }
+
+    /// Forward grouped product: `output[m, n] = input[m, k] * W[k, n]`, with
+    /// `W` stored row-major `[rows, cols]` and `rows == k`, `cols == n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_grouped_nn(
+        &self,
+        encoder: &mut CommandEncoder,
+        packed: &GpuBuffer,
+        scales: &GpuBuffer,
+        input: &GpuBuffer,
+        output: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+        rows: u32,
+        cols: u32,
+        group_size: u32,
+    ) -> Result<()> {
+        self.dispatch_grouped(
+            encoder,
+            packed,
+            scales,
+            input,
+            output,
+            m,
+            k,
+            n,
+            rows,
+            cols,
+            group_size,
+            0,
+            "ternary_packed_nn",
+        )
+    }
+
+    /// Gradient-of-input grouped product: `dA[m, n] = dC[m, k] * W[n, k]^T`,
+    /// with `W` stored row-major `[rows, cols]` and `n == rows`, `k == cols`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_grouped_nt(
+        &self,
+        encoder: &mut CommandEncoder,
+        packed: &GpuBuffer,
+        scales: &GpuBuffer,
+        input: &GpuBuffer,
+        output: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+        rows: u32,
+        cols: u32,
+        group_size: u32,
+    ) -> Result<()> {
+        self.dispatch_grouped(
+            encoder,
+            packed,
+            scales,
+            input,
+            output,
+            m,
+            k,
+            n,
+            rows,
+            cols,
+            group_size,
+            1 | 2,
+            "ternary_packed_nt_da",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_grouped(
+        &self,
+        encoder: &mut CommandEncoder,
+        packed: &GpuBuffer,
+        scales: &GpuBuffer,
+        input: &GpuBuffer,
+        output: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+        rows: u32,
+        cols: u32,
+        group_size: u32,
+        flags: u32,
+        label: &'static str,
+    ) -> Result<()> {
+        assert!(group_size > 0, "ternary group size must be > 0");
+        assert!(
+            group_size % 4 == 0,
+            "packed ternary group size must be a multiple of 4, got {group_size}"
+        );
+        let cols_packed = cols.div_ceil(16);
+        let params_data: [u32; 8] = [m, k, n, flags, rows, cols, cols_packed, group_size];
+        let params_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Packed Ternary MatMul Params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        params_buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&params_data));
+        params_buffer.unmap();
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Packed Ternary MatMul Bind Group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: packed.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scales.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: input.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let gx = m.div_ceil(64);
+        let gy = n.div_ceil(64);
+        let token = crate::compute::profile::begin(label, (m, k, n), true);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("packed_ternary_matmul"),
+            timestamp_writes: crate::compute::profile::writes(token),
+        });
+        pass.set_pipeline(&self.packed_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(gx, gy, 1);
+        drop(pass);
         Ok(())
     }
 }

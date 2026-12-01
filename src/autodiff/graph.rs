@@ -208,9 +208,26 @@ pub struct ComputationGraph {
     next_id: usize,
     device: Arc<Device>,
     queue: Arc<Queue>,
+    /// Packed ternary views of parameter tensors, keyed by the parameter node
+    /// the forward matmul recorded as its weight input. The backward pass
+    /// reads this to compute dA from the packed words instead of the f32
+    /// forward copy. The buffers are clones of the trainer's allocations, so a
+    /// refresh writes through to the same memory.
+    packed_weights: HashMap<NodeId, PackedWeight>,
     /// Lazily sized device zero buffer reused by `zero_all_grads`, so clearing
     /// gradients does not upload a host zero buffer per node.
     zero_source: Option<GpuBuffer>,
+}
+
+/// A parameter's packed ternary weights and scales, for the backward dA path.
+#[derive(Clone)]
+pub struct PackedWeight {
+    pub packed: GpuBuffer,
+    pub scales: GpuBuffer,
+    /// Stored tensor shape, which is `[in, out]` for every training linear.
+    pub rows: u32,
+    pub cols: u32,
+    pub group_size: u32,
 }
 
 impl ComputationGraph {
@@ -225,6 +242,7 @@ impl ComputationGraph {
             next_id: 0,
             device,
             queue,
+            packed_weights: HashMap::new(),
             zero_source: None,
         }
     }
@@ -307,6 +325,17 @@ impl ComputationGraph {
         );
 
         Ok(id)
+    }
+
+    /// Register the packed view of a parameter so the backward MatMul arm can
+    /// use it for dA. Registering twice replaces the entry, which is what a
+    /// re-built model does.
+    pub fn register_packed_weight(&mut self, param: NodeId, weight: PackedWeight) {
+        self.packed_weights.insert(param, weight);
+    }
+
+    pub fn packed_weight(&self, param: NodeId) -> Option<&PackedWeight> {
+        self.packed_weights.get(&param)
     }
 
     pub fn record_matmul(

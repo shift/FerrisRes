@@ -253,6 +253,97 @@ fn group_scale(group: &[f32], rule: ScaleRule) -> f32 {
     }
 }
 
+/// A ternary tensor packed for the GPU kernel: 2-bit codes, 16 per `u32`,
+/// row-major over the tensor's stored `[rows, cols]` layout, plus the same
+/// per-group scales the quantiser produced.
+///
+/// The layout is deliberately the *flat* group layout of
+/// [`TernaryTensor::quantise`], not a per-stored-row layout. For a tensor whose
+/// `cols` is a multiple of the group size the two coincide, and the scale of
+/// element `(r, c)` is `scales[r * (cols / group) + c / group]`. For a tensor
+/// such as a `[768, 48]` value projection they do not, and reproducing the
+/// training numerics requires the flat index `(r * cols + c) / group`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedTernary {
+    pub rows: usize,
+    pub cols: usize,
+    pub group_size: usize,
+    /// `rows * ceil(cols / 16)` words; code `0b00 = -1`, `0b01 = 0`, `0b10 = +1`.
+    pub packed: Vec<u32>,
+    /// One scale per flat group, in `TernaryTensor::quantise` order.
+    pub scales: Vec<f32>,
+}
+
+impl PackedTernary {
+    pub fn cols_packed(&self) -> usize {
+        self.cols.div_ceil(16)
+    }
+
+    pub fn numel(&self) -> usize {
+        self.rows * self.cols
+    }
+
+    /// Pack a quantised tensor. `rows * cols` must equal `tensor.values.len()`,
+    /// so a caller cannot silently pack a differently shaped view.
+    pub fn from_ternary(tensor: &TernaryTensor, rows: usize, cols: usize) -> Self {
+        assert_eq!(
+            rows * cols,
+            tensor.values.len(),
+            "packed shape {}x{} does not match {} ternary values",
+            rows,
+            cols,
+            tensor.values.len()
+        );
+        let cols_packed = cols.div_ceil(16);
+        let mut packed = vec![0u32; rows * cols_packed];
+        for r in 0..rows {
+            for c in 0..cols {
+                let code = match tensor.values[r * cols + c] {
+                    -1 => 0u32,
+                    0 => 1u32,
+                    1 => 2u32,
+                    other => panic!("ternary value {other} is not in {{-1, 0, +1}}"),
+                };
+                packed[r * cols_packed + c / 16] |= code << ((c % 16) * 2);
+            }
+        }
+        Self {
+            rows,
+            cols,
+            group_size: tensor.group_size,
+            packed,
+            scales: tensor.scales.clone(),
+        }
+    }
+
+    /// The 2-bit code at `(row, col)` as `-1`, `0` or `+1`.
+    pub fn value(&self, row: usize, col: usize) -> i8 {
+        let word = self.packed[row * self.cols_packed() + col / 16];
+        match (word >> ((col % 16) * 2)) & 3 {
+            0 => -1,
+            2 => 1,
+            _ => 0,
+        }
+    }
+
+    /// The dequantised value `q * scale`, i.e. exactly what the f32 forward
+    /// buffer would hold for this element.
+    pub fn dequantised(&self, row: usize, col: usize) -> f32 {
+        self.value(row, col) as f32 * self.scales[(row * self.cols + col) / self.group_size]
+    }
+
+    /// All worlds as `f32`, for equality tests against `TernaryTensor::dequantise`.
+    pub fn dequantise(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.numel());
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                out.push(self.dequantised(r, c));
+            }
+        }
+        out
+    }
+}
+
 /// The straight-through estimator: the gradient with respect to the master
 /// weight is the gradient with respect to the quantised forward weight. The
 /// function returns the same slice, and [`ste_gradient_owned`] copies it
@@ -562,6 +653,56 @@ mod tests {
         for (&original, &value) in values.iter().zip(rounded.iter()) {
             let tolerance = original.abs() * (1.0 / 128.0) + 1e-30;
             assert!((original - value).abs() <= tolerance);
+        }
+    }
+
+    #[test]
+    fn packing_is_lossless_and_keeps_the_quantised_scales() {
+        // Shapes that matter: the documented Small projections (all multiples
+        // of the group size except the 48-wide KV projections), the parity
+        // shapes that are smaller than one group, and a group-128 case.
+        for (rows, cols, group_size) in [
+            (64usize, 128usize, 64usize),
+            (96, 64, 64),
+            (768, 48, 64), // v/k projection: groups cross stored rows
+            (48, 768, 64),
+            (7, 5, 64), // smaller than one group
+            (300, 130, 128),
+        ] {
+            let values = varied(rows * cols);
+            let cfg = TernaryConfig::with_group_size(group_size);
+            let quantised = TernaryTensor::quantise(&values, cfg);
+            let packed = PackedTernary::from_ternary(&quantised, rows, cols);
+
+            assert_eq!(packed.scales, quantised.scales, "{rows}x{cols} scales");
+            assert_eq!(
+                packed.packed.len(),
+                rows * cols.div_ceil(16),
+                "{rows}x{cols} word count"
+            );
+            for r in 0..rows {
+                for c in 0..cols {
+                    assert_eq!(
+                        packed.value(r, c),
+                        quantised.values[r * cols + c],
+                        "{rows}x{cols} value at ({r}, {c})"
+                    );
+                }
+            }
+            // The kernel folds `q * scale` into the weight tile. That product
+            // must be the same f32 the dequantised forward buffer holds, or a
+            // packed matmul and the dense f32 matmul would start from
+            // different inputs.
+            let dequantised = quantised.dequantise();
+            let repacked = packed.dequantise();
+            for (i, (want, got)) in dequantised.iter().zip(repacked.iter()).enumerate() {
+                assert_eq!(
+                    want.to_bits(),
+                    got.to_bits(),
+                    "{rows}x{cols} dequantise bit {}",
+                    i
+                );
+            }
         }
     }
 
