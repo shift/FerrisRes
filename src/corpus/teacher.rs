@@ -111,6 +111,15 @@ pub fn classify(response: &CachedResponse) -> Verdict {
 // Cache key and cache
 // ---------------------------------------------------------------------------
 
+/// Monotonic counter that makes a temporary file name unique per write.
+///
+/// The name is `{key}.{pid}.{counter}.tmp`, so two writers for the same key
+/// create two different inodes. A shared `{key}.json.tmp` name does not work:
+/// `File::create` truncates, so the second writer would truncate the first
+/// writer's inode and write over it, and a reader could see a spliced file
+/// after either writer renames it.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Every input that reaches the request body, plus the endpoint.
 ///
 /// A struct rather than positional arguments: a mis-ordered call cannot be
@@ -184,23 +193,45 @@ impl ResponseCache {
 
     /// Write the entry through a temporary file and a rename, so a crash
     /// leaves either the old entry or the new one, never half of one.
+    ///
+    /// The temporary name is unique per writer (pid plus a process-wide
+    /// counter), so concurrent writers for one key never share an inode. Each
+    /// writer renames a complete file onto the final name; the last rename
+    /// wins, and a reader sees one complete entry, never a half-written one.
+    /// A shared temporary name would let one writer truncate another writer's
+    /// inode, and a reader could then read a partial or spliced entry.
     pub fn put(&self, key: &str, response: &CachedResponse) -> Result<()> {
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("cannot create cache dir {}", self.dir.display()))?;
         let path = self.dir.join(format!("{key}.json"));
-        let tmp = self.dir.join(format!("{key}.json.tmp"));
+        let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!("{key}.{}.{unique}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(response)
             .with_context(|| format!("cannot serialize cache entry {key}"))?;
-        {
+
+        // A failed write or rename must not leave this writer's temporary file
+        // behind: the directory is shared, so a stray file is visible to every
+        // later run and to any test that counts entries.
+        let write = || -> Result<()> {
             let mut file = fs::File::create(&tmp)
                 .with_context(|| format!("cannot create {}", tmp.display()))?;
             file.write_all(&bytes)
                 .with_context(|| format!("cannot write {}", tmp.display()))?;
             file.sync_all()
                 .with_context(|| format!("cannot flush {}", tmp.display()))?;
+            Ok(())
+        };
+        if let Err(error) = write() {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
         }
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()))?;
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error)
+                .with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
+        }
         Ok(())
     }
 }
@@ -878,6 +909,106 @@ mod tests {
         assert_eq!(hit, response);
         assert_eq!(server.requests(), 2);
         drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent writers for one key, and readers running alongside them.
+    ///
+    /// Each writer has a different content length, so a shared temporary file
+    /// (truncate-and-rewrite on one inode) would leave a spliced or short entry
+    /// instead of one writer's complete response. Readers must see either
+    /// nothing or one complete candidate, never a partial entry.
+    #[test]
+    fn cache_writes_are_atomic_under_concurrency() {
+        use std::sync::Barrier;
+
+        let dir = unique_dir("concurrent-put");
+        let cache = ResponseCache::new(&dir);
+        let key = cache_key(&key_inputs("a concurrent prompt"));
+        let writers = 8;
+
+        let candidates: Vec<CachedResponse> = (0..writers)
+            .map(|index| CachedResponse {
+                content: format!("answer-{index}-{}", "x".repeat(index * 137)),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                model: Some(format!("writer-{index}")),
+                system_fingerprint: None,
+                predicted_per_second: Some(index as f64),
+                reasoning_tokens: None,
+            })
+            .collect();
+
+        let barrier = Barrier::new(writers);
+        let finished = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            // Readers run for as long as at least one writer is still writing,
+            // so a rename that exposes a partial entry is observed.
+            for _ in 0..2 {
+                let cache = &cache;
+                let key = &key;
+                let candidates = &candidates;
+                let finished = &finished;
+                scope.spawn(move || {
+                    while finished.load(Ordering::SeqCst) < writers {
+                        if let Some(hit) = cache.get(key).expect("cache read") {
+                            assert!(
+                                candidates.contains(&hit),
+                                "a reader saw a partial or spliced entry: {hit:?}"
+                            );
+                        }
+                    }
+                });
+            }
+
+            for response in &candidates {
+                let cache = &cache;
+                let key = &key;
+                let barrier = &barrier;
+                let finished = &finished;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let put = cache.put(key, response);
+                    // Counted before the assertion, so the readers stop (and
+                    // the test fails) instead of waiting for a writer that
+                    // already gave up.
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    put.expect("concurrent cache write");
+                });
+            }
+        });
+
+        let hit = cache
+            .get(&key)
+            .expect("cache read")
+            .expect("one entry survives");
+        assert!(
+            candidates.contains(&hit),
+            "the entry must be one writer's complete response, got {hit:?}"
+        );
+
+        let entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read cache dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .collect();
+        let finals: Vec<&PathBuf> = entries
+            .iter()
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+        assert_eq!(
+            finals.len(),
+            1,
+            "exactly one file may exist for one key: {entries:?}"
+        );
+        assert_eq!(finals[0], &dir.join(format!("{key}.json")));
+        assert!(
+            !entries
+                .iter()
+                .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("tmp")),
+            "no temporary file may survive a write: {entries:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

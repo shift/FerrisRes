@@ -1520,6 +1520,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eval_offline_with_concurrency_scores_without_requests() {
+        let server = MockServer::start(Vec::new());
+        let suite = parse_suite(FIXTURE_SUITE).expect("suite");
+        let dir = unique_dir("offline-concurrent");
+        let cache = ResponseCache::new(&dir);
+        seed_cache(
+            &cache,
+            &server.base_url,
+            &suite,
+            &[
+                ("Paris ist die Hauptstadt von Frankreich.", Some(10.0)),
+                ("Paris liegt in Frankreich.", Some(20.0)),
+            ],
+        );
+
+        let mut options = cache_options(&server.base_url, &dir, true);
+        options.concurrency = 2;
+        let report = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            suite.cases.len(),
+        )
+        .await
+        .expect("an offline run with two workers scores from the cache");
+
+        assert_eq!(
+            server.requests(),
+            0,
+            "an offline run must issue no request, whatever the concurrency"
+        );
+        assert_eq!(report.cases, 2, "both cases are scored");
+        assert_eq!(report.totals.requests, 0);
+        assert_eq!(report.totals.cache_hits, 2);
+        assert!(
+            report.results.iter().all(|result| result.from_cache),
+            "every case must be marked as a cache hit"
+        );
+        assert_eq!(report.points, 2, "both cached answers pass");
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two workers on an empty cache, with the server holding the first request
+    /// until the second arrives, then answering both at the same instant. That
+    /// makes the two cache writes overlap, so a shared or mishandled temporary
+    /// file would be visible afterwards.
+    #[tokio::test]
+    async fn eval_concurrent_misses_do_not_corrupt_the_cache() {
+        let server = GateServer::start();
+        let suite = parse_suite(
+            r#"{
+                "suite": "concurrent-fixture",
+                "version": 1,
+                "purpose": "Two cases fetched at once on an empty cache.",
+                "system": "",
+                "global_forbid": [],
+                "scale": {"max_points": 2, "rule": "one point per case"},
+                "cases": [
+                    {"id": "first", "weight": 1, "prompt": "First question.", "checks": []},
+                    {"id": "second", "weight": 1, "prompt": "Second question.", "checks": []}
+                ]
+            }"#,
+        )
+        .expect("suite");
+        let dir = unique_dir("concurrent-misses");
+
+        let mut options = cache_options(&server.base_url, &dir, false);
+        options.concurrency = 2;
+        let report = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            suite.cases.len(),
+        )
+        .await
+        .expect("a two-worker cold run fetches and caches");
+
+        assert_eq!(server.requests(), 2, "each case was a cache miss");
+        assert_eq!(report.cases, 2);
+        assert_eq!(report.totals.requests, 2);
+        assert_eq!(report.totals.cache_hits, 0);
+        assert!(report.results.iter().all(|result| !result.from_cache));
+
+        // Every file must parse, and the answer inside it must be the answer
+        // for this file's own key, rebuilt from that case's prompt.
+        let sampling = eval_sampling();
+        let mut expected_files = Vec::new();
+        for case in &suite.cases {
+            let prompt = prompt_for(&suite.system, case);
+            let key = eval_cache_key(&server.base_url, "test-model", &prompt, &sampling);
+            let path = dir.join(format!("{key}.json"));
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("cache file for `{}`: {error}", case.id));
+            let entry: CachedResponse = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                panic!("cache file for `{}` does not parse: {error}", case.id)
+            });
+            assert_eq!(
+                entry.content,
+                format!("answer for {prompt}"),
+                "the entry under key {key} must be the answer for its own prompt"
+            );
+            expected_files.push(path);
+        }
+
+        let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("read cache dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            expected_files.len(),
+            "the cache holds one file per case and no temporary files: {entries:?}"
+        );
+        for path in &expected_files {
+            assert!(
+                entries.contains(path),
+                "missing cache file {}",
+                path.display()
+            );
+        }
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn eval_report_counts_cache_hits_and_requests() {
         // Case 1 is cached; case 2 is fetched.
         let server = MockServer::start(vec![response_body(
@@ -1801,6 +1934,116 @@ mod tests {
         }
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+    }
+
+    /// A one-thread HTTP/1.1 server that holds a request until a second one
+    /// arrives, then answers both at once.
+    ///
+    /// The point is a forced race: two eval workers finish together, so their
+    /// cache writes overlap. Each answer is derived from the request's own
+    /// prompt, so a cached entry can be checked against the key it sits under.
+    struct GateServer {
+        base_url: String,
+        requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl GateServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind gate server");
+            let addr = listener.local_addr().expect("gate server address");
+            listener
+                .set_nonblocking(true)
+                .expect("non-blocking listener");
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let counter = Arc::clone(&requests);
+            let flag = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut pending: Vec<(std::net::TcpStream, String)> = Vec::new();
+                let mut held_since: Option<Instant> = None;
+                while !flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let prompt = request_prompt(&stream);
+                            pending.push((stream, prompt));
+                            held_since.get_or_insert_with(Instant::now);
+                            if pending.len() >= 2 {
+                                release_pending(&mut pending);
+                                held_since = None;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            // Never hold a lone request forever: a bug would
+                            // otherwise turn into a client timeout, not a test
+                            // failure. The client's own timeout is 180 seconds.
+                            let expired = held_since
+                                .map(|at| at.elapsed() > Duration::from_secs(2))
+                                .unwrap_or(false);
+                            if expired {
+                                release_pending(&mut pending);
+                                held_since = None;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for GateServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Answer every held request with text derived from its own prompt.
+    fn release_pending(pending: &mut Vec<(std::net::TcpStream, String)>) {
+        for (mut stream, prompt) in pending.drain(..) {
+            let body = response_body(&format!("answer for {prompt}"), "stop", None, Some(10.0));
+            let _ = stream.write_all(http_response(&body).as_bytes());
+            let _ = stream.flush();
+        }
+    }
+
+    /// Read one request and return its user message content.
+    fn request_prompt(stream: &std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if reader.read_exact(&mut body).is_err() {
+            return String::new();
+        }
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value["messages"][0]["content"].as_str().map(str::to_string))
+            .expect("the eval request carries one user message")
     }
 
     fn http_response(body: &str) -> String {
