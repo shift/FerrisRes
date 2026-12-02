@@ -49,6 +49,10 @@ pub const DERIVATION_NOTE: &str = "The endpoint was measured on 2026-12-02 to ig
 /// Characters of the prompt hash kept in an attempt row.
 pub const PROMPT_HASH_CHARS: usize = 24;
 
+/// What a dry run reports for an endpoint it could not resolve. This is a
+/// statement about the machine, not a default: nothing is sent to it.
+pub const UNSET_ENDPOINT: &str = "(unset)";
+
 // ---------------------------------------------------------------------------
 // Spec
 // ---------------------------------------------------------------------------
@@ -738,22 +742,34 @@ async fn attempt_one(
 /// Generate one attempt per task, cache first, then append the new rows.
 pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
     let spec = Spec::load(&options.spec)?;
-    let base_url = resolve(
+    // A dry run reports an unresolved endpoint as "(unset)" instead of failing.
+    // A spec must be checkable on a machine that has no endpoint configured,
+    // and filling in a host there would leak that machine into the spec's
+    // report. A real run keeps the error it always had.
+    let base_url = match resolve(
         options.base_url.clone(),
         &["OPENAI_BASE_URL", "OLLAMA_BASE_URL"],
         &spec.teacher.base_url,
         "base URL",
         "base-url",
         "base_url",
-    )?;
-    let model = resolve(
+    ) {
+        Ok(value) => value,
+        Err(_) if options.dry_run => UNSET_ENDPOINT.to_string(),
+        Err(error) => return Err(error),
+    };
+    let model = match resolve(
         options.model.clone(),
         &["OPENAI_MODEL", "OLLAMA_MODEL"],
         &spec.teacher.model,
         "model",
         "model",
         "model",
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(_) if options.dry_run => UNSET_ENDPOINT.to_string(),
+        Err(error) => return Err(error),
+    };
     let mut warnings = Vec::new();
     if let Some(requested) = options.concurrency {
         if requested > spec.teacher.max_concurrent {
@@ -1543,6 +1559,48 @@ mod tests {
         files
     }
 
+    /// Remove the endpoint variables for as long as this guard lives, then put
+    /// back exactly what it found. Only the two no-endpoint tests need it: the
+    /// rest pass the endpoint explicitly, so a flag still wins over any
+    /// variable left in place.
+    struct NoEndpointEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl NoEndpointEnv {
+        fn clear() -> Self {
+            const NAMES: [&str; 5] = [
+                "OPENAI_BASE_URL",
+                "OLLAMA_BASE_URL",
+                "OPENAI_MODEL",
+                "OLLAMA_MODEL",
+                "OPENAI_API_KEY",
+            ];
+            static LOCK: Mutex<()> = Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+            let saved: Vec<(&'static str, Option<String>)> = NAMES
+                .iter()
+                .map(|name| (*name, std::env::var(name).ok()))
+                .collect();
+            for name in NAMES {
+                std::env::remove_var(name);
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for NoEndpointEnv {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
     #[test]
     fn endpoint_sources_are_tried_in_order() {
         let flag = Some("flag-value".to_string());
@@ -1709,6 +1767,74 @@ mod tests {
         assert_eq!(summary.would_request, 3);
         assert!(!attempts_path(&spec).exists());
         assert!(!spec.teacher.cache_dir.exists());
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_without_an_endpoint_succeeds() {
+        let _env = NoEndpointEnv::clear();
+        let server = MockServer::start();
+        let dir = unique_dir("dry-no-endpoint");
+        let spec_path = write_spec(&dir, "dry-no-endpoint", 7);
+        let spec = Spec::load(&spec_path).expect("load");
+        assert!(spec.teacher.base_url.is_none());
+
+        let mut opts = options(spec_path, &server);
+        opts.base_url = None;
+        opts.model = None;
+        opts.token = None;
+        opts.limit = Some(2);
+        opts.dry_run = true;
+        let summary = generate(&opts)
+            .await
+            .expect("a dry run must not need an endpoint");
+
+        // The report states the absence; it does not fill one in.
+        assert_eq!(summary.base_url, UNSET_ENDPOINT);
+        assert_eq!(summary.model, UNSET_ENDPOINT);
+        let line = describe(&summary);
+        assert!(line.contains("base url (unset)"), "line was {line}");
+        assert!(line.contains("model (unset)"), "line was {line}");
+        assert!(line.contains("dry run"), "line was {line}");
+
+        // The rest of the dry run still happened.
+        assert!(summary.dry_run);
+        assert_eq!(summary.tasks, 2);
+        assert_eq!(summary.would_request, 2);
+        assert!(summary.would_request > 0);
+
+        // And it still asked nothing and wrote nothing.
+        assert_eq!(server.requests(), 0);
+        assert!(server.bodies().is_empty());
+        assert!(!attempts_path(&spec).exists());
+        assert!(!spec.teacher.cache_dir.exists());
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_run_without_an_endpoint_still_fails() {
+        let _env = NoEndpointEnv::clear();
+        let server = MockServer::start();
+        let dir = unique_dir("real-no-endpoint");
+        let spec_path = write_spec(&dir, "real-no-endpoint", 8);
+
+        let mut opts = options(spec_path, &server);
+        opts.base_url = None;
+        opts.model = None;
+        opts.token = Some("test-token".to_string());
+        let error = generate(&opts)
+            .await
+            .expect_err("a real run without an endpoint must fail");
+        assert_eq!(
+            format!("{error:#}"),
+            "teacher base URL is not set: pass --base-url, set OPENAI_BASE_URL or \
+             OLLAMA_BASE_URL, or set teacher.base_url in the spec"
+        );
+        assert_eq!(server.requests(), 0);
 
         drop(server);
         let _ = fs::remove_dir_all(&dir);
