@@ -195,6 +195,14 @@ enum Commands {
         /// Path to persist KV cache.
         #[arg(long)]
         kv_path: Option<String>,
+        /// Reuse the attention K/V of an unchanged prompt prefix, persisted in this directory.
+        /// Entries are keyed by the model file, the tokenizer and the principal
+        /// ($FERRISRES_PRINCIPAL, else $USER), so no prefix is shared across principals.
+        #[arg(long)]
+        prefix_cache: Option<String>,
+        /// In-memory budget for the prefix KV cache, in bytes. Entries beyond it are evicted LRU.
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        cache_budget_bytes: usize,
         /// Load as FerrisRes student model (Block AttnRes + MoE with ternary weights).
         /// Converts Gemma 4 weights to student architecture on load.
         #[arg(long)]
@@ -440,8 +448,9 @@ async fn main() -> anyhow::Result<()> {
             hidden_dim, num_blocks, block_size, prompt,
             max_tokens, temperature, template, yarn_scale, image,
             armor, cognitive, concepts_path, persist_kv, kv_path,
+            prefix_cache, cache_budget_bytes,
             student, moe_experts, lora_path,
-        } => cmd_infer(model_path, config, config_path, model_format, tokenizer, hidden_dim, num_blocks, block_size, prompt, max_tokens, temperature, template, yarn_scale, image, armor, cognitive, concepts_path, persist_kv, kv_path, student, moe_experts, lora_path).await,
+        } => cmd_infer(model_path, config, config_path, model_format, tokenizer, hidden_dim, num_blocks, block_size, prompt, max_tokens, temperature, template, yarn_scale, image, armor, cognitive, concepts_path, persist_kv, kv_path, prefix_cache, cache_budget_bytes, student, moe_experts, lora_path).await,
         Commands::Benchmark {
             hidden_dim,
             num_blocks,
@@ -778,6 +787,8 @@ async fn cmd_infer(
     concepts_path: Option<String>,
     persist_kv: bool,
     kv_path: Option<String>,
+    prefix_cache: Option<String>,
+    cache_budget_bytes: usize,
     student: bool,
     moe_experts: usize,
     lora_path: Option<String>,
@@ -863,6 +874,39 @@ async fn cmd_infer(
             (enc, dec)
         };
 
+        // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
+        // loads is identified by its bytes; the fallback simple tokenizer by a
+        // fixed name.
+        let tokenizer_version = match tokenizer_path.as_deref() {
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                Err(_) => "simple-tokenizer-v1".to_string(),
+            },
+            None => "simple-tokenizer-v1".to_string(),
+        };
+
+        // Build the opt-in prefix cache for one artefact. Off unless
+        // --prefix-cache was given; when off, the prefill is the full prefill
+        // and behaviour is exactly as before.
+        let open_prefix_cache = |artifacts: &[&std::path::Path]| -> anyhow::Result<
+            ferrisres::inference::prefix_cache_wiring::PrefixSession,
+        > {
+            use ferrisres::inference::prefix_cache_wiring as wiring;
+            let Some(ref dir) = prefix_cache else {
+                unreachable!("open_prefix_cache is only called when the flag is set");
+            };
+            let fingerprint = wiring::artifact_fingerprint(artifacts)
+                .map_err(|e| anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e))?;
+            wiring::PrefixSession::open(
+                std::path::Path::new(dir),
+                cache_budget_bytes,
+                fingerprint,
+                tokenizer_version.clone(),
+                wiring::principal_from_env(),
+            )
+            .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))
+        };
+
         // FerrisRes-native artefact exported from a training checkpoint.
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
         if let Some(prefix) = native_checkpoint_prefix(model_path) {
@@ -874,6 +918,15 @@ async fn cmd_infer(
             let prefix = prefix.to_string_lossy();
             let model = ferrisres::model::checkpoint::load_model(&prefix)
                 .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
+            let mut prefix_session = if prefix_cache.is_some() {
+                let artifacts = [
+                    std::path::PathBuf::from(format!("{}.json", prefix)),
+                    std::path::PathBuf::from(format!("{}.safetensors", prefix)),
+                ];
+                Some(open_prefix_cache(&[&artifacts[0], &artifacts[1]])?)
+            } else {
+                None
+            };
             let gen_tokens = generate_student(
                 &model,
                 &tokens,
@@ -882,6 +935,7 @@ async fn cmd_infer(
                 None,
                 None,
                 None,
+                prefix_session.as_mut(),
             );
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1016,7 +1070,16 @@ async fn cmd_infer(
             }
 
             // Autoregressive generation on student model
-            let gen_tokens = generate_student(&student_model, &tokens, max_tokens, temperature as f32, None, gpu_accel.as_ref(), gpu_dispatch.as_ref());
+            let mut prefix_session = if prefix_cache.is_some() {
+                let artifacts: Vec<std::path::PathBuf> = std::iter::once(model_path.to_path_buf())
+                    .chain(config_path.as_ref().map(std::path::PathBuf::from))
+                    .collect();
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
+                Some(open_prefix_cache(&refs)?)
+            } else {
+                None
+            };
+            let gen_tokens = generate_student(&student_model, &tokens, max_tokens, temperature as f32, None, gpu_accel.as_ref(), gpu_dispatch.as_ref(), prefix_session.as_mut());
 
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1041,6 +1104,13 @@ async fn cmd_infer(
 
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
+
+        if prefix_cache.is_some() {
+            warn!(
+                event = "prefix_cache_unsupported",
+                "Prefix cache is not used on this path: the teacher model runs a full forward per step. Add --student or a native checkpoint to get the KV-cached path."
+            );
+        }
 
         // Autoregressive generation on CPU
         let gen_tokens = generate_cpu(&teacher, &tokens, max_tokens, temperature as f32, None);
@@ -1067,6 +1137,12 @@ async fn cmd_infer(
     // GPU skeleton inference path (original)
     // Only reached when --model-path is NOT provided.
     // ========================================================================
+    if prefix_cache.is_some() {
+        warn!(
+            event = "prefix_cache_unsupported",
+            "Prefix cache is not used without --model-path: this path has no KV-cached model."
+        );
+    }
 
     let compute = WgpuCompute::new().await?;
     let _capability = compute.detect_capability();
@@ -3093,6 +3169,7 @@ fn generate_student(
     eos_token_id: Option<u32>,
     gpu: Option<&ferrisres::model::gpu_forward::GpuMatmulAccelerator>,
     _dispatch: Option<&ferrisres::device::DispatchPlan>,
+    prefix_cache: Option<&mut ferrisres::inference::prefix_cache_wiring::PrefixSession>,
 ) -> Vec<u32> {
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
     let vs = model.vocab_size;
@@ -3103,21 +3180,40 @@ fn generate_student(
     let layers_per_block = model.block_config.layers_per_block;
     let ple_dim = model.hidden_size_per_layer_input;
 
-    // Create KV cache
-    let mut cache = ferrisres::inference::student_kv_cache::ModelKVCache::new(
-        model.layers.len(), hd, &kv_dims, layers_per_block, ple_dim,
-    );
-
     info!(event = "student_gen_start", prompt_len = prompt_tokens.len(), max_new_tokens, "Starting student model generation (KV-cached)");
 
-    // === Prefill phase: process all prompt tokens at once (CPU, populates KV cache) ===
+    // === Prefill phase: process the prompt suffix (CPU, populates KV cache) ===
+    // With --prefix-cache a shared prefix comes from the cache and only the
+    // suffix runs through the model; without it this is the same full prefill
+    // as before.
     let t0 = std::time::Instant::now();
-    let logits = model.forward_prefill(prompt_tokens, &mut cache);
+    let (mut cache, logits) = if let Some(session) = prefix_cache {
+        let out = session.prefill(model, prompt_tokens);
+        info!(
+            event = "prefix_cache",
+            hit = out.covered_len > 0,
+            covered_tokens = out.covered_len,
+            prefilled_tokens = out.prefilled_tokens,
+            prompt_tokens = prompt_tokens.len(),
+            "Prefix KV cache {}: {} of {} prompt tokens prefilled",
+            if out.covered_len > 0 { "hit" } else { "miss" },
+            out.prefilled_tokens,
+            prompt_tokens.len(),
+        );
+        (out.cache, out.logits)
+    } else {
+        let mut cache = ferrisres::inference::student_kv_cache::ModelKVCache::new(
+            model.layers.len(), hd, &kv_dims, layers_per_block, ple_dim,
+        );
+        let logits = model.forward_prefill(prompt_tokens, &mut cache);
+        let last = logits[(prompt_tokens.len() - 1) * vs..prompt_tokens.len() * vs].to_vec();
+        (cache, last)
+    };
     let prefill_ms = t0.elapsed().as_millis();
     info!(event = "student_prefill", prompt_len = prompt_tokens.len(), prefill_ms, cache_mb = cache.total_memory_bytes() / (1024*1024), gpu = gpu.is_some(), "Prefill complete");
 
     // Take logits for last position
-    let last_logits = &logits[(prompt_tokens.len() - 1) * vs..prompt_tokens.len() * vs];
+    let last_logits = logits.as_slice();
 
     // Sample first token from prefill
     let first_token = sample_token(last_logits, temperature);
