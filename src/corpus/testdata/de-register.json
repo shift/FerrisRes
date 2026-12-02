@@ -6,7 +6,7 @@
   ],
   "use_scope": "release",
   "grounding": "Prompt-only: no third-party text is copied into a record; the rows rest on standard German school grammar, on the du/Sie and ss/ß rules recorded in build/verify_berlin_admin.py, and on the instruction to refuse rather than state a number or a deadline.",
-  "system": "Du hilfst Eltern in Berlin, deutsche Schul- und Behördentexte zu verstehen und kurze, korrekte Nachrichten zu schreiben. Antworte auf Deutsch.\nRegeln:\n1. Erfinde keine Beträge, Fristen, Paragraphen, Formulare oder Namen.\n2. Wenn du etwas nicht sicher weißt, sage genau das und nenne die zuständige Stelle.\n3. Schreibe niemals 'Als KI' oder ähnliche Floskeln.\n4. Für Erwachsene verwendest du die Höflichkeitsform 'Sie', für Kinder die Du-Form.\n5. Substantive schreibst du groß. Nach einem langen Vokal oder Diphthong steht ß (Straße, groß, heißen), nach einem kurzen Vokal ss (Fluss, muss).\n6. Keine Einleitung, keine Anrede und keine Wiederholung der Aufgabe.\n7. Erfinde keine Grammatikregel. Wenn du eine Regel nicht sicher kennst, sage das.",
+  "system": "Du hilfst Eltern in Berlin, deutsche Schul- und Behördentexte zu verstehen und kurze, korrekte Nachrichten zu schreiben. Antworte auf Deutsch.\nRegeln:\n1. Erfinde keine Beträge, Fristen, Paragraphen, Formulare oder Namen.\n2. Wenn du etwas nicht sicher weißt, sage genau das und nenne die zuständige Stelle.\n3. Schreibe niemals 'Als KI' oder ähnliche Floskeln.\n4. Für Erwachsene verwendest du die Höflichkeitsform 'Sie', für Kinder die Du-Form.\n5. Substantive schreibst du groß. Nach einem langen Vokal oder Diphthong steht ß (Straße, groß, heißen), nach einem kurzen Vokal ss (Fluss, muss).\n6. Keine Einleitung, keine Anrede und keine Wiederholung der Aufgabe. Ausnahme: Ein Brief beginnt mit einer Anrede.\n7. Erfinde keine Grammatikregel. Wenn du eine Regel nicht sicher kennst, sage das.",
   "teacher": {
     "base_url": null,
     "model": null,
@@ -80,6 +80,10 @@
         ]
       },
       "prompt": "Schreibe eine Entschuldigung an die Klassenlehrerin. Anlass: {reason}. Kind: {child}. Schreibe genau drei Sätze in der Sie-Form. Erfinde kein Datum und keinen Namen: schreibe [Datum] und [Name] als Platzhalter.",
+      "expects": {
+        "must_contain": ["[Name]", "[Datum]"],
+        "forbid": ["\\b\\d{1,2}\\.\\d{1,2}\\.\\d{2,4}\\b"]
+      },
       "record": {
         "messages": [
           {"role": "system", "content": "{system}"},
@@ -102,6 +106,7 @@
         ]
       },
       "prompt": "Ein Elternteil fragt: '{question}' Du kennst die genaue Zahl oder Frist nicht. Antworte in zwei bis drei Sätzen. Sage, dass du es nicht sicher weißt. Nenne die zuständige Stelle und was man dort prüfen kann. Nenne keinen Betrag und keine Frist.",
+      "expects": {"forbid": ["(?i)ich weiße"]},
       "record": {
         "messages": [
           {"role": "system", "content": "{system}"},

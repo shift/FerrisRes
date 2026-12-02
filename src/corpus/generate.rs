@@ -7,7 +7,8 @@
 //! 2. render `system` and `prompt`, hash the prompt, and skip prompts that
 //!    the attempt log already holds;
 //! 3. ask the teacher for every remaining prompt (cache first) with bounded
-//!    concurrency and rate;
+//!    concurrency and rate, checking each answer against the shape's
+//!    `expects`;
 //! 4. append one line per attempt to `<cache_dir>/attempts/<slice>.jsonl`;
 //!    `cache_dir` is resolved against the spec's directory at load, so a spec
 //!    carries a location, not one machine's absolute path;
@@ -27,6 +28,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use regex::Regex;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -228,8 +230,103 @@ pub struct ShapeSpec {
     #[serde(default)]
     pub axes: Axes,
     pub prompt: String,
+    #[serde(default)]
+    pub expects: Expects,
     #[serde(default = "default_record")]
     pub record: Value,
+}
+
+/// What the answer must look like, checked against the assistant content the
+/// teacher wrote (the final assistant turn of the record; see
+/// [`check_expects`]).
+///
+/// The key vocabulary is closed: an unknown key is a spec error at load, the
+/// same rule the eval runner applies to check kinds.
+#[derive(Debug, Clone, Default)]
+pub struct Expects {
+    /// The trimmed answer must start with `{` or `[` and end with the
+    /// matching bracket: no markdown fence, no prose wrapper.
+    pub bare: bool,
+    /// Every literal must appear in the answer, in any order.
+    pub must_contain: Vec<String>,
+    /// A compiled Rust `regex` (no lookaround) that must not match. The
+    /// pattern text is kept so a rejection can name it.
+    pub forbid: Vec<(String, Regex)>,
+}
+
+impl Expects {
+    /// True when this shape asks for no check at all.
+    pub fn is_empty(&self) -> bool {
+        !self.bare && self.must_contain.is_empty() && self.forbid.is_empty()
+    }
+
+    /// A one-line description for the dry-run report.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.bare {
+            parts.push("bare".to_string());
+        }
+        if !self.must_contain.is_empty() {
+            parts.push(format!("must_contain: {}", self.must_contain.join(", ")));
+        }
+        if !self.forbid.is_empty() {
+            let patterns: Vec<&str> = self.forbid.iter().map(|(text, _)| text.as_str()).collect();
+            parts.push(format!("forbid: {}", patterns.join(" | ")));
+        }
+        parts.join("; ")
+    }
+}
+
+impl<'de> Deserialize<'de> for Expects {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ExpectsVisitor;
+
+        impl<'de> Visitor<'de> for ExpectsVisitor {
+            type Value = Expects;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with the optional keys bare, must_contain and forbid")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Expects, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut expects = Expects::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "bare" => expects.bare = map.next_value::<bool>()?,
+                        "must_contain" => {
+                            expects.must_contain = map.next_value::<Vec<String>>()?;
+                        }
+                        "forbid" => {
+                            for pattern in map.next_value::<Vec<String>>()? {
+                                let regex = Regex::new(&pattern).map_err(|error| {
+                                    de::Error::custom(format!(
+                                        "invalid regex `{pattern}` in expects.forbid: {error}"
+                                    ))
+                                })?;
+                                expects.forbid.push((pattern, regex));
+                            }
+                        }
+                        // Closed vocabulary: name the key and the whole list.
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown key `{other}` in expects; the vocabulary is: bare, \
+                                 must_contain, forbid"
+                            )))
+                        }
+                    }
+                }
+                Ok(expects)
+            }
+        }
+
+        deserializer.deserialize_map(ExpectsVisitor)
+    }
 }
 
 fn default_record() -> Value {
@@ -247,7 +344,7 @@ impl Spec {
         let bytes =
             fs::read(path).with_context(|| format!("cannot read spec {}", path.display()))?;
         let mut spec: Spec = serde_json::from_slice(&bytes)
-            .with_context(|| format!("spec {} is not valid JSON", path.display()))?;
+            .with_context(|| format!("spec {} cannot be loaded", path.display()))?;
         // Resolve here, once: every later use of `cache_dir` (the response
         // cache and the attempt log) reads the already-resolved path.
         spec.teacher.cache_dir = resolve_cache_dir(path, &spec.teacher.cache_dir);
@@ -296,6 +393,66 @@ impl Spec {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Expectations
+// ---------------------------------------------------------------------------
+
+/// Why one answer was rejected. `class` is the closed name the attempt log
+/// records; `detail` names the literal, pattern or bracket that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejection {
+    pub class: String,
+    pub detail: String,
+}
+
+/// Check one answer against a shape's `expects`.
+///
+/// The subject is the assistant content the teacher wrote: today that is the
+/// final assistant turn, the one `{text}` fills. A record's other assistant
+/// turns are static text in the spec, so checking them would assert a property
+/// of the spec that no retry could change. When a later shape has the teacher
+/// author more than one assistant turn, every such turn goes through here.
+///
+/// Order matters only for which class is reported first: bare, then
+/// must_contain, then forbid.
+pub fn check_expects(expects: &Expects, answer: &str) -> Option<Rejection> {
+    if expects.bare && !is_bare(answer) {
+        let preview: String = answer.trim().chars().take(48).collect();
+        return Some(Rejection {
+            class: "not_bare".to_string(),
+            detail: format!(
+                "answer must start with '{{' or '[' and end with the matching bracket; it starts \
+                 with {preview:?}"
+            ),
+        });
+    }
+    for literal in &expects.must_contain {
+        if !answer.contains(literal.as_str()) {
+            return Some(Rejection {
+                class: "missing_required_literal".to_string(),
+                detail: format!("answer does not contain the required literal {literal:?}"),
+            });
+        }
+    }
+    for (pattern, regex) in &expects.forbid {
+        if regex.is_match(answer) {
+            return Some(Rejection {
+                class: "forbidden_form".to_string(),
+                detail: format!("answer matches the forbidden pattern {pattern:?}"),
+            });
+        }
+    }
+    None
+}
+
+/// True when the trimmed answer is exactly one JSON object or array, with no
+/// fence, prelude or trailing text.
+fn is_bare(answer: &str) -> bool {
+    let trimmed = answer.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +605,14 @@ pub struct AttemptRecord {
     pub predicted_per_second: Option<f64>,
     pub ok: bool,
     pub text: String,
+    /// Closed rejection class when `ok` is false because an expectation
+    /// failed: `not_bare`, `missing_required_literal` or `forbidden_form`
+    /// (or `empty_content` / `truncated` for the transport-side verdicts).
+    #[serde(default)]
+    pub rejection_class: Option<String>,
+    /// The literal, pattern or bracket that failed, in words.
+    #[serde(default)]
+    pub rejection: Option<String>,
     pub finish_reason: Option<String>,
     pub usage: Option<Value>,
     pub error: Option<String>,
@@ -485,6 +650,11 @@ pub struct GenerateSummary {
     /// Declared shapes with the number of rows each expanded to, in spec
     /// order. A dry run's report leads with this.
     pub shapes: Vec<(String, usize)>,
+    /// Declared shapes that carry `expects`, with a one-line description.
+    /// Reported by a dry run so a spec change is visible before it is sent.
+    pub expectations: Vec<(String, String)>,
+    /// Rejected attempts by class, across every attempt (not per task).
+    pub rejections: BTreeMap<String, u64>,
     /// Prompts expanded after `--limit`, across every shape.
     pub tasks: usize,
     /// Prompts the attempt log already answers.
@@ -576,6 +746,9 @@ struct Task {
     variables: BTreeMap<String, String>,
     prompt: String,
     prompt_sha256: String,
+    /// The shape's expectations, carried with the task so a worker needs no
+    /// lookup through the spec.
+    expects: Expects,
 }
 
 fn build_tasks(spec: &Spec, limit: Option<usize>) -> Result<Vec<Task>> {
@@ -603,6 +776,7 @@ fn build_tasks(spec: &Spec, limit: Option<usize>) -> Result<Vec<Task>> {
                 variables,
                 prompt,
                 prompt_sha256,
+                expects: shape.expects.clone(),
             });
         }
     }
@@ -650,11 +824,33 @@ pub fn api_token() -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Classify one response: the transport verdict first, then the shape's
+/// expectations. Returns `(ok, rejection_class, error)`.
+fn judge(response: &CachedResponse, expects: &Expects) -> (bool, Option<String>, Option<String>) {
+    let verdict = classify(response);
+    if !verdict.ok {
+        let class = if response.content.trim().is_empty() {
+            "empty_content"
+        } else if response.finish_reason.as_deref() == Some("length") {
+            "truncated"
+        } else {
+            "rejected"
+        };
+        return (false, Some(class.to_string()), verdict.error);
+    }
+    match check_expects(expects, &response.content) {
+        Some(rejection) => (false, Some(rejection.class), Some(rejection.detail)),
+        None => (true, None, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attempt_from(
     task: &Task,
     requested_model: &str,
     response: &CachedResponse,
     ok: bool,
+    rejection_class: Option<String>,
     error: Option<String>,
 ) -> AttemptRecord {
     AttemptRecord {
@@ -670,6 +866,8 @@ fn attempt_from(
         predicted_per_second: response.predicted_per_second,
         ok,
         text: response.content.clone(),
+        rejection_class,
+        rejection: error.clone(),
         finish_reason: response.finish_reason.clone(),
         usage: response.usage.clone(),
         error,
@@ -687,6 +885,8 @@ fn failed_attempt(task: &Task, requested_model: &str, error: String) -> AttemptR
         predicted_per_second: None,
         ok: false,
         text: String::new(),
+        rejection_class: None,
+        rejection: None,
         finish_reason: None,
         usage: None,
         error: Some(error),
@@ -712,8 +912,8 @@ async fn attempt_one(
     });
     match cache.get(&key) {
         Ok(Some(response)) => {
-            let verdict = classify(&response);
-            let record = attempt_from(task, client.model(), &response, verdict.ok, verdict.error);
+            let (ok, class, error) = judge(&response, &task.expects);
+            let record = attempt_from(task, client.model(), &response, ok, class, error);
             (record, true)
         }
         Ok(None) => match client.complete(&task.prompt, sampling).await {
@@ -721,9 +921,9 @@ async fn attempt_one(
                 if let Err(error) = cache.put(&key, &response) {
                     eprintln!("warning: cache write failed: {error}");
                 }
-                let verdict = classify(&response);
+                let (ok, class, error) = judge(&response, &task.expects);
                 (
-                    attempt_from(task, client.model(), &response, verdict.ok, verdict.error),
+                    attempt_from(task, client.model(), &response, ok, class, error),
                     false,
                 )
             }
@@ -797,6 +997,13 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         })
         .collect();
 
+    let expectations: Vec<(String, String)> = spec
+        .shapes
+        .iter()
+        .filter(|shape| !shape.expects.is_empty())
+        .map(|shape| (shape.name.clone(), shape.expects.describe()))
+        .collect();
+
     // Reading is not writing: the log is read on both paths so a dry run can
     // report how much of the work a real run would skip.
     let log_path = attempts_path(&spec);
@@ -829,6 +1036,8 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
             calls: 0,
             dry_run: true,
             shapes,
+            expectations,
+            rejections: BTreeMap::new(),
             tasks: tasks.len(),
             done: skipped,
             would_request: queue.len(),
@@ -899,12 +1108,18 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         .iter()
         .filter(|index| results[**index].is_none())
         .count();
-    let rows: Vec<AttemptRecord> = results.into_iter().flatten().collect();
-
-    append_attempts(&log_path, &rows)?;
-
+    let mut rejections: BTreeMap<String, u64> = BTreeMap::new();
+    let mut rows: Vec<AttemptRecord> = Vec::new();
+    for row in results.into_iter().flatten() {
+        if let Some(class) = &row.rejection_class {
+            *rejections.entry(class.clone()).or_insert(0) += 1;
+        }
+        rows.push(row);
+    }
     let accepted = rows.iter().filter(|row| row.ok).count();
     let rejected = rows.len() - accepted;
+
+    append_attempts(&log_path, &rows)?;
 
     Ok(GenerateSummary {
         slice: spec.slice.clone(),
@@ -917,6 +1132,8 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         calls: client.requests(),
         dry_run: false,
         shapes,
+        expectations,
+        rejections,
         tasks: tasks.len(),
         done: skipped,
         would_request: queue.len(),
@@ -1075,9 +1292,20 @@ pub fn describe(summary: &GenerateSummary) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let expectations = if summary.expectations.is_empty() {
+            "none".to_string()
+        } else {
+            summary
+                .expectations
+                .iter()
+                .map(|(name, text)| format!("{name} ({text})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         return format!(
             "slice {}: dry run (nothing written); shapes {}; {} tasks expanded, {} already in \
-             the attempt log, {} would be requested; base url {}, model {}; cache {}",
+             the attempt log, {} would be requested; base url {}, model {}; cache {}; \
+             expectations: {}",
             summary.slice,
             shapes,
             summary.tasks,
@@ -1085,11 +1313,22 @@ pub fn describe(summary: &GenerateSummary) -> String {
             summary.would_request,
             summary.base_url,
             summary.model,
-            summary.cache_dir.display()
+            summary.cache_dir.display(),
+            expectations
         );
     }
+    let rejections = if summary.rejections.is_empty() {
+        "none".to_string()
+    } else {
+        summary
+            .rejections
+            .iter()
+            .map(|(class, count)| format!("{class}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
-        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls; cache {}",
+        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls; rejections: {}; cache {}",
         summary.slice,
         summary.attempts,
         summary.accepted,
@@ -1098,6 +1337,7 @@ pub fn describe(summary: &GenerateSummary) -> String {
         summary.aborted,
         summary.cache_hits,
         summary.calls,
+        rejections,
         summary.cache_dir.display()
     )
 }
@@ -1214,6 +1454,42 @@ mod tests {
 
     fn parse_shape(value: Value) -> ShapeSpec {
         serde_json::from_value(value).expect("shape parses")
+    }
+
+    fn write_spec_value(dir: &Path, value: &Value) -> PathBuf {
+        fs::create_dir_all(dir).expect("create spec dir");
+        let path = dir.join("spec.json");
+        fs::write(&path, value.to_string()).expect("write spec");
+        path
+    }
+
+    /// A one-shape spec whose answer must satisfy `expects`.
+    fn write_expects_spec(dir: &Path, slice: &str, seed: u64, expects: Value) -> PathBuf {
+        let value = serde_json::json!({
+            "slice": slice,
+            "seed": seed,
+            "licence": ["synthetic, generated by this build (no third-party text)"],
+            "use_scope": "release",
+            "grounding": "prompt-only",
+            "system": "You are a careful teacher.",
+            "teacher": {
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "max_tokens": 64,
+                "max_concurrent": 1,
+                "max_prompts_per_minute": 6000,
+                "timeout_seconds": 5,
+                "retry_on_429": true,
+                "cache_dir": dir.join("cache").display().to_string()
+            },
+            "shapes": [{
+                "name": "json_answer",
+                "n": 1,
+                "prompt": "Return one JSON object and nothing else.",
+                "expects": expects,
+            }]
+        });
+        write_spec_value(dir, &value)
     }
 
     fn sample_shape(axes: Value, n: usize) -> ShapeSpec {
@@ -1346,6 +1622,105 @@ mod tests {
             render("brace { open", &vars).expect("literal"),
             "brace { open"
         );
+    }
+
+    #[test]
+    fn fenced_answer_is_rejected_when_bare_is_expected() {
+        let expects: Expects = serde_json::from_value(serde_json::json!({"bare": true}))
+            .expect("expects parses");
+        let fenced = "```json\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n```";
+        let rejection = check_expects(&expects, fenced).expect("a fenced answer is rejected");
+        assert_eq!(rejection.class, "not_bare");
+        assert!(
+            rejection.detail.contains("```json"),
+            "the detail names what was seen: {}",
+            rejection.detail
+        );
+        // A prose prelude and a trailing comment are wrappers too.
+        assert_eq!(
+            check_expects(&expects, "Here is the call: {\"tool\": \"search\"}")
+                .expect("prelude is rejected")
+                .class,
+            "not_bare"
+        );
+        assert_eq!(
+            check_expects(&expects, "{\"tool\": \"search\"} and nothing else")
+                .expect("trailing prose is rejected")
+                .class,
+            "not_bare"
+        );
+        // The same object without the wrapper passes, and so does an array.
+        assert!(check_expects(&expects, "{\"tool\": \"search\"}").is_none());
+        assert!(check_expects(&expects, "  [1, 2, 3]\n").is_none());
+    }
+
+    #[test]
+    fn missing_required_literal_is_rejected_by_name() {
+        let expects: Expects =
+            serde_json::from_value(serde_json::json!({"must_contain": ["[Name]", "[Datum]"]}))
+                .expect("expects parses");
+        let answer = "Sehr geehrte Frau Lehrerin, mein Sohn ist am [Datum] krank.";
+        let rejection = check_expects(&expects, answer).expect("a missing literal is rejected");
+        assert_eq!(rejection.class, "missing_required_literal");
+        assert!(
+            rejection.detail.contains("[Name]"),
+            "the first missing literal is named: {}",
+            rejection.detail
+        );
+        // Both literals present: accepted.
+        assert!(check_expects(&expects, "Am [Datum] entschuldigt: [Name]").is_none());
+    }
+
+    #[test]
+    fn forbidden_form_is_rejected_by_pattern() {
+        let expects: Expects =
+            serde_json::from_value(serde_json::json!({"forbid": ["(?i)ich weiße"]}))
+                .expect("expects parses");
+        let rejection =
+            check_expects(&expects, "Ich weiße die Frist nicht genau.").expect("rejected");
+        assert_eq!(rejection.class, "forbidden_form");
+        assert!(
+            rejection.detail.contains("(?i)ich weiße"),
+            "the failing pattern is named: {}",
+            rejection.detail
+        );
+        // The correct verb is not the forbidden form.
+        assert!(check_expects(&expects, "Ich weiß die Frist nicht genau.").is_none());
+        // A numeric date is a forbidden form for a letter that must use
+        // [Datum]; the pattern is a plain Rust regex with no lookaround.
+        let date: Expects = serde_json::from_value(
+            serde_json::json!({"forbid": ["\\b\\d{1,2}\\.\\d{1,2}\\.\\d{2,4}\\b"]}),
+        )
+        .expect("expects parses");
+        assert_eq!(
+            check_expects(&date, "Entschuldigung für den 03.12.2026.")
+                .expect("a real date is rejected")
+                .class,
+            "forbidden_form"
+        );
+        assert!(check_expects(&date, "Entschuldigung am [Datum].").is_none());
+    }
+
+    #[test]
+    fn unknown_expects_key_is_a_spec_error() {
+        let dir = unique_dir("expects-unknown");
+        let path = write_expects_spec(
+            &dir,
+            "expects-unknown",
+            1,
+            serde_json::json!({"bares": true}),
+        );
+        let error = Spec::load(&path).expect_err("an unknown key must fail the load");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("unknown key `bares` in expects"),
+            "the error names the key: {message}"
+        );
+        assert!(
+            message.contains("bare, must_contain, forbid"),
+            "the error lists the vocabulary: {message}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1928,6 +2303,12 @@ mod tests {
                 predicted_per_second: None,
                 ok,
                 text,
+                rejection_class: if ok {
+                    None
+                } else {
+                    Some("rejected".to_string())
+                },
+                rejection: None,
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 error: None,
@@ -2012,6 +2393,8 @@ mod tests {
                 predicted_per_second: Some(9.5),
                 ok: true,
                 text: text.to_string(),
+                rejection_class: None,
+                rejection: None,
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 error: None,
@@ -2053,6 +2436,8 @@ mod tests {
             record["derivation"]["served_model"],
             "/models/served-fixture.gguf"
         );
+        // The endpoint note is repeated in every row's derivation, because it
+        // is measured, not assumed.
         assert!(record["derivation"]["note"]
             .as_str()
             .unwrap_or_default()
