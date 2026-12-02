@@ -920,48 +920,64 @@ fn evaluate_check(check: &Check, text: &str) -> CheckResult {
                 }
             }
         }
-        Check::JsonTool { allow } => match parse_object(text) {
+        Check::JsonTool { allow } => match parse_object_through_fence(text) {
             Err(error) => (false, error),
-            Ok(object) => match object.get("tool").and_then(Value::as_str) {
-                Some(tool) if allow.iter().any(|allowed| allowed == tool) => {
-                    (true, format!("tool `{tool}` is allowed"))
+            Ok((object, unwrapped)) => {
+                let note = unwrapped_note(unwrapped);
+                match object.get("tool").and_then(Value::as_str) {
+                    Some(tool) if allow.iter().any(|allowed| allowed == tool) => {
+                        (true, format!("tool `{tool}` is allowed{note}"))
+                    }
+                    Some(tool) => (false, format!("tool `{tool}` is not in {allow:?}{note}")),
+                    None => (false, format!("the object has no string `tool`{note}")),
                 }
-                Some(tool) => (false, format!("tool `{tool}` is not in {allow:?}")),
-                None => (false, "the object has no string `tool`".to_string()),
-            },
+            }
         },
-        Check::JsonArgumentAny { values } => match parse_object(text) {
+        Check::JsonArgumentAny { values } => match parse_object_through_fence(text) {
             Err(error) => (false, error),
-            Ok(object) => match object.get("arguments") {
-                None => (false, "the object has no `arguments`".to_string()),
-                Some(arguments) => {
-                    let serialised = serde_json::to_string(arguments).unwrap_or_default();
-                    let found: Vec<&str> = values
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|value| serialised.contains(value))
-                        .collect();
-                    if found.is_empty() {
-                        (
-                            false,
-                            format!("`arguments` {serialised} contains none of {values:?}"),
-                        )
-                    } else {
-                        (true, format!("`arguments` contains {found:?}"))
+            Ok((object, unwrapped)) => {
+                let note = unwrapped_note(unwrapped);
+                match object.get("arguments") {
+                    None => (false, format!("the object has no `arguments`{note}")),
+                    Some(arguments) => {
+                        let serialised = serde_json::to_string(arguments).unwrap_or_default();
+                        let found: Vec<&str> = values
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|value| serialised.contains(value))
+                            .collect();
+                        if found.is_empty() {
+                            (
+                                false,
+                                format!(
+                                    "`arguments` {serialised} contains none of {values:?}{note}"
+                                ),
+                            )
+                        } else {
+                            (true, format!("`arguments` contains {found:?}{note}"))
+                        }
                     }
                 }
-            },
+            }
         },
-        Check::JsonArgumentsObject => match parse_object(text) {
+        Check::JsonArgumentsObject => match parse_object_through_fence(text) {
             Err(error) => (false, error),
-            Ok(object) => match object.get("arguments") {
-                Some(Value::Object(_)) => (true, "`arguments` is an object".to_string()),
-                Some(other) => (
-                    false,
-                    format!("`arguments` is {}, not an object", json_type_name(other)),
-                ),
-                None => (false, "the object has no `arguments`".to_string()),
-            },
+            Ok((object, unwrapped)) => {
+                let note = unwrapped_note(unwrapped);
+                match object.get("arguments") {
+                    Some(Value::Object(_)) => {
+                        (true, format!("`arguments` is an object{note}"))
+                    }
+                    Some(other) => (
+                        false,
+                        format!(
+                            "`arguments` is {}, not an object{note}",
+                            json_type_name(other)
+                        ),
+                    ),
+                    None => (false, format!("the object has no `arguments`{note}")),
+                }
+            }
         },
     };
     CheckResult { kind, pass, detail }
@@ -983,6 +999,34 @@ fn strip_one_fence(text: &str) -> Option<&str> {
     }
     let body = after[line_end + 1..].trim_end();
     body.strip_suffix("```")
+}
+
+/// Parse one JSON object from the answer, seeing through one fence.
+///
+/// The structural checks (`json_tool`, `json_argument_any`,
+/// `json_arguments_object`) use this so a correct call inside a ```` ```json ````
+/// block is judged on its body. A bare answer parses exactly as before. A fence
+/// with prose before or after it is not stripped, so such an answer still fails.
+///
+/// The flag reports whether a fence was removed; the caller states that in the
+/// detail so a reader can tell which path was taken. `Check::Json` deliberately
+/// does not use this: it keeps demanding bare JSON, which is what makes a fenced
+/// answer show `json` failed and `json_fenced` passed.
+fn parse_object_through_fence(
+    text: &str,
+) -> std::result::Result<(serde_json::Map<String, Value>, bool), String> {
+    match strip_one_fence(text) {
+        Some(body) => parse_object(body).map(|object| (object, true)),
+        None => parse_object(text).map(|object| (object, false)),
+    }
+}
+
+fn unwrapped_note(unwrapped: bool) -> &'static str {
+    if unwrapped {
+        " (unwrapped one fence)"
+    } else {
+        ""
+    }
 }
 
 fn parse_object(text: &str) -> std::result::Result<serde_json::Map<String, Value>, String> {
@@ -1313,6 +1357,149 @@ mod tests {
             result.detail.contains("expected exactly"),
             "the detail must state the expected keys: {}",
             result.detail
+        );
+    }
+
+    /// The three structural checks, configured for the fixture call below.
+    fn structural_checks() -> Vec<Check> {
+        vec![
+            Check::JsonTool {
+                allow: vec!["read_file".to_string()],
+            },
+            Check::JsonArgumentAny {
+                values: vec!["src/main.rs".to_string()],
+            },
+            Check::JsonArgumentsObject,
+        ]
+    }
+
+    const STRUCTURAL_BODY: &str = r#"{"tool":"read_file","arguments":{"path":"src/main.rs"}}"#;
+
+    #[test]
+    fn structural_checks_accept_a_fenced_object() {
+        for answer in [
+            format!("```json\n{STRUCTURAL_BODY}\n```"),
+            format!("```\n{STRUCTURAL_BODY}\n```"),
+        ] {
+            for check in structural_checks() {
+                let result = evaluate_check(&check, &answer);
+                assert!(
+                    result.pass,
+                    "{} must see through one fence: {}",
+                    check.kind(),
+                    result.detail
+                );
+                assert!(
+                    result.detail.contains("(unwrapped one fence)"),
+                    "{} must say it unwrapped the fence: {}",
+                    check.kind(),
+                    result.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_stays_strict_beside_them() {
+        let answer = format!("```json\n{STRUCTURAL_BODY}\n```");
+
+        let strict = evaluate_check(
+            &Check::Json {
+                required_keys: vec!["tool".to_string(), "arguments".to_string()],
+            },
+            &answer,
+        );
+        assert!(!strict.pass, "`json` must still demand bare JSON");
+        assert!(
+            strict.detail.contains("not valid JSON"),
+            "`json` reports the raw answer as unparsable: {}",
+            strict.detail
+        );
+
+        let fenced = evaluate_check(
+            &Check::JsonFenced {
+                required_keys: vec!["tool".to_string(), "arguments".to_string()],
+            },
+            &answer,
+        );
+        assert!(fenced.pass, "`json_fenced` must pass: {}", fenced.detail);
+        assert!(
+            fenced.detail.contains("fenced: true"),
+            "`json_fenced` names the envelope: {}",
+            fenced.detail
+        );
+
+        for check in structural_checks() {
+            let result = evaluate_check(&check, &answer);
+            assert!(
+                result.pass,
+                "{} must pass beside a strict `json`: {}",
+                check.kind(),
+                result.detail
+            );
+        }
+    }
+
+    #[test]
+    fn a_fence_with_surrounding_prose_is_not_unwrapped() {
+        for answer in [
+            // Text before the opening fence.
+            format!("Here is the call:\n```json\n{STRUCTURAL_BODY}\n```"),
+            // Text after the closing fence.
+            format!("```json\n{STRUCTURAL_BODY}\n```\nHope that helps."),
+            // Text after the closing fence on the same line.
+            format!("```json\n{STRUCTURAL_BODY}\n``` and that is all"),
+        ] {
+            for check in structural_checks() {
+                let result = evaluate_check(&check, &answer);
+                assert!(
+                    !result.pass,
+                    "{} must not unwrap a fence quoted in prose: {}",
+                    check.kind(),
+                    result.detail
+                );
+                assert!(
+                    !result.detail.contains("unwrapped"),
+                    "{} must not claim an unwrap: {}",
+                    check.kind(),
+                    result.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_object_behaves_as_before() {
+        let expected = [
+            ("json_tool", "tool `read_file` is allowed"),
+            (
+                "json_argument_any",
+                "`arguments` contains [\"src/main.rs\"]",
+            ),
+            ("json_arguments_object", "`arguments` is an object"),
+        ];
+        for (check, (kind, detail)) in structural_checks().into_iter().zip(expected) {
+            let result = evaluate_check(&check, STRUCTURAL_BODY);
+            assert!(result.pass, "{kind} must pass on a bare object");
+            assert_eq!(result.kind, kind);
+            assert_eq!(result.detail, detail, "{kind} keeps its old detail");
+            assert!(
+                !result.detail.contains("unwrapped"),
+                "{kind} must not mention an unwrap: {}",
+                result.detail
+            );
+        }
+
+        let strict = evaluate_check(
+            &Check::Json {
+                required_keys: vec!["tool".to_string(), "arguments".to_string()],
+            },
+            STRUCTURAL_BODY,
+        );
+        assert!(strict.pass, "a bare object still passes `json`");
+        assert_eq!(
+            strict.detail,
+            "object keys are exactly [\"tool\", \"arguments\"]"
         );
     }
 
