@@ -44,7 +44,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | identity and modes | `model-identity.md`, `persona-and-principals.md`, `response-modes.md` |
 | data | `source-index.md`, `corpus-manifest.md`, `corpus-builder.md`, `dataset-formats.md`, `data-plan.md` |
 | tokenizer | `tokenizer.md` |
-| training | `train-and-export.md`, `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
+| training | `train-and-export.md`, `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md`, `model-versions.md` |
 | runtime | `context-management.md`, `subagents.md`, `quantization.md` |
 | evaluation | `eval-plan.md`, `eval-runner.md`, `token-economics.md` |
 | release | `release-runbook.md`, `model-card-template.md`, `naming.md`, `model-licensing.md`, `provenance-register.md` |
@@ -63,6 +63,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `api-reference.md` | the Rust module/API reference (older than the CLI surface) |
 | `architecture.md` | the engine's structure |
 | `cli-surface.md` | commands and flags by branch; release vs planned |
+| `model-versions.md` | snapshot versions, promotion and rollback; why MVCC is the wrong metaphor |
 | `context-management.md` | the window and the KV: policy, substrate, trained compaction |
 | `corpus-builder.md` | sources → licensed, deduped, tokenised shards |
 | `corpus-distribution.md` | parameters against data subjects; tokens per parameter |
