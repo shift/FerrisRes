@@ -529,10 +529,14 @@ impl EpisodicMemory {
         }
     }
 
-    /// Save episodic memory to a JSON file.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let data = EpisodicMemoryData {
-            config: self.config.clone(),
+    /// Save episodic memory to a JSON file, atomically.
+    ///
+    /// The episodes are written to a sibling temporary file in the same
+    /// directory, flushed to disk, then renamed over `path`. A reader therefore
+    /// sees either the previous file or the complete new one, never a partial
+    /// write.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let stored = Stored {
             recent: self.recent.iter().cloned().collect(),
             persistent: self.persistent.clone(),
             next_id: self.next_id,
@@ -540,30 +544,65 @@ impl EpisodicMemory {
             total_compressed: self.total_compressed,
         };
 
+        let json = serde_json::to_vec(&stored)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
 
-        let tmp_path = format!("{}.tmp", path.display());
-        let json = serde_json::to_string(&data).map_err(|e| format!("Serialize: {}", e))?;
-        std::fs::write(&tmp_path, &json).map_err(|e| format!("Write: {}", e))?;
-        std::fs::rename(&tmp_path, path).map_err(|e| format!("Rename: {}", e))?;
+        let tmp_path = sibling_temp_path(path);
+        let write = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
         Ok(())
     }
 
     /// Load episodic memory from a JSON file.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let json = std::fs::read_to_string(path).map_err(|e| format!("Read: {}", e))?;
-        let data: EpisodicMemoryData = serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
+    ///
+    /// A missing file is not an error: it yields an empty memory with the given
+    /// configuration, so a first run and a run after eviction behave alike.
+    /// `next_id` is kept ahead of every stored id so that a later `store` cannot
+    /// reuse an id from the loaded file.
+    pub fn load(path: &Path, config: EpisodicMemoryConfig) -> std::io::Result<Self> {
+        let reader = match std::fs::File::open(path) {
+            Ok(file) => std::io::BufReader::new(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new(config)),
+            Err(err) => return Err(err),
+        };
+        let stored: Stored = serde_json::from_reader(reader)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        let highest_id = stored
+            .recent
+            .iter()
+            .chain(stored.persistent.iter())
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0);
 
         Ok(Self {
-            config: data.config,
-            recent: data.recent.into_iter().collect(),
-            persistent: data.persistent,
-            next_id: data.next_id,
-            total_stored: data.total_stored,
-            total_compressed: data.total_compressed,
+            config,
+            recent: stored.recent.into_iter().collect(),
+            persistent: stored.persistent,
+            next_id: stored.next_id.max(highest_id.saturating_add(1)).max(1),
+            total_stored: stored.total_stored,
+            total_compressed: stored.total_compressed,
         })
     }
 
@@ -588,15 +627,28 @@ impl EpisodicMemory {
     }
 }
 
-/// Serialization helper.
+/// On-disk form of an `EpisodicMemory`. The configuration is supplied by the
+/// caller of `load`, so it is not stored here.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct EpisodicMemoryData {
-    config: EpisodicMemoryConfig,
+struct Stored {
     recent: Vec<Episode>,
     persistent: Vec<Episode>,
     next_id: u64,
     total_stored: u64,
     total_compressed: u64,
+}
+
+/// Temporary path beside `path`, in the same directory so `rename` is atomic.
+fn sibling_temp_path(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "episodic.json".to_string());
+    let tmp = format!("{}.{}.tmp", name, std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp),
+        _ => std::path::PathBuf::from(tmp),
+    }
 }
 
 /// Statistics about episodic memory.
@@ -883,12 +935,134 @@ mod tests {
         }
 
         {
-            let mem = EpisodicMemory::load(&path).unwrap();
+            let mem = EpisodicMemory::load(&path, EpisodicMemoryConfig::default()).unwrap();
             assert_eq!(mem.len(), 3);
             assert_eq!(mem.total_stored, 3);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unique_temp_path(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ferrisres_episodic_{}_{}_{}.json",
+            label,
+            std::process::id(),
+            n
+        ))
+    }
+
+    fn assert_episode_eq(expected: &Episode, actual: &Episode) {
+        assert_eq!(actual.id, expected.id, "id");
+        assert_eq!(actual.context_embedding, expected.context_embedding, "context_embedding");
+        assert_eq!(actual.prompt, expected.prompt, "prompt");
+        assert_eq!(actual.tools_used.len(), expected.tools_used.len(), "tools_used len");
+        for (a, e) in actual.tools_used.iter().zip(expected.tools_used.iter()) {
+            assert_eq!(a.tool_name, e.tool_name, "tool_name");
+            assert_eq!(a.args, e.args, "tool args");
+            assert_eq!(a.output, e.output, "tool output");
+            assert_eq!(a.success, e.success, "tool success");
+            assert_eq!(a.step, e.step, "tool step");
+        }
+        assert_eq!(actual.plan_description, expected.plan_description, "plan_description");
+        assert_eq!(actual.output, expected.output, "output");
+        assert_eq!(actual.outcome, expected.outcome, "outcome");
+        assert_eq!(actual.quality_score, expected.quality_score, "quality_score");
+        assert_eq!(actual.logit_entropy, expected.logit_entropy, "logit_entropy");
+        assert_eq!(actual.confidence, expected.confidence, "confidence");
+        assert_eq!(actual.importance, expected.importance, "importance");
+        assert_eq!(actual.timestamp, expected.timestamp, "timestamp");
+        assert_eq!(actual.tags, expected.tags, "tags");
+        assert_eq!(actual.compressed_from, expected.compressed_from, "compressed_from");
+        assert_eq!(actual.consolidated, expected.consolidated, "consolidated");
+    }
+
+    #[test]
+    fn save_then_load_round_trips_every_episode() {
+        let path = unique_temp_path("roundtrip");
+        let config = EpisodicMemoryConfig {
+            importance_threshold: 0.0,
+            ..Default::default()
+        };
+
+        let mut mem = EpisodicMemory::new(config.clone());
+
+        let first = make_episode(0, "first", 1.0, EpisodeOutcome::Success);
+        let first_id = mem.store(first).unwrap();
+
+        let mut second = make_episode(0, "second", 2.0, EpisodeOutcome::Failure);
+        second.tools_used.push(ToolTrace {
+            tool_name: "calm_execute".into(),
+            args: "add 3 5".into(),
+            output: "8".into(),
+            success: true,
+            step: 0,
+        });
+        second.plan_description = Some("add two numbers".into());
+        let second_id = mem.store(second).unwrap();
+
+        let third = make_episode(0, "third", 3.0, EpisodeOutcome::PartialSuccess);
+        let third_id = mem.store(third).unwrap();
+
+        let order_before: Vec<u64> = mem.recent.iter().map(|e| e.id).collect();
+        assert_eq!(order_before, vec![first_id, second_id, third_id]);
+
+        mem.save(&path).unwrap();
+        let loaded = EpisodicMemory::load(&path, config.clone()).unwrap();
+
+        assert_eq!(loaded.len(), 3, "every stored episode is present");
+        assert_eq!(loaded.persistent.len(), 0);
+        let order_after: Vec<u64> = loaded.recent.iter().map(|e| e.id).collect();
+        assert_eq!(order_after, order_before, "recent buffer keeps oldest-first order");
+
+        for id in [first_id, second_id, third_id] {
+            let expected = mem.get(id).unwrap();
+            let actual = loaded.get(id).expect("episode retrievable by id");
+            assert_episode_eq(expected, actual);
+        }
+
+        assert_eq!(loaded.get(second_id).unwrap().tools_used[0].output, "8");
+        assert_eq!(
+            loaded.get(second_id).unwrap().plan_description.as_deref(),
+            Some("add two numbers")
+        );
+
+        let mut loaded = loaded;
+        let next = loaded
+            .store(make_episode(0, "fourth", 4.0, EpisodeOutcome::Success))
+            .expect("store accepts an episode above the threshold");
+        assert!(next >= 4, "next id {} must not reuse a loaded id", next);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_missing_file_is_an_empty_memory() {
+        let path = unique_temp_path("missing");
+        let _ = std::fs::remove_file(&path);
+
+        let mut mem = EpisodicMemory::load(
+            &path,
+            EpisodicMemoryConfig {
+                importance_threshold: 0.0,
+                ..Default::default()
+            },
+        )
+        .expect("missing file is not an error");
+
+        assert!(mem.is_empty());
+        assert_eq!(mem.len(), 0);
+        assert!(mem.get(1).is_none());
+
+        assert_eq!(
+            mem.store(make_episode(0, "first", 1.0, EpisodeOutcome::Success)),
+            Some(1)
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
