@@ -90,6 +90,52 @@ of 30–120 lines, each with 3–6 outline entries. That is ~1.5 M tokens — sm
 enough to train on in an hour, large enough that a model cannot memorise the
 shape from one example per language.
 
+## Formal verification languages
+
+TLA+ and friends split into two cases, and the split decides what can be built now.
+
+**As content they need no grammar.** A model that has read specs can write them; that is a slice like any other — source text, licence, scope.
+
+**As an AST-edit target they need an outline arm that does not exist.** `grammars.rs` pins `tree-sitter-wasm@2.0.4`, which ships no TLA+ grammar, and `outline.rs` has no arm for one. Adding it means a grammar plus a `(kind, name_field)` table in a *different repository* — its own task, not something a corpus record can supply. Until then a TLA+ record must not carry an `outline` field: an empty outline teaches the model the engine sees nothing.
+
+| language | grammar | licence | outline arm | corpus now |
+|---|---|---|---|---|
+| TLA+ | `tlaplus-community/tree-sitter-tlaplus` (MIT, 81★) | spec sources vary | none | content only |
+| Alloy | `vincentlu/tree-sitter-alloy` (MIT) | MIT | none | content only |
+| Dafny | `hath995/tree-sitter-dafny` (MIT) | MIT | none | content only |
+| VHDL | `alemuller/tree-sitter-vhdl` (MIT) | MIT | none | content only |
+| Lean | already in `mathlib-proofs` | Apache-2.0 | none | content shipped |
+| Coq | `GPotoshin/tree-sitter-coq` | unknown | none | not started |
+
+Licence-clean TLA+ sources, read today: `lostbearlabs/tiny-tlaplus-examples` (Unlicense), `informalsystems/tla-apalache-workshop` (Apache-2.0), `hengxin/tlaps-examples` (MIT). `tlaplus/Examples` is canonical but **NOASSERTION** — research scope at best, not a first source.
+
+So: **content now, AST editing after the grammar lands.** The second is a dependency change in agentic-loop, queued as its own task with the grammar version pinned and its licence recorded the way `grammars.rs` records `TARBALL_SHA256`.
+
+## Kubernetes, and the rule for anything that moves
+
+Kubernetes is the test case for a general rule: **a corpus must not contain what will be stale, and must teach where to look instead.**
+
+The distinction is not "old" versus "new". It is **contract** versus **instance**:
+
+| include | exclude |
+|---|---|
+| the API machinery: what a controller does, what a reconciler is, what an owner reference is for | the current number of API groups, this release's feature gates, the default resource limits |
+| the object model: a Deployment is a spec that creates ReplicaSets that create Pods | the exact fields added in 1.34 |
+| the failure modes: a Pending pod, a CrashLoopBackOff, an ImagePullBackOff, a PVC that will not bind | the current kubectl output wording |
+| the invariants: a Service is an address, a PVC is a claim, a Secret is not encrypted by default | which storage class is default on which cloud |
+
+Every included record carries two extra fields:
+
+```json
+{"stable": true,
+ "verify_at": "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/",
+ "verify_what": "the Deployment → ReplicaSet → Pod chain and the reconcile loop"}
+```
+
+`stable: true` is a claim the record must justify by naming the *concept* page, not a release note. A record whose `verify_at` points at a versioned URL (`/docs/reference/generated/kubernetes-api/v1.34/`) is by construction not stable and must be excluded.
+
+The model is then taught the shape of the answer: *the contract is in the corpus; the current detail is at this URL; check it before you rely on it.* That is the same move as retention — do not memorise what can be fetched, memorise where to fetch it.
+
 ## Order of work
 
 1. `build/build_ast.py` — parse with the pinned grammars, emit the outline,
