@@ -9,6 +9,8 @@
 //! 3. ask the teacher for every remaining prompt (cache first) with bounded
 //!    concurrency and rate;
 //! 4. append one line per attempt to `<cache_dir>/attempts/<slice>.jsonl`;
+//!    `cache_dir` is resolved against the spec's directory at load, so a spec
+//!    carries a location, not one machine's absolute path;
 //! 5. optionally materialise the accepted attempts into training records.
 //!
 //! Substitution happens on strings, never on serialized JSON, so a quote or a
@@ -138,6 +140,10 @@ pub struct TeacherSpec {
     pub repeat_penalty: f64,
     #[serde(default = "default_retry_on_429")]
     pub retry_on_429: bool,
+    /// Where responses are cached. Resolved by [`Spec::load`]: a relative
+    /// value is taken from the spec file's own directory, an absolute value is
+    /// kept unchanged. The resolved value is what the attempt log and
+    /// [`ResponseCache`] see, so the resolution happens once.
     #[serde(default = "default_cache_dir")]
     pub cache_dir: PathBuf,
 }
@@ -184,8 +190,31 @@ fn default_repeat_penalty() -> f64 {
 fn default_retry_on_429() -> bool {
     true
 }
+/// Default cache location for a spec that declares no `cache_dir`.
+///
+/// The value is relative on purpose: [`Spec::load`] resolves it against the
+/// spec file's directory, so the cache lands beside the spec
+/// (`<spec dir>/.cache/teacher`) instead of under whatever directory the
+/// command was run from.
 fn default_cache_dir() -> PathBuf {
     PathBuf::from(".cache/teacher")
+}
+
+/// Resolve `cache_dir` against the directory that holds the spec file.
+///
+/// A relative value names a location in the spec's own tree, so a spec can say
+/// `"../.cache/teacher"` and mean the same place in every checkout. An
+/// absolute value is returned unchanged. `..` is left in place: the filesystem
+/// resolves it when the path is opened, so this never reimplements path
+/// normalisation.
+fn resolve_cache_dir(spec_path: &Path, cache_dir: &Path) -> PathBuf {
+    if cache_dir.is_absolute() {
+        return cache_dir.to_path_buf();
+    }
+    match spec_path.parent() {
+        Some(parent) => parent.join(cache_dir),
+        None => cache_dir.to_path_buf(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,8 +242,11 @@ impl Spec {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes =
             fs::read(path).with_context(|| format!("cannot read spec {}", path.display()))?;
-        let spec: Spec = serde_json::from_slice(&bytes)
+        let mut spec: Spec = serde_json::from_slice(&bytes)
             .with_context(|| format!("spec {} is not valid JSON", path.display()))?;
+        // Resolve here, once: every later use of `cache_dir` (the response
+        // cache and the attempt log) reads the already-resolved path.
+        spec.teacher.cache_dir = resolve_cache_dir(path, &spec.teacher.cache_dir);
         spec.validate()?;
         Ok(spec)
     }
@@ -446,6 +478,9 @@ pub struct GenerateSummary {
     pub cache_hits: usize,
     pub calls: u64,
     pub dry_run: bool,
+    /// The resolved cache directory this run read from and would have written
+    /// to. Reported so a dry run shows where the spec points.
+    pub cache_dir: PathBuf,
     pub samples: Vec<Value>,
     pub warnings: Vec<String>,
 }
@@ -834,6 +869,7 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         cache_hits,
         calls: client.requests(),
         dry_run: options.dry_run,
+        cache_dir: spec.teacher.cache_dir.clone(),
         samples,
         warnings,
     })
@@ -985,7 +1021,7 @@ pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
 /// A summary line for the CLI.
 pub fn describe(summary: &GenerateSummary) -> String {
     format!(
-        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls{}",
+        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls{}; cache {}",
         summary.slice,
         summary.attempts,
         summary.accepted,
@@ -994,7 +1030,8 @@ pub fn describe(summary: &GenerateSummary) -> String {
         summary.aborted,
         summary.cache_hits,
         summary.calls,
-        if summary.dry_run { ", dry run (nothing written)" } else { "" }
+        if summary.dry_run { ", dry run (nothing written)" } else { "" },
+        summary.cache_dir.display()
     )
 }
 
@@ -1085,6 +1122,26 @@ mod tests {
         fs::create_dir_all(dir).expect("create spec dir");
         let path = dir.join("spec.json");
         fs::write(&path, spec_json(slice, seed, &dir.join("cache"))).expect("write spec");
+        path
+    }
+
+    /// Write a spec whose `cache_dir` is exactly `cache_dir`, or absent when it
+    /// is `None`, so a test can exercise resolution instead of an absolute path.
+    fn write_spec_with_cache(dir: &Path, slice: &str, cache_dir: Option<&str>) -> PathBuf {
+        fs::create_dir_all(dir).expect("create spec dir");
+        let mut value: Value =
+            serde_json::from_str(&spec_json(slice, 1, &dir.join("cache"))).expect("spec template");
+        let teacher = value["teacher"].as_object_mut().expect("teacher object");
+        match cache_dir {
+            Some(text) => {
+                teacher.insert("cache_dir".to_string(), Value::String(text.to_string()));
+            }
+            None => {
+                teacher.remove("cache_dir");
+            }
+        }
+        let path = dir.join("spec.json");
+        fs::write(&path, value.to_string()).expect("write spec");
         path
     }
 
@@ -1247,6 +1304,46 @@ mod tests {
         assert!(first
             .iter()
             .all(|task| task.prompt.contains(PROMPT_SEPARATOR)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_cache_dir_resolves_beside_the_spec() {
+        let dir = unique_dir("cache-relative");
+        let spec_path = write_spec_with_cache(&dir, "cache-relative", Some("cache"));
+        let spec = Spec::load(&spec_path).expect("load");
+        // Beside the spec, never relative to the directory the command ran in.
+        assert_eq!(spec.teacher.cache_dir, dir.join("cache"));
+        assert!(spec.teacher.cache_dir.is_absolute());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absolute_cache_dir_is_used_as_is() {
+        let dir = unique_dir("cache-absolute");
+        let absolute = dir.join("elsewhere").join("teacher-cache");
+        let spec_path = write_spec_with_cache(
+            &dir,
+            "cache-absolute",
+            Some(&absolute.display().to_string()),
+        );
+        let spec = Spec::load(&spec_path).expect("load");
+        assert_eq!(spec.teacher.cache_dir, absolute);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_without_cache_dir_gets_a_default_beside_the_spec() {
+        let dir = unique_dir("cache-default");
+        let spec_path = write_spec_with_cache(&dir, "cache-default", None);
+        let spec = Spec::load(&spec_path).expect("load");
+        assert!(
+            spec.teacher.cache_dir.starts_with(&dir),
+            "{} is not under {}",
+            spec.teacher.cache_dir.display(),
+            dir.display()
+        );
+        assert_eq!(spec.teacher.cache_dir, dir.join(".cache/teacher"));
         let _ = fs::remove_dir_all(&dir);
     }
 

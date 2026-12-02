@@ -106,7 +106,9 @@ pub enum CorpusCommand {
     /// `OLLAMA_BASE_URL` and `--model` / `OPENAI_MODEL` / `OLLAMA_MODEL`. The
     /// bearer token comes from `OPENAI_API_KEY` only. Successful responses are
     /// cached under the spec's `teacher.cache_dir`, so a repeat run issues no
-    /// request. The cache does not make the server deterministic.
+    /// request. A relative `cache_dir` is resolved against the spec file's
+    /// directory, so it moves with the checkout. The cache does not make the
+    /// server deterministic.
     Generate {
         /// Path to the generation spec.
         #[arg(long)]
