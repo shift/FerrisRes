@@ -44,8 +44,8 @@ pub const PROMPT_SEPARATOR: &str = "\n\n---\n\n";
 /// Minimum accepted answer length, in characters, when materialising.
 pub const MIN_RECORD_CHARS: usize = 40;
 
-/// One sentence recorded in every derivation, because it is measured, not
-/// assumed: this endpoint ignores the seed.
+/// One sentence recorded once in the slice's `.meta.json`, because it is a
+/// property of the endpoint, not of any row: this endpoint ignores the seed.
 pub const DERIVATION_NOTE: &str = "The endpoint was measured on 2026-12-02 to ignore the seed: two calls with the same seed and sampling returned different text, so the on-disk cache, not the seed, is what makes a repeat run reproducible.";
 
 /// Characters of the prompt hash kept in an attempt row.
@@ -1380,7 +1380,6 @@ pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
                 "seed": spec.seed,
                 "temperature": spec.teacher.temperature,
                 "grounding": spec.grounding,
-                "note": DERIVATION_NOTE,
             }),
         );
         chars += row.text.chars().count() as u64;
@@ -1411,6 +1410,9 @@ pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
         "seed": spec.seed,
         "spec": spec_path.display().to_string(),
         "model": model,
+        // Once per slice: this is a measurement of the endpoint, and repeating
+        // it inside every row would present it as per-row evidence.
+        "endpoint_note": DERIVATION_NOTE,
     });
     let text = serde_json::to_string_pretty(&meta).context("cannot serialize meta")?;
     fs::write(&meta_path, text.as_bytes())
@@ -2726,9 +2728,17 @@ mod tests {
             record["derivation"]["served_model"],
             "/models/served-fixture.gguf"
         );
-        // The endpoint note is repeated in every row's derivation, because it
-        // is measured, not assumed.
-        assert!(record["derivation"]["note"]
+        // The endpoint note is a property of the slice, not of the row: it is
+        // in the meta file once, never repeated per row.
+        assert!(
+            derivation.get("note").is_none(),
+            "a row must not carry the endpoint note"
+        );
+        let meta: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("rows.meta.json")).expect("meta readable"),
+        )
+        .expect("meta json");
+        assert!(meta["endpoint_note"]
             .as_str()
             .unwrap_or_default()
             .contains("2026-12-02"));
