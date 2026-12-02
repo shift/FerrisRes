@@ -7,7 +7,8 @@
 //! 2. render `system` and `prompt`, hash the prompt, and skip prompts that
 //!    the attempt log already holds;
 //! 3. ask the teacher for every remaining prompt (cache first) with bounded
-//!    concurrency and rate;
+//!    concurrency and rate, checking each answer against the shape's
+//!    `expects` and retrying a rejection with a derived seed;
 //! 4. append one line per attempt to `<cache_dir>/attempts/<slice>.jsonl`;
 //!    `cache_dir` is resolved against the spec's directory at load, so a spec
 //!    carries a location, not one machine's absolute path;
@@ -27,6 +28,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use regex::Regex;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -42,8 +44,8 @@ pub const PROMPT_SEPARATOR: &str = "\n\n---\n\n";
 /// Minimum accepted answer length, in characters, when materialising.
 pub const MIN_RECORD_CHARS: usize = 40;
 
-/// One sentence recorded in every derivation, because it is measured, not
-/// assumed: this endpoint ignores the seed.
+/// One sentence recorded once in the slice's `.meta.json`, because it is a
+/// property of the endpoint, not of any row: this endpoint ignores the seed.
 pub const DERIVATION_NOTE: &str = "The endpoint was measured on 2026-12-02 to ignore the seed: two calls with the same seed and sampling returned different text, so the on-disk cache, not the seed, is what makes a repeat run reproducible.";
 
 /// Characters of the prompt hash kept in an attempt row.
@@ -144,6 +146,10 @@ pub struct TeacherSpec {
     pub repeat_penalty: f64,
     #[serde(default = "default_retry_on_429")]
     pub retry_on_429: bool,
+    /// Attempts per task, including the first. A rejected answer is retried
+    /// with a derived seed, so the attempt gets a new cache key.
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
     /// Where responses are cached. Resolved by [`Spec::load`]: a relative
     /// value is taken from the spec file's own directory, an absolute value is
     /// kept unchanged. The resolved value is what the attempt log and
@@ -165,6 +171,7 @@ impl Default for TeacherSpec {
             timeout_seconds: default_timeout_seconds(),
             repeat_penalty: default_repeat_penalty(),
             retry_on_429: default_retry_on_429(),
+            max_attempts: default_max_attempts(),
             cache_dir: default_cache_dir(),
         }
     }
@@ -193,6 +200,9 @@ fn default_repeat_penalty() -> f64 {
 }
 fn default_retry_on_429() -> bool {
     true
+}
+fn default_max_attempts() -> u32 {
+    3
 }
 /// Default cache location for a spec that declares no `cache_dir`.
 ///
@@ -228,9 +238,105 @@ pub struct ShapeSpec {
     #[serde(default)]
     pub axes: Axes,
     pub prompt: String,
+    #[serde(default)]
+    pub expects: Expects,
     #[serde(default = "default_record")]
     pub record: Value,
 }
+
+/// What the answer must look like, checked against the assistant content the
+/// teacher wrote (the final assistant turn of the record; see
+/// [`check_expects`]).
+///
+/// The key vocabulary is closed: an unknown key is a spec error at load, the
+/// same rule the eval runner applies to check kinds.
+#[derive(Debug, Clone, Default)]
+pub struct Expects {
+    /// The trimmed answer must start with `{` or `[` and end with the
+    /// matching bracket: no markdown fence, no prose wrapper.
+    pub bare: bool,
+    /// Every literal must appear in the answer, in any order.
+    pub must_contain: Vec<String>,
+    /// A compiled Rust `regex` (no lookaround) that must not match. The
+    /// pattern text is kept so a rejection can name it.
+    pub forbid: Vec<(String, Regex)>,
+}
+
+impl Expects {
+    /// True when this shape asks for no check at all.
+    pub fn is_empty(&self) -> bool {
+        !self.bare && self.must_contain.is_empty() && self.forbid.is_empty()
+    }
+
+    /// A one-line description for the dry-run report.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.bare {
+            parts.push("bare".to_string());
+        }
+        if !self.must_contain.is_empty() {
+            parts.push(format!("must_contain: {}", self.must_contain.join(", ")));
+        }
+        if !self.forbid.is_empty() {
+            let patterns: Vec<&str> = self.forbid.iter().map(|(text, _)| text.as_str()).collect();
+            parts.push(format!("forbid: {}", patterns.join(" | ")));
+        }
+        parts.join("; ")
+    }
+}
+
+impl<'de> Deserialize<'de> for Expects {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ExpectsVisitor;
+
+        impl<'de> Visitor<'de> for ExpectsVisitor {
+            type Value = Expects;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with the optional keys bare, must_contain and forbid")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Expects, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut expects = Expects::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "bare" => expects.bare = map.next_value::<bool>()?,
+                        "must_contain" => {
+                            expects.must_contain = map.next_value::<Vec<String>>()?;
+                        }
+                        "forbid" => {
+                            for pattern in map.next_value::<Vec<String>>()? {
+                                let regex = Regex::new(&pattern).map_err(|error| {
+                                    de::Error::custom(format!(
+                                        "invalid regex `{pattern}` in expects.forbid: {error}"
+                                    ))
+                                })?;
+                                expects.forbid.push((pattern, regex));
+                            }
+                        }
+                        // Closed vocabulary: name the key and the whole list.
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown key `{other}` in expects; the vocabulary is: bare, \
+                                 must_contain, forbid"
+                            )))
+                        }
+                    }
+                }
+                Ok(expects)
+            }
+        }
+
+        deserializer.deserialize_map(ExpectsVisitor)
+    }
+}
+
 
 fn default_record() -> Value {
     serde_json::json!({
@@ -247,7 +353,7 @@ impl Spec {
         let bytes =
             fs::read(path).with_context(|| format!("cannot read spec {}", path.display()))?;
         let mut spec: Spec = serde_json::from_slice(&bytes)
-            .with_context(|| format!("spec {} is not valid JSON", path.display()))?;
+            .with_context(|| format!("spec {} cannot be loaded", path.display()))?;
         // Resolve here, once: every later use of `cache_dir` (the response
         // cache and the attempt log) reads the already-resolved path.
         spec.teacher.cache_dir = resolve_cache_dir(path, &spec.teacher.cache_dir);
@@ -294,8 +400,71 @@ impl Spec {
         if self.teacher.max_prompts_per_minute == 0 {
             bail!("teacher.max_prompts_per_minute must be greater than zero");
         }
+        if self.teacher.max_attempts == 0 {
+            bail!("teacher.max_attempts must be greater than zero");
+        }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Expectations
+// ---------------------------------------------------------------------------
+
+/// Why one answer was rejected. `class` is the closed name the attempt log
+/// records; `detail` names the literal, pattern or bracket that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejection {
+    pub class: String,
+    pub detail: String,
+}
+
+/// Check one answer against a shape's `expects`.
+///
+/// The subject is the assistant content the teacher wrote: today that is the
+/// final assistant turn, the one `{text}` fills. A record's other assistant
+/// turns are static text in the spec, so checking them would assert a property
+/// of the spec that no retry could change. When a later shape has the teacher
+/// author more than one assistant turn, every such turn goes through here.
+///
+/// Order matters only for which class is reported first: bare, then
+/// must_contain, then forbid.
+pub fn check_expects(expects: &Expects, answer: &str) -> Option<Rejection> {
+    if expects.bare && !is_bare(answer) {
+        let preview: String = answer.trim().chars().take(48).collect();
+        return Some(Rejection {
+            class: "not_bare".to_string(),
+            detail: format!(
+                "answer must start with '{{' or '[' and end with the matching bracket; it starts \
+                 with {preview:?}"
+            ),
+        });
+    }
+    for literal in &expects.must_contain {
+        if !answer.contains(literal.as_str()) {
+            return Some(Rejection {
+                class: "missing_required_literal".to_string(),
+                detail: format!("answer does not contain the required literal {literal:?}"),
+            });
+        }
+    }
+    for (pattern, regex) in &expects.forbid {
+        if regex.is_match(answer) {
+            return Some(Rejection {
+                class: "forbidden_form".to_string(),
+                detail: format!("answer matches the forbidden pattern {pattern:?}"),
+            });
+        }
+    }
+    None
+}
+
+/// True when the trimmed answer is exactly one JSON object or array, with no
+/// fence, prelude or trailing text.
+fn is_bare(answer: &str) -> bool {
+    let trimmed = answer.trim();
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
 }
 
 // ---------------------------------------------------------------------------
@@ -446,8 +615,23 @@ pub struct AttemptRecord {
     /// `timings.predicted_per_second` when the endpoint reports it.
     #[serde(default)]
     pub predicted_per_second: Option<f64>,
+    /// 0-based attempt index for this task. Attempt `n` is sent with
+    /// `spec.seed + n`; attempt 0 keeps the seed the first runs used.
+    #[serde(default)]
+    pub attempt: u32,
+    /// The seed actually sent with this attempt.
+    #[serde(default)]
+    pub seed: u64,
     pub ok: bool,
     pub text: String,
+    /// Closed rejection class when `ok` is false because an expectation
+    /// failed: `not_bare`, `missing_required_literal` or `forbidden_form`
+    /// (or `empty_content` / `truncated` for the transport-side verdicts).
+    #[serde(default)]
+    pub rejection_class: Option<String>,
+    /// The literal, pattern or bracket that failed, in words.
+    #[serde(default)]
+    pub rejection: Option<String>,
     pub finish_reason: Option<String>,
     pub usage: Option<Value>,
     pub error: Option<String>,
@@ -485,6 +669,11 @@ pub struct GenerateSummary {
     /// Declared shapes with the number of rows each expanded to, in spec
     /// order. A dry run's report leads with this.
     pub shapes: Vec<(String, usize)>,
+    /// Declared shapes that carry `expects`, with a one-line description.
+    /// Reported by a dry run so a spec change is visible before it is sent.
+    pub expectations: Vec<(String, String)>,
+    /// Rejected attempts by class, across every attempt (not per task).
+    pub rejections: BTreeMap<String, u64>,
     /// Prompts expanded after `--limit`, across every shape.
     pub tasks: usize,
     /// Prompts the attempt log already answers.
@@ -576,6 +765,9 @@ struct Task {
     variables: BTreeMap<String, String>,
     prompt: String,
     prompt_sha256: String,
+    /// The shape's expectations, carried with the task so a worker needs no
+    /// lookup through the spec.
+    expects: Expects,
 }
 
 fn build_tasks(spec: &Spec, limit: Option<usize>) -> Result<Vec<Task>> {
@@ -603,6 +795,7 @@ fn build_tasks(spec: &Spec, limit: Option<usize>) -> Result<Vec<Task>> {
                 variables,
                 prompt,
                 prompt_sha256,
+                expects: shape.expects.clone(),
             });
         }
     }
@@ -650,11 +843,46 @@ pub fn api_token() -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
+/// Seed for one attempt of a task.
+///
+/// Attempt 0 reuses the spec seed, so the first attempt keeps the cache key and
+/// request body it always had. Each later attempt adds its index, which is the
+/// smallest change that produces a different `cache_key`: the seed is already
+/// part of the key and already sent to the endpoint, so no new input, field or
+/// protocol detail is invented to retry.
+pub fn attempt_seed(seed: u64, attempt: u32) -> u64 {
+    seed.wrapping_add(attempt as u64)
+}
+
+/// Classify one response: the transport verdict first, then the shape's
+/// expectations. Returns `(ok, rejection_class, error)`.
+fn judge(response: &CachedResponse, expects: &Expects) -> (bool, Option<String>, Option<String>) {
+    let verdict = classify(response);
+    if !verdict.ok {
+        let class = if response.content.trim().is_empty() {
+            "empty_content"
+        } else if response.finish_reason.as_deref() == Some("length") {
+            "truncated"
+        } else {
+            "rejected"
+        };
+        return (false, Some(class.to_string()), verdict.error);
+    }
+    match check_expects(expects, &response.content) {
+        Some(rejection) => (false, Some(rejection.class), Some(rejection.detail)),
+        None => (true, None, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attempt_from(
     task: &Task,
     requested_model: &str,
     response: &CachedResponse,
+    attempt: u32,
+    seed: u64,
     ok: bool,
+    rejection_class: Option<String>,
     error: Option<String>,
 ) -> AttemptRecord {
     AttemptRecord {
@@ -668,15 +896,25 @@ fn attempt_from(
         requested_model: requested_model.to_string(),
         system_fingerprint: response.system_fingerprint.clone(),
         predicted_per_second: response.predicted_per_second,
+        attempt,
+        seed,
         ok,
         text: response.content.clone(),
+        rejection_class,
+        rejection: error.clone(),
         finish_reason: response.finish_reason.clone(),
         usage: response.usage.clone(),
         error,
     }
 }
 
-fn failed_attempt(task: &Task, requested_model: &str, error: String) -> AttemptRecord {
+fn failed_attempt(
+    task: &Task,
+    requested_model: &str,
+    attempt: u32,
+    seed: u64,
+    error: String,
+) -> AttemptRecord {
     AttemptRecord {
         prompt_sha256: task.prompt_sha256.clone(),
         shape: task.shape.clone(),
@@ -685,21 +923,36 @@ fn failed_attempt(task: &Task, requested_model: &str, error: String) -> AttemptR
         requested_model: requested_model.to_string(),
         system_fingerprint: None,
         predicted_per_second: None,
+        attempt,
+        seed,
         ok: false,
         text: String::new(),
+        rejection_class: None,
+        rejection: None,
         finish_reason: None,
         usage: None,
         error: Some(error),
     }
 }
 
-/// One prompt, cache first. The flag is true when the answer came from disk.
+/// One attempt for one prompt, cache first.
+///
+/// `cache_hit` is true when the answer came from disk. `responded` is false
+/// only for a transport or cache-read failure: those are not rejections, so the
+/// caller does not burn a retry on them.
+struct AttemptOutcome {
+    record: AttemptRecord,
+    cache_hit: bool,
+    responded: bool,
+}
+
 async fn attempt_one(
     client: &TeacherClient,
     cache: &ResponseCache,
     task: &Task,
     sampling: &Sampling,
-) -> (AttemptRecord, bool) {
+    attempt: u32,
+) -> AttemptOutcome {
     let key = cache_key(&CacheKeyInputs {
         base_url: client.base_url(),
         model: client.model(),
@@ -712,34 +965,109 @@ async fn attempt_one(
     });
     match cache.get(&key) {
         Ok(Some(response)) => {
-            let verdict = classify(&response);
-            let record = attempt_from(task, client.model(), &response, verdict.ok, verdict.error);
-            (record, true)
+            let (ok, class, error) = judge(&response, &task.expects);
+            let record = attempt_from(
+                task,
+                client.model(),
+                &response,
+                attempt,
+                sampling.seed,
+                ok,
+                class,
+                error,
+            );
+            AttemptOutcome {
+                record,
+                cache_hit: true,
+                responded: true,
+            }
         }
         Ok(None) => match client.complete(&task.prompt, sampling).await {
             Ok(response) => {
                 if let Err(error) = cache.put(&key, &response) {
                     eprintln!("warning: cache write failed: {error}");
                 }
-                let verdict = classify(&response);
-                (
-                    attempt_from(task, client.model(), &response, verdict.ok, verdict.error),
-                    false,
-                )
+                let (ok, class, error) = judge(&response, &task.expects);
+                let record = attempt_from(
+                    task,
+                    client.model(),
+                    &response,
+                    attempt,
+                    sampling.seed,
+                    ok,
+                    class,
+                    error,
+                );
+                AttemptOutcome {
+                    record,
+                    cache_hit: false,
+                    responded: true,
+                }
             }
-            Err(error) => (
-                failed_attempt(task, client.model(), error.to_string()),
-                false,
-            ),
+            Err(error) => AttemptOutcome {
+                record: failed_attempt(
+                    task,
+                    client.model(),
+                    attempt,
+                    sampling.seed,
+                    error.to_string(),
+                ),
+                cache_hit: false,
+                responded: false,
+            },
         },
-        Err(error) => (
-            failed_attempt(task, client.model(), format!("cache read failed: {error}")),
-            false,
-        ),
+        Err(error) => AttemptOutcome {
+            record: failed_attempt(
+                task,
+                client.model(),
+                attempt,
+                sampling.seed,
+                format!("cache read failed: {error}"),
+            ),
+            cache_hit: false,
+            responded: false,
+        },
     }
 }
 
-/// Generate one attempt per task, cache first, then append the new rows.
+/// Attempt one task until it is accepted or `max_attempts` is reached.
+///
+/// Every attempt is kept, rejected ones included, so the log says what was
+/// tried and why it failed. A transport failure stops the task early: a retry
+/// with a new seed would not fix an unreachable endpoint.
+async fn attempt_task(
+    client: &TeacherClient,
+    cache: &ResponseCache,
+    task: &Task,
+    sampling: &Sampling,
+    max_attempts: u32,
+) -> (Vec<AttemptRecord>, usize, bool) {
+    let mut rows = Vec::new();
+    let mut cache_hits = 0usize;
+    for attempt in 0..max_attempts {
+        if attempt > 0 && client.is_dead() {
+            break;
+        }
+        let attempt_sampling = Sampling {
+            seed: attempt_seed(sampling.seed, attempt),
+            ..*sampling
+        };
+        let outcome = attempt_one(client, cache, task, &attempt_sampling, attempt).await;
+        if outcome.cache_hit {
+            cache_hits += 1;
+        }
+        let accepted = outcome.record.ok;
+        let responded = outcome.responded;
+        rows.push(outcome.record);
+        if accepted || !responded {
+            return (rows, cache_hits, accepted);
+        }
+    }
+    (rows, cache_hits, false)
+}
+
+
+/// Generate attempts per task, cache first, then append the new rows.
 pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
     let spec = Spec::load(&options.spec)?;
     // A dry run reports an unresolved endpoint as "(unset)" instead of failing.
@@ -797,11 +1125,22 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         })
         .collect();
 
+    let expectations: Vec<(String, String)> = spec
+        .shapes
+        .iter()
+        .filter(|shape| !shape.expects.is_empty())
+        .map(|shape| (shape.name.clone(), shape.expects.describe()))
+        .collect();
+
     // Reading is not writing: the log is read on both paths so a dry run can
-    // report how much of the work a real run would skip.
+    // report how much of the work a real run would skip. A task is done only
+    // when an *accepted* attempt exists: a task whose every attempt was
+    // rejected stays queued, so a later run can try it again (with a larger
+    // `max_attempts`, at seeds no earlier run used).
     let log_path = attempts_path(&spec);
     let done: BTreeSet<String> = read_attempts(&log_path)?
         .into_iter()
+        .filter(|row| row.ok)
         .map(|row| row.prompt_sha256)
         .collect();
     let skipped = tasks
@@ -829,6 +1168,8 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
             calls: 0,
             dry_run: true,
             shapes,
+            expectations,
+            rejections: BTreeMap::new(),
             tasks: tasks.len(),
             done: skipped,
             would_request: queue.len(),
@@ -858,7 +1199,9 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         repeat_penalty: spec.teacher.repeat_penalty,
     };
 
-    let mut results: Vec<Option<AttemptRecord>> = (0..tasks.len()).map(|_| None).collect();
+    let max_attempts = spec.teacher.max_attempts;
+    let mut results: Vec<Option<(Vec<AttemptRecord>, bool)>> =
+        (0..tasks.len()).map(|_| None).collect();
     let mut next = 0usize;
     let mut in_flight = 0usize;
     let mut cache_hits = 0usize;
@@ -866,7 +1209,9 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
 
     loop {
         // One spawn per permit: never more than `concurrency` requests in
-        // flight, and every permit applies the same rate limiter.
+        // flight, and every permit applies the same rate limiter. A retry
+        // replaces the permit it holds, so a task's attempts are in order but
+        // different tasks still overlap.
         while in_flight < concurrency && next < queue.len() && !client.is_dead() {
             let index = queue[next];
             next += 1;
@@ -874,8 +1219,9 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
             let cache = Arc::clone(&cache);
             let tasks = Arc::clone(&tasks);
             set.spawn(async move {
-                let (record, hit) = attempt_one(&client, &cache, &tasks[index], &sampling).await;
-                (index, record, hit)
+                let (rows, hits, accepted) =
+                    attempt_task(&client, &cache, &tasks[index], &sampling, max_attempts).await;
+                (index, rows, hits, accepted)
             });
             in_flight += 1;
         }
@@ -883,11 +1229,9 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
             break;
         }
         match set.join_next().await {
-            Some(Ok((index, record, hit))) => {
-                if hit {
-                    cache_hits += 1;
-                }
-                results[index] = Some(record);
+            Some(Ok((index, rows, hits, accepted))) => {
+                cache_hits += hits;
+                results[index] = Some((rows, accepted));
                 in_flight -= 1;
             }
             Some(Err(error)) => bail!("teacher worker failed: {error}"),
@@ -899,12 +1243,30 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         .iter()
         .filter(|index| results[**index].is_none())
         .count();
-    let rows: Vec<AttemptRecord> = results.into_iter().flatten().collect();
+    // A task's outcome is its final attempt: a task accepted on retry is
+    // accepted, not one accepted row and one rejection.
+    let accepted = results
+        .iter()
+        .flatten()
+        .filter(|result| result.1)
+        .count();
+    let rejected = results
+        .iter()
+        .flatten()
+        .filter(|result| !result.0.is_empty() && !result.1)
+        .count();
+    let mut rejections: BTreeMap<String, u64> = BTreeMap::new();
+    let mut rows: Vec<AttemptRecord> = Vec::new();
+    for (task_rows, _) in results.into_iter().flatten() {
+        for row in task_rows {
+            if let Some(class) = &row.rejection_class {
+                *rejections.entry(class.clone()).or_insert(0) += 1;
+            }
+            rows.push(row);
+        }
+    }
 
     append_attempts(&log_path, &rows)?;
-
-    let accepted = rows.iter().filter(|row| row.ok).count();
-    let rejected = rows.len() - accepted;
 
     Ok(GenerateSummary {
         slice: spec.slice.clone(),
@@ -917,6 +1279,8 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         calls: client.requests(),
         dry_run: false,
         shapes,
+        expectations,
+        rejections,
         tasks: tasks.len(),
         done: skipped,
         would_request: queue.len(),
@@ -1016,7 +1380,6 @@ pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
                 "seed": spec.seed,
                 "temperature": spec.teacher.temperature,
                 "grounding": spec.grounding,
-                "note": DERIVATION_NOTE,
             }),
         );
         chars += row.text.chars().count() as u64;
@@ -1047,6 +1410,9 @@ pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
         "seed": spec.seed,
         "spec": spec_path.display().to_string(),
         "model": model,
+        // Once per slice: this is a measurement of the endpoint, and repeating
+        // it inside every row would present it as per-row evidence.
+        "endpoint_note": DERIVATION_NOTE,
     });
     let text = serde_json::to_string_pretty(&meta).context("cannot serialize meta")?;
     fs::write(&meta_path, text.as_bytes())
@@ -1075,9 +1441,20 @@ pub fn describe(summary: &GenerateSummary) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let expectations = if summary.expectations.is_empty() {
+            "none".to_string()
+        } else {
+            summary
+                .expectations
+                .iter()
+                .map(|(name, text)| format!("{name} ({text})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         return format!(
             "slice {}: dry run (nothing written); shapes {}; {} tasks expanded, {} already in \
-             the attempt log, {} would be requested; base url {}, model {}; cache {}",
+             the attempt log, {} would be requested; base url {}, model {}; cache {}; \
+             expectations: {}",
             summary.slice,
             shapes,
             summary.tasks,
@@ -1085,11 +1462,22 @@ pub fn describe(summary: &GenerateSummary) -> String {
             summary.would_request,
             summary.base_url,
             summary.model,
-            summary.cache_dir.display()
+            summary.cache_dir.display(),
+            expectations
         );
     }
+    let rejections = if summary.rejections.is_empty() {
+        "none".to_string()
+    } else {
+        summary
+            .rejections
+            .iter()
+            .map(|(class, count)| format!("{class}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
-        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls; cache {}",
+        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls; rejections: {}; cache {}",
         summary.slice,
         summary.attempts,
         summary.accepted,
@@ -1098,6 +1486,7 @@ pub fn describe(summary: &GenerateSummary) -> String {
         summary.aborted,
         summary.cache_hits,
         summary.calls,
+        rejections,
         summary.cache_dir.display()
     )
 }
@@ -1214,6 +1603,67 @@ mod tests {
 
     fn parse_shape(value: Value) -> ShapeSpec {
         serde_json::from_value(value).expect("shape parses")
+    }
+
+    fn write_spec_value(dir: &Path, value: &Value) -> PathBuf {
+        fs::create_dir_all(dir).expect("create spec dir");
+        let path = dir.join("spec.json");
+        fs::write(&path, value.to_string()).expect("write spec");
+        path
+    }
+
+    /// A one-shape spec whose answer must satisfy `expects`, with the retry
+    /// budget set explicitly. `n` is one task so a request count is a count of
+    /// attempts.
+    fn write_expects_spec(
+        dir: &Path,
+        slice: &str,
+        seed: u64,
+        expects: Value,
+        max_attempts: u32,
+    ) -> PathBuf {
+        let value = serde_json::json!({
+            "slice": slice,
+            "seed": seed,
+            "licence": ["synthetic, generated by this build (no third-party text)"],
+            "use_scope": "release",
+            "grounding": "prompt-only",
+            "system": "You are a careful teacher.",
+            "teacher": {
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "max_tokens": 64,
+                "max_concurrent": 1,
+                "max_prompts_per_minute": 6000,
+                "timeout_seconds": 5,
+                "retry_on_429": true,
+                "max_attempts": max_attempts,
+                "cache_dir": dir.join("cache").display().to_string()
+            },
+            "shapes": [{
+                "name": "json_answer",
+                "n": 1,
+                "prompt": "Return one JSON object and nothing else.",
+                "expects": expects,
+            }]
+        });
+        write_spec_value(dir, &value)
+    }
+
+    /// One chat-completion body carrying `content`, for a scripted server.
+    fn response_body(content: &str) -> String {
+        serde_json::json!({
+            "id": "chatcmpl-scripted",
+            "object": "chat.completion",
+            "created": 1764547200,
+            "model": "fixture-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string()
     }
 
     fn sample_shape(axes: Value, n: usize) -> ShapeSpec {
@@ -1349,6 +1799,106 @@ mod tests {
     }
 
     #[test]
+    fn fenced_answer_is_rejected_when_bare_is_expected() {
+        let expects: Expects = serde_json::from_value(serde_json::json!({"bare": true}))
+            .expect("expects parses");
+        let fenced = "```json\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n```";
+        let rejection = check_expects(&expects, fenced).expect("a fenced answer is rejected");
+        assert_eq!(rejection.class, "not_bare");
+        assert!(
+            rejection.detail.contains("```json"),
+            "the detail names what was seen: {}",
+            rejection.detail
+        );
+        // A prose prelude and a trailing comment are wrappers too.
+        assert_eq!(
+            check_expects(&expects, "Here is the call: {\"tool\": \"search\"}")
+                .expect("prelude is rejected")
+                .class,
+            "not_bare"
+        );
+        assert_eq!(
+            check_expects(&expects, "{\"tool\": \"search\"} and nothing else")
+                .expect("trailing prose is rejected")
+                .class,
+            "not_bare"
+        );
+        // The same object without the wrapper passes, and so does an array.
+        assert!(check_expects(&expects, "{\"tool\": \"search\"}").is_none());
+        assert!(check_expects(&expects, "  [1, 2, 3]\n").is_none());
+    }
+
+    #[test]
+    fn missing_required_literal_is_rejected_by_name() {
+        let expects: Expects =
+            serde_json::from_value(serde_json::json!({"must_contain": ["[Name]", "[Datum]"]}))
+                .expect("expects parses");
+        let answer = "Sehr geehrte Frau Lehrerin, mein Sohn ist am [Datum] krank.";
+        let rejection = check_expects(&expects, answer).expect("a missing literal is rejected");
+        assert_eq!(rejection.class, "missing_required_literal");
+        assert!(
+            rejection.detail.contains("[Name]"),
+            "the first missing literal is named: {}",
+            rejection.detail
+        );
+        // Both literals present: accepted.
+        assert!(check_expects(&expects, "Am [Datum] entschuldigt: [Name]").is_none());
+    }
+
+    #[test]
+    fn forbidden_form_is_rejected_by_pattern() {
+        let expects: Expects =
+            serde_json::from_value(serde_json::json!({"forbid": ["(?i)ich weiße"]}))
+                .expect("expects parses");
+        let rejection =
+            check_expects(&expects, "Ich weiße die Frist nicht genau.").expect("rejected");
+        assert_eq!(rejection.class, "forbidden_form");
+        assert!(
+            rejection.detail.contains("(?i)ich weiße"),
+            "the failing pattern is named: {}",
+            rejection.detail
+        );
+        // The correct verb is not the forbidden form.
+        assert!(check_expects(&expects, "Ich weiß die Frist nicht genau.").is_none());
+        // A numeric date is a forbidden form for a letter that must use
+        // [Datum]; the pattern is a plain Rust regex with no lookaround.
+        let date: Expects = serde_json::from_value(
+            serde_json::json!({"forbid": ["\\b\\d{1,2}\\.\\d{1,2}\\.\\d{2,4}\\b"]}),
+        )
+        .expect("expects parses");
+        assert_eq!(
+            check_expects(&date, "Entschuldigung für den 03.12.2026.")
+                .expect("a real date is rejected")
+                .class,
+            "forbidden_form"
+        );
+        assert!(check_expects(&date, "Entschuldigung am [Datum].").is_none());
+    }
+
+    #[test]
+    fn unknown_expects_key_is_a_spec_error() {
+        let dir = unique_dir("expects-unknown");
+        let path = write_expects_spec(
+            &dir,
+            "expects-unknown",
+            1,
+            serde_json::json!({"bares": true}),
+            3,
+        );
+        let error = Spec::load(&path).expect_err("an unknown key must fail the load");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("unknown key `bares` in expects"),
+            "the error names the key: {message}"
+        );
+        assert!(
+            message.contains("bare, must_contain, forbid"),
+            "the error lists the vocabulary: {message}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prompt_hash_is_stable_and_shape_specific() {
         let dir = unique_dir("hash");
         let path = write_spec(&dir, "hash", 5);
@@ -1425,6 +1975,14 @@ mod tests {
 
     impl MockServer {
         fn start() -> Self {
+            Self::start_with(vec![FIXTURE_OK.to_string()])
+        }
+
+        /// Serve `fixtures` in order, repeating the last one once the list is
+        /// exhausted, so a test can script "reject, then accept".
+        fn start_with(fixtures: Vec<String>) -> Self {
+            assert!(!fixtures.is_empty(), "a mock server needs one fixture");
+            let fixtures = Arc::new(fixtures);
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
             listener.set_nonblocking(true).expect("non-blocking");
@@ -1435,6 +1993,7 @@ mod tests {
             let bodies = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&bodies);
             let handle = thread::spawn(move || {
+                let mut served = 0usize;
                 while !flag.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -1464,10 +2023,12 @@ mod tests {
                                     }
                                 }
                             }
+                            let fixture = &fixtures[served.min(fixtures.len() - 1)];
+                            served += 1;
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                FIXTURE_OK.len(),
-                                FIXTURE_OK
+                                fixture.len(),
+                                fixture
                             );
                             let _ = stream.write_all(response.as_bytes());
                             let _ = stream.flush();
@@ -1712,6 +2273,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejection_retries_with_a_derived_seed() {
+        let bare = "{\"tool\": \"search\", \"arguments\": {\"query\": \"retry_after\"}}";
+        let fenced = format!("```json\n{bare}\n```");
+        let server = MockServer::start_with(vec![response_body(&fenced), response_body(bare)]);
+        let dir = unique_dir("retry-derived-seed");
+        let seed = 20261202;
+        let spec_path = write_expects_spec(&dir, "retry-derived-seed", seed, serde_json::json!({"bare": true}), 3);
+        let spec = Spec::load(&spec_path).expect("load");
+        let log = attempts_path(&spec);
+        let task = build_tasks(&spec, None).expect("tasks").remove(0);
+
+        let mut opts = options(spec_path, &server);
+        opts.concurrency = Some(1);
+        let summary = generate(&opts).await.expect("run");
+
+        // Two attempts, two requests, and the task ends accepted.
+        assert_eq!(server.requests(), 2);
+        assert_eq!(summary.attempts, 2);
+        assert_eq!(summary.accepted, 1);
+        assert_eq!(summary.rejected, 0);
+        assert_eq!(summary.rejections.get("not_bare"), Some(&1));
+
+        let rows = attempt_lines(&log);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].attempt, 0);
+        assert_eq!(rows[0].seed, seed);
+        assert!(!rows[0].ok);
+        assert_eq!(rows[0].rejection_class.as_deref(), Some("not_bare"));
+        assert_eq!(rows[1].attempt, 1);
+        assert_eq!(rows[1].seed, attempt_seed(seed, 1));
+        assert_eq!(rows[1].seed, seed + 1);
+        assert!(rows[1].ok);
+
+        // The derived seed is what produced a second key: both are on disk,
+        // and they are different keys.
+        let cache = ResponseCache::new(&spec.teacher.cache_dir);
+        let key_of = |seed: u64| {
+            cache_key(&CacheKeyInputs {
+                base_url: &server.base_url,
+                model: "test-model",
+                seed,
+                temperature: spec.teacher.temperature,
+                top_p: spec.teacher.top_p,
+                max_tokens: spec.teacher.max_tokens,
+                repeat_penalty: spec.teacher.repeat_penalty,
+                prompt: &task.prompt,
+            })
+        };
+        assert_ne!(key_of(seed), key_of(seed + 1));
+        assert!(cache.get(&key_of(seed)).expect("cache readable").is_some());
+        assert!(
+            cache.get(&key_of(seed + 1))
+                .expect("cache readable")
+                .is_some()
+        );
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retries_stop_at_max_attempts() {
+        let fenced = "```json\n{\"tool\": \"search\", \"arguments\": {}}\n```";
+        let server = MockServer::start_with(vec![response_body(fenced)]);
+        let dir = unique_dir("retry-cap");
+        let seed = 20261202;
+        let spec_path = write_expects_spec(
+            &dir,
+            "retry-cap",
+            seed,
+            serde_json::json!({"bare": true}),
+            2,
+        );
+        let spec = Spec::load(&spec_path).expect("load");
+        let log = attempts_path(&spec);
+
+        let mut opts = options(spec_path, &server);
+        opts.concurrency = Some(1);
+        let summary = generate(&opts).await.expect("run");
+
+        assert_eq!(server.requests(), 2, "a cap of two sends two requests");
+        assert_eq!(summary.attempts, 2);
+        assert_eq!(summary.accepted, 0);
+        assert_eq!(summary.rejected, 1);
+        assert_eq!(summary.rejections.get("not_bare"), Some(&2));
+
+        let rows = attempt_lines(&log);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().map(|row| row.seed).collect::<Vec<_>>(),
+            vec![seed, seed + 1]
+        );
+        assert!(rows.iter().all(|row| !row.ok));
+        assert!(rows
+            .iter()
+            .all(|row| row.rejection_class.as_deref() == Some("not_bare")));
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn dry_run_issues_no_request() {
         let server = MockServer::start();
         let dir = unique_dir("dry-no-request");
@@ -1926,8 +2589,16 @@ mod tests {
                 requested_model: "test-model".to_string(),
                 system_fingerprint: None,
                 predicted_per_second: None,
+                attempt: 0,
+                seed: 11,
                 ok,
                 text,
+                rejection_class: if ok {
+                    None
+                } else {
+                    Some("rejected".to_string())
+                },
+                rejection: None,
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 error: None,
@@ -2010,8 +2681,12 @@ mod tests {
                 requested_model: "requested-model".to_string(),
                 system_fingerprint: Some("fp_fixture".to_string()),
                 predicted_per_second: Some(9.5),
+                attempt: 0,
+                seed: 20261202,
                 ok: true,
                 text: text.to_string(),
+                rejection_class: None,
+                rejection: None,
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 error: None,
@@ -2053,7 +2728,17 @@ mod tests {
             record["derivation"]["served_model"],
             "/models/served-fixture.gguf"
         );
-        assert!(record["derivation"]["note"]
+        // The endpoint note is a property of the slice, not of the row: it is
+        // in the meta file once, never repeated per row.
+        assert!(
+            derivation.get("note").is_none(),
+            "a row must not carry the endpoint note"
+        );
+        let meta: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("rows.meta.json")).expect("meta readable"),
+        )
+        .expect("meta json");
+        assert!(meta["endpoint_note"]
             .as_str()
             .unwrap_or_default()
             .contains("2026-12-02"));

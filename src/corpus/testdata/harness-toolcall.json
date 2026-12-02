@@ -34,6 +34,7 @@
         ]
       },
       "prompt": "The user needs {need}. Emit exactly one tool call that can obtain it. Choose one of read_file, search or run_command. Output one JSON object with the keys tool and arguments, and nothing else.",
+      "expects": {"bare": true},
       "record": {
         "tools": [
           {
@@ -159,6 +160,7 @@
         ]
       },
       "prompt": "The first call for {query} failed. Read the observation: {observation} Emit one corrected call to search that keeps the query and changes only the rejected argument. Output one JSON object with the keys tool and arguments, and nothing else. Do not repeat the rejected call.",
+      "expects": {"bare": true},
       "record": {
         "tools": [
           {
