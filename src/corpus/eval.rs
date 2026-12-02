@@ -102,6 +102,7 @@ pub enum Check {
     Words { min: usize, max: usize },
     WordsPerSentence { max: usize },
     Json { required_keys: Vec<String> },
+    JsonFenced { required_keys: Vec<String> },
     JsonTool { allow: Vec<String> },
     JsonArgumentAny { values: Vec<String> },
     JsonArgumentsObject,
@@ -118,6 +119,7 @@ impl Check {
             Check::Words { .. } => "words",
             Check::WordsPerSentence { .. } => "words_per_sentence",
             Check::Json { .. } => "json",
+            Check::JsonFenced { .. } => "json_fenced",
             Check::JsonTool { .. } => "json_tool",
             Check::JsonArgumentAny { .. } => "json_argument_any",
             Check::JsonArgumentsObject => "json_arguments_object",
@@ -264,6 +266,9 @@ fn parse_check(case_id: &str, value: &Value) -> Result<Check> {
         "json" => Ok(Check::Json {
             required_keys: strings_field(case_id, kind, value, "required_keys")?,
         }),
+        "json_fenced" => Ok(Check::JsonFenced {
+            required_keys: strings_field(case_id, kind, value, "required_keys")?,
+        }),
         "json_tool" => Ok(Check::JsonTool {
             allow: strings_field(case_id, kind, value, "allow")?,
         }),
@@ -275,8 +280,8 @@ fn parse_check(case_id: &str, value: &Value) -> Result<Check> {
         // case and refuse the run rather than score it.
         other => bail!(
             "eval case `{case_id}`: unknown check kind `{other}`. The vocabulary is: match, \
-             forbid, contains_any, sentences, words, words_per_sentence, json, json_tool, \
-             json_argument_any, json_arguments_object"
+             forbid, contains_any, sentences, words, words_per_sentence, json, json_fenced, \
+             json_tool, json_argument_any, json_arguments_object"
         ),
     }
 }
@@ -793,6 +798,39 @@ fn evaluate_check(check: &Check, text: &str) -> CheckResult {
                 }
             }
         },
+        Check::JsonFenced { required_keys } => {
+            let (fenced, body) = match strip_one_fence(text) {
+                Some(inner) => (true, inner),
+                None => (false, text.trim()),
+            };
+            let envelope = if fenced {
+                "fenced: true"
+            } else {
+                "fenced: false"
+            };
+            match parse_object(body) {
+                Err(error) => (false, format!("{envelope}; {error}")),
+                Ok(object) => {
+                    let actual: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+                    let expected: BTreeSet<&str> =
+                        required_keys.iter().map(String::as_str).collect();
+                    if actual == expected {
+                        (
+                            true,
+                            format!("{envelope}; object keys are exactly {required_keys:?}"),
+                        )
+                    } else {
+                        (
+                            false,
+                            format!(
+                                "{envelope}; object keys are {actual:?}, expected exactly \
+                                 {expected:?}"
+                            ),
+                        )
+                    }
+                }
+            }
+        }
         Check::JsonTool { allow } => match parse_object(text) {
             Err(error) => (false, error),
             Ok(object) => match object.get("tool").and_then(Value::as_str) {
@@ -838,6 +876,24 @@ fn evaluate_check(check: &Check, text: &str) -> CheckResult {
         },
     };
     CheckResult { kind, pass, detail }
+}
+
+/// Remove at most one leading fenced block.
+///
+/// The accepted openers are a line that is exactly ``` or ```json at the start
+/// of the trimmed answer, and the matching ``` must be the last thing in it.
+/// Text before the opening fence or after the closing fence means no fence is
+/// removed: a block quoted inside prose is not the answer's envelope.
+fn strip_one_fence(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let after = trimmed.strip_prefix("```")?;
+    let after = after.strip_prefix("json").unwrap_or(after);
+    let line_end = after.find('\n')?;
+    if !after[..line_end].trim().is_empty() {
+        return None;
+    }
+    let body = after[line_end + 1..].trim_end();
+    body.strip_suffix("```")
 }
 
 fn parse_object(text: &str) -> std::result::Result<serde_json::Map<String, Value>, String> {
@@ -1087,6 +1143,150 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_json_fenced_accepts_a_fenced_object() {
+        let check = Check::JsonFenced {
+            required_keys: vec!["tool".to_string(), "arguments".to_string()],
+        };
+        let body = "{\"tool\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"}}";
+        for answer in [format!("```json\n{body}\n```"), format!("```\n{body}\n```")] {
+            let result = evaluate_check(&check, &answer);
+            assert!(result.pass, "a fenced object must pass: {answer}");
+            assert!(
+                result.detail.contains("fenced: true"),
+                "the detail must name the envelope: {}",
+                result.detail
+            );
+            assert!(
+                result.detail.contains("keys are exactly"),
+                "the detail must state whether the keys matched: {}",
+                result.detail
+            );
+        }
+
+        // At most one fence means a bare object is also accepted, and the
+        // detail then says so.
+        let unfenced = evaluate_check(&check, body);
+        assert!(unfenced.pass, "an unfenced object must pass");
+        assert!(
+            unfenced.detail.contains("fenced: false"),
+            "the detail must distinguish the envelope: {}",
+            unfenced.detail
+        );
+    }
+
+    #[test]
+    fn eval_json_fenced_rejects_prose_around_a_fence() {
+        let check = Check::JsonFenced {
+            required_keys: vec!["tool".to_string(), "arguments".to_string()],
+        };
+        let body = "{\"tool\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"}}";
+        for answer in [
+            // Text before the opening fence.
+            format!("Here is the call:\n```json\n{body}\n```"),
+            // Text after the closing fence.
+            format!("```json\n{body}\n```\nHope that helps."),
+            // Text after the closing fence on the same line.
+            format!("```json\n{body}\n``` and that is all"),
+        ] {
+            let result = evaluate_check(&check, &answer);
+            assert!(!result.pass, "prose around a fence must fail: {answer}");
+            assert!(
+                result.detail.contains("fenced: false"),
+                "no fence is stripped when prose surrounds it: {}",
+                result.detail
+            );
+        }
+    }
+
+    #[test]
+    fn eval_json_fenced_still_requires_the_keys() {
+        let check = Check::JsonFenced {
+            required_keys: vec!["tool".to_string(), "arguments".to_string()],
+        };
+        let result = evaluate_check(
+            &check,
+            "```json\n{\"tool\":\"read_file\",\"args\":{\"path\":\"src/main.rs\"}}\n```",
+        );
+        assert!(!result.pass, "a wrong key set must fail");
+        assert!(
+            result.detail.contains("fenced: true"),
+            "the envelope is still reported: {}",
+            result.detail
+        );
+        assert!(
+            result.detail.contains("expected exactly"),
+            "the detail must state the expected keys: {}",
+            result.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn eval_json_fenced_counts_as_its_own_kind_in_by_check() {
+        let suite = parse_suite(
+            r#"{
+                "suite": "fenced-fixture",
+                "version": 1,
+                "purpose": "One fenced answer scored by `json` and `json_fenced`.",
+                "system": "",
+                "global_forbid": [],
+                "scale": {"max_points": 1, "rule": "one case"},
+                "cases": [
+                    {
+                        "id": "fenced_call",
+                        "weight": 1,
+                        "prompt": "Emit one tool call.",
+                        "checks": [
+                            {"kind": "json", "required_keys": ["tool", "arguments"]},
+                            {"kind": "json_fenced", "required_keys": ["tool", "arguments"]}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .expect("suite");
+        let answer =
+            "```json\n{\"tool\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"}}\n```";
+        let server = MockServer::start(vec![response_body(answer, "stop", None, Some(10.0))]);
+        let options = test_options(&server.base_url);
+        let report = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            1,
+        )
+        .await
+        .expect("eval run");
+
+        let fenced = report.results[0]
+            .checks
+            .iter()
+            .find(|check| check.kind == "json_fenced")
+            .expect("`json_fenced` is recorded");
+        assert!(fenced.pass, "the call itself is correct");
+        assert!(
+            fenced.detail.contains("fenced: true"),
+            "the envelope is reported: {}",
+            fenced.detail
+        );
+        assert_eq!(
+            report.points, 0,
+            "`json` still fails on the envelope, so the case still fails"
+        );
+        assert_eq!(
+            report.totals.by_check.get("json"),
+            Some(&1),
+            "`json` must still fail on the envelope"
+        );
+        assert!(
+            !report.totals.by_check.contains_key("json_fenced"),
+            "`json_fenced` passed, so it must not appear in by_check"
+        );
+        drop(server);
     }
 
     fn test_options(base_url: &str) -> EvalOptions {
