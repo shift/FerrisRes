@@ -108,6 +108,48 @@ impl Episode {
     }
 }
 
+/// Why a write was not admitted to retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RejectionReason {
+    /// The episode's importance was below the configured threshold.
+    BelowImportanceThreshold,
+}
+
+impl RejectionReason {
+    /// Stable name for logs and inspection output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RejectionReason::BelowImportanceThreshold => "below_importance_threshold",
+        }
+    }
+}
+
+impl std::fmt::Display for RejectionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A write that `store` refused to admit to retrieval.
+///
+/// The episode is retained so the decision can be inspected later. It is not
+/// part of `retrieve`, `len` or `stats`; this is an audit record, not memory
+/// that the model can recall.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RejectedWrite {
+    /// The episode whose write was rejected. It never received an id.
+    pub episode: Episode,
+    /// Why the write was rejected.
+    pub reason: RejectionReason,
+    /// The importance that failed the threshold.
+    pub importance: f32,
+    /// The threshold it failed.
+    pub threshold: f32,
+}
+
+/// Upper bound on retained rejected writes. The oldest is evicted first.
+pub const MAX_DEFERRED: usize = 256;
+
 /// Result of retrieving episodes from memory.
 #[derive(Debug, Clone)]
 pub struct RetrievedEpisode {
@@ -167,6 +209,11 @@ pub struct EpisodicMemory {
     total_stored: u64,
     /// Number of episodes that were compressed away.
     total_compressed: u64,
+    /// Writes that were rejected, oldest first, bounded by `MAX_DEFERRED`.
+    /// Inspection only: `retrieve` never sees these.
+    deferred: VecDeque<RejectedWrite>,
+    /// Cumulative number of rejected writes, including evicted ones.
+    total_rejected: u64,
 }
 
 impl EpisodicMemory {
@@ -179,13 +226,18 @@ impl EpisodicMemory {
             next_id: 1,
             total_stored: 0,
             total_compressed: 0,
+            deferred: VecDeque::new(),
+            total_rejected: 0,
         }
     }
 
     /// Store a new episode.
     ///
     /// Returns the episode ID, or None if the episode was below the importance
-    /// threshold.
+    /// threshold. A rejected write is not discarded: the episode, the reason
+    /// and the importance that failed are kept in the bounded deferred buffer
+    /// (see [`deferred`](Self::deferred)) and counted in
+    /// [`total_rejected`](Self::total_rejected).
     pub fn store(&mut self, mut episode: Episode) -> Option<u64> {
         // Compute importance if not already set
         if episode.importance == 0.0 {
@@ -194,10 +246,31 @@ impl EpisodicMemory {
 
         // Filter by importance
         if episode.importance < self.config.importance_threshold {
-            tracing::debug!(
+            let reason = RejectionReason::BelowImportanceThreshold;
+            let importance = episode.importance;
+            let threshold = self.config.importance_threshold;
+
+            // Retain the rejected write so the refusal is inspectable. The
+            // buffer is bounded: the oldest record is evicted first.
+            if self.deferred.len() >= MAX_DEFERRED {
+                self.deferred.pop_front();
+            }
+            self.deferred.push_back(RejectedWrite {
+                episode,
+                reason,
+                importance,
+                threshold,
+            });
+            self.total_rejected += 1;
+
+            tracing::warn!(
                 event = "episode_rejected",
-                importance = episode.importance,
-                "Episode below importance threshold"
+                reason = reason.as_str(),
+                importance,
+                threshold,
+                deferred_len = self.deferred.len(),
+                total_rejected = self.total_rejected,
+                "Episode below importance threshold; rejected write retained for inspection"
             );
             return None;
         }
@@ -280,7 +353,11 @@ impl EpisodicMemory {
         }
 
         // Sort by similarity descending
-        scored.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         scored.truncate(top_k);
 
         scored
@@ -291,9 +368,8 @@ impl EpisodicMemory {
         let top_k = top_k.min(self.config.max_retrieved).max(1);
         let mut results = Vec::new();
 
-        let check = |ep: &Episode| -> bool {
-            ep.tools_used.iter().any(|t| t.tool_name == tool_name)
-        };
+        let check =
+            |ep: &Episode| -> bool { ep.tools_used.iter().any(|t| t.tool_name == tool_name) };
 
         for ep in self.recent.iter().chain(self.persistent.iter()) {
             if check(ep) {
@@ -313,12 +389,19 @@ impl EpisodicMemory {
     /// Retrieve failure episodes for contexts similar to the query.
     ///
     /// Useful for avoiding past mistakes.
-    pub fn retrieve_failures(&self, query_embedding: &[f32], top_k: usize) -> Vec<RetrievedEpisode> {
+    pub fn retrieve_failures(
+        &self,
+        query_embedding: &[f32],
+        top_k: usize,
+    ) -> Vec<RetrievedEpisode> {
         let top_k = top_k.min(self.config.max_retrieved).max(1);
         let mut scored = Vec::new();
 
         let check = |ep: &Episode| {
-            matches!(ep.outcome, EpisodeOutcome::Failure | EpisodeOutcome::PartialSuccess)
+            matches!(
+                ep.outcome,
+                EpisodeOutcome::Failure | EpisodeOutcome::PartialSuccess
+            )
         };
 
         for ep in self.recent.iter().chain(self.persistent.iter()) {
@@ -331,7 +414,11 @@ impl EpisodicMemory {
             }
         }
 
-        scored.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         scored.truncate(top_k);
         scored
     }
@@ -351,7 +438,11 @@ impl EpisodicMemory {
             }
         }
 
-        candidates.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         candidates.truncate(top_k);
         candidates
     }
@@ -368,9 +459,8 @@ impl EpisodicMemory {
         let mut new_episodes = Vec::new();
 
         // Collect all episodes for clustering
-        let all_episodes: Vec<&Episode> = self.recent.iter()
-            .chain(self.persistent.iter())
-            .collect();
+        let all_episodes: Vec<&Episode> =
+            self.recent.iter().chain(self.persistent.iter()).collect();
 
         // Simple greedy clustering: for each episode, find all similar ones
         for i in 0..all_episodes.len() {
@@ -396,20 +486,28 @@ impl EpisodicMemory {
 
             // Merge cluster if it has 3+ members
             if cluster.len() >= 3 {
-                let members: Vec<&Episode> = all_episodes.iter()
+                let members: Vec<&Episode> = all_episodes
+                    .iter()
                     .filter(|e| cluster.contains(&e.id))
                     .copied()
                     .collect();
 
                 // Create generalized episode
                 let centroid = compute_centroid(
-                    members.iter().map(|e| e.context_embedding.as_slice()).collect()
+                    members
+                        .iter()
+                        .map(|e| e.context_embedding.as_slice())
+                        .collect(),
                 );
 
-                let avg_quality: f32 = members.iter().map(|e| e.quality_score).sum::<f32>() / members.len() as f32;
-                let avg_entropy: f32 = members.iter().map(|e| e.logit_entropy).sum::<f32>() / members.len() as f32;
-                let avg_confidence: f32 = members.iter().map(|e| e.confidence).sum::<f32>() / members.len() as f32;
-                let max_importance: f32 = members.iter().map(|e| e.importance).fold(0.0f32, f32::max);
+                let avg_quality: f32 =
+                    members.iter().map(|e| e.quality_score).sum::<f32>() / members.len() as f32;
+                let avg_entropy: f32 =
+                    members.iter().map(|e| e.logit_entropy).sum::<f32>() / members.len() as f32;
+                let avg_confidence: f32 =
+                    members.iter().map(|e| e.confidence).sum::<f32>() / members.len() as f32;
+                let max_importance: f32 =
+                    members.iter().map(|e| e.importance).fold(0.0f32, f32::max);
 
                 let prompts: Vec<&str> = members.iter().map(|e| e.prompt.as_str()).collect();
                 let generalized_prompt = format!(
@@ -482,15 +580,25 @@ impl EpisodicMemory {
 
     /// Get statistics about the episodic memory.
     pub fn stats(&self) -> EpisodicMemoryStats {
-        let success_count = self.recent.iter().chain(self.persistent.iter())
+        let success_count = self
+            .recent
+            .iter()
+            .chain(self.persistent.iter())
             .filter(|e| e.outcome == EpisodeOutcome::Success)
             .count();
-        let failure_count = self.recent.iter().chain(self.persistent.iter())
+        let failure_count = self
+            .recent
+            .iter()
+            .chain(self.persistent.iter())
             .filter(|e| e.outcome == EpisodeOutcome::Failure)
             .count();
-        let avg_quality = self.recent.iter().chain(self.persistent.iter())
+        let avg_quality = self
+            .recent
+            .iter()
+            .chain(self.persistent.iter())
             .map(|e| e.quality_score)
-            .sum::<f32>() / (self.len() as f32).max(1.0);
+            .sum::<f32>()
+            / (self.len() as f32).max(1.0);
 
         EpisodicMemoryStats {
             total_episodes: self.len(),
@@ -512,6 +620,25 @@ impl EpisodicMemory {
     /// Whether memory is empty.
     pub fn is_empty(&self) -> bool {
         self.recent.is_empty() && self.persistent.is_empty()
+    }
+
+    /// Rejected writes, oldest first, bounded by [`MAX_DEFERRED`].
+    ///
+    /// This is an inspection view. These episodes are not returned by
+    /// `retrieve`, do not count toward `len`, and are never compressed.
+    pub fn deferred(&self) -> &VecDeque<RejectedWrite> {
+        &self.deferred
+    }
+
+    /// Number of rejected writes currently retained in the deferred buffer.
+    pub fn deferred_len(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// Cumulative number of writes rejected, including records evicted from
+    /// the bounded deferred buffer.
+    pub fn total_rejected(&self) -> u64 {
+        self.total_rejected
     }
 
     /// Check if we're near capacity and should compress.
@@ -542,6 +669,8 @@ impl EpisodicMemory {
             next_id: self.next_id,
             total_stored: self.total_stored,
             total_compressed: self.total_compressed,
+            deferred: self.deferred.iter().cloned().collect(),
+            total_rejected: self.total_rejected,
         };
 
         let json = serde_json::to_vec(&stored)
@@ -603,17 +732,25 @@ impl EpisodicMemory {
             next_id: stored.next_id.max(highest_id.saturating_add(1)).max(1),
             total_stored: stored.total_stored,
             total_compressed: stored.total_compressed,
+            deferred: stored.deferred.into_iter().collect(),
+            total_rejected: stored.total_rejected,
         })
     }
 
     /// Get an episode by ID.
     pub fn get(&self, id: u64) -> Option<&Episode> {
-        self.recent.iter().chain(self.persistent.iter()).find(|e| e.id == id)
+        self.recent
+            .iter()
+            .chain(self.persistent.iter())
+            .find(|e| e.id == id)
     }
 
     /// Get a mutable reference to an episode by ID.
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Episode> {
-        self.recent.iter_mut().chain(self.persistent.iter_mut()).find(|e| e.id == id)
+        self.recent
+            .iter_mut()
+            .chain(self.persistent.iter_mut())
+            .find(|e| e.id == id)
     }
 
     /// Iterate over all episodes.
@@ -628,7 +765,8 @@ impl EpisodicMemory {
 }
 
 /// On-disk form of an `EpisodicMemory`. The configuration is supplied by the
-/// caller of `load`, so it is not stored here.
+/// caller of `load`, so it is not stored here. Fields added after the first
+/// on-disk format default, so an older file still loads.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {
     recent: Vec<Episode>,
@@ -636,6 +774,10 @@ struct Stored {
     next_id: u64,
     total_stored: u64,
     total_compressed: u64,
+    #[serde(default)]
+    deferred: Vec<RejectedWrite>,
+    #[serde(default)]
+    total_rejected: u64,
 }
 
 /// Temporary path beside `path`, in the same directory so `rename` is atomic.
@@ -746,7 +888,12 @@ mod tests {
         emb
     }
 
-    fn make_episode(id: u64, prompt: &str, embedding_seed: f32, outcome: EpisodeOutcome) -> Episode {
+    fn make_episode(
+        id: u64,
+        prompt: &str,
+        embedding_seed: f32,
+        outcome: EpisodeOutcome,
+    ) -> Episode {
         Episode {
             id,
             context_embedding: make_embedding(64, embedding_seed),
@@ -812,6 +959,104 @@ mod tests {
     }
 
     #[test]
+    fn store_never_discards_silently() {
+        let mut mem = EpisodicMemory::new(EpisodicMemoryConfig {
+            importance_threshold: 0.5,
+            ..Default::default()
+        });
+
+        let mut low = make_episode(0, "forgotten fact", 1.0, EpisodeOutcome::Success);
+        low.importance = 0.1;
+        let query = low.context_embedding.clone();
+
+        assert_eq!(mem.store(low), None, "below threshold is not admitted");
+        assert_eq!(mem.deferred_len(), 1, "the rejection is retained");
+        assert_eq!(mem.total_rejected(), 1, "the rejection is counted");
+
+        let record = mem.deferred().back().expect("a rejection record exists");
+        assert_eq!(record.episode.prompt, "forgotten fact");
+        assert_eq!(record.reason, RejectionReason::BelowImportanceThreshold);
+        assert!(
+            (record.importance - 0.1).abs() < 1e-6,
+            "the record carries the importance that failed, got {}",
+            record.importance
+        );
+        assert!(
+            record.importance < record.threshold,
+            "the record names the threshold it failed"
+        );
+
+        assert!(
+            mem.retrieve(&query, 5).is_empty(),
+            "a rejected write must not reach retrieval"
+        );
+        assert_eq!(mem.len(), 0, "a rejected write does not count as stored");
+        assert!(!mem.deferred().is_empty());
+    }
+
+    #[test]
+    fn deferred_writes_survive_save_and_load() {
+        let path = unique_temp_path("deferred");
+        let config = EpisodicMemoryConfig {
+            importance_threshold: 0.5,
+            ..Default::default()
+        };
+
+        let mut mem = EpisodicMemory::new(config.clone());
+        let mut low = make_episode(0, "rejected across restart", 1.0, EpisodeOutcome::Success);
+        low.importance = 0.05;
+        assert!(mem.store(low).is_none());
+        mem.save(&path).unwrap();
+
+        let loaded = EpisodicMemory::load(&path, config).unwrap();
+        assert_eq!(
+            loaded.deferred_len(),
+            1,
+            "the rejection survives the restart"
+        );
+        assert_eq!(loaded.total_rejected(), 1);
+
+        let record = loaded.deferred().back().expect("a rejection record exists");
+        assert_eq!(record.episode.prompt, "rejected across restart");
+        assert_eq!(record.reason, RejectionReason::BelowImportanceThreshold);
+        assert!((record.importance - 0.05).abs() < 1e-6);
+        assert_eq!(loaded.len(), 0, "the rejection is not a stored episode");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deferred_buffer_is_bounded() {
+        let mut mem = EpisodicMemory::new(EpisodicMemoryConfig {
+            importance_threshold: 0.5,
+            ..Default::default()
+        });
+
+        for i in 0..(MAX_DEFERRED + 5) {
+            let mut low = make_episode(
+                0,
+                &format!("rejected {}", i),
+                i as f32,
+                EpisodeOutcome::Success,
+            );
+            low.importance = 0.01;
+            assert!(mem.store(low).is_none());
+        }
+
+        assert_eq!(mem.deferred_len(), MAX_DEFERRED, "the buffer is capped");
+        assert_eq!(mem.total_rejected(), (MAX_DEFERRED + 5) as u64);
+        assert_eq!(
+            mem.deferred().front().unwrap().episode.prompt,
+            "rejected 5",
+            "oldest records are evicted first"
+        );
+        assert_eq!(
+            mem.deferred().back().unwrap().episode.prompt,
+            format!("rejected {}", MAX_DEFERRED + 4)
+        );
+    }
+
+    #[test]
     fn test_importance_computation() {
         let mut ep = make_episode(0, "test", 1.0, EpisodeOutcome::Failure);
         ep.confidence = 0.2; // Low confidence = high surprise
@@ -820,7 +1065,12 @@ mod tests {
 
         // surprise = 0.8, uncertainty = 0.8, outcome_weight = 1.0
         let expected = 0.8 * 0.8 * 1.0;
-        assert!((ep.importance - expected).abs() < 0.01, "Expected {}, got {}", expected, ep.importance);
+        assert!(
+            (ep.importance - expected).abs() < 0.01,
+            "Expected {}, got {}",
+            expected,
+            ep.importance
+        );
     }
 
     #[test]
@@ -891,9 +1141,16 @@ mod tests {
         assert_eq!(mem.len(), 6);
 
         let compressed = mem.compress();
-        assert!(compressed >= 3, "Should compress at least 3 similar episodes, got {}", compressed);
+        assert!(
+            compressed >= 3,
+            "Should compress at least 3 similar episodes, got {}",
+            compressed
+        );
         // The generalized episode replaces the cluster
-        assert!(mem.len() < 6, "Should have fewer episodes after compression");
+        assert!(
+            mem.len() < 6,
+            "Should have fewer episodes after compression"
+        );
     }
 
     #[test]
@@ -957,9 +1214,16 @@ mod tests {
 
     fn assert_episode_eq(expected: &Episode, actual: &Episode) {
         assert_eq!(actual.id, expected.id, "id");
-        assert_eq!(actual.context_embedding, expected.context_embedding, "context_embedding");
+        assert_eq!(
+            actual.context_embedding, expected.context_embedding,
+            "context_embedding"
+        );
         assert_eq!(actual.prompt, expected.prompt, "prompt");
-        assert_eq!(actual.tools_used.len(), expected.tools_used.len(), "tools_used len");
+        assert_eq!(
+            actual.tools_used.len(),
+            expected.tools_used.len(),
+            "tools_used len"
+        );
         for (a, e) in actual.tools_used.iter().zip(expected.tools_used.iter()) {
             assert_eq!(a.tool_name, e.tool_name, "tool_name");
             assert_eq!(a.args, e.args, "tool args");
@@ -967,16 +1231,28 @@ mod tests {
             assert_eq!(a.success, e.success, "tool success");
             assert_eq!(a.step, e.step, "tool step");
         }
-        assert_eq!(actual.plan_description, expected.plan_description, "plan_description");
+        assert_eq!(
+            actual.plan_description, expected.plan_description,
+            "plan_description"
+        );
         assert_eq!(actual.output, expected.output, "output");
         assert_eq!(actual.outcome, expected.outcome, "outcome");
-        assert_eq!(actual.quality_score, expected.quality_score, "quality_score");
-        assert_eq!(actual.logit_entropy, expected.logit_entropy, "logit_entropy");
+        assert_eq!(
+            actual.quality_score, expected.quality_score,
+            "quality_score"
+        );
+        assert_eq!(
+            actual.logit_entropy, expected.logit_entropy,
+            "logit_entropy"
+        );
         assert_eq!(actual.confidence, expected.confidence, "confidence");
         assert_eq!(actual.importance, expected.importance, "importance");
         assert_eq!(actual.timestamp, expected.timestamp, "timestamp");
         assert_eq!(actual.tags, expected.tags, "tags");
-        assert_eq!(actual.compressed_from, expected.compressed_from, "compressed_from");
+        assert_eq!(
+            actual.compressed_from, expected.compressed_from,
+            "compressed_from"
+        );
         assert_eq!(actual.consolidated, expected.consolidated, "consolidated");
     }
 
@@ -1016,7 +1292,10 @@ mod tests {
         assert_eq!(loaded.len(), 3, "every stored episode is present");
         assert_eq!(loaded.persistent.len(), 0);
         let order_after: Vec<u64> = loaded.recent.iter().map(|e| e.id).collect();
-        assert_eq!(order_after, order_before, "recent buffer keeps oldest-first order");
+        assert_eq!(
+            order_after, order_before,
+            "recent buffer keeps oldest-first order"
+        );
 
         for id in [first_id, second_id, third_id] {
             let expected = mem.get(id).unwrap();
@@ -1072,9 +1351,12 @@ mod tests {
             ..Default::default()
         });
 
-        mem.store(make_episode(0, "s1", 1.0, EpisodeOutcome::Success)).unwrap();
-        mem.store(make_episode(0, "s2", 2.0, EpisodeOutcome::Success)).unwrap();
-        mem.store(make_episode(0, "f1", 3.0, EpisodeOutcome::Failure)).unwrap();
+        mem.store(make_episode(0, "s1", 1.0, EpisodeOutcome::Success))
+            .unwrap();
+        mem.store(make_episode(0, "s2", 2.0, EpisodeOutcome::Success))
+            .unwrap();
+        mem.store(make_episode(0, "f1", 3.0, EpisodeOutcome::Failure))
+            .unwrap();
 
         let stats = mem.stats();
         assert_eq!(stats.total_episodes, 3);
@@ -1111,7 +1393,8 @@ mod tests {
             ..Default::default()
         });
 
-        mem.store(make_episode(0, "ep", 1.0, EpisodeOutcome::Success)).unwrap();
+        mem.store(make_episode(0, "ep", 1.0, EpisodeOutcome::Success))
+            .unwrap();
         let id = mem.recent.back().unwrap().id;
 
         assert!(!mem.get(id).unwrap().consolidated);
@@ -1150,7 +1433,13 @@ mod tests {
         });
 
         for i in 0..9 {
-            mem.store(make_episode(0, &format!("ep {}", i), i as f32, EpisodeOutcome::Success)).unwrap();
+            mem.store(make_episode(
+                0,
+                &format!("ep {}", i),
+                i as f32,
+                EpisodeOutcome::Success,
+            ))
+            .unwrap();
         }
 
         assert!(mem.should_compress()); // 9 > 80% of 10
