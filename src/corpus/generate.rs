@@ -478,6 +478,19 @@ pub struct GenerateSummary {
     pub cache_hits: usize,
     pub calls: u64,
     pub dry_run: bool,
+    /// Declared shapes with the number of rows each expanded to, in spec
+    /// order. A dry run's report leads with this.
+    pub shapes: Vec<(String, usize)>,
+    /// Prompts expanded after `--limit`, across every shape.
+    pub tasks: usize,
+    /// Prompts the attempt log already answers.
+    pub done: usize,
+    /// Prompts a real run would ask the teacher for.
+    pub would_request: usize,
+    /// The resolved endpoint and model. Reported by a dry run; the token is
+    /// deliberately not part of the summary.
+    pub base_url: String,
+    pub model: String,
     /// The resolved cache directory this run read from and would have written
     /// to. Reported so a dry run shows where the spec points.
     pub cache_dir: PathBuf,
@@ -682,7 +695,6 @@ async fn attempt_one(
     cache: &ResponseCache,
     task: &Task,
     sampling: &Sampling,
-    dry_run: bool,
 ) -> (AttemptRecord, bool) {
     let key = cache_key(&CacheKeyInputs {
         base_url: client.base_url(),
@@ -702,10 +714,8 @@ async fn attempt_one(
         }
         Ok(None) => match client.complete(&task.prompt, sampling).await {
             Ok(response) => {
-                if !dry_run {
-                    if let Err(error) = cache.put(&key, &response) {
-                        eprintln!("warning: cache write failed: {error}");
-                    }
+                if let Err(error) = cache.put(&key, &response) {
+                    eprintln!("warning: cache write failed: {error}");
                 }
                 let verdict = classify(&response);
                 (
@@ -759,20 +769,64 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         .unwrap_or(spec.teacher.max_concurrent)
         .max(1);
     let tasks = build_tasks(&spec, options.limit)?;
+    let shapes: Vec<(String, usize)> = spec
+        .shapes
+        .iter()
+        .map(|shape| {
+            let count = tasks
+                .iter()
+                .filter(|task| task.shape == shape.name)
+                .count();
+            (shape.name.clone(), count)
+        })
+        .collect();
 
+    // Reading is not writing: the log is read on both paths so a dry run can
+    // report how much of the work a real run would skip.
     let log_path = attempts_path(&spec);
-    let done: BTreeSet<String> = if options.dry_run {
-        BTreeSet::new()
-    } else {
-        read_attempts(&log_path)?
-            .into_iter()
-            .map(|row| row.prompt_sha256)
-            .collect()
-    };
+    let done: BTreeSet<String> = read_attempts(&log_path)?
+        .into_iter()
+        .map(|row| row.prompt_sha256)
+        .collect();
+    let skipped = tasks
+        .iter()
+        .filter(|task| done.contains(&task.prompt_sha256))
+        .count();
+    let queue: Vec<usize> = (0..tasks.len())
+        .filter(|index| !done.contains(&tasks[*index].prompt_sha256))
+        .collect();
+
+    // A dry run reports what the real run would do and stops here. Building
+    // the client below is what demands OPENAI_API_KEY, so returning before it
+    // is what lets a rehearsal run without a credential; returning before the
+    // worker loop is what keeps every request, cache write and attempt row
+    // out of a dry run.
+    if options.dry_run {
+        return Ok(GenerateSummary {
+            slice: spec.slice.clone(),
+            attempts: 0,
+            accepted: 0,
+            rejected: 0,
+            skipped,
+            aborted: 0,
+            cache_hits: 0,
+            calls: 0,
+            dry_run: true,
+            shapes,
+            tasks: tasks.len(),
+            done: skipped,
+            would_request: queue.len(),
+            base_url,
+            model,
+            cache_dir: spec.teacher.cache_dir.clone(),
+            samples: Vec::new(),
+            warnings,
+        });
+    }
 
     let client = Arc::new(TeacherClient::new(ClientConfig {
-        base_url,
-        model,
+        base_url: base_url.clone(),
+        model: model.clone(),
         token: options.token.clone(),
         timeout_secs: spec.teacher.timeout_seconds,
         max_prompts_per_minute: spec.teacher.max_prompts_per_minute,
@@ -788,20 +842,11 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         repeat_penalty: spec.teacher.repeat_penalty,
     };
 
-    let skipped = tasks
-        .iter()
-        .filter(|task| done.contains(&task.prompt_sha256))
-        .count();
-    let queue: Vec<usize> = (0..tasks.len())
-        .filter(|index| !done.contains(&tasks[*index].prompt_sha256))
-        .collect();
-
     let mut results: Vec<Option<AttemptRecord>> = (0..tasks.len()).map(|_| None).collect();
     let mut next = 0usize;
     let mut in_flight = 0usize;
     let mut cache_hits = 0usize;
     let mut set = tokio::task::JoinSet::new();
-    let dry_run = options.dry_run;
 
     loop {
         // One spawn per permit: never more than `concurrency` requests in
@@ -813,8 +858,7 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
             let cache = Arc::clone(&cache);
             let tasks = Arc::clone(&tasks);
             set.spawn(async move {
-                let (record, hit) =
-                    attempt_one(&client, &cache, &tasks[index], &sampling, dry_run).await;
+                let (record, hit) = attempt_one(&client, &cache, &tasks[index], &sampling).await;
                 (index, record, hit)
             });
             in_flight += 1;
@@ -841,23 +885,10 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         .count();
     let rows: Vec<AttemptRecord> = results.into_iter().flatten().collect();
 
-    if !options.dry_run {
-        append_attempts(&log_path, &rows)?;
-    }
+    append_attempts(&log_path, &rows)?;
 
     let accepted = rows.iter().filter(|row| row.ok).count();
     let rejected = rows.len() - accepted;
-    let mut samples = Vec::new();
-    if options.dry_run {
-        let mut seen = BTreeSet::new();
-        for row in &rows {
-            if row.ok && seen.insert(row.shape.clone()) {
-                if let Some(value) = dry_run_sample(&spec, row)? {
-                    samples.push(value);
-                }
-            }
-        }
-    }
 
     Ok(GenerateSummary {
         slice: spec.slice.clone(),
@@ -868,20 +899,17 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         aborted,
         cache_hits,
         calls: client.requests(),
-        dry_run: options.dry_run,
+        dry_run: false,
+        shapes,
+        tasks: tasks.len(),
+        done: skipped,
+        would_request: queue.len(),
+        base_url,
+        model,
         cache_dir: spec.teacher.cache_dir.clone(),
-        samples,
+        samples: Vec::new(),
         warnings,
     })
-}
-
-fn dry_run_sample(spec: &Spec, row: &AttemptRecord) -> Result<Option<Value>> {
-    let Some(shape) = spec.shapes.iter().find(|shape| shape.name == row.shape) else {
-        return Ok(None);
-    };
-    let mut vars = row.variables.clone();
-    vars.insert("text".to_string(), row.text.clone());
-    Ok(Some(substitute_value(&shape.record, &vars)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,8 +1048,32 @@ pub fn materialise(spec_path: &Path, out: &Path) -> Result<MaterialiseSummary> {
 
 /// A summary line for the CLI.
 pub fn describe(summary: &GenerateSummary) -> String {
+    if summary.dry_run {
+        let shapes = if summary.shapes.is_empty() {
+            "none".to_string()
+        } else {
+            summary
+                .shapes
+                .iter()
+                .map(|(name, count)| format!("{name}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return format!(
+            "slice {}: dry run (nothing written); shapes {}; {} tasks expanded, {} already in \
+             the attempt log, {} would be requested; base url {}, model {}; cache {}",
+            summary.slice,
+            shapes,
+            summary.tasks,
+            summary.done,
+            summary.would_request,
+            summary.base_url,
+            summary.model,
+            summary.cache_dir.display()
+        );
+    }
     format!(
-        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls{}; cache {}",
+        "slice {}: {} attempts ({} accepted, {} rejected), {} skipped, {} aborted, {} cache hits, {} calls; cache {}",
         summary.slice,
         summary.attempts,
         summary.accepted,
@@ -1030,7 +1082,6 @@ pub fn describe(summary: &GenerateSummary) -> String {
         summary.aborted,
         summary.cache_hits,
         summary.calls,
-        if summary.dry_run { ", dry run (nothing written)" } else { "" },
         summary.cache_dir.display()
     )
 }
@@ -1462,6 +1513,36 @@ mod tests {
             .collect()
     }
 
+    /// Sorted `(path relative to `dir`, bytes)` for every file at or below
+    /// `dir`. An absent directory is the empty tree, not an error, so a test
+    /// can say "this changed nothing" whether or not it existed first.
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let entries = match fs::read_dir(&current) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("cannot read {}: {error}", current.display()),
+            };
+            for entry in entries {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let relative = path
+                        .strip_prefix(dir)
+                        .expect("file is under dir")
+                        .display()
+                        .to_string();
+                    files.push((relative, fs::read(&path).expect("file readable")));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
     #[test]
     fn endpoint_sources_are_tried_in_order() {
         let flag = Some("flag-value".to_string());
@@ -1573,6 +1654,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dry_run_issues_no_request() {
+        let server = MockServer::start();
+        let dir = unique_dir("dry-no-request");
+        let spec_path = write_spec(&dir, "dry-no-request", 4);
+        let spec = Spec::load(&spec_path).expect("load");
+        let log = attempts_path(&spec);
+
+        let mut opts = options(spec_path, &server);
+        opts.dry_run = true;
+        opts.limit = Some(2);
+        let summary = generate(&opts).await.expect("dry run");
+
+        // Nothing was asked, and no socket was even opened.
+        assert_eq!(server.requests(), 0);
+        assert!(server.bodies().is_empty());
+        // Nothing was written: no attempt log, no cache directory, no output.
+        assert!(!log.exists());
+        assert!(!spec.teacher.cache_dir.exists());
+        assert!(tree(&spec.teacher.cache_dir).is_empty());
+
+        // The report names what a real run would have done.
+        assert!(summary.dry_run);
+        assert_eq!(summary.tasks, 2);
+        assert_eq!(summary.done, 0);
+        assert_eq!(summary.would_request, 2);
+        assert_eq!(summary.calls, 0);
+        assert_eq!(summary.shapes, vec![("explain".to_string(), 2)]);
+        assert_eq!(summary.base_url, server.base_url);
+        assert_eq!(summary.model, "test-model");
+        assert_eq!(summary.cache_dir, spec.teacher.cache_dir);
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dry_run_needs_no_api_key() {
+        let server = MockServer::start();
+        let dir = unique_dir("dry-no-key");
+        let spec_path = write_spec(&dir, "dry-no-key", 5);
+        let spec = Spec::load(&spec_path).expect("load");
+
+        let mut opts = options(spec_path, &server);
+        opts.token = None;
+        opts.dry_run = true;
+        let summary = generate(&opts)
+            .await
+            .expect("a dry run must not need OPENAI_API_KEY");
+
+        assert_eq!(server.requests(), 0);
+        assert!(server.bodies().is_empty());
+        assert_eq!(summary.tasks, 3);
+        assert_eq!(summary.would_request, 3);
+        assert!(!attempts_path(&spec).exists());
+        assert!(!spec.teacher.cache_dir.exists());
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_run_still_requires_a_key() {
+        let server = MockServer::start();
+        let dir = unique_dir("real-no-key");
+        let spec_path = write_spec(&dir, "real-no-key", 6);
+
+        let mut opts = options(spec_path, &server);
+        opts.token = None;
+        let error = generate(&opts)
+            .await
+            .expect_err("a real run without a key must fail");
+        let text = format!("{error:#}");
+        assert!(text.contains("OPENAI_API_KEY"), "error was {text}");
+        assert_eq!(server.requests(), 0);
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn dry_run_writes_nothing() {
         let server = MockServer::start();
         let dir = unique_dir("dry");
@@ -1580,15 +1741,29 @@ mod tests {
         let spec = Spec::load(&spec_path).expect("load");
         let log = attempts_path(&spec);
 
+        // Seed one real attempt plus its cache entry, so the dry run has state
+        // to leave exactly as it found it.
         let mut opts = options(spec_path, &server);
-        opts.dry_run = true;
         opts.limit = Some(1);
-        let summary = generate(&opts).await.expect("dry run");
-        assert_eq!(summary.attempts, 1);
-        assert_eq!(summary.samples.len(), 1);
+        generate(&opts).await.expect("seeding run");
+        assert!(log.exists());
+        let log_before = fs::read(&log).expect("log readable");
+        let cache_before = tree(&spec.teacher.cache_dir);
+        assert!(!cache_before.is_empty());
         assert_eq!(server.requests(), 1);
-        assert!(!log.exists());
-        assert!(!spec.teacher.cache_dir.exists());
+
+        opts.limit = Some(2);
+        opts.dry_run = true;
+        let summary = generate(&opts).await.expect("dry run");
+        assert!(summary.dry_run);
+        assert_eq!(summary.tasks, 2);
+        assert_eq!(summary.done, 1);
+        assert_eq!(summary.would_request, 1);
+        assert_eq!(summary.calls, 0);
+        assert_eq!(server.requests(), 1, "the dry run must not add a request");
+        assert_eq!(fs::read(&log).expect("log readable"), log_before);
+        assert_eq!(tree(&spec.teacher.cache_dir), cache_before);
+
         drop(server);
         let _ = fs::remove_dir_all(&dir);
     }

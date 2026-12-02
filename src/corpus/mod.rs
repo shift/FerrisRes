@@ -139,8 +139,10 @@ pub enum CorpusCommand {
         /// answers 429 beyond it.
         #[arg(long)]
         concurrency: Option<usize>,
-        /// Ask the endpoint and print the first accepted row per shape.
-        /// Writes no cache entry and no attempt row.
+        /// Expand the spec and report what a real run would request: shapes,
+        /// expanded tasks, how many are already in the attempt log, and the
+        /// resolved endpoint and cache directory. Issues no request, writes no
+        /// cache entry or attempt row, and needs no `OPENAI_API_KEY`.
         #[arg(long)]
         dry_run: bool,
         /// Render accepted attempts into JSONL instead of calling the endpoint.
