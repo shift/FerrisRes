@@ -27,7 +27,8 @@
 //! `totals.by_check` instead of only in the boolean.
 
 use crate::corpus::teacher::{
-    default_retry_config, CachedResponse, ClientConfig, Sampling, TeacherClient,
+    cache_key, default_retry_config, CacheKeyInputs, CachedResponse, ClientConfig, ResponseCache,
+    Sampling, TeacherClient,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
@@ -369,6 +370,11 @@ pub struct EvalOptions {
     pub concurrency: usize,
     pub limit: Option<usize>,
     pub out: Option<PathBuf>,
+    /// Read every case's response from this directory first. A hit issues no
+    /// request; a miss is fetched and written back unless `offline` is set.
+    pub cache: Option<PathBuf>,
+    /// Refuse a cache miss instead of fetching. Requires `cache`.
+    pub offline: bool,
 }
 
 /// One check's result. `kind` is the vocabulary name, or an `implicit_` name
@@ -389,6 +395,8 @@ pub struct CaseResult {
     pub completion_tokens: u64,
     pub tokens_per_second: Option<f64>,
     pub content: String,
+    /// True when the answer was read from `--cache`; no request was issued.
+    pub from_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -403,6 +411,10 @@ pub struct Totals {
     pub fail: usize,
     pub by_check: BTreeMap<String, usize>,
     pub tokens_per_second: TpsStats,
+    /// HTTP requests issued by the client, retries included.
+    pub requests: u64,
+    /// Cases served from `--cache` with no request.
+    pub cache_hits: usize,
 }
 
 /// The report shape fixed by the README.
@@ -504,6 +516,16 @@ pub async fn evaluate(
     options: &EvalOptions,
     selected: usize,
 ) -> Result<Report> {
+    if options.offline && options.cache.is_none() {
+        bail!(
+            "--offline requires --cache <dir>: an offline run can only score responses already \
+             on disk"
+        );
+    }
+    let cache = options
+        .cache
+        .as_ref()
+        .map(|dir| Arc::new(ResponseCache::new(dir)));
     let client = Arc::new(TeacherClient::new(ClientConfig {
         base_url: base_url.to_string(),
         model: model.to_string(),
@@ -531,11 +553,22 @@ pub async fn evaluate(
             let index = next;
             next += 1;
             let client = Arc::clone(&client);
+            let cache = cache.clone();
+            let offline = options.offline;
             let system = suite.system.clone();
             let forbids = suite.global_forbid.clone();
             let case = cases[index].clone();
             set.spawn(async move {
-                let outcome = run_case(&client, &system, &forbids, &case, &sampling).await;
+                let outcome = run_case(
+                    &client,
+                    cache.as_deref(),
+                    offline,
+                    &system,
+                    &forbids,
+                    &case,
+                    &sampling,
+                )
+                .await;
                 (index, outcome)
             });
             in_flight += 1;
@@ -545,8 +578,8 @@ pub async fn evaluate(
         }
         match set.join_next().await {
             Some(Ok((index, outcome))) => {
-                outcomes[index] = Some(outcome);
                 in_flight -= 1;
+                outcomes[index] = Some(outcome?);
             }
             Some(Err(error)) => bail!("eval worker failed: {error}"),
             None => break,
@@ -585,6 +618,7 @@ pub async fn evaluate(
         .iter()
         .filter_map(|result| result.tokens_per_second)
         .collect();
+    let cache_hits = results.iter().filter(|result| result.from_cache).count();
     let totals = Totals {
         pass,
         fail,
@@ -593,6 +627,8 @@ pub async fn evaluate(
             mean: mean(&tps),
             p50: p50(&tps),
         },
+        requests: client.requests(),
+        cache_hits,
     };
 
     Ok(Report {
@@ -607,30 +643,81 @@ pub async fn evaluate(
     })
 }
 
+/// The exact user message sent for a case: the suite's system prompt, a blank
+/// line, then the case prompt. The cache key is computed over this string, so
+/// the helper is shared with the tests that pre-populate a cache.
+fn prompt_for(system: &str, case: &Case) -> String {
+    if system.trim().is_empty() {
+        case.prompt.clone()
+    } else {
+        format!("{}\n\n{}", system.trim_end(), case.prompt)
+    }
+}
+
+/// The cache key for one case, over exactly the inputs of the request.
+fn eval_cache_key(base_url: &str, model: &str, prompt: &str, sampling: &Sampling) -> String {
+    cache_key(&CacheKeyInputs {
+        base_url,
+        model,
+        seed: sampling.seed,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        max_tokens: sampling.max_tokens,
+        repeat_penalty: sampling.repeat_penalty,
+        prompt,
+    })
+}
+
 async fn run_case(
     client: &TeacherClient,
+    cache: Option<&ResponseCache>,
+    offline: bool,
     system: &str,
     forbids: &[GlobalForbid],
     case: &Case,
     sampling: &Sampling,
-) -> CaseOutcome {
+) -> Result<CaseOutcome> {
     // `TeacherClient` sends one user message. The suite's system prompt is
     // sent ahead of the case prompt in that message; the transport stays the
     // generator's, not a second HTTP path.
-    let prompt = if system.trim().is_empty() {
-        case.prompt.clone()
-    } else {
-        format!("{}\n\n{}", system.trim_end(), case.prompt)
-    };
+    let prompt = prompt_for(system, case);
     let started = Instant::now();
-    let response = client.complete(&prompt, sampling).await;
+    let (response, from_cache) = match cache {
+        Some(cache) => {
+            let key = eval_cache_key(client.base_url(), client.model(), &prompt, sampling);
+            match cache.get(&key).with_context(|| {
+                format!("eval case `{}`: cannot read cache entry {key}", case.id)
+            })? {
+                Some(response) => (Ok(response), true),
+                None if offline => bail!(
+                    "eval case `{}` is not in the cache at {} and --offline was given; no \
+                     request was made",
+                    case.id,
+                    cache.dir().display()
+                ),
+                None => {
+                    let response = client.complete(&prompt, sampling).await;
+                    if let Ok(response) = &response {
+                        if let Err(error) = cache.put(&key, response) {
+                            eprintln!(
+                                "warning: cache write failed for case `{}`: {error}",
+                                case.id
+                            );
+                        }
+                    }
+                    (response, false)
+                }
+            }
+        }
+        None => (client.complete(&prompt, sampling).await, false),
+    };
     let latency_ms = started.elapsed().as_millis() as u64;
 
     match response {
         Ok(response) => {
             let (checks, pass) = judge(case, forbids, &response);
             let completion_tokens = completion_tokens(&response);
-            CaseOutcome {
+            Ok(CaseOutcome {
                 result: CaseResult {
                     id: case.id.clone(),
                     pass,
@@ -639,11 +726,12 @@ async fn run_case(
                     completion_tokens,
                     tokens_per_second: response.predicted_per_second,
                     content: response.content.clone(),
+                    from_cache,
                 },
                 served_model: response.model.clone(),
-            }
+            })
         }
-        Err(error) => CaseOutcome {
+        Err(error) => Ok(CaseOutcome {
             result: CaseResult {
                 id: case.id.clone(),
                 pass: false,
@@ -656,9 +744,10 @@ async fn run_case(
                 completion_tokens: 0,
                 tokens_per_second: None,
                 content: String::new(),
+                from_cache,
             },
             served_model: None,
-        },
+        }),
     }
 }
 
@@ -962,6 +1051,10 @@ pub fn describe(report: &Report) -> String {
     for (kind, count) in &report.totals.by_check {
         text.push_str(&format!("\n  {kind}: {count} failing"));
     }
+    text.push_str(&format!(
+        "\n  {} cache hit(s), {} request(s) issued",
+        report.totals.cache_hits, report.totals.requests
+    ));
     text
 }
 
@@ -1289,6 +1382,283 @@ mod tests {
         drop(server);
     }
 
+    #[tokio::test]
+    async fn eval_scores_from_cache_without_a_request() {
+        let server = MockServer::start(Vec::new());
+        let suite = parse_suite(FIXTURE_SUITE).expect("suite");
+        let dir = unique_dir("offline-hit");
+        let cache = ResponseCache::new(&dir);
+        seed_cache(
+            &cache,
+            &server.base_url,
+            &suite,
+            &[
+                ("Paris ist die Hauptstadt von Frankreich.", Some(10.0)),
+                ("Paris liegt in Frankreich.", Some(20.0)),
+            ],
+        );
+
+        let options = cache_options(&server.base_url, &dir, true);
+        let report = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            suite.cases.len(),
+        )
+        .await
+        .expect("offline eval scores from the cache");
+
+        assert_eq!(server.requests(), 0, "a cache hit must issue no request");
+        assert!(report.results.iter().all(|result| result.from_cache));
+        assert_eq!(report.totals.requests, 0);
+        assert_eq!(report.totals.cache_hits, 2);
+        assert_eq!(report.cases, 2);
+        assert_eq!(report.points, 2);
+        assert_eq!(report.max_points, 2);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eval_offline_miss_is_a_named_error() {
+        let server = MockServer::start(Vec::new());
+        let suite = parse_suite(FIXTURE_SUITE).expect("suite");
+        let dir = unique_dir("offline-miss");
+        let cache = ResponseCache::new(&dir);
+        // Only the first case is cached; the second must stop the run.
+        seed_cache(
+            &cache,
+            &server.base_url,
+            &suite,
+            &[("Paris ist die Hauptstadt von Frankreich.", Some(10.0))],
+        );
+
+        let options = cache_options(&server.base_url, &dir, true);
+        let error = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            suite.cases.len(),
+        )
+        .await
+        .expect_err("an offline miss must fail");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("forbidden_word"),
+            "the error must name the missing case: {message}"
+        );
+        assert_eq!(
+            server.requests(),
+            0,
+            "an offline miss must not issue a request"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eval_cache_miss_fetches_and_populates() {
+        let server = MockServer::start(vec![
+            response_body(
+                "Paris ist die Hauptstadt von Frankreich.",
+                "stop",
+                None,
+                Some(10.0),
+            ),
+            response_body("Paris liegt in Frankreich.", "stop", None, Some(20.0)),
+        ]);
+        let suite = parse_suite(FIXTURE_SUITE).expect("suite");
+        let dir = unique_dir("cache-fill");
+
+        let cold = cache_options(&server.base_url, &dir, false);
+        let first = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &cold,
+            suite.cases.len(),
+        )
+        .await
+        .expect("cold eval fetches and caches");
+        assert_eq!(server.requests(), 2);
+        assert_eq!(first.totals.requests, 2);
+        assert_eq!(first.totals.cache_hits, 0);
+        assert!(first.results.iter().all(|result| !result.from_cache));
+
+        // The second run is offline and warm: no request, two hits.
+        let warm = cache_options(&server.base_url, &dir, true);
+        let second = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &warm,
+            suite.cases.len(),
+        )
+        .await
+        .expect("warm offline eval scores from the cache");
+        assert_eq!(
+            server.requests(),
+            2,
+            "the warm run must not touch the server"
+        );
+        assert_eq!(second.totals.requests, 0);
+        assert_eq!(second.totals.cache_hits, 2);
+        assert!(second.results.iter().all(|result| result.from_cache));
+        assert_eq!(second.points, 2);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eval_report_counts_cache_hits_and_requests() {
+        // Case 1 is cached; case 2 is fetched.
+        let server = MockServer::start(vec![response_body(
+            "Paris liegt in Frankreich.",
+            "stop",
+            None,
+            Some(20.0),
+        )]);
+        let suite = parse_suite(FIXTURE_SUITE).expect("suite");
+        let dir = unique_dir("mixed");
+        let cache = ResponseCache::new(&dir);
+        seed_cache(
+            &cache,
+            &server.base_url,
+            &suite,
+            &[("Paris ist die Hauptstadt von Frankreich.", Some(10.0))],
+        );
+
+        let options = cache_options(&server.base_url, &dir, false);
+        let report = evaluate(
+            &suite,
+            &server.base_url,
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            suite.cases.len(),
+        )
+        .await
+        .expect("mixed run");
+
+        assert_eq!(server.requests(), 1, "one case was a miss");
+        assert_eq!(report.totals.requests, 1);
+        assert_eq!(report.totals.cache_hits, 1);
+        assert!(report.results[0].from_cache);
+        assert!(!report.results[1].from_cache);
+
+        let out = dir.join("report.json");
+        write_report(&report, &out).expect("write report");
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).expect("read report"))
+                .expect("report JSON");
+        assert_eq!(written["results"][0]["from_cache"], true);
+        assert_eq!(written["results"][1]["from_cache"], false);
+        assert_eq!(written["totals"]["requests"], 1);
+        assert_eq!(written["totals"]["cache_hits"], 1);
+        // The fields an older report already had are still there.
+        for key in [
+            "suite",
+            "model",
+            "served_model",
+            "cases",
+            "points",
+            "max_points",
+            "results",
+            "totals",
+        ] {
+            assert!(written.get(key).is_some(), "report is missing {key}");
+        }
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn eval_offline_without_cache_is_a_usage_error() {
+        let suite = parse_suite(FIXTURE_SUITE).expect("suite");
+        let options = EvalOptions {
+            offline: true,
+            ..test_options("http://127.0.0.1:1")
+        };
+        let error = evaluate(
+            &suite,
+            "http://127.0.0.1:1",
+            "test-model",
+            Some("test-token".to_string()),
+            &options,
+            suite.cases.len(),
+        )
+        .await
+        .expect_err("--offline without --cache must be refused");
+        assert!(
+            error.to_string().contains("--cache"),
+            "the usage error must name --cache: {}",
+            error
+        );
+    }
+
+    fn eval_sampling() -> Sampling {
+        Sampling {
+            seed: EVAL_SEED,
+            temperature: EVAL_TEMPERATURE,
+            top_p: EVAL_TOP_P,
+            max_tokens: EVAL_MAX_TOKENS,
+            repeat_penalty: EVAL_REPEAT_PENALTY,
+        }
+    }
+
+    fn cache_options(base_url: &str, cache: &Path, offline: bool) -> EvalOptions {
+        EvalOptions {
+            cache: Some(cache.to_path_buf()),
+            offline,
+            ..test_options(base_url)
+        }
+    }
+
+    /// Pre-populate the cache with one answer per case, keyed exactly as the
+    /// runner keys a request.
+    fn seed_cache(
+        cache: &ResponseCache,
+        base_url: &str,
+        suite: &Suite,
+        answers: &[(&str, Option<f64>)],
+    ) {
+        let sampling = eval_sampling();
+        for (case, (content, predicted_per_second)) in suite.cases.iter().zip(answers) {
+            let prompt = prompt_for(&suite.system, case);
+            let key = eval_cache_key(base_url, "test-model", &prompt, &sampling);
+            cache
+                .put(&key, &cached_response(content, *predicted_per_second))
+                .expect("cache write");
+        }
+    }
+
+    fn cached_response(content: &str, predicted_per_second: Option<f64>) -> CachedResponse {
+        CachedResponse {
+            content: content.to_string(),
+            finish_reason: Some("stop".to_string()),
+            usage: Some(serde_json::json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15
+            })),
+            model: Some("fixture-model".to_string()),
+            system_fingerprint: None,
+            predicted_per_second,
+            reasoning_tokens: None,
+        }
+    }
+
     fn test_options(base_url: &str) -> EvalOptions {
         EvalOptions {
             suite: PathBuf::from("unused.json"),
@@ -1298,6 +1668,8 @@ mod tests {
             concurrency: 1,
             limit: None,
             out: None,
+            cache: None,
+            offline: false,
         }
     }
 
@@ -1397,7 +1769,6 @@ mod tests {
             }
         }
 
-        #[allow(dead_code)]
         fn requests(&self) -> usize {
             self.requests.load(Ordering::SeqCst)
         }

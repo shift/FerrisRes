@@ -98,6 +98,13 @@ pub enum CorpusCommand {
         /// Report path. Defaults to `build/eval-reports/<suite>.<model>.json`.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Directory of cached responses. A case reads its answer from here
+        /// first; a hit issues no request. A miss is fetched and written back.
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Refuse a cache miss instead of fetching. Requires `--cache`.
+        #[arg(long)]
+        offline: bool,
     },
     /// Generate training records from an OpenAI-compatible chat endpoint,
     /// then materialise the accepted answers.
@@ -220,7 +227,12 @@ pub async fn run(command: CorpusCommand) -> Result<()> {
             concurrency,
             limit,
             out,
+            cache,
+            offline,
         } => {
+            if offline && cache.is_none() {
+                bail!("--offline requires --cache <dir>");
+            }
             let options = EvalOptions {
                 suite,
                 base_url,
@@ -229,6 +241,8 @@ pub async fn run(command: CorpusCommand) -> Result<()> {
                 concurrency,
                 limit,
                 out,
+                cache,
+                offline,
             };
             let (report, path) = run_eval(options).await?;
             println!("{}", describe_eval(&report));
