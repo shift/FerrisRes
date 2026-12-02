@@ -1,11 +1,11 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue};
-use crate::compute::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::compute::kernels::inter_block::CausalPrefixOp;
-use crate::model::config::BlockAttnResConfig;
-use crate::model::block_attn_res::BlockAttnResLayer;
+use crate::compute::GpuBuffer;
 use crate::error::Result;
+use crate::model::block_attn_res::BlockAttnResLayer;
+use crate::model::config::BlockAttnResConfig;
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 pub struct BlockAttnResModel {
     config: BlockAttnResConfig,
@@ -26,7 +26,10 @@ impl BlockAttnResModel {
     ) -> Result<Self> {
         tracing::info!(
             "Creating BlockAttnResModel: hidden_dim={} num_blocks={} block_size={} total_layers={}",
-            config.hidden_dim, config.num_blocks, config.block_size, config.total_layers()
+            config.hidden_dim,
+            config.num_blocks,
+            config.block_size,
+            config.total_layers()
         );
 
         let total_layers = config.total_layers();
@@ -43,12 +46,17 @@ impl BlockAttnResModel {
         let hidden_dim = config.hidden_dim;
 
         let embedding_bytes = hidden_dim * std::mem::size_of::<f32>();
-        let embedding = GpuBuffer::zeros(&device, &queue, embedding_bytes, Some("Token Embedding"))?;
+        let embedding =
+            GpuBuffer::zeros(&device, &queue, embedding_bytes, Some("Token Embedding"))?;
 
         let elementwise = ElementWiseOp::new(&device, &queue);
         let causal_prefix = CausalPrefixOp::new(&device, &queue)?;
 
-        tracing::info!(event = "blockattnresmodel_created_with_layers", "BlockAttnResModel created with {} layers", total_layers);
+        tracing::info!(
+            event = "blockattnresmodel_created_with_layers",
+            "BlockAttnResModel created with {} layers",
+            total_layers
+        );
 
         Ok(Self {
             config,
@@ -61,15 +69,11 @@ impl BlockAttnResModel {
         })
     }
 
-    pub fn forward(
-        &self,
-        input: &GpuBuffer,
-        output: &GpuBuffer,
-        batch_size: u32,
-    ) -> Result<()> {
+    pub fn forward(&self, input: &GpuBuffer, output: &GpuBuffer, batch_size: u32) -> Result<()> {
         tracing::info!(
             "BlockAttnResModel::forward batch_size={} num_blocks={}",
-            batch_size, self.config.num_blocks
+            batch_size,
+            self.config.num_blocks
         );
 
         let hidden_dim = self.config.hidden_dim;
@@ -79,9 +83,11 @@ impl BlockAttnResModel {
         let numel = batch_size as usize * hidden_dim;
         let numel_bytes = numel * f32_size;
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("BlockAttnResModel Forward"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("BlockAttnResModel Forward"),
+            });
 
         // Buffers are sized for the actual batch (positions). `block_reps`
         // holds [num_blocks + 1, batch, hidden] per-position causal means.
@@ -97,21 +103,13 @@ impl BlockAttnResModel {
             numel_bytes,
             Some("Block Layer Sum"),
         )?;
-        let scratch = GpuBuffer::new(
-            &self.device,
-            numel_bytes,
-            Some("Block Scratch"),
-        )?;
+        let scratch = GpuBuffer::new(&self.device, numel_bytes, Some("Block Scratch"))?;
         let attn_out = GpuBuffer::new(
             &self.device,
             numel_bytes,
             Some("Inter-block Attention Output"),
         )?;
-        let entry_buf = GpuBuffer::new(
-            &self.device,
-            numel_bytes,
-            Some("Causal Prefix Entry"),
-        )?;
+        let entry_buf = GpuBuffer::new(&self.device, numel_bytes, Some("Causal Prefix Entry"))?;
 
         // Entry 0: per-position causal mean of the initial hidden state.
         self.causal_prefix.dispatch(
@@ -205,16 +203,15 @@ impl BlockAttnResModel {
             encoder.clear_buffer(partial_sum.buffer(), 0, Some(numel_bytes as u64));
         }
 
-        self.elementwise.dispatch_copy(
-            &mut encoder,
-            &scratch,
-            output,
-            numel as u32,
-        )?;
+        self.elementwise
+            .dispatch_copy(&mut encoder, &scratch, output, numel as u32)?;
 
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        tracing::info!(event = "blockattnresmodel_forward_complete", "BlockAttnResModel::forward complete");
+        tracing::info!(
+            event = "blockattnresmodel_forward_complete",
+            "BlockAttnResModel::forward complete"
+        );
         Ok(())
     }
 
@@ -255,7 +252,7 @@ impl BlockAttnResModel {
         let num_layers = self.layers.len();
         if num_layers == 0 {
             return Err(crate::error::FerrisResError::Device(
-                "Cannot run backward on model with no layers".into()
+                "Cannot run backward on model with no layers".into(),
             ));
         }
 
@@ -272,23 +269,27 @@ impl BlockAttnResModel {
         )?;
 
         // Copy initial grad_output into working buffer
-        let mut encoder = self.device.create_command_encoder(
-            &wgpu::CommandEncoderDescriptor { label: Some("backward_init") },
-        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("backward_init"),
+            });
         encoder.copy_buffer_to_buffer(
-            grad_output.buffer(), 0,
-            current_grad.buffer(), 0,
+            grad_output.buffer(),
+            0,
+            current_grad.buffer(),
+            0,
             grad_output.size() as u64,
         );
         self.queue.submit(std::iter::once(encoder.finish()));
 
         // Iterate layers in reverse
         for layer_idx in (0..num_layers).rev() {
-            let mut encoder = self.device.create_command_encoder(
-                &wgpu::CommandEncoderDescriptor {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some(&format!("backward_recompute_layer{}", layer_idx)),
-                },
-            );
+                });
 
             let layer = &self.layers[layer_idx];
             let dev = &self.device;
@@ -299,12 +300,10 @@ impl BlockAttnResModel {
                 layer_idx,
                 &mut encoder,
                 |enc, input_buf, _idx| {
-                    let output = GpuBuffer::new(
-                        dev,
-                        input_buf.size(),
-                        Some(&format!("recompute_output")),
-                    )?;
-                    let partial = GpuBuffer::zeros(dev, que, input_buf.size(), Some("recompute_partial"))?;
+                    let output =
+                        GpuBuffer::new(dev, input_buf.size(), Some(&format!("recompute_output")))?;
+                    let partial =
+                        GpuBuffer::zeros(dev, que, input_buf.size(), Some("recompute_partial"))?;
                     layer.forward_intra_block(
                         enc,
                         input_buf,
@@ -329,17 +328,24 @@ impl BlockAttnResModel {
 
         // The final gradient is w.r.t. the input
         let grad_input = GpuBuffer::new(&self.device, hidden_bytes, Some("backward_grad_input"))?;
-        let mut encoder = self.device.create_command_encoder(
-            &wgpu::CommandEncoderDescriptor { label: Some("backward_final") },
-        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("backward_final"),
+            });
         encoder.copy_buffer_to_buffer(
-            current_grad.buffer(), 0,
-            grad_input.buffer(), 0,
+            current_grad.buffer(),
+            0,
+            grad_input.buffer(),
+            0,
             hidden_bytes as u64,
         );
         self.queue.submit(std::iter::once(encoder.finish()));
 
-        tracing::info!(event = "blockattnresmodel_backward_complete", "BlockAttnResModel::backward complete");
+        tracing::info!(
+            event = "blockattnresmodel_backward_complete",
+            "BlockAttnResModel::backward complete"
+        );
         Ok(grad_input)
     }
 }

@@ -1,11 +1,11 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue};
+use crate::autodiff::gpu_ops::TrainOps;
+use crate::autodiff::graph::{ComputationGraph, NodeId, NodeKind};
 use crate::compute::buffer::GpuBuffer;
 use crate::compute::kernels::elementwise::ElementWiseOp;
-use crate::autodiff::graph::{ComputationGraph, NodeId, NodeKind};
-use crate::autodiff::gpu_ops::TrainOps;
+use crate::compute::kernels::sgemm4::Sgemm4Op;
 use crate::error::{FerrisResError, Result};
-
+use std::sync::Arc;
+use wgpu::{Device, Queue};
 
 /// The WebGPU spec caps each dispatch dimension at 65,535 workgroups. The loss
 /// gradient is `batch x vocab` elements; at 32k vocab that exceeds the fast
@@ -173,6 +173,61 @@ fn rmsnorm_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const LOSS_STATS_WGSL: &str = r#"
+struct P { vocab: u32, _a: u32, _b: u32, _c: u32 }
+
+@group(0) @binding(0) var<storage, read>       logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> stats: array<f32>;
+var<immediate> params: P;
+
+var<workgroup> red: array<f32, 256>;
+var<workgroup> max_shared: f32;
+
+// One workgroup per row. The old loss gradient recomputed this max and sum for
+// every one of the batch * vocab elements, i.e. O(batch * vocab^2); at batch
+// 1024 and vocab 32768 that was 2.2e12 operations and 5.3 s of the T4 step.
+@compute @workgroup_size(256)
+fn loss_stats(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wid.x;
+    let base = row * params.vocab;
+
+    var mx = -1.0e30;
+    for (var i = lid.x; i < params.vocab; i = i + 256u) {
+        mx = max(mx, logits[base + i]);
+    }
+    red[lid.x] = mx;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (lid.x < stride) { red[lid.x] = max(red[lid.x], red[lid.x + stride]); }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    if (lid.x == 0u) { max_shared = red[0]; }
+    workgroupBarrier();
+
+    var sum = 0.0;
+    for (var i = lid.x; i < params.vocab; i = i + 256u) {
+        sum = sum + exp(logits[base + i] - max_shared);
+    }
+    red[lid.x] = sum;
+    workgroupBarrier();
+    stride = 128u;
+    while (stride > 0u) {
+        if (lid.x < stride) { red[lid.x] = red[lid.x] + red[lid.x + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    if (lid.x == 0u) {
+        stats[row * 2u] = max_shared;
+        stats[row * 2u + 1u] = 1.0 / red[0];
+    }
+}
+"#;
+
 const LOSS_GRAD_WGSL: &str = r#"
 struct Params {
     batch_size: u32,
@@ -184,6 +239,7 @@ struct Params {
 @group(0) @binding(0) var<storage, read> logits: array<f32>;
 @group(0) @binding(1) var<storage, read> targets: array<u32>;
 @group(0) @binding(2) var<storage, read_write> grad_input: array<f32>;
+@group(0) @binding(3) var<storage, read> stats: array<f32>;
 
 var<immediate> params: Params;
 
@@ -200,26 +256,40 @@ fn loss_grad(
         return;
     }
     let row_offset = row * params.vocab_size;
-
-    var max_val: f32 = logits[row_offset];
-    for (var i: u32 = 1u; i < params.vocab_size; i = i + 1u) {
-        let val = logits[row_offset + i];
-        if (val > max_val) {
-            max_val = val;
-        }
-    }
-
-    var sum_exp: f32 = 0.0;
-    for (var i: u32 = 0u; i < params.vocab_size; i = i + 1u) {
-        sum_exp = sum_exp + exp(logits[row_offset + i] - max_val);
-    }
-
-    let prob = exp(logits[row_offset + col] - max_val) / sum_exp;
+    let mx = stats[row * 2u];
+    let inv_sum = stats[row * 2u + 1u];
+    let prob = exp(logits[row_offset + col] - mx) * inv_sum;
     let target_idx = targets[row];
     let is_target = select(0.0, 1.0, col == target_idx);
     grad_input[row_offset + col] = (prob - is_target) / f32(params.batch_size);
 }
 "#;
+
+/// Wall-clock split of one profiling backward pass. Times include the
+/// per-op submit/poll overhead, so they compare products against each other
+/// rather than predicting a normal step exactly.
+#[derive(Debug, Clone, Default)]
+pub struct BackwardSplit {
+    pub da_ms: f64,
+    pub dw_ms: f64,
+    pub other_ms: f64,
+    pub da_calls: usize,
+    pub dw_calls: usize,
+    pub other_calls: usize,
+    /// `(label, ms, calls)` for each non-MatMul node category.
+    pub by_kind: Vec<(&'static str, f64, usize)>,
+}
+
+impl BackwardSplit {
+    fn add_kind(&mut self, label: &'static str, ms: f64) {
+        if let Some(entry) = self.by_kind.iter_mut().find(|e| e.0 == label) {
+            entry.1 += ms;
+            entry.2 += 1;
+        } else {
+            self.by_kind.push((label, ms, 1));
+        }
+    }
+}
 
 pub struct BackwardPass {
     device: Arc<Device>,
@@ -230,6 +300,12 @@ pub struct BackwardPass {
     matmul_grad_a_layout: wgpu::BindGroupLayout,
     matmul_grad_b_pipeline: wgpu::ComputePipeline,
     matmul_grad_b_layout: wgpu::BindGroupLayout,
+    /// 4x4-register-blocked products for the MatMul node. Forward stays on the
+    /// 2x2 `MatMulOp`; backward is where the blocked kernel is measured.
+    sgemm: Sgemm4Op,
+    /// Packed ternary product for dA when the weight parameter has a packed
+    /// view. dW never needs the weights, so it stays on `sgemm`.
+    ternary: crate::compute::kernels::ternary_matmul::TernaryMatMulOp,
     softmax_grad_pipeline: wgpu::ComputePipeline,
     softmax_grad_layout: wgpu::BindGroupLayout,
     relu_grad_pipeline: wgpu::ComputePipeline,
@@ -238,6 +314,8 @@ pub struct BackwardPass {
     rmsnorm_grad_layout: wgpu::BindGroupLayout,
     loss_grad_pipeline: wgpu::ComputePipeline,
     loss_grad_layout: wgpu::BindGroupLayout,
+    loss_stats_pipeline: wgpu::ComputePipeline,
+    loss_stats_layout: wgpu::BindGroupLayout,
     /// Transformer ops (RoPE, attention, SwiGLU, GQA, norms) added for the GPU
     /// training loop. Constructing them here keeps one set of pipelines per
     /// model, and the graph arms below just dispatch.
@@ -246,9 +324,17 @@ pub struct BackwardPass {
 
 impl BackwardPass {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
-        tracing::info!(event = "creating_backwardpass_gradient_pipelines", "Creating BackwardPass gradient pipelines");
+        tracing::info!(
+            event = "creating_backwardpass_gradient_pipelines",
+            "Creating BackwardPass gradient pipelines"
+        );
 
+        crate::compute::profile::init(&device);
         let elementwise = ElementWiseOp::new(&device, &queue);
+        let sgemm = Sgemm4Op::new(&device, &queue).expect("SGEMM4 pipelines");
+        let ternary =
+            crate::compute::kernels::ternary_matmul::TernaryMatMulOp::new(&device, &queue)
+                .expect("packed ternary pipelines");
 
         let matmul_grad_a_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MatMul Grad A Shader"),
@@ -278,6 +364,11 @@ impl BackwardPass {
         let loss_grad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Loss Grad Shader"),
             source: wgpu::ShaderSource::Wgsl(LOSS_GRAD_WGSL.into()),
+        });
+
+        let loss_stats_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Loss Stats Shader"),
+            source: wgpu::ShaderSource::Wgsl(LOSS_STATS_WGSL.into()),
         });
 
         let read_entry = wgpu::BindGroupLayoutEntry {
@@ -324,76 +415,86 @@ impl BackwardPass {
             count: None,
         };
 
-        let matmul_grad_a_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("MatMul Grad A Layout"),
-            entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
-        });
+        let matmul_grad_a_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("MatMul Grad A Layout"),
+                entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
+            });
 
-        let matmul_grad_a_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("MatMul Grad A Pipeline Layout"),
-            bind_group_layouts: &[Some(&matmul_grad_a_layout)],
-            immediate_size: 12,
-        });
+        let matmul_grad_a_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("MatMul Grad A Pipeline Layout"),
+                bind_group_layouts: &[Some(&matmul_grad_a_layout)],
+                immediate_size: 12,
+            });
 
-        let matmul_grad_a_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MatMul Grad A Pipeline"),
-            layout: Some(&matmul_grad_a_pipeline_layout),
-            module: &matmul_grad_a_shader,
-            entry_point: Some("matmul_grad_a"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let matmul_grad_a_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MatMul Grad A Pipeline"),
+                layout: Some(&matmul_grad_a_pipeline_layout),
+                module: &matmul_grad_a_shader,
+                entry_point: Some("matmul_grad_a"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
-        let matmul_grad_b_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("MatMul Grad B Layout"),
-            entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
-        });
+        let matmul_grad_b_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("MatMul Grad B Layout"),
+                entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
+            });
 
-        let matmul_grad_b_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("MatMul Grad B Pipeline Layout"),
-            bind_group_layouts: &[Some(&matmul_grad_b_layout)],
-            immediate_size: 12,
-        });
+        let matmul_grad_b_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("MatMul Grad B Pipeline Layout"),
+                bind_group_layouts: &[Some(&matmul_grad_b_layout)],
+                immediate_size: 12,
+            });
 
-        let matmul_grad_b_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MatMul Grad B Pipeline"),
-            layout: Some(&matmul_grad_b_pipeline_layout),
-            module: &matmul_grad_b_shader,
-            entry_point: Some("matmul_grad_b"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let matmul_grad_b_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MatMul Grad B Pipeline"),
+                layout: Some(&matmul_grad_b_pipeline_layout),
+                module: &matmul_grad_b_shader,
+                entry_point: Some("matmul_grad_b"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
-        let softmax_grad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Softmax Grad Layout"),
-            entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
-        });
+        let softmax_grad_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Softmax Grad Layout"),
+                entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
+            });
 
-        let softmax_grad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Softmax Grad Pipeline Layout"),
-            bind_group_layouts: &[Some(&softmax_grad_layout)],
-            immediate_size: 8,
-        });
+        let softmax_grad_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Softmax Grad Pipeline Layout"),
+                bind_group_layouts: &[Some(&softmax_grad_layout)],
+                immediate_size: 8,
+            });
 
-        let softmax_grad_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Softmax Grad Pipeline"),
-            layout: Some(&softmax_grad_pipeline_layout),
-            module: &softmax_grad_shader,
-            entry_point: Some("softmax_grad"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let softmax_grad_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Softmax Grad Pipeline"),
+                layout: Some(&softmax_grad_pipeline_layout),
+                module: &softmax_grad_shader,
+                entry_point: Some("softmax_grad"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
 
         let relu_grad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ReLU Grad Layout"),
             entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
         });
 
-        let relu_grad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ReLU Grad Pipeline Layout"),
-            bind_group_layouts: &[Some(&relu_grad_layout)],
-            immediate_size: 0,
-        });
+        let relu_grad_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ReLU Grad Pipeline Layout"),
+                bind_group_layouts: &[Some(&relu_grad_layout)],
+                immediate_size: 0,
+            });
 
         let relu_grad_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("ReLU Grad Pipeline"),
@@ -404,54 +505,104 @@ impl BackwardPass {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        let rmsnorm_grad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("RmsNorm Grad Layout"),
-            entries: &[
-                read_entry.clone(),
-                read_entry_b.clone(),
-                // `grad_output` is read-only in RMSNORM_GRAD_WGSL; only the
-                // fourth binding (grad_input) is written. Using the shared
-                // read-write entry here fails pipeline validation, which is
-                // why this pipeline had never been created by a test.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let rmsnorm_grad_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("RmsNorm Grad Layout"),
+                entries: &[
+                    read_entry.clone(),
+                    read_entry_b.clone(),
+                    // `grad_output` is read-only in RMSNORM_GRAD_WGSL; only the
+                    // fourth binding (grad_input) is written. Using the shared
+                    // read-write entry here fails pipeline validation, which is
+                    // why this pipeline had never been created by a test.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                rmsnorm_read_c,
-            ],
-        });
+                    rmsnorm_read_c,
+                ],
+            });
 
-        let rmsnorm_grad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("RmsNorm Grad Pipeline Layout"),
-            bind_group_layouts: &[Some(&rmsnorm_grad_layout)],
-            immediate_size: 16,
-        });
+        let rmsnorm_grad_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("RmsNorm Grad Pipeline Layout"),
+                bind_group_layouts: &[Some(&rmsnorm_grad_layout)],
+                immediate_size: 16,
+            });
 
-        let rmsnorm_grad_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("RmsNorm Grad Pipeline"),
-            layout: Some(&rmsnorm_grad_pipeline_layout),
-            module: &rmsnorm_grad_shader,
-            entry_point: Some("rmsnorm_grad"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let rmsnorm_grad_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("RmsNorm Grad Pipeline"),
+                layout: Some(&rmsnorm_grad_pipeline_layout),
+                module: &rmsnorm_grad_shader,
+                entry_point: Some("rmsnorm_grad"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
+
+        let read_entry_3 = wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
 
         let loss_grad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Loss Grad Layout"),
-            entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone()],
+            entries: &[
+                read_entry.clone(),
+                read_entry_b.clone(),
+                rw_entry.clone(),
+                read_entry_3,
+            ],
         });
 
-        let loss_grad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Loss Grad Pipeline Layout"),
-            bind_group_layouts: &[Some(&loss_grad_layout)],
-            immediate_size: 16,
+        let rw_entry_1 = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let loss_stats_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Loss Stats Layout"),
+            entries: &[read_entry.clone(), rw_entry_1],
         });
+        let loss_stats_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Loss Stats Pipeline Layout"),
+                bind_group_layouts: &[Some(&loss_stats_layout)],
+                immediate_size: 16,
+            });
+        let loss_stats_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Loss Stats Pipeline"),
+                layout: Some(&loss_stats_pipeline_layout),
+                module: &loss_stats_shader,
+                entry_point: Some("loss_stats"),
+                cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            });
+
+        let loss_grad_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Loss Grad Pipeline Layout"),
+                bind_group_layouts: &[Some(&loss_grad_layout)],
+                immediate_size: 16,
+            });
 
         let loss_grad_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Loss Grad Pipeline"),
@@ -462,7 +613,10 @@ impl BackwardPass {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::info!(event = "backwardpass_all_gradient_pipelines_created", "BackwardPass: all gradient pipelines created");
+        tracing::info!(
+            event = "backwardpass_all_gradient_pipelines_created",
+            "BackwardPass: all gradient pipelines created"
+        );
 
         let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
 
@@ -474,6 +628,8 @@ impl BackwardPass {
             matmul_grad_a_layout,
             matmul_grad_b_pipeline,
             matmul_grad_b_layout,
+            sgemm,
+            ternary,
             softmax_grad_pipeline,
             softmax_grad_layout,
             relu_grad_pipeline,
@@ -482,6 +638,8 @@ impl BackwardPass {
             rmsnorm_grad_layout,
             loss_grad_pipeline,
             loss_grad_layout,
+            loss_stats_pipeline,
+            loss_stats_layout,
             ops,
         }
     }
@@ -492,12 +650,17 @@ impl BackwardPass {
         encoder: &mut wgpu::CommandEncoder,
         loss_id: NodeId,
     ) -> Result<()> {
-        tracing::info!(event = "backwardpass_run_starting_from_loss_node", "BackwardPass::run starting from loss node {:?}", loss_id);
+        tracing::info!(
+            event = "backwardpass_run_starting_from_loss_node",
+            "BackwardPass::run starting from loss node {:?}",
+            loss_id
+        );
 
         graph.zero_all_grads(encoder)?;
 
-        let loss_node = graph.get_node(loss_id)
-            .ok_or_else(|| FerrisResError::Device(format!("loss node {:?} not found in graph", loss_id)))?;
+        let loss_node = graph.get_node(loss_id).ok_or_else(|| {
+            FerrisResError::Device(format!("loss node {:?} not found in graph", loss_id))
+        })?;
 
         self.elementwise.dispatch_scale(
             encoder,
@@ -510,7 +673,8 @@ impl BackwardPass {
         // Walk the full tape in reverse topological order.
         // The tape is recorded in forward (topological) order, so reversing it
         // gives the correct gradient accumulation order for backprop.
-        let tape_snapshot: Vec<(NodeId, NodeKind, Vec<NodeId>)> = graph.tape()
+        let tape_snapshot: Vec<(NodeId, NodeKind, Vec<NodeId>)> = graph
+            .tape()
             .iter()
             .map(|e| (e.output_id(), e.op().clone(), e.inputs().to_vec()))
             .collect();
@@ -519,22 +683,226 @@ impl BackwardPass {
             self.backward_entry(graph, encoder, *output_id, op, inputs)?;
         }
 
-        tracing::info!(event = "backwardpass_run_complete", "BackwardPass::run complete");
+        tracing::info!(
+            event = "backwardpass_run_complete",
+            "BackwardPass::run complete"
+        );
+        Ok(())
+    }
+
+    /// Profile one backward pass by submitting each product separately and
+    /// waiting for it, so `dA` and `dW` are attributed rather than summed.
+    ///
+    /// This is deliberately slow (one submit/poll per op) and is only used on
+    /// the first step when `FERRISRES_PROFILE_BWD_SPLIT` is set. It computes the
+    /// same gradients as [`Self::run`].
+    pub fn profile_split(
+        &self,
+        graph: &mut ComputationGraph,
+        loss_id: NodeId,
+    ) -> Result<BackwardSplit> {
+        let mut stats = BackwardSplit::default();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bwd_split_zero"),
+            });
+        graph.zero_all_grads(&mut enc)?;
+        let loss_node = graph
+            .get_node(loss_id)
+            .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", loss_id)))?;
+        self.elementwise.dispatch_scale(
+            &mut enc,
+            &loss_node.grad,
+            &loss_node.grad,
+            1.0,
+            loss_node.buf.size() as u32 / std::mem::size_of::<f32>() as u32,
+        )?;
+        self.queue.submit(std::iter::once(enc.finish()));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+        let tape_snapshot: Vec<(NodeId, NodeKind, Vec<NodeId>)> = graph
+            .tape()
+            .iter()
+            .map(|e| (e.output_id(), e.op().clone(), e.inputs().to_vec()))
+            .collect();
+        for (output_id, op, inputs) in tape_snapshot.iter().rev() {
+            match op {
+                NodeKind::MatMul { m, k, n } => {
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bwd_split_da"),
+                            });
+                    let t = std::time::Instant::now();
+                    self.matmul_grad_a(
+                        graph, &mut enc, *output_id, inputs[0], inputs[1], *m, *n, *k,
+                    )?;
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                    stats.da_ms += t.elapsed().as_secs_f64() * 1e3;
+                    stats.da_calls += 1;
+
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bwd_split_dw"),
+                            });
+                    let t = std::time::Instant::now();
+                    self.matmul_grad_b(
+                        graph, &mut enc, inputs[0], inputs[1], *output_id, *m, *k, *n,
+                    )?;
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                    stats.dw_ms += t.elapsed().as_secs_f64() * 1e3;
+                    stats.dw_calls += 1;
+                }
+                _ => {
+                    let label = match op {
+                        NodeKind::Attention { .. } => "attention",
+                        NodeKind::RmsNormNoScale { .. } => "rmsnorm",
+                        NodeKind::MulBroadcast { .. } => "mul_broadcast",
+                        NodeKind::Add { .. } => "add",
+                        NodeKind::Rope { .. } => "rope",
+                        NodeKind::GqaExpand { .. } => "gqa",
+                        NodeKind::SiluMul { .. } => "silu",
+                        NodeKind::LayerScale { .. } => "layer_scale",
+                        NodeKind::EmbeddingGather { .. } => "embedding",
+                        NodeKind::Loss { .. } => "loss",
+                        NodeKind::Scale { .. } => "scale",
+                        _ => "other",
+                    };
+                    let mut enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("bwd_split_other"),
+                            });
+                    let t = std::time::Instant::now();
+                    self.backward_entry(graph, &mut enc, *output_id, op, inputs)?;
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    stats.other_ms += ms;
+                    stats.other_calls += 1;
+                    stats.add_kind(label, ms);
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Backpropagate from an explicit seed gradient on `output_id` instead of
+    /// from a scalar loss. Used by visit-level checkpointing: a rebuilt visit
+    /// is seeded with `dL/dx_out` from the next visit.
+    ///
+    /// Unlike [`Self::run`], this does **not** zero any gradient: the parameter
+    /// gradients already hold the contributions from later visits and must be
+    /// accumulated into, and the newly rebuilt nodes' buffers start at zero.
+    pub fn run_seeded(
+        &self,
+        graph: &mut ComputationGraph,
+        encoder: &mut wgpu::CommandEncoder,
+        output_id: NodeId,
+        seed: &GpuBuffer,
+    ) -> Result<()> {
+        let output = graph
+            .get_node(output_id)
+            .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", output_id)))?;
+        let grad = output.grad().buffer().clone();
+        let grad_size = output.grad().size();
+        let seed_buf = seed.buffer().clone();
+        let seed_size = seed.size();
+        let copy = grad_size.min(seed_size);
+        encoder.copy_buffer_to_buffer(&seed_buf, 0, &grad, 0, copy as u64);
+
+        let tape_snapshot: Vec<(NodeId, NodeKind, Vec<NodeId>)> = graph
+            .tape()
+            .iter()
+            .map(|e| (e.output_id(), e.op().clone(), e.inputs().to_vec()))
+            .collect();
+        for (id, op, inputs) in tape_snapshot.iter().rev() {
+            self.backward_entry(graph, encoder, *id, op, inputs)?;
+        }
         Ok(())
     }
 
     fn node_buf_info(graph: &ComputationGraph, id: NodeId) -> Result<(wgpu::Buffer, usize)> {
-        let node = graph.get_node(id).ok_or_else(|| {
-            FerrisResError::Device(format!("node {:?} not found", id))
-        })?;
+        let node = graph
+            .get_node(id)
+            .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", id)))?;
         Ok((node.buf.buffer().clone(), node.buf.size()))
     }
 
     fn node_grad_info(graph: &ComputationGraph, id: NodeId) -> Result<(wgpu::Buffer, usize)> {
-        let node = graph.get_node(id).ok_or_else(|| {
-            FerrisResError::Device(format!("node {:?} not found", id))
-        })?;
+        let node = graph
+            .get_node(id)
+            .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", id)))?;
         Ok((node.grad.buffer().clone(), node.grad.size()))
+    }
+
+    /// dA[m,k] = dC[m,n] . W[k,n]^T. Kept separate from dW so the profiling
+    /// path can time the two products independently.
+    fn matmul_grad_a(
+        &self,
+        graph: &ComputationGraph,
+        encoder: &mut wgpu::CommandEncoder,
+        output_id: NodeId,
+        a_id: NodeId,
+        b_id: NodeId,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
+        let (a_grad, a_grad_size) = Self::node_grad_info(graph, a_id)?;
+        let (b_buf, b_size) = Self::node_buf_info(graph, b_id)?;
+        let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
+        let a_grad_ref = GpuBuffer::from_existing(a_grad, a_grad_size);
+        if let Some(packed) = graph.packed_weight(b_id) {
+            // Packed dA: reduction is the weight's column dimension, output is
+            // its row dimension; the stored tensor is `[out, in]` here because
+            // the f32 trainer stores every linear as `[in, out]` and dA needs
+            // its transpose.
+            return self.ternary.dispatch_grouped_nt(
+                encoder,
+                &packed.packed,
+                &packed.scales,
+                &grad_ref,
+                &a_grad_ref,
+                m,
+                n,
+                k,
+                packed.rows,
+                packed.cols,
+                packed.group_size,
+            );
+        }
+        let b_ref = GpuBuffer::from_existing(b_buf, b_size);
+        self.sgemm
+            .dispatch_nt(encoder, &grad_ref, &b_ref, &a_grad_ref, m, n, k)
+    }
+
+    /// dW[k,n] = A[m,k]^T . dC[m,n]: the reduction runs over rows of both
+    /// operands, which the TN product handles.
+    fn matmul_grad_b(
+        &self,
+        graph: &ComputationGraph,
+        encoder: &mut wgpu::CommandEncoder,
+        a_id: NodeId,
+        b_id: NodeId,
+        output_id: NodeId,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
+        let (a_buf, a_size) = Self::node_buf_info(graph, a_id)?;
+        let (b_grad, b_grad_size) = Self::node_grad_info(graph, b_id)?;
+        let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
+        let a_ref = GpuBuffer::from_existing(a_buf, a_size);
+        let b_grad_ref = GpuBuffer::from_existing(b_grad, b_grad_size);
+        self.sgemm
+            .dispatch_tn(encoder, &a_ref, &grad_ref, &b_grad_ref, m, k, n)
     }
 
     fn backward_entry(
@@ -547,64 +915,8 @@ impl BackwardPass {
     ) -> Result<()> {
         match op {
             NodeKind::MatMul { m, k, n } => {
-                let a_id = inputs[0];
-                let b_id = inputs[1];
-
-                let (grad_buf, _grad_size) = Self::node_grad_info(graph, output_id)?;
-                let (a_buf, _) = Self::node_buf_info(graph, a_id)?;
-                let (a_grad, _) = Self::node_grad_info(graph, a_id)?;
-                let (b_buf, _) = Self::node_buf_info(graph, b_id)?;
-                let (b_grad, _) = Self::node_grad_info(graph, b_id)?;
-
-                // 8x8 workgroup: `gid.y` is the column, so a 1-D 64-thread
-                // group left every column but 0 unwritten.
-                let wg_x = (*m + 7) / 8;
-                let wg_y = (*k + 7) / 8;
-
-                let bg_a = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("MatMul Grad A Bind Group"),
-                    layout: &self.matmul_grad_a_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: grad_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: b_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: a_grad.as_entire_binding() },
-                    ],
-                });
-
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("MatMul Grad A"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.matmul_grad_a_pipeline);
-                pass.set_bind_group(0, &bg_a, &[]);
-                pass.set_immediates(0, &[m.to_le_bytes(), k.to_le_bytes(), n.to_le_bytes()].concat());
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-                drop(pass);
-
-                let wg_x_b = (*k + 7) / 8;
-                let wg_y_b = (*n + 7) / 8;
-
-                let bg_b = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("MatMul Grad B Bind Group"),
-                    layout: &self.matmul_grad_b_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: a_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: grad_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: b_grad.as_entire_binding() },
-                    ],
-                });
-
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("MatMul Grad B"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.matmul_grad_b_pipeline);
-                pass.set_bind_group(0, &bg_b, &[]);
-                pass.set_immediates(0, &[m.to_le_bytes(), k.to_le_bytes(), n.to_le_bytes()].concat());
-                pass.dispatch_workgroups(wg_x_b, wg_y_b, 1);
-                drop(pass);
-
-                tracing::debug!(event = "backward_matmul_grad_done_m_k", "Backward: matmul grad done M={} K={} N={}", m, k, n);
+                self.matmul_grad_a(graph, encoder, output_id, inputs[0], inputs[1], *m, *n, *k)?;
+                self.matmul_grad_b(graph, encoder, inputs[0], inputs[1], output_id, *m, *k, *n)?;
             }
 
             NodeKind::Add { numel } => {
@@ -619,10 +931,26 @@ impl BackwardPass {
                 let a_grad_ref = GpuBuffer::from_existing(a_grad, a_grad_size);
                 let b_grad_ref = GpuBuffer::from_existing(b_grad, b_grad_size);
 
-                self.elementwise.dispatch_add(encoder, &a_grad_ref, &grad_ref, &a_grad_ref, *numel)?;
-                self.elementwise.dispatch_add(encoder, &b_grad_ref, &grad_ref, &b_grad_ref, *numel)?;
+                self.elementwise.dispatch_add(
+                    encoder,
+                    &a_grad_ref,
+                    &grad_ref,
+                    &a_grad_ref,
+                    *numel,
+                )?;
+                self.elementwise.dispatch_add(
+                    encoder,
+                    &b_grad_ref,
+                    &grad_ref,
+                    &b_grad_ref,
+                    *numel,
+                )?;
 
-                tracing::debug!(event = "backward_add_grad_numel", "Backward: add grad numel={}", numel);
+                tracing::debug!(
+                    event = "backward_add_grad_numel",
+                    "Backward: add grad numel={}",
+                    numel
+                );
             }
 
             NodeKind::Scale { scale, numel } => {
@@ -635,10 +963,22 @@ impl BackwardPass {
                 let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
                 let input_grad_ref = GpuBuffer::from_existing(input_grad, input_grad_size);
 
-                self.elementwise.dispatch_scale(encoder, &grad_ref, &temp, *scale, *numel)?;
-                self.elementwise.dispatch_add(encoder, &input_grad_ref, &temp, &input_grad_ref, *numel)?;
+                self.elementwise
+                    .dispatch_scale(encoder, &grad_ref, &temp, *scale, *numel)?;
+                self.elementwise.dispatch_add(
+                    encoder,
+                    &input_grad_ref,
+                    &temp,
+                    &input_grad_ref,
+                    *numel,
+                )?;
 
-                tracing::debug!(event = "backward_scale_grad_scale_numel", "Backward: scale grad scale={} numel={}", scale, numel);
+                tracing::debug!(
+                    event = "backward_scale_grad_scale_numel",
+                    "Backward: scale grad scale={} numel={}",
+                    scale,
+                    numel
+                );
             }
 
             NodeKind::ReLU { numel } => {
@@ -658,22 +998,37 @@ impl BackwardPass {
                     label: Some("ReLU Grad Bind Group"),
                     layout: &self.relu_grad_layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: input_buf_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: grad_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: input_grad_ref.buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: input_buf_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: grad_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: input_grad_ref.buffer().as_entire_binding(),
+                        },
                     ],
                 });
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ReLU Grad"),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_relu_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.relu_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(wg, 1, 1);
                 drop(pass);
 
-                tracing::debug!(event = "backward_relu_grad_numel", "Backward: relu grad numel={}", numel);
+                tracing::debug!(
+                    event = "backward_relu_grad_numel",
+                    "Backward: relu grad numel={}",
+                    numel
+                );
             }
 
             NodeKind::Softmax { rows, cols } => {
@@ -694,15 +1049,26 @@ impl BackwardPass {
                     label: Some("Softmax Grad Bind Group"),
                     layout: &self.softmax_grad_layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: output_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: grad_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: input_grad_ref.buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: output_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: grad_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: input_grad_ref.buffer().as_entire_binding(),
+                        },
                     ],
                 });
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Softmax Grad"),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_softmax_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.softmax_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
@@ -710,7 +1076,12 @@ impl BackwardPass {
                 pass.dispatch_workgroups(gx, gy, 1);
                 drop(pass);
 
-                tracing::debug!(event = "backward_softmax_grad_rows_cols", "Backward: softmax grad rows={} cols={}", rows, cols);
+                tracing::debug!(
+                    event = "backward_softmax_grad_rows_cols",
+                    "Backward: softmax grad rows={} cols={}",
+                    rows,
+                    cols
+                );
             }
 
             NodeKind::RmsNorm { hidden_dim, eps: _ } => {
@@ -732,33 +1103,59 @@ impl BackwardPass {
                     label: Some("RmsNorm Grad Bind Group"),
                     layout: &self.rmsnorm_grad_layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: input_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: output_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: grad_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: input_grad_ref.buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: input_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: output_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: grad_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: input_grad_ref.buffer().as_entire_binding(),
+                        },
                     ],
                 });
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("RmsNorm Grad"),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_rmsnorm_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.rmsnorm_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
                 let eps_bytes = 1e-5_f32.to_le_bytes();
-                pass.set_immediates(0, &[
-                    hidden_dim.to_le_bytes(),
-                    eps_bytes,
-                    0u32.to_le_bytes(),
-                    0u32.to_le_bytes(),
-                ].concat());
+                pass.set_immediates(
+                    0,
+                    &[
+                        hidden_dim.to_le_bytes(),
+                        eps_bytes,
+                        0u32.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                    ]
+                    .concat(),
+                );
                 pass.dispatch_workgroups(wg, 1, 1);
                 drop(pass);
 
-                tracing::debug!(event = "backward_rmsnorm_grad_hidden_dim", "Backward: rmsnorm grad hidden_dim={}", hidden_dim);
+                tracing::debug!(
+                    event = "backward_rmsnorm_grad_hidden_dim",
+                    "Backward: rmsnorm grad hidden_dim={}",
+                    hidden_dim
+                );
             }
 
-            NodeKind::Linear { in_features, out_features, has_bias } => {
+            NodeKind::Linear {
+                in_features,
+                out_features,
+                has_bias,
+            } => {
                 let input_id = inputs[0];
                 let weight_id = inputs[1];
                 let bias_id = if *has_bias { Some(inputs[2]) } else { None };
@@ -769,27 +1166,60 @@ impl BackwardPass {
                 let (input_grad, input_grad_size) = Self::node_grad_info(graph, input_id)?;
                 let (weight_grad, weight_grad_size) = Self::node_grad_info(graph, weight_id)?;
 
-                let batch_m = grad_size as u32 / (*out_features * std::mem::size_of::<f32>() as u32);
+                let batch_m =
+                    grad_size as u32 / (*out_features * std::mem::size_of::<f32>() as u32);
 
                 let grad_ref = GpuBuffer::from_existing(grad_buf, grad_size);
                 let input_ref = GpuBuffer::from_existing(input_buf, input_size(graph, input_id)?);
-                let weight_ref = GpuBuffer::from_existing(weight_buf, input_size(graph, weight_id)?);
+                let weight_ref =
+                    GpuBuffer::from_existing(weight_buf, input_size(graph, weight_id)?);
                 let input_grad_ref = GpuBuffer::from_existing(input_grad, input_grad_size);
                 let weight_grad_ref = GpuBuffer::from_existing(weight_grad, weight_grad_size);
 
-                self.dispatch_matmul_grad_a(encoder, &grad_ref, &weight_ref, &input_grad_ref, batch_m, *out_features, *in_features)?;
-                self.dispatch_matmul_grad_b(encoder, &input_ref, &grad_ref, &weight_grad_ref, batch_m, *in_features, *out_features)?;
+                self.dispatch_matmul_grad_a(
+                    encoder,
+                    &grad_ref,
+                    &weight_ref,
+                    &input_grad_ref,
+                    batch_m,
+                    *out_features,
+                    *in_features,
+                )?;
+                self.dispatch_matmul_grad_b(
+                    encoder,
+                    &input_ref,
+                    &grad_ref,
+                    &weight_grad_ref,
+                    batch_m,
+                    *in_features,
+                    *out_features,
+                )?;
 
                 if let Some(bid) = bias_id {
                     let (bias_grad, bias_grad_size) = Self::node_grad_info(graph, bid)?;
                     let bias_grad_ref = GpuBuffer::from_existing(bias_grad, bias_grad_size);
-                    self.dispatch_bias_grad_sum(encoder, &grad_ref, &bias_grad_ref, batch_m, *out_features)?;
+                    self.dispatch_bias_grad_sum(
+                        encoder,
+                        &grad_ref,
+                        &bias_grad_ref,
+                        batch_m,
+                        *out_features,
+                    )?;
                 }
 
-                tracing::debug!(event = "backward_linear_grad_in_out_has", "Backward: linear grad in={} out={} has_bias={}", in_features, out_features, has_bias);
+                tracing::debug!(
+                    event = "backward_linear_grad_in_out_has",
+                    "Backward: linear grad in={} out={} has_bias={}",
+                    in_features,
+                    out_features,
+                    has_bias
+                );
             }
 
-            NodeKind::Loss { batch_size, vocab_size } => {
+            NodeKind::Loss {
+                batch_size,
+                vocab_size,
+            } => {
                 let logits_id = inputs[0];
                 let targets_id = inputs[1];
 
@@ -803,36 +1233,104 @@ impl BackwardPass {
                 let logits_ref = GpuBuffer::from_existing(logits_buf, logits_size);
                 let targets_ref = GpuBuffer::from_existing(targets_buf, targets_size);
                 let logits_grad_ref = GpuBuffer::from_existing(logits_grad, logits_grad_size);
+                let stats = GpuBuffer::new(
+                    &self.device,
+                    (*batch_size as usize) * 2 * std::mem::size_of::<f32>(),
+                    Some("loss_softmax_stats"),
+                )?;
+
+                // Pass 1: one workgroup per row computes max and 1/sum(exp).
+                let stats_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Loss Stats Bind Group"),
+                    layout: &self.loss_stats_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: logits_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: stats.buffer().as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Loss Stats"),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_loss_stats", (0, 0, 0), false),
+                    ),
+                });
+                pass.set_pipeline(&self.loss_stats_pipeline);
+                pass.set_bind_group(0, &stats_bg, &[]);
+                pass.set_immediates(
+                    0,
+                    &[
+                        vocab_size.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                    ]
+                    .concat(),
+                );
+                pass.dispatch_workgroups(*batch_size, 1, 1);
+                drop(pass);
 
                 let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Loss Grad Bind Group"),
                     layout: &self.loss_grad_layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: logits_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: targets_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: logits_grad_ref.buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: logits_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: targets_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: logits_grad_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: stats.buffer().as_entire_binding(),
+                        },
                     ],
                 });
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Loss Grad"),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_loss_grad", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&self.loss_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.set_immediates(0, &[
-                    batch_size.to_le_bytes(),
-                    vocab_size.to_le_bytes(),
-                    0u32.to_le_bytes(),
-                    0u32.to_le_bytes(),
-                ].concat());
+                pass.set_immediates(
+                    0,
+                    &[
+                        batch_size.to_le_bytes(),
+                        vocab_size.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                    ]
+                    .concat(),
+                );
                 pass.dispatch_workgroups(gx, gy, 1);
                 drop(pass);
 
-                tracing::debug!(event = "backward_loss_grad_batch_vocab", "Backward: loss grad batch={} vocab={}", batch_size, vocab_size);
+                tracing::debug!(
+                    event = "backward_loss_grad_batch_vocab",
+                    "Backward: loss grad batch={} vocab={}",
+                    batch_size,
+                    vocab_size
+                );
             }
 
-            NodeKind::Embedding { vocab_size, hidden_dim } => {
+            NodeKind::Embedding {
+                vocab_size,
+                hidden_dim,
+            } => {
                 let token_ids_id = inputs[0];
 
                 let (grad_buf, grad_size) = Self::node_grad_info(graph, output_id)?;
@@ -868,10 +1366,12 @@ impl BackwardPass {
                     }
                 "#;
 
-                let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("Embedding Grad Scatter Shader"),
-                    source: wgpu::ShaderSource::Wgsl(emb_grad_wgsl.into()),
-                });
+                let shader = self
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("Embedding Grad Scatter Shader"),
+                        source: wgpu::ShaderSource::Wgsl(emb_grad_wgsl.into()),
+                    });
 
                 let emb_read = wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -906,60 +1406,93 @@ impl BackwardPass {
                     count: None,
                 };
 
-                let emb_grad_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("Embedding Grad Layout"),
-                    entries: &[emb_read, emb_read_b, emb_rw],
-                });
+                let emb_grad_layout =
+                    self.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("Embedding Grad Layout"),
+                            entries: &[emb_read, emb_read_b, emb_rw],
+                        });
 
-                let emb_grad_pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("Embedding Grad Pipeline Layout"),
-                    bind_group_layouts: &[Some(&emb_grad_layout)],
-                    immediate_size: 16,
-                });
+                let emb_grad_pipeline_layout =
+                    self.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("Embedding Grad Pipeline Layout"),
+                            bind_group_layouts: &[Some(&emb_grad_layout)],
+                            immediate_size: 16,
+                        });
 
-                let emb_grad_pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("Embedding Grad Pipeline"),
-                    layout: Some(&emb_grad_pipeline_layout),
-                    module: &shader,
-                    entry_point: Some("scatter"),
-                    cache: None,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                });
+                let emb_grad_pipeline =
+                    self.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("Embedding Grad Pipeline"),
+                            layout: Some(&emb_grad_pipeline_layout),
+                            module: &shader,
+                            entry_point: Some("scatter"),
+                            cache: None,
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        });
 
                 let wg = (seq_len + 255) / 256;
 
-                let grad_emb_size = (*vocab_size as usize) * (*hidden_dim as usize) * std::mem::size_of::<f32>();
-                let grad_emb = GpuBuffer::new(&self.device, grad_emb_size, Some("grad_embedding_table"))?;
+                let grad_emb_size =
+                    (*vocab_size as usize) * (*hidden_dim as usize) * std::mem::size_of::<f32>();
+                let grad_emb =
+                    GpuBuffer::new(&self.device, grad_emb_size, Some("grad_embedding_table"))?;
 
                 let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Embedding Grad Bind Group"),
                     layout: &emb_grad_layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: token_ids_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: grad_ref.buffer().as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: grad_emb.buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: token_ids_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: grad_ref.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: grad_emb.buffer().as_entire_binding(),
+                        },
                     ],
                 });
 
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("Embedding Grad Scatter"),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("bwd_embed_scatter", (0, 0, 0), false),
+                    ),
                 });
                 pass.set_pipeline(&emb_grad_pipeline);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.set_immediates(0, &[
-                    vocab_size.to_le_bytes(),
-                    hidden_dim.to_le_bytes(),
-                    seq_len.to_le_bytes(),
-                    0u32.to_le_bytes(),
-                ].concat());
+                pass.set_immediates(
+                    0,
+                    &[
+                        vocab_size.to_le_bytes(),
+                        hidden_dim.to_le_bytes(),
+                        seq_len.to_le_bytes(),
+                        0u32.to_le_bytes(),
+                    ]
+                    .concat(),
+                );
                 pass.dispatch_workgroups(wg, 1, 1);
                 drop(pass);
 
-                tracing::debug!(event = "backward_embedding_grad_vocab_dim_seq", "Backward: embedding grad vocab={} dim={} seq={}", vocab_size, hidden_dim, seq_len);
+                tracing::debug!(
+                    event = "backward_embedding_grad_vocab_dim_seq",
+                    "Backward: embedding grad vocab={} dim={} seq={}",
+                    vocab_size,
+                    hidden_dim,
+                    seq_len
+                );
             }
 
-            NodeKind::BlockSummaryCrossAttn { num_queries, hidden_dim, block_size } => {
+            NodeKind::BlockSummaryCrossAttn {
+                num_queries,
+                hidden_dim,
+                block_size,
+            } => {
                 // Block Summary backward: dispatch GPU backward shader to compute
                 // d_queries and d_tokens from d_output (upstream gradient).
                 let hd = *hidden_dim as usize;
@@ -979,8 +1512,12 @@ impl BackwardPass {
                         FerrisResError::Device("block_summary tokens node not found".to_string())
                     })?;
                     if t_node.grad.size() == 0 {
-                        t_node.grad = GpuBuffer::zeros(&self.device, &self.queue,
-                            tokens_grad_size, Some("bs_tokens_grad"))?;
+                        t_node.grad = GpuBuffer::zeros(
+                            &self.device,
+                            &self.queue,
+                            tokens_grad_size,
+                            Some("bs_tokens_grad"),
+                        )?;
                     }
                 }
 
@@ -989,8 +1526,12 @@ impl BackwardPass {
                         FerrisResError::Device("block_summary queries node not found".to_string())
                     })?;
                     if q_node.grad.size() == 0 {
-                        q_node.grad = GpuBuffer::zeros(&self.device, &self.queue,
-                            queries_grad_size, Some("bs_queries_grad"))?;
+                        q_node.grad = GpuBuffer::zeros(
+                            &self.device,
+                            &self.queue,
+                            queries_grad_size,
+                            Some("bs_queries_grad"),
+                        )?;
                     }
                 }
 
@@ -1037,12 +1578,17 @@ impl BackwardPass {
 
                 // Dispatch GPU backward pass
                 let gpu_op = crate::model::gemma_mapper::BlockSummaryGpuOp::new(
-                    self.device.clone(), self.queue.clone(),
-                    nq, hd, bs,
+                    self.device.clone(),
+                    self.queue.clone(),
+                    nq,
+                    hd,
+                    bs,
                 );
-                let mut bs_encoder = self.device.create_command_encoder(
-                    &wgpu::CommandEncoderDescriptor { label: Some("BlockSummary Backward") }
-                );
+                let mut bs_encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("BlockSummary Backward"),
+                        });
                 gpu_op.dispatch_backward(
                     &mut bs_encoder,
                     &d_output_gpu,
@@ -1053,7 +1599,13 @@ impl BackwardPass {
                 )?;
                 self.queue.submit(std::iter::once(bs_encoder.finish()));
 
-                tracing::debug!(event = "backward_block_summary_gpu_dispatch_nq", "Backward: block_summary GPU dispatch nq={} hd={} bs={}", nq, hd, bs);
+                tracing::debug!(
+                    event = "backward_block_summary_gpu_dispatch_nq",
+                    "Backward: block_summary GPU dispatch nq={} hd={} bs={}",
+                    nq,
+                    hd,
+                    bs
+                );
             }
 
             NodeKind::RmsNormNoScale { rows, dim, eps } => {
@@ -1064,7 +1616,8 @@ impl BackwardPass {
                 let dy = GpuBuffer::from_existing(dy, dy_size);
                 let x = GpuBuffer::from_existing(x, x_size);
                 let dx = GpuBuffer::from_existing(dx, dx_size);
-                self.ops.rmsnorm_backward(encoder, &dy, &x, &dx, *rows, *dim, *eps)?;
+                self.ops
+                    .rmsnorm_backward(encoder, &dy, &x, &dx, *rows, *dim, *eps)?;
             }
 
             NodeKind::MulBroadcast { rows, cols } => {
@@ -1106,7 +1659,13 @@ impl BackwardPass {
                 )?;
             }
 
-            NodeKind::Rope { seq, heads, head_dim, theta, offset } => {
+            NodeKind::Rope {
+                seq,
+                heads,
+                head_dim,
+                theta,
+                offset,
+            } => {
                 let input_id = inputs[0];
                 let (dx, dx_size) = Self::node_grad_info(graph, output_id)?;
                 let (dout, dout_size) = Self::node_grad_info(graph, input_id)?;
@@ -1122,7 +1681,12 @@ impl BackwardPass {
                 )?;
             }
 
-            NodeKind::GqaExpand { seq, heads, kv_heads, head_dim } => {
+            NodeKind::GqaExpand {
+                seq,
+                heads,
+                kv_heads,
+                head_dim,
+            } => {
                 let input_id = inputs[0];
                 let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
                 let (dkv, dkv_size) = Self::node_grad_info(graph, input_id)?;
@@ -1137,7 +1701,12 @@ impl BackwardPass {
                 )?;
             }
 
-            NodeKind::Attention { seq, heads, head_dim, scale } => {
+            NodeKind::Attention {
+                seq,
+                heads,
+                head_dim,
+                scale,
+            } => {
                 let (q_id, k_id, v_id) = (inputs[0], inputs[1], inputs[2]);
                 let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
                 let (q, q_size) = Self::node_buf_info(graph, q_id)?;
@@ -1154,8 +1723,10 @@ impl BackwardPass {
                     * (*seq as usize)
                     * (*seq as usize)
                     * std::mem::size_of::<f32>();
-                let probs = GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_probs"))?;
-                let ds = GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_ds"))?;
+                let probs =
+                    GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_probs"))?;
+                let ds =
+                    GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_ds"))?;
 
                 self.ops.attention_backward(
                     encoder,
@@ -1212,8 +1783,119 @@ impl BackwardPass {
                 )?;
             }
 
+            NodeKind::RowGather {
+                rows,
+                cols,
+                indices,
+            } => {
+                let input_id = inputs[0];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (dinput, dinput_size) = Self::node_grad_info(graph, input_id)?;
+                let idx = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(indices),
+                    Some("row_gather_bwd_indices"),
+                )?;
+                self.ops.row_gather_backward(
+                    encoder,
+                    &idx,
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dinput, dinput_size),
+                    *rows,
+                    *cols,
+                )?;
+            }
+
+            NodeKind::RowScatterScale {
+                rows,
+                cols,
+                indices,
+            } => {
+                let values_id = inputs[0];
+                let scale_id = inputs[1];
+                let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (values, values_size) = Self::node_buf_info(graph, values_id)?;
+                let (scale, scale_size) = Self::node_buf_info(graph, scale_id)?;
+                let (dvalues, dvalues_size) = Self::node_grad_info(graph, values_id)?;
+                let (dscale, dscale_size) = Self::node_grad_info(graph, scale_id)?;
+                let idx = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(indices),
+                    Some("row_scatter_bwd_indices"),
+                )?;
+                self.ops.row_scatter_scale_backward(
+                    encoder,
+                    &idx,
+                    &GpuBuffer::from_existing(values, values_size),
+                    &GpuBuffer::from_existing(scale, scale_size),
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    &GpuBuffer::from_existing(dvalues, dvalues_size),
+                    &GpuBuffer::from_existing(dscale, dscale_size),
+                    *rows,
+                    *cols,
+                )?;
+            }
+
+            NodeKind::RouterTop1 {
+                rows,
+                experts,
+                selected,
+                probs,
+            } => {
+                let logits_id = inputs[0];
+                let (dgate, dgate_size) = Self::node_grad_info(graph, output_id)?;
+                let (dlogits, dlogits_size) = Self::node_grad_info(graph, logits_id)?;
+                let probs_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(probs),
+                    Some("router_top1_probs"),
+                )?;
+                let selected_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(selected),
+                    Some("router_top1_selected"),
+                )?;
+                self.ops.router_top1_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dgate, dgate_size),
+                    &probs_buf,
+                    &selected_buf,
+                    &GpuBuffer::from_existing(dlogits, dlogits_size),
+                    *rows,
+                    *experts,
+                )?;
+            }
+
+            NodeKind::TiedHead { m, k, n } => {
+                let hidden_id = inputs[0];
+                let embed_id = inputs[1];
+                let (dlogits, dlogits_size) = Self::node_grad_info(graph, output_id)?;
+                let (hidden, hidden_size) = Self::node_buf_info(graph, hidden_id)?;
+                let (embed, embed_size) = Self::node_buf_info(graph, embed_id)?;
+                let (dh, dh_size) = Self::node_grad_info(graph, hidden_id)?;
+                let (dembed, dembed_size) = Self::node_grad_info(graph, embed_id)?;
+                self.ops.tied_head_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dlogits, dlogits_size),
+                    &GpuBuffer::from_existing(embed, embed_size),
+                    &GpuBuffer::from_existing(hidden, hidden_size),
+                    &GpuBuffer::from_existing(dh, dh_size),
+                    &GpuBuffer::from_existing(dembed, dembed_size),
+                    *m,
+                    *k,
+                    *n,
+                )?;
+            }
+
             NodeKind::Parameter { .. } | NodeKind::Input { .. } => {
-                tracing::debug!(event = "backward_skipping_leaf_node", "Backward: skipping leaf node");
+                tracing::debug!(
+                    event = "backward_skipping_leaf_node",
+                    "Backward: skipping leaf node"
+                );
             }
         }
 
@@ -1237,19 +1919,35 @@ impl BackwardPass {
             label: Some("MatMul Grad A Bind Group"),
             layout: &self.matmul_grad_a_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: grad_output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: grad_a.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: grad_output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: b.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: grad_a.buffer().as_entire_binding(),
+                },
             ],
         });
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("MatMul Grad A"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "bwd_matmul_grad_a",
+                (0, 0, 0),
+                false,
+            )),
         });
         pass.set_pipeline(&self.matmul_grad_a_pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.set_immediates(0, &[m.to_le_bytes(), n.to_le_bytes(), k.to_le_bytes()].concat());
+        pass.set_immediates(
+            0,
+            &[m.to_le_bytes(), n.to_le_bytes(), k.to_le_bytes()].concat(),
+        );
         pass.dispatch_workgroups(wg_x, wg_y, 1);
         drop(pass);
 
@@ -1273,19 +1971,35 @@ impl BackwardPass {
             label: Some("MatMul Grad B Bind Group"),
             layout: &self.matmul_grad_b_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: a.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: grad_output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: grad_b.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: a.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: grad_output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: grad_b.buffer().as_entire_binding(),
+                },
             ],
         });
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("MatMul Grad B"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "bwd_matmul_grad_b",
+                (0, 0, 0),
+                false,
+            )),
         });
         pass.set_pipeline(&self.matmul_grad_b_pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.set_immediates(0, &[m.to_le_bytes(), k.to_le_bytes(), n.to_le_bytes()].concat());
+        pass.set_immediates(
+            0,
+            &[m.to_le_bytes(), k.to_le_bytes(), n.to_le_bytes()].concat(),
+        );
         pass.dispatch_workgroups(wg_x, wg_y, 1);
         drop(pass);
 
@@ -1323,10 +2037,12 @@ impl BackwardPass {
             }
         "#;
 
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Bias Grad Sum Shader"),
-            source: wgpu::ShaderSource::Wgsl(bias_grad_wgsl.into()),
-        });
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Bias Grad Sum Shader"),
+                source: wgpu::ShaderSource::Wgsl(bias_grad_wgsl.into()),
+            });
 
         let bias_read = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -1350,42 +2066,61 @@ impl BackwardPass {
             count: None,
         };
 
-        let bias_grad_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Bias Grad Sum Layout"),
-            entries: &[bias_read, bias_rw],
-        });
+        let bias_grad_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Bias Grad Sum Layout"),
+                    entries: &[bias_read, bias_rw],
+                });
 
-        let bias_grad_pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Bias Grad Sum Pipeline Layout"),
-            bind_group_layouts: &[Some(&bias_grad_layout)],
-            immediate_size: 8,
-        });
+        let bias_grad_pipeline_layout =
+            self.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Bias Grad Sum Pipeline Layout"),
+                    bind_group_layouts: &[Some(&bias_grad_layout)],
+                    immediate_size: 8,
+                });
 
-        let bias_grad_pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Bias Grad Sum Pipeline"),
-            layout: Some(&bias_grad_pipeline_layout),
-            module: &shader,
-            entry_point: Some("sum_rows"),
-            cache: None,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        });
+        let bias_grad_pipeline =
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Bias Grad Sum Pipeline"),
+                    layout: Some(&bias_grad_pipeline_layout),
+                    module: &shader,
+                    entry_point: Some("sum_rows"),
+                    cache: None,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                });
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Bias Grad Sum Bind Group"),
             layout: &bias_grad_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: grad_output.buffer().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: grad_bias.buffer().as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: grad_output.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: grad_bias.buffer().as_entire_binding(),
+                },
             ],
         });
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Bias Grad Sum"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "bwd_bias_grad",
+                (0, 0, 0),
+                false,
+            )),
         });
         pass.set_pipeline(&bias_grad_pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.set_immediates(0, &[batch.to_le_bytes(), out_features.to_le_bytes()].concat());
+        pass.set_immediates(
+            0,
+            &[batch.to_le_bytes(), out_features.to_le_bytes()].concat(),
+        );
         pass.dispatch_workgroups(wg, 1, 1);
         drop(pass);
 
@@ -1394,9 +2129,9 @@ impl BackwardPass {
 }
 
 fn input_size(graph: &ComputationGraph, id: NodeId) -> Result<usize> {
-    let node = graph.get_node(id).ok_or_else(|| {
-        FerrisResError::Device(format!("node {:?} not found", id))
-    })?;
+    let node = graph
+        .get_node(id)
+        .ok_or_else(|| FerrisResError::Device(format!("node {:?} not found", id)))?;
     Ok(node.buf.size())
 }
 

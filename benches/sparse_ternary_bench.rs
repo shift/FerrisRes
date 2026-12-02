@@ -29,7 +29,13 @@ fn fp32_matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
 }
 
 // --- Ternary matmul (simulated) ---
-fn ternary_matmul(input: &[f32], weights: &[i8], scale: f32, out_dim: usize, in_dim: usize) -> Vec<f32> {
+fn ternary_matmul(
+    input: &[f32],
+    weights: &[i8],
+    scale: f32,
+    out_dim: usize,
+    in_dim: usize,
+) -> Vec<f32> {
     let mut output = vec![0.0f32; out_dim];
     for o in 0..out_dim {
         let mut sum = 0.0f32;
@@ -42,7 +48,14 @@ fn ternary_matmul(input: &[f32], weights: &[i8], scale: f32, out_dim: usize, in_
 }
 
 // --- Sparse ternary matmul (simulated, 50% zeros) ---
-fn sparse_ternary_matmul(input: &[f32], weights: &[i8], nonzero_mask: &[bool], scale: f32, out_dim: usize, in_dim: usize) -> Vec<f32> {
+fn sparse_ternary_matmul(
+    input: &[f32],
+    weights: &[i8],
+    nonzero_mask: &[bool],
+    scale: f32,
+    out_dim: usize,
+    in_dim: usize,
+) -> Vec<f32> {
     let mut output = vec![0.0f32; out_dim];
     for o in 0..out_dim {
         let mut sum = 0.0f32;
@@ -109,7 +122,13 @@ fn bench_fp32_matmul(c: &mut Criterion) {
     group.throughput(Throughput::Elements((HIDDEN_DIM * INTERMEDIATE_DIM) as u64));
     group.bench_function("dense_1536x6144", |bencher| {
         bencher.iter(|| {
-            fp32_matmul(black_box(&a), black_box(&b), 1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            fp32_matmul(
+                black_box(&a),
+                black_box(&b),
+                1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
     group.finish();
@@ -117,13 +136,24 @@ fn bench_fp32_matmul(c: &mut Criterion) {
 
 fn bench_ternary_matmul(c: &mut Criterion) {
     let input = vec![0.1f32; HIDDEN_DIM];
-    let weights: Vec<i8> = vec![1, -1, 0, 1].iter().cycle().copied().take(INTERMEDIATE_DIM * HIDDEN_DIM).collect();
+    let weights: Vec<i8> = vec![1, -1, 0, 1]
+        .iter()
+        .cycle()
+        .copied()
+        .take(INTERMEDIATE_DIM * HIDDEN_DIM)
+        .collect();
 
     let mut group = c.benchmark_group("matmul_ternary");
     group.throughput(Throughput::Elements((HIDDEN_DIM * INTERMEDIATE_DIM) as u64));
     group.bench_function("ternary_1536x6144", |bencher| {
         bencher.iter(|| {
-            ternary_matmul(black_box(&input), black_box(&weights), 0.1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            ternary_matmul(
+                black_box(&input),
+                black_box(&weights),
+                0.1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
     group.finish();
@@ -131,14 +161,31 @@ fn bench_ternary_matmul(c: &mut Criterion) {
 
 fn bench_sparse_ternary_matmul(c: &mut Criterion) {
     let input = vec![0.1f32; HIDDEN_DIM];
-    let weights: Vec<i8> = vec![1, -1, 0, 0].iter().cycle().copied().take(INTERMEDIATE_DIM * HIDDEN_DIM).collect();
-    let mask: Vec<bool> = vec![true, true, false, false].iter().cycle().copied().take(INTERMEDIATE_DIM * HIDDEN_DIM).collect();
+    let weights: Vec<i8> = vec![1, -1, 0, 0]
+        .iter()
+        .cycle()
+        .copied()
+        .take(INTERMEDIATE_DIM * HIDDEN_DIM)
+        .collect();
+    let mask: Vec<bool> = vec![true, true, false, false]
+        .iter()
+        .cycle()
+        .copied()
+        .take(INTERMEDIATE_DIM * HIDDEN_DIM)
+        .collect();
 
     let mut group = c.benchmark_group("matmul_sparse_ternary");
     group.throughput(Throughput::Elements((HIDDEN_DIM * INTERMEDIATE_DIM) as u64));
     group.bench_function("sparse_1536x6144", |bencher| {
         bencher.iter(|| {
-            sparse_ternary_matmul(black_box(&input), black_box(&weights), black_box(&mask), 0.1, INTERMEDIATE_DIM, HIDDEN_DIM)
+            sparse_ternary_matmul(
+                black_box(&input),
+                black_box(&weights),
+                black_box(&mask),
+                0.1,
+                INTERMEDIATE_DIM,
+                HIDDEN_DIM,
+            )
         })
     });
     group.finish();
@@ -185,28 +232,36 @@ fn bench_quality_metrics(c: &mut Criterion) {
     let fp32_output: Vec<f32> = (0..hidden_dim).map(|i| (i as f32 * 0.01).sin()).collect();
 
     // Ternary: ~2% quality loss (simulated by adding noise)
-    let ternary_output: Vec<f32> = fp32_output.iter().enumerate().map(|(i, &v)| {
-        v + if i % 7 == 0 { 0.01 } else { 0.0 }
-    }).collect();
+    let ternary_output: Vec<f32> = fp32_output
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v + if i % 7 == 0 { 0.01 } else { 0.0 })
+        .collect();
 
     // Sparse ternary: ~3% quality loss
-    let sparse_output: Vec<f32> = fp32_output.iter().enumerate().map(|(i, &v)| {
-        v + if i % 5 == 0 { 0.015 } else { 0.0 }
-    }).collect();
+    let sparse_output: Vec<f32> = fp32_output
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v + if i % 5 == 0 { 0.015 } else { 0.0 })
+        .collect();
 
     let cos_sim_fp32_ternary = cosine_similarity(&fp32_output, &ternary_output);
     let cos_sim_fp32_sparse = cosine_similarity(&fp32_output, &sparse_output);
 
     let mut group = c.benchmark_group("quality_metrics");
     group.bench_function("cosine_similarity", |bencher| {
-        bencher.iter(|| {
-            cosine_similarity(black_box(&fp32_output), black_box(&ternary_output))
-        })
+        bencher.iter(|| cosine_similarity(black_box(&fp32_output), black_box(&ternary_output)))
     });
 
     println!("\n=== Quality Metrics ===");
-    println!("FP32 → Ternary cosine similarity:     {:.6}", cos_sim_fp32_ternary);
-    println!("FP32 → Sparse Ternary cosine sim:     {:.6}", cos_sim_fp32_sparse);
+    println!(
+        "FP32 → Ternary cosine similarity:     {:.6}",
+        cos_sim_fp32_ternary
+    );
+    println!(
+        "FP32 → Sparse Ternary cosine sim:     {:.6}",
+        cos_sim_fp32_sparse
+    );
 
     group.finish();
 }
@@ -221,8 +276,19 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         nb += b[i] * b[i];
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom > 0.0 { dot / denom } else { 0.0 }
+    if denom > 0.0 {
+        dot / denom
+    } else {
+        0.0
+    }
 }
 
-criterion_group!(benches, bench_fp32_matmul, bench_ternary_matmul, bench_sparse_ternary_matmul, bench_memory_report, bench_quality_metrics);
+criterion_group!(
+    benches,
+    bench_fp32_matmul,
+    bench_ternary_matmul,
+    bench_sparse_ternary_matmul,
+    bench_memory_report,
+    bench_quality_metrics
+);
 criterion_main!(benches);

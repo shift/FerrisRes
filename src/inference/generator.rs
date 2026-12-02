@@ -3,6 +3,7 @@ use std::sync::Arc;
 use wgpu::{Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
+use crate::error::Result;
 use crate::inference::kv_cache::ModelKVCache;
 use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
 use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
@@ -10,7 +11,6 @@ use crate::model::embedding::TokenEmbedding;
 use crate::model::lm_head::LMHead;
 use crate::model::model::BlockAttnResModel;
 use crate::model::tokenizer::SimpleTokenizer;
-use crate::error::Result;
 
 pub struct GenerateConfig {
     pub temperature: f32,
@@ -37,7 +37,9 @@ pub struct GenerateConfig {
     pub tool_registry: Option<crate::inference::tool_search::ToolRegistry>,
     /// Optional cognitive pipeline: if set, enables concept memory, self-evaluation,
     /// LLM-Computer tools, and KV persistence during generation.
-    pub cognitive_pipeline: Option<std::sync::Arc<std::sync::Mutex<crate::inference::cognitive_pipeline::CognitivePipeline>>>,
+    pub cognitive_pipeline: Option<
+        std::sync::Arc<std::sync::Mutex<crate::inference::cognitive_pipeline::CognitivePipeline>>,
+    >,
 }
 
 impl Default for GenerateConfig {
@@ -88,7 +90,10 @@ impl GenerateConfig {
 
     /// Check if context extension (YaRN/StreamingLLM) is active.
     pub fn has_context_extension(&self) -> bool {
-        self.context_extension.as_ref().map_or(false, |c: &crate::inference::context_extension::ContextExtensionConfig| c.is_active())
+        self.context_extension.as_ref().map_or(
+            false,
+            |c: &crate::inference::context_extension::ContextExtensionConfig| c.is_active(),
+        )
     }
 
     /// Check if RAG is configured.
@@ -126,13 +131,7 @@ fn readback_buffer(device: &Device, queue: &Queue, buffer: &GpuBuffer) -> Vec<f3
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("Generator Readback"),
     });
-    encoder.copy_buffer_to_buffer(
-        buffer.buffer(),
-        0,
-        &staging,
-        0,
-        Some(buffer.size() as u64),
-    );
+    encoder.copy_buffer_to_buffer(buffer.buffer(), 0, &staging, 0, Some(buffer.size() as u64));
     queue.submit(std::iter::once(encoder.finish()));
 
     let slice = staging.slice(..);
@@ -209,18 +208,32 @@ impl TokenGenerator {
         // --- RAG augmentation: retrieve and prepend context ---
         let final_tokens = if let Some(ref rag_config) = config.rag_config {
             let store = crate::inference::rag::RagStore::new(rag_config.clone());
-            tracing::debug!(event = "rag_enabled_with_documents", "RAG enabled with {} documents", store.len());
+            tracing::debug!(
+                event = "rag_enabled_with_documents",
+                "RAG enabled with {} documents",
+                store.len()
+            );
             prompt_tokens.to_vec()
         } else {
             prompt_tokens.to_vec()
         };
 
         // --- Context extension: build engine for YaRN/StreamingLLM ---
-        let mut ctx_ext = config.context_extension.as_ref()
-            .map(|c: &crate::inference::context_extension::ContextExtensionConfig| crate::inference::context_extension::ContextExtensionEngine::new(c.clone()))
+        let mut ctx_ext = config
+            .context_extension
+            .as_ref()
+            .map(
+                |c: &crate::inference::context_extension::ContextExtensionConfig| {
+                    crate::inference::context_extension::ContextExtensionEngine::new(c.clone())
+                },
+            )
             .unwrap_or_else(crate::inference::context_extension::ContextExtensionEngine::none);
         if ctx_ext.is_active() {
-            tracing::debug!(event = "context_extension_active_scale_factor", "Context extension active: scale_factor={}", ctx_ext.config().scale_factor());
+            tracing::debug!(
+                event = "context_extension_active_scale_factor",
+                "Context extension active: scale_factor={}",
+                ctx_ext.config().scale_factor()
+            );
         }
 
         let hidden_dim = self.model.config().hidden_dim;
@@ -243,15 +256,23 @@ impl TokenGenerator {
         logit_processor.record_prompt(&final_tokens);
 
         let token_ids_bytes = final_tokens.len() * std::mem::size_of::<u32>();
-        let token_ids_buf = GpuBuffer::new(&self.device, token_ids_bytes, Some("prefill_token_ids"))?;
+        let token_ids_buf =
+            GpuBuffer::new(&self.device, token_ids_bytes, Some("prefill_token_ids"))?;
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Prefill Phase"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Prefill Phase"),
+            });
 
-        self.queue.write_buffer(token_ids_buf.buffer(), 0, bytemuck::cast_slice(&final_tokens));
+        self.queue.write_buffer(
+            token_ids_buf.buffer(),
+            0,
+            bytemuck::cast_slice(&final_tokens),
+        );
 
-        self.embedding.forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)?;
+        self.embedding
+            .forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)?;
 
         let mut current_hidden = hidden_states;
         for (i, layer) in self.model.layers().iter().enumerate() {
@@ -260,7 +281,8 @@ impl TokenGenerator {
         }
 
         let last_hidden_bytes = hidden_dim * f32_size;
-        let last_hidden = GpuBuffer::new(&self.device, last_hidden_bytes, Some("prefill_last_hidden"))?;
+        let last_hidden =
+            GpuBuffer::new(&self.device, last_hidden_bytes, Some("prefill_last_hidden"))?;
         let last_offset = ((seq_len - 1) as u64) * (hidden_dim as u64) * (f32_size as u64);
         encoder.copy_buffer_to_buffer(
             current_hidden.buffer(),
@@ -273,7 +295,8 @@ impl TokenGenerator {
         let vocab_size = self.lm_head.vocab_size();
         let logits_bytes = vocab_size * f32_size;
         let logits_buf = GpuBuffer::new(&self.device, logits_bytes, Some("prefill_logits"))?;
-        self.lm_head.forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
+        self.lm_head
+            .forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
 
         self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -294,24 +317,35 @@ impl TokenGenerator {
                 std::mem::size_of::<u32>(),
                 Some("decode_token_id"),
             )?;
-            let embed_buf = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_embed"))?;
+            let embed_buf =
+                GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_embed"))?;
 
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Decode Step"),
-            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Decode Step"),
+                });
 
-            self.queue.write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
+            self.queue
+                .write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
 
-            self.embedding.forward(&mut encoder, &token_buf, &embed_buf, 1)?;
+            self.embedding
+                .forward(&mut encoder, &token_buf, &embed_buf, 1)?;
 
             let mut current = embed_buf;
             for (i, layer) in self.model.layers().iter().enumerate() {
                 let kv = self.kv_cache.layer(i);
-                current = layer.forward_decode_token_direct(&mut encoder, &current, kv, Some(effective_pos as u32))?;
+                current = layer.forward_decode_token_direct(
+                    &mut encoder,
+                    &current,
+                    kv,
+                    Some(effective_pos as u32),
+                )?;
             }
 
             let logits_buf = GpuBuffer::new(&self.device, logits_bytes, Some("decode_logits"))?;
-            self.lm_head.forward(&mut encoder, &current, &logits_buf, 1)?;
+            self.lm_head
+                .forward(&mut encoder, &current, &logits_buf, 1)?;
 
             self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -332,7 +366,11 @@ impl TokenGenerator {
                 let tokenizer = SimpleTokenizer::new();
                 let output_text = tokenizer.decode(&output_tokens);
                 if output_text.contains("[tool_call]") {
-                    tracing::debug!(event = "tool_call_detected_in_generate_output", "Tool call detected in generate() output, tool registry has {} tools", registry.len());
+                    tracing::debug!(
+                        event = "tool_call_detected_in_generate_output",
+                        "Tool call detected in generate() output, tool registry has {} tools",
+                        registry.len()
+                    );
                 }
             }
         }
@@ -374,8 +412,14 @@ impl TokenGenerator {
             logit_processor.record_prompt(&prompt_tokens);
 
             // Context extension engine for YaRN/StreamingLLM in streaming mode
-            let mut ctx_ext = config.context_extension.as_ref()
-                .map(|c: &crate::inference::context_extension::ContextExtensionConfig| crate::inference::context_extension::ContextExtensionEngine::new(c.clone()))
+            let mut ctx_ext = config
+                .context_extension
+                .as_ref()
+                .map(
+                    |c: &crate::inference::context_extension::ContextExtensionConfig| {
+                        crate::inference::context_extension::ContextExtensionEngine::new(c.clone())
+                    },
+                )
                 .unwrap_or_else(crate::inference::context_extension::ContextExtensionEngine::none);
 
             let hidden_dim = self.model.config().hidden_dim;
@@ -390,38 +434,58 @@ impl TokenGenerator {
 
             // --- Prefill phase ---
             let hidden_bytes = seq_len as usize * hidden_dim * f32_size;
-            let hidden_states = match GpuBuffer::new(&self.device, hidden_bytes, Some("stream_prefill_hidden")) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
+            let hidden_states =
+                match GpuBuffer::new(&self.device, hidden_bytes, Some("stream_prefill_hidden")) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
 
             let token_ids_bytes = prompt_tokens.len() * std::mem::size_of::<u32>();
-            let token_ids_buf = match GpuBuffer::new(&self.device, token_ids_bytes, Some("stream_prefill_token_ids")) {
+            let token_ids_buf = match GpuBuffer::new(
+                &self.device,
+                token_ids_bytes,
+                Some("stream_prefill_token_ids"),
+            ) {
                 Ok(b) => b,
                 Err(_) => return,
             };
 
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Stream Prefill Phase"),
-            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Stream Prefill Phase"),
+                });
 
-            self.queue.write_buffer(token_ids_buf.buffer(), 0, bytemuck::cast_slice(&prompt_tokens));
+            self.queue.write_buffer(
+                token_ids_buf.buffer(),
+                0,
+                bytemuck::cast_slice(&prompt_tokens),
+            );
 
-            if self.embedding.forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len).is_err() {
+            if self
+                .embedding
+                .forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)
+                .is_err()
+            {
                 return;
             }
 
             let mut current_hidden = hidden_states;
             for (i, layer) in self.model.layers().iter().enumerate() {
                 let kv = self.kv_cache.layer(i);
-                current_hidden = match layer.forward_prefill(&mut encoder, &current_hidden, kv, seq_len) {
-                    Ok(h) => h,
-                    Err(_) => return,
-                };
+                current_hidden =
+                    match layer.forward_prefill(&mut encoder, &current_hidden, kv, seq_len) {
+                        Ok(h) => h,
+                        Err(_) => return,
+                    };
             }
 
             let last_hidden_bytes = hidden_dim * f32_size;
-            let last_hidden = match GpuBuffer::new(&self.device, last_hidden_bytes, Some("stream_prefill_last_hidden")) {
+            let last_hidden = match GpuBuffer::new(
+                &self.device,
+                last_hidden_bytes,
+                Some("stream_prefill_last_hidden"),
+            ) {
                 Ok(b) => b,
                 Err(_) => return,
             };
@@ -436,11 +500,16 @@ impl TokenGenerator {
 
             let vocab_size = self.lm_head.vocab_size();
             let logits_bytes = vocab_size * f32_size;
-            let logits_buf = match GpuBuffer::new(&self.device, logits_bytes, Some("stream_prefill_logits")) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            if self.lm_head.forward(&mut encoder, &last_hidden, &logits_buf, 1).is_err() {
+            let logits_buf =
+                match GpuBuffer::new(&self.device, logits_bytes, Some("stream_prefill_logits")) {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+            if self
+                .lm_head
+                .forward(&mut encoder, &last_hidden, &logits_buf, 1)
+                .is_err()
+            {
                 return;
             }
 
@@ -481,30 +550,50 @@ impl TokenGenerator {
                     Err(_) => return,
                 };
 
-                let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Stream Decode Step"),
-                });
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Stream Decode Step"),
+                        });
 
-                self.queue.write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
+                self.queue
+                    .write_buffer(token_buf.buffer(), 0, &next_token.to_le_bytes());
 
-                if self.embedding.forward(&mut encoder, &token_buf, &embed_buf, 1).is_err() {
+                if self
+                    .embedding
+                    .forward(&mut encoder, &token_buf, &embed_buf, 1)
+                    .is_err()
+                {
                     return;
                 }
 
                 let mut current = embed_buf;
                 for (i, layer) in self.model.layers().iter().enumerate() {
                     let kv = self.kv_cache.layer(i);
-                    current = match layer.forward_decode_token_direct(&mut encoder, &current, kv, Some(effective_pos as u32)) {
+                    current = match layer.forward_decode_token_direct(
+                        &mut encoder,
+                        &current,
+                        kv,
+                        Some(effective_pos as u32),
+                    ) {
                         Ok(h) => h,
                         Err(_) => return,
                     };
                 }
 
-                let logits_buf = match GpuBuffer::new(&self.device, logits_bytes, Some("stream_decode_logits")) {
+                let logits_buf = match GpuBuffer::new(
+                    &self.device,
+                    logits_bytes,
+                    Some("stream_decode_logits"),
+                ) {
                     Ok(b) => b,
                     Err(_) => return,
                 };
-                if self.lm_head.forward(&mut encoder, &current, &logits_buf, 1).is_err() {
+                if self
+                    .lm_head
+                    .forward(&mut encoder, &current, &logits_buf, 1)
+                    .is_err()
+                {
                     return;
                 }
 
@@ -512,13 +601,18 @@ impl TokenGenerator {
 
                 // Check if StreamingLLM eviction needs compaction
                 if ctx_ext.needs_compaction(self.kv_cache.layer(0).current_len() as usize) {
-                    let indices = ctx_ext.kv_cache_window(
-                        self.kv_cache.layer(0).current_len() as usize
-                    );
-                    let mut compact_encoder = self.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor { label: Some("kv_compact_stream") },
-                    );
-                    if self.kv_cache.compact_all(&mut compact_encoder, &indices).is_err() {
+                    let indices =
+                        ctx_ext.kv_cache_window(self.kv_cache.layer(0).current_len() as usize);
+                    let mut compact_encoder =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("kv_compact_stream"),
+                            });
+                    if self
+                        .kv_cache
+                        .compact_all(&mut compact_encoder, &indices)
+                        .is_err()
+                    {
                         return;
                     }
                     self.queue.submit(std::iter::once(compact_encoder.finish()));
@@ -576,8 +670,13 @@ impl TokenGenerator {
             rag_store.build_rag_prompt(prompt, &retrieved)
         };
 
-        tracing::info!(event = "rag_augmented", "rag: retrieved {} documents, augmented prompt {} -> {} chars",
-            retrieved.len(), prompt.len(), augmented.len());
+        tracing::info!(
+            event = "rag_augmented",
+            "rag: retrieved {} documents, augmented prompt {} -> {} chars",
+            retrieved.len(),
+            prompt.len(),
+            augmented.len()
+        );
 
         // Tokenize the augmented prompt and generate
         let tokenizer = SimpleTokenizer::new();
@@ -613,7 +712,12 @@ impl TokenGenerator {
             )
         };
 
-        tracing::info!(event = "tool_calling_tools_selected_prompt_chars", "Tool-calling: {} tools selected, prompt {} chars", selected.len(), tools_prompt.len());
+        tracing::info!(
+            event = "tool_calling_tools_selected_prompt_chars",
+            "Tool-calling: {} tools selected, prompt {} chars",
+            selected.len(),
+            tools_prompt.len()
+        );
 
         let tokenizer = SimpleTokenizer::new();
         let tokens = tokenizer.encode(&tools_prompt);
@@ -623,27 +727,40 @@ impl TokenGenerator {
         let output_text = tokenizer.decode(&output_tokens);
         if let Some(start_marker) = output_text.find("[tool_call]") {
             let content_start = start_marker + "[tool_call]".len();
-            let content_end = output_text.find("[/tool_call]").unwrap_or(output_text.len());
+            let content_end = output_text
+                .find("[/tool_call]")
+                .unwrap_or(output_text.len());
             let call_text = &output_text[content_start..content_end];
 
             // Parse tool name and arguments
             let (tool_name, args) = if let Some(paren) = call_text.find('(') {
                 (
                     call_text[..paren].trim().to_string(),
-                    call_text[paren + 1..].trim_end_matches(')').trim().to_string(),
+                    call_text[paren + 1..]
+                        .trim_end_matches(')')
+                        .trim()
+                        .to_string(),
                 )
             } else {
                 (call_text.trim().to_string(), String::new())
             };
 
-            tracing::info!(event = "tool_call_detected_name_args", "Tool call detected: name={}, args={}", tool_name, args);
+            tracing::info!(
+                event = "tool_call_detected_name_args",
+                "Tool call detected: name={}, args={}",
+                tool_name,
+                args
+            );
 
             // Create tool result
             let result = if tool_registry.get(&tool_name).is_some() {
                 crate::inference::tool_search::ToolResult::success(
                     "call_1",
                     &tool_name,
-                    &format!("Executed {}({}) — result from tool runtime", tool_name, args),
+                    &format!(
+                        "Executed {}({}) — result from tool runtime",
+                        tool_name, args
+                    ),
                 )
             } else {
                 crate::inference::tool_search::ToolResult::error(

@@ -11,7 +11,6 @@
 //! - Patch embedding: mean/sum of byte embeddings within each patch
 //! - Cross-patch attention for inter-patch context
 
-
 // ---------------------------------------------------------------------------
 // ByteEmbedding — maps raw bytes to embeddings
 // ---------------------------------------------------------------------------
@@ -33,7 +32,9 @@ impl ByteEmbedding {
                 // Deterministic init from byte value
                 (0..dim)
                     .map(|i| {
-                        let hash = ((b as f32 * 127.0 + i as f32 * 311.0).sin() * 43758.5453).fract() - 0.5;
+                        let hash = ((b as f32 * 127.0 + i as f32 * 311.0).sin() * 43758.5453)
+                            .fract()
+                            - 0.5;
                         hash * scale
                     })
                     .collect()
@@ -124,7 +125,9 @@ impl EntropyModel {
 
         // ReLU activation
         for h in &mut hidden {
-            if *h < 0.0 { *h = 0.0; }
+            if *h < 0.0 {
+                *h = 0.0;
+            }
         }
 
         // Output layer
@@ -155,7 +158,13 @@ impl EntropyModel {
     /// Import weights from a flat vector.
     pub fn import_weights(&mut self, weights: &[f32]) {
         let expected = self.num_params();
-        assert_eq!(weights.len(), expected, "Weight count mismatch: got {} expected {}", weights.len(), expected);
+        assert_eq!(
+            weights.len(),
+            expected,
+            "Weight count mismatch: got {} expected {}",
+            weights.len(),
+            expected
+        );
         let mut offset = 0;
         let w1_len = self.w1.len();
         self.w1.copy_from_slice(&weights[offset..offset + w1_len]);
@@ -367,7 +376,11 @@ impl BltTokenizer {
     pub fn new(config: BltConfig) -> Self {
         let byte_embed = ByteEmbedding::new(config.embed_dim);
         let entropy_model = EntropyModel::new(config.entropy_window, config.entropy_hidden);
-        Self { config, byte_embed, entropy_model }
+        Self {
+            config,
+            byte_embed,
+            entropy_model,
+        }
     }
 
     /// Get the configuration.
@@ -411,7 +424,11 @@ impl BltTokenizer {
     }
 
     /// Apply min/max patch length constraints to boundaries.
-    pub fn enforce_constraints(&self, boundaries: &[PatchBoundary], total_len: usize) -> Vec<PatchBoundary> {
+    pub fn enforce_constraints(
+        &self,
+        boundaries: &[PatchBoundary],
+        total_len: usize,
+    ) -> Vec<PatchBoundary> {
         let mut filtered = Vec::new();
         let mut last_pos = 0;
 
@@ -438,7 +455,10 @@ impl BltTokenizer {
                 last = split_pos;
             }
             if pos > last {
-                result.push(PatchBoundary { position: pos, entropy: b.entropy });
+                result.push(PatchBoundary {
+                    position: pos,
+                    entropy: b.entropy,
+                });
                 last = pos;
             }
         }
@@ -564,7 +584,11 @@ pub struct CrossPatchAttention {
 
 impl CrossPatchAttention {
     pub fn new(num_heads: usize, head_dim: usize, causal: bool) -> Self {
-        Self { num_heads, head_dim, causal }
+        Self {
+            num_heads,
+            head_dim,
+            causal,
+        }
     }
 
     /// Apply cross-patch attention.
@@ -622,7 +646,9 @@ impl CrossPatchAttention {
                 // Weighted sum of values
                 for k_idx in 0..num_patches {
                     let attn = scores[k_idx];
-                    if attn < 1e-8 { continue; }
+                    if attn < 1e-8 {
+                        continue;
+                    }
                     for d in 0..self.head_dim {
                         let vi = patch_embeds[k_idx * dim + h_offset + d];
                         output[q_idx * dim + h_offset + d] += attn * vi;
@@ -675,7 +701,11 @@ mod tests {
         let model = EntropyModel::new(4, 32);
         let context = b"hell";
         let entropy = model.predict_entropy(context);
-        assert!(entropy >= 0.0 && entropy <= 1.0, "Entropy {} out of range", entropy);
+        assert!(
+            entropy >= 0.0 && entropy <= 1.0,
+            "Entropy {} out of range",
+            entropy
+        );
     }
 
     #[test]
@@ -797,9 +827,13 @@ mod tests {
         let tokenizer = BltTokenizer::new(config);
         let patches = tokenizer.tokenize(b"abcdefgh");
         for p in &patches {
-            assert!(p.len_bytes() >= 3 || p.start + p.len_bytes() == 8,
+            assert!(
+                p.len_bytes() >= 3 || p.start + p.len_bytes() == 8,
                 "Patch of len {} at pos {} should be >= {} or be the last patch",
-                p.len_bytes(), p.start, 3);
+                p.len_bytes(),
+                p.start,
+                3
+            );
         }
     }
 
@@ -814,7 +848,11 @@ mod tests {
         let bytes = vec![0u8; 20];
         let patches = tokenizer.tokenize(&bytes);
         for p in &patches {
-            assert!(p.len_bytes() <= 4, "Patch of len {} exceeds max 4", p.len_bytes());
+            assert!(
+                p.len_bytes() <= 4,
+                "Patch of len {} exceeds max 4",
+                p.len_bytes()
+            );
         }
     }
 
@@ -850,7 +888,9 @@ mod tests {
         let attn = CrossPatchAttention::new(4, 16, false);
         let num_patches = 3;
         let dim = 4 * 16; // 64
-        let embeds: Vec<f32> = (0..num_patches * dim).map(|i| (i as f32 * 0.01).sin()).collect();
+        let embeds: Vec<f32> = (0..num_patches * dim)
+            .map(|i| (i as f32 * 0.01).sin())
+            .collect();
         let output = attn.forward(&embeds, num_patches);
         assert_eq!(output.len(), num_patches * dim);
     }

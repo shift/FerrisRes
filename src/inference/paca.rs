@@ -88,7 +88,8 @@ impl ClusterAssignment {
 
     /// Get the tokens belonging to a specific cluster.
     pub fn tokens_in_cluster(&self, cluster_id: usize) -> Vec<usize> {
-        self.assignments.iter()
+        self.assignments
+            .iter()
             .enumerate()
             .filter(|(_, &c)| c == cluster_id)
             .map(|(i, _)| i)
@@ -148,7 +149,7 @@ impl PacaEngine {
     /// Returns centroids shape [num_clusters, dim].
     pub fn compute_centroids(
         &self,
-        tokens: &[f32],    // [n_tokens, dim]
+        tokens: &[f32], // [n_tokens, dim]
         assignment: &ClusterAssignment,
         dim: usize,
     ) -> Vec<f32> {

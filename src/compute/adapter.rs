@@ -7,9 +7,9 @@
 //!
 //! The software adapter is slow but correct — all WGSL kernels execute faithfully.
 
-use std::sync::Arc;
-use wgpu::{Device, Queue, Features, Limits};
 use crate::error::{FerrisResError, Result};
+use std::sync::Arc;
+use wgpu::{Device, Features, Limits, Queue};
 
 /// GPU adapter info for diagnostics.
 #[derive(Debug, Clone)]
@@ -51,7 +51,8 @@ pub async fn select_device() -> Result<SelectedDevice> {
         if let Some(device) = try_adapter(backends, false).await? {
             tracing::info!(
                 "Selected hardware adapter: {} ({:?})",
-                device.info.name, device.info.backend
+                device.info.name,
+                device.info.backend
             );
             return Ok(device);
         }
@@ -69,7 +70,10 @@ pub async fn select_device() -> Result<SelectedDevice> {
 }
 
 /// Try to get a device from a specific backend.
-async fn try_adapter(backends: wgpu::Backends, force_software: bool) -> Result<Option<SelectedDevice>> {
+async fn try_adapter(
+    backends: wgpu::Backends,
+    force_software: bool,
+) -> Result<Option<SelectedDevice>> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
         flags: wgpu::InstanceFlags::default(),
@@ -108,6 +112,10 @@ async fn try_adapter(backends: wgpu::Backends, force_software: bool) -> Result<O
         Features::EXPERIMENTAL_COOPERATIVE_MATRIX,
         Features::SHADER_F16,
         Features::BUFFER_BINDING_ARRAY,
+        // Only used by `FERRISRES_KERNEL_PROFILE`; harmless (two commands per
+        // pass) when off because no pass asks for timestamps.
+        Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        Features::TIMESTAMP_QUERY,
     ];
 
     for feature in optional_features {
@@ -128,8 +136,8 @@ async fn try_adapter(backends: wgpu::Backends, force_software: bool) -> Result<O
             // immediate data size limit 0..0"). Take the adapter's value
             // whenever the feature is enabled.
             required_limits: {
-                let mut limits = Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits());
+                let mut limits =
+                    Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
                 if required_features.contains(Features::IMMEDIATES) {
                     limits.max_immediate_size = adapter.limits().max_immediate_size;
                 }
@@ -177,7 +185,10 @@ pub fn device_summary(info: &AdapterInfo) -> String {
     if info.features.contains(Features::IMMEDIATES) {
         caps.push("immediates");
     }
-    if info.features.contains(Features::EXPERIMENTAL_COOPERATIVE_MATRIX) {
+    if info
+        .features
+        .contains(Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+    {
         caps.push("coop_matrix");
     }
     if info.features.contains(Features::SHADER_F16) {

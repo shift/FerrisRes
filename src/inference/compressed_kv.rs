@@ -6,7 +6,6 @@
 //!
 //! Also provides a basic uncompressed KV cache for reference/testing.
 
-
 /// Trait for KV caches that can be used in the CPU decode loop.
 ///
 /// All implementations provide per-layer K/V storage with append,
@@ -130,15 +129,13 @@ pub struct TurboQuantAdapter {
 }
 
 impl TurboQuantAdapter {
-    pub fn new(
-        num_layers: usize,
-        kv_dim: usize,
-        max_seq_len: usize,
-        group_size: usize,
-    ) -> Self {
+    pub fn new(num_layers: usize, kv_dim: usize, max_seq_len: usize, group_size: usize) -> Self {
         Self {
             inner: crate::inference::turboquant_kv::TurboQuantKVCache::new(
-                num_layers, kv_dim, max_seq_len, group_size,
+                num_layers,
+                kv_dim,
+                max_seq_len,
+                group_size,
             ),
         }
     }
@@ -202,7 +199,12 @@ impl RecurrentKVAdapter {
     ) -> Self {
         Self {
             inner: crate::inference::recurrent_kv::RecurrentKVCache::new(
-                num_layers, hidden_dim, kv_dim, window_size, layers_per_block, boundary_layers,
+                num_layers,
+                hidden_dim,
+                kv_dim,
+                window_size,
+                layers_per_block,
+                boundary_layers,
             ),
         }
     }

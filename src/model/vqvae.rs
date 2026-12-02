@@ -202,7 +202,8 @@ impl VQCodebook {
                 self.ema_counts[k] = gamma * self.ema_counts[k] + (1.0 - gamma) * batch_counts[k];
                 let offset = k * self.dim;
                 for d in 0..self.dim {
-                    self.ema_sum[offset + d] = gamma * self.ema_sum[offset + d] + (1.0 - gamma) * batch_sums[offset + d];
+                    self.ema_sum[offset + d] =
+                        gamma * self.ema_sum[offset + d] + (1.0 - gamma) * batch_sums[offset + d];
                 }
             }
         }
@@ -230,7 +231,8 @@ impl VQCodebook {
                 let idx = (k * 7 + 3) % encoder_outputs.len();
                 let offset = k * self.dim;
                 for d in 0..self.dim {
-                    self.embeddings[offset + d] = encoder_outputs[idx][d] + (d as f32 * 0.01).sin() * 0.1;
+                    self.embeddings[offset + d] =
+                        encoder_outputs[idx][d] + (d as f32 * 0.01).sin() * 0.1;
                 }
                 self.ema_counts[k] = 0.0;
                 reset_count += 1;
@@ -322,11 +324,7 @@ pub enum MultiCodebookMode {
 
 impl MultiCodebookVQ {
     /// Create multi-head VQ: input is split into `num_codebooks` slices.
-    pub fn new_multi_head(
-        num_codebooks: usize,
-        total_dim: usize,
-        codebook_size: usize,
-    ) -> Self {
+    pub fn new_multi_head(num_codebooks: usize, total_dim: usize, codebook_size: usize) -> Self {
         let sub_dim = total_dim / num_codebooks;
         let codebooks = (0..num_codebooks)
             .map(|_| VQCodebook::new(codebook_size, sub_dim))
@@ -340,11 +338,7 @@ impl MultiCodebookVQ {
     }
 
     /// Create residual VQ: each codebook quantizes the residual.
-    pub fn new_residual(
-        num_codebooks: usize,
-        dim: usize,
-        codebook_size: usize,
-    ) -> Self {
+    pub fn new_residual(num_codebooks: usize, dim: usize, codebook_size: usize) -> Self {
         let codebooks = (0..num_codebooks)
             .map(|_| VQCodebook::new(codebook_size, dim))
             .collect();
@@ -429,7 +423,8 @@ impl MultiCodebookVQ {
                 for (i, codebook) in self.codebooks.iter_mut().enumerate() {
                     let start = i * self.sub_dim;
                     let end = start + self.sub_dim;
-                    let slices: Vec<Vec<f32>> = encoder_outputs.iter()
+                    let slices: Vec<Vec<f32>> = encoder_outputs
+                        .iter()
                         .map(|v| v[start..end].to_vec())
                         .collect();
                     let codes: Vec<usize> = all_codes.iter().map(|c| c[i]).collect();
@@ -519,10 +514,7 @@ mod tests {
     #[test]
     fn test_vq_codebook_batch() {
         let cb = VQCodebook::new(8, 4);
-        let vectors = vec![
-            vec![1.0, 0.0, 0.0, 0.0],
-            vec![0.0, 1.0, 0.0, 0.0],
-        ];
+        let vectors = vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]];
         let results = cb.quantize_batch(&vectors);
         assert_eq!(results.len(), 2);
         for r in &results {
@@ -542,11 +534,7 @@ mod tests {
     #[test]
     fn test_vq_ema_update() {
         let mut cb = VQCodebook::new(4, 2).with_ema_decay(0.99);
-        let outputs = vec![
-            vec![1.0, 0.5],
-            vec![0.8, 0.3],
-            vec![0.9, 0.4],
-        ];
+        let outputs = vec![vec![1.0, 0.5], vec![0.8, 0.3], vec![0.9, 0.4]];
         let codes: Vec<usize> = outputs.iter().map(|v| cb.nearest(v)).collect();
 
         cb.ema_update(&outputs, &codes);
@@ -635,12 +623,13 @@ mod tests {
     #[test]
     fn test_multi_codebook_ema() {
         let mut mvq = MultiCodebookVQ::new_multi_head(2, 4, 8);
-        let vectors = vec![
-            vec![1.0, 0.5, -0.5, 0.0],
-            vec![0.3, -0.2, 0.8, -0.1],
-        ];
-        let codes: Vec<Vec<usize>> = vectors.iter()
-            .map(|v| { let (c, _, _) = mvq.quantize(v); c })
+        let vectors = vec![vec![1.0, 0.5, -0.5, 0.0], vec![0.3, -0.2, 0.8, -0.1]];
+        let codes: Vec<Vec<usize>> = vectors
+            .iter()
+            .map(|v| {
+                let (c, _, _) = mvq.quantize(v);
+                c
+            })
             .collect();
         mvq.ema_update(&vectors, &codes);
         // Should not panic

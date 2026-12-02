@@ -42,11 +42,7 @@ impl InitIdentity {
     ///
     /// The refusal names the rank and the disagreeing field; the caller does
     /// not have to guess which rank diverged.
-    pub fn verify_rank(
-        &self,
-        rank: usize,
-        reported: &InitIdentity,
-    ) -> Result<(), MultiGpuError> {
+    pub fn verify_rank(&self, rank: usize, reported: &InitIdentity) -> Result<(), MultiGpuError> {
         if reported.seed != self.seed {
             return Err(MultiGpuError::InitIdentityMismatch {
                 rank,

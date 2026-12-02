@@ -260,7 +260,8 @@ impl ProactiveController {
             return vec![];
         }
 
-        concept_qualities.iter()
+        concept_qualities
+            .iter()
             .filter(|(_, q)| *q < self.config.concept_quality_threshold)
             .map(|(id, q)| InitiativeSignal {
                 signal_type: SignalType::ConceptDegradation,
@@ -273,15 +274,17 @@ impl ProactiveController {
     }
 
     /// Check for tool obsolescence.
-    pub fn check_tool_obsolescence(
-        &self,
-        tool_stats: &[(&str, f32)],
-    ) -> Vec<InitiativeSignal> {
-        if !self.config.autonomy_level.allows(AutonomyLevel::SemiAutonomous) {
+    pub fn check_tool_obsolescence(&self, tool_stats: &[(&str, f32)]) -> Vec<InitiativeSignal> {
+        if !self
+            .config
+            .autonomy_level
+            .allows(AutonomyLevel::SemiAutonomous)
+        {
             return vec![];
         }
 
-        tool_stats.iter()
+        tool_stats
+            .iter()
             .filter(|(_, rate)| *rate < self.config.tool_success_threshold)
             .map(|(name, rate)| InitiativeSignal {
                 signal_type: SignalType::ToolObsolescence,
@@ -344,7 +347,10 @@ impl ProactiveController {
         if quality < self.config.output_quality_threshold {
             Some(InitiativeSignal {
                 signal_type: SignalType::LowQualityOutput,
-                description: format!("Last output quality: {:.2} (below threshold {:.2})", quality, self.config.output_quality_threshold),
+                description: format!(
+                    "Last output quality: {:.2} (below threshold {:.2})",
+                    quality, self.config.output_quality_threshold
+                ),
                 priority: 1.0 - quality,
                 min_autonomy: AutonomyLevel::Reactive, // Even reactive level can flag this
                 related_ids: vec![],
@@ -384,10 +390,15 @@ impl ProactiveController {
 
     /// Get the highest-priority actionable goal.
     pub fn next_goal(&self) -> Option<&ProactiveGoal> {
-        self.goals.iter()
+        self.goals
+            .iter()
             .filter(|g| !g.completed)
             .filter(|g| self.config.autonomy_level.allows(g.min_autonomy))
-            .max_by(|a, b| a.priority.partial_cmp(&b.priority).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| {
+                a.priority
+                    .partial_cmp(&b.priority)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     }
 
     /// Complete a goal.
@@ -420,7 +431,10 @@ impl ProactiveController {
             after_state: after_state.into(),
             goal_id,
             timestamp,
-            approved: self.config.autonomy_level.allows(AutonomyLevel::SemiAutonomous),
+            approved: self
+                .config
+                .autonomy_level
+                .allows(AutonomyLevel::SemiAutonomous),
             rolled_back: false,
         };
 
@@ -444,7 +458,8 @@ impl ProactiveController {
 
     /// Get actions pending review (suggestive mode).
     pub fn pending_review(&self) -> Vec<&ActionRecord> {
-        self.action_log.iter()
+        self.action_log
+            .iter()
             .filter(|a| !a.approved && !a.rolled_back)
             .collect()
     }

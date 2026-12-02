@@ -154,7 +154,11 @@ fn mul_broadcast_matches_cpu() {
     let eout: Vec<f32> = (0..rows * cols).map(|i| a[i] * w[i % cols]).collect();
     let eda: Vec<f32> = (0..rows * cols).map(|i| dout[i] * w[i % cols]).collect();
     let edw: Vec<f32> = (0..cols)
-        .map(|c| (0..rows).map(|r| dout[r * cols + c] * a[r * cols + c]).sum())
+        .map(|c| {
+            (0..rows)
+                .map(|r| dout[r * cols + c] * a[r * cols + c])
+                .sum()
+        })
         .collect();
     let e1 = max_abs(&out, &eout);
     let e2 = max_abs(&da, &eda);
@@ -180,7 +184,8 @@ fn silu_mul_matches_cpu() {
     let dub = GpuBuffer::zeros(&device, &queue, n * 4, Some("du")).unwrap();
 
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    ops.silu_mul_forward(&mut enc, &gb, &ub, &outb, n as u32).unwrap();
+    ops.silu_mul_forward(&mut enc, &gb, &ub, &outb, n as u32)
+        .unwrap();
     ops.silu_mul_backward(&mut enc, &gb, &ub, &doutb, &dgb, &dub, n as u32)
         .unwrap();
     queue.submit([enc.finish()]);
@@ -192,7 +197,9 @@ fn silu_mul_matches_cpu() {
         s * (1.0 + x * (1.0 - s))
     };
     let eout: Vec<f32> = (0..n).map(|i| silu(gate[i]) * up[i]).collect();
-    let edg: Vec<f32> = (0..n).map(|i| dout[i] * up[i] * silu_grad(gate[i])).collect();
+    let edg: Vec<f32> = (0..n)
+        .map(|i| dout[i] * up[i] * silu_grad(gate[i]))
+        .collect();
     let edu: Vec<f32> = (0..n).map(|i| dout[i] * silu(gate[i])).collect();
     let e1 = max_abs(&read(&device, &queue, &outb, n), &eout);
     let e2 = max_abs(&read(&device, &queue, &dgb, n), &edg);
@@ -384,9 +391,7 @@ fn attention_ref(
             let mut dp = vec![0.0; seq];
             for s in 0..=t {
                 let kb = (s * heads + h) * head_dim;
-                dp[s] = (0..head_dim)
-                    .map(|d| dout[base + d] * v[kb + d])
-                    .sum();
+                dp[s] = (0..head_dim).map(|d| dout[base + d] * v[kb + d]).sum();
                 for d in 0..head_dim {
                     dv[kb + d] += probs[s] * dout[base + d];
                 }

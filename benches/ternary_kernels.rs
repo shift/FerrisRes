@@ -17,11 +17,13 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use ferrisres::inference::student_kv_cache::ModelKVCache;
-use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel};
+use ferrisres::model::cpu_block_attn_res::{
+    BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing,
+};
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use ferrisres::model::gemma_mapper::gelu_tanh;
 use ferrisres::model::ternary::{
-    pack_ternary, ternary_matmul, ternary_matmul_parallel, ternary_matmul_packed_parallel,
+    pack_ternary, ternary_matmul, ternary_matmul_packed_parallel, ternary_matmul_parallel,
 };
 
 // One Base layer.
@@ -425,6 +427,10 @@ fn build_model() -> CpuBlockAttnResModel {
         hidden_dim: h,
         vocab_size: MODEL_VOCAB,
         num_layers: MODEL_LAYERS,
+        visits: 1,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+        kv_sharing: KvSharing::PerVisit,
+        local_window: 0,
         final_logit_softcapping: None,
         ple_model_projection: None,
         ple_projection_norm: None,
@@ -495,7 +501,9 @@ fn bench_layer_attention(c: &mut Criterion) {
     let model = build_model();
     let layer = &model.layers[0];
     let mut rng = Rng(0xB10C_0002);
-    let input: Vec<f32> = (0..8 * MODEL_HIDDEN).map(|_| rng.unit() * 2.0 - 1.0).collect();
+    let input: Vec<f32> = (0..8 * MODEL_HIDDEN)
+        .map(|_| rng.unit() * 2.0 - 1.0)
+        .collect();
 
     let mut group = c.benchmark_group("layer_attention");
     group.sample_size(20);
@@ -558,7 +566,9 @@ fn bench_layer_ffn(c: &mut Criterion) {
     let model = build_model();
     let layer = &model.layers[0];
     let mut rng = Rng(0xB10C_0003);
-    let input: Vec<f32> = (0..8 * MODEL_HIDDEN).map(|_| rng.unit() * 2.0 - 1.0).collect();
+    let input: Vec<f32> = (0..8 * MODEL_HIDDEN)
+        .map(|_| rng.unit() * 2.0 - 1.0)
+        .collect();
 
     let mut group = c.benchmark_group("layer_ffn");
     group.sample_size(20);

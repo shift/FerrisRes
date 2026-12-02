@@ -126,7 +126,10 @@ pub fn artifact_fingerprint(paths: &[&Path]) -> io::Result<String> {
     let mut buf = Vec::new();
     for path in paths {
         let meta = std::fs::metadata(path)?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mtime = meta
             .modified()
             .ok()

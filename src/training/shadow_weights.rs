@@ -108,7 +108,12 @@ impl<P: ShadowPrecision> BitLinear<P> {
     }
 
     /// Create from FP32 weights — quantizes to ternary, optionally stores shadow.
-    pub fn from_fp32(weights: &[f32], in_features: usize, out_features: usize, keep_shadow: bool) -> Self {
+    pub fn from_fp32(
+        weights: &[f32],
+        in_features: usize,
+        out_features: usize,
+        keep_shadow: bool,
+    ) -> Self {
         let (ternary, scale) = crate::model::ternary::quantize_ternary(weights);
         let packed = crate::model::ternary::pack_ternary(&ternary);
         let shadow = if keep_shadow {
@@ -215,7 +220,13 @@ impl<P: ShadowPrecision> BitLinear<P> {
                     0
                 } else {
                     let normalized = v / current_alpha;
-                    if normalized > 0.5 { 1 } else if normalized < -0.5 { -1 } else { 0 }
+                    if normalized > 0.5 {
+                        1
+                    } else if normalized < -0.5 {
+                        -1
+                    } else {
+                        0
+                    }
                 }
             })
             .collect();
@@ -276,7 +287,9 @@ impl<P: ShadowPrecision> BitLinear<P> {
     pub fn inject_boundary_noise(&mut self, noise_scale: f32, boundary_zone: f32) {
         if let Some(ref mut shadow) = self.shadow {
             let alpha = self.scale;
-            if alpha < 1e-10 { return; }
+            if alpha < 1e-10 {
+                return;
+            }
 
             for (i, s) in shadow.iter_mut().enumerate() {
                 let v = s.to_f32();
@@ -291,7 +304,8 @@ impl<P: ShadowPrecision> BitLinear<P> {
                     // Weight is near a quantization boundary — inject noise
                     // Simple deterministic noise from index (no rand crate needed)
                     let noise_seed = ((i as u64).wrapping_mul(0x517cc1b727220a95)) >> 33;
-                    let noise = ((noise_seed as f32 / u32::MAX as f32) - 0.5) * 2.0 * noise_scale * alpha;
+                    let noise =
+                        ((noise_seed as f32 / u32::MAX as f32) - 0.5) * 2.0 * noise_scale * alpha;
                     *s = P::from_f32(v + noise);
                 }
             }
@@ -325,12 +339,14 @@ impl<P: ShadowPrecision> BitLinear<P> {
                     let frac = (exact_new - rounded_f32).abs();
                     let threshold = frac / (rounded_f32 - exact_new).abs().max(1e-10);
                     // Pseudo-random: use index as seed (deterministic but sufficient)
-                    let rand_val = ((i as u64).wrapping_mul(6364136223846793005) + 1442695040888963407) as u32;
+                    let rand_val =
+                        ((i as u64).wrapping_mul(6364136223846793005) + 1442695040888963407) as u32;
                     let rand_f = (rand_val >> 8) as f32 / (1u32 << 24) as f32;
                     if rand_f < threshold {
                         // Round up instead
                         let step = if exact_new > rounded_f32 { 1.0 } else { -1.0 };
-                        shadow[i] = P::from_f32(rounded_f32 + step * P::from_f32(1.0).to_f32().max(1e-7));
+                        shadow[i] =
+                            P::from_f32(rounded_f32 + step * P::from_f32(1.0).to_f32().max(1e-7));
                     } else {
                         shadow[i] = rounded;
                     }
@@ -398,13 +414,17 @@ mod tests {
         bl.requantize();
 
         // Large values should preserve sign
-        assert_eq!(bl.ternary[0], 1);  // 5.0 → +1
+        assert_eq!(bl.ternary[0], 1); // 5.0 → +1
         assert_eq!(bl.ternary[1], -1); // -3.0 → -1
 
         // All values must be valid ternary
         for (i, &t) in bl.ternary.iter().enumerate() {
-            assert!(t == -1 || t == 0 || t == 1,
-                "ternary[{}] = {} must be in {{-1, 0, +1}}", i, t);
+            assert!(
+                t == -1 || t == 0 || t == 1,
+                "ternary[{}] = {} must be in {{-1, 0, +1}}",
+                i,
+                t
+            );
         }
     }
 
@@ -468,7 +488,10 @@ mod tests {
         let output = bl.forward(&input, 1);
         assert_eq!(output.len(), 4, "Output should be [out_features]");
         // Should produce non-zero output
-        assert!(output.iter().any(|&x| x.abs() > 0.01), "Output should be non-zero");
+        assert!(
+            output.iter().any(|&x| x.abs() > 0.01),
+            "Output should be non-zero"
+        );
     }
 
     #[test]
@@ -504,7 +527,8 @@ mod tests {
         assert!(
             bl.scale > initial_scale * 1.5,
             "Scale should increase after doubling weights: was {}, now {}",
-            initial_scale, bl.scale
+            initial_scale,
+            bl.scale
         );
     }
 
@@ -513,15 +537,32 @@ mod tests {
         let w: Vec<f32> = vec![0.1, -0.1, 0.1, -0.1]; // Near zero (boundary)
         let mut bl: BitLinear<bf16> = BitLinear::from_fp32(&w, 2, 2, true);
 
-        let shadow_before: Vec<f32> = bl.shadow.as_ref().unwrap().iter().map(|s| s.to_f32()).collect();
+        let shadow_before: Vec<f32> = bl
+            .shadow
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.to_f32())
+            .collect();
         bl.inject_boundary_noise(0.05, 0.3);
-        let shadow_after: Vec<f32> = bl.shadow.as_ref().unwrap().iter().map(|s| s.to_f32()).collect();
+        let shadow_after: Vec<f32> = bl
+            .shadow
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.to_f32())
+            .collect();
 
         // At least some weights should have been perturbed (they're near boundaries)
-        let changed = shadow_before.iter().zip(shadow_after.iter())
+        let changed = shadow_before
+            .iter()
+            .zip(shadow_after.iter())
             .filter(|(&a, &b)| (a - b).abs() > 1e-10)
             .count();
-        assert!(changed > 0, "Boundary noise should perturb some weights near zero");
+        assert!(
+            changed > 0,
+            "Boundary noise should perturb some weights near zero"
+        );
     }
 
     #[test]
@@ -545,7 +586,11 @@ mod tests {
 
         // Ternary should still be valid {-1, 0, +1}
         for &t in &bl.ternary {
-            assert!(t == -1 || t == 0 || t == 1, "Ternary must be in {{-1, 0, +1}}, got {}", t);
+            assert!(
+                t == -1 || t == 0 || t == 1,
+                "Ternary must be in {{-1, 0, +1}}, got {}",
+                t
+            );
         }
     }
 }

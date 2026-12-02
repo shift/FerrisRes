@@ -38,7 +38,7 @@ pub struct SampleCandidate {
 pub struct SampleFeatures {
     pub embedding_norm: f32,
     pub output_entropy: f32,
-    pub domain_bit: f32,     // Binary feature from domain hash
+    pub domain_bit: f32,      // Binary feature from domain hash
     pub seq_length_norm: f32, // Normalized by max expected length
     pub vocab_diversity: f32,
     pub has_previous_loss: f32,
@@ -104,7 +104,10 @@ impl ScorerNetwork {
 
         let total = w1_size + HIDDEN_DIM + HIDDEN_DIM + 1;
         Self {
-            w1, b1, w2, b2,
+            w1,
+            b1,
+            w2,
+            b2,
             m: vec![0.0; total],
             v: vec![0.0; total],
             step: 0,
@@ -181,12 +184,34 @@ impl ScorerNetwork {
         // Update w2 and b2 (output layer)
         for h in 0..HIDDEN_DIM {
             let grad = grad_out * hidden[h];
-            adam_update(&mut self.w2[h], &mut self.m[pi], &mut self.v[pi], grad, lr, beta1, beta2, eps, bc1, bc2);
+            adam_update(
+                &mut self.w2[h],
+                &mut self.m[pi],
+                &mut self.v[pi],
+                grad,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                bc1,
+                bc2,
+            );
             pi += 1;
         }
         {
             let grad = grad_out;
-            adam_update(&mut self.b2, &mut self.m[pi], &mut self.v[pi], grad, lr, beta1, beta2, eps, bc1, bc2);
+            adam_update(
+                &mut self.b2,
+                &mut self.m[pi],
+                &mut self.v[pi],
+                grad,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                bc1,
+                bc2,
+            );
             pi += 1;
         }
 
@@ -197,13 +222,31 @@ impl ScorerNetwork {
                 let grad = grad_out * self.w2[h] * relu_grad * input[i];
                 adam_update(
                     &mut self.w1[h * FEATURE_DIM + i],
-                    &mut self.m[pi], &mut self.v[pi],
-                    grad, lr, beta1, beta2, eps, bc1, bc2,
+                    &mut self.m[pi],
+                    &mut self.v[pi],
+                    grad,
+                    lr,
+                    beta1,
+                    beta2,
+                    eps,
+                    bc1,
+                    bc2,
                 );
                 pi += 1;
             }
             let grad = grad_out * self.w2[h] * relu_grad;
-            adam_update(&mut self.b1[h], &mut self.m[pi], &mut self.v[pi], grad, lr, beta1, beta2, eps, bc1, bc2);
+            adam_update(
+                &mut self.b1[h],
+                &mut self.m[pi],
+                &mut self.v[pi],
+                grad,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                bc1,
+                bc2,
+            );
             pi += 1;
         }
     }
@@ -374,7 +417,8 @@ impl FdalSampler {
     /// Report training loss for a sample (updates scorer network).
     pub fn report_loss(&mut self, candidate: &SampleCandidate, loss: f32) {
         let features = SampleFeatures::from(candidate);
-        self.scorer.update_from_loss(&features, loss, self.config.scorer_lr);
+        self.scorer
+            .update_from_loss(&features, loss, self.config.scorer_lr);
     }
 
     /// Number of candidates in buffer.
@@ -422,7 +466,11 @@ mod tests {
             previous_loss: 0.0,
         };
         let score = scorer.forward(&features);
-        assert!(score >= 0.0 && score <= 1.0, "Score should be in [0, 1], got {}", score);
+        assert!(
+            score >= 0.0 && score <= 1.0,
+            "Score should be in [0, 1], got {}",
+            score
+        );
     }
 
     #[test]
@@ -467,7 +515,8 @@ mod tests {
         assert!(
             after_high_loss > initial,
             "Score should increase after high loss training: {} → {}",
-            initial, after_high_loss
+            initial,
+            after_high_loss
         );
     }
 
@@ -522,8 +571,14 @@ mod tests {
         assert_eq!(selected.len(), 2);
 
         // High entropy candidates should be selected
-        assert!(selected.iter().any(|c| c.id == 4), "Should select highest entropy");
-        assert!(selected.iter().any(|c| c.id == 2), "Should select second highest entropy");
+        assert!(
+            selected.iter().any(|c| c.id == 4),
+            "Should select highest entropy"
+        );
+        assert!(
+            selected.iter().any(|c| c.id == 2),
+            "Should select second highest entropy"
+        );
     }
 
     #[test]
@@ -555,7 +610,8 @@ mod tests {
         assert!(
             score_outlier >= score_normal * 0.8, // Allow some slack due to model_score
             "Outlier drift should increase score: normal={}, outlier={}",
-            score_normal, score_outlier
+            score_normal,
+            score_outlier
         );
     }
 

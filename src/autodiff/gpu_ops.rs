@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use wgpu::{BindGroupLayout, BufferDescriptor, BufferUsages, ComputePipeline, Device, Queue};
+use wgpu::{BindGroupLayout, ComputePipeline, Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
 use crate::error::Result;
@@ -124,17 +124,21 @@ fn grid(groups: u32) -> (u32, u32) {
 // ---------------------------------------------------------------------------
 
 const RMSNORM_FWD: &str = r#"
-struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+// `grid_x` flattens the 2-D workgroup grid: a row index above 65,535 (seq
+// 8192 x 12 KV heads = 98,304) cannot be dispatched in one dimension, so the
+// host folds it and this shader recovers the row.
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read_write> y: array<f32>;
 @group(0) @binding(2) var<uniform> p: P;
 var<workgroup> sh: array<f32, 256>;
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * p.grid_x + wg.x;
     let c = lid.x;
     var ss = 0.0;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let v = x[row.x * p.dim + i];
+        let v = x[row * p.dim + i];
         ss = ss + v * v;
     }
     sh[c] = ss;
@@ -147,14 +151,14 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row
     }
     let inv = inverseSqrt(sh[0] / f32(p.dim) + p.eps);
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         y[idx] = x[idx] * inv;
     }
 }
 "#;
 
 const RMSNORM_BWD: &str = r#"
-struct P { dim: u32, rows: u32, eps: f32, _pad: u32 }
+struct P { dim: u32, rows: u32, eps: f32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> dy: array<f32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dx: array<f32>;
@@ -164,12 +168,13 @@ var<workgroup> sdx: array<f32, 256>;
 var<workgroup> inv_shared: f32;
 var<workgroup> c_shared: f32;
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row: vec3<u32>) {
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.y * p.grid_x + wg.x;
     let c = lid.x;
     var a = 0.0;
     var b = 0.0;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         let v = x[idx];
         a = a + v * v;
         b = b + dy[idx] * v;
@@ -196,7 +201,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) row
     let inv = inv_shared;
     let cc = c_shared;
     for (var i = c; i < p.dim; i = i + 256u) {
-        let idx = row.x * p.dim + i;
+        let idx = row * p.dim + i;
         dx[idx] = dx[idx] + inv * dy[idx] - cc * x[idx];
     }
 }
@@ -389,57 +394,112 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(2) var<storage, read> v: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 @group(0) @binding(4) var<uniform> p: P;
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let t = gid.x;
-    let h = gid.y;
+
+// One key tile in shared memory, so the workgroup footprint is a few hundred
+// bytes instead of a seq-sized score row (32 KiB at seq 8192, which limited
+// occupancy to one or two workgroups per compute unit). Keys are visited twice
+// and the QK dot is recomputed for the second visit: two 48-FMA dots are much
+// cheaper than a memory-bound re-read, and it keeps the footprint constant.
+var<workgroup> tile: array<f32, 64>;
+var<workgroup> red: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
+    let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
-    var mx = -1.0e30;
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + q[base + d] * k[kb + d];
+
+    // Pass 1: online max and normaliser, one tile of 64 keys at a time.
+    var m_run = -1.0e30;
+    var s_run = 0.0;
+    var k0 = 0u;
+    loop {
+        if (k0 > t) { break; }
+        let s = k0 + lane;
+        var score = -1.0e30;
+        if (s <= t) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var acc = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
+            score = acc * p.scale;
         }
-        mx = max(mx, dot * p.scale);
-    }
-    var sum = 0.0;
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + q[base + d] * k[kb + d];
+        red[lane] = score;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = max(red[lane], red[lane + stride]); }
+            workgroupBarrier();
+            stride = stride / 2u;
         }
-        sum = sum + exp(dot * p.scale - mx);
-    }
-    // The dot product is loop-invariant in `d`. Computing it inside the
-    // output-dimension loop made this pass O(seq * head_dim^2) instead of
-    // O(seq * head_dim); at head_dim 64 that is 64x the work and was ~8 of the
-    // 10 seconds in a forward step. Accumulate into a per-lane array (the
-    // largest head_dim in the models is 256) so the `s` reduction order is
-    // unchanged.
-    var acc: array<f32, 256>;
-    for (var d = 0u; d < p.head_dim; d = d + 1u) {
-        acc[d] = 0.0;
-    }
-    for (var s = 0u; s <= t; s = s + 1u) {
-        let kb = (s * p.heads + h) * p.head_dim;
-        var dot = 0.0;
-        for (var i = 0u; i < p.head_dim; i = i + 1u) {
-            dot = dot + q[base + i] * k[kb + i];
+        let mt = red[0];
+        workgroupBarrier();
+        var e = 0.0;
+        if (s <= t) { e = exp(score - mt); }
+        red[lane] = e;
+        workgroupBarrier();
+        stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
         }
-        let prob = exp(dot * p.scale - mx) / sum;
-        for (var d = 0u; d < p.head_dim; d = d + 1u) {
-            acc[d] = acc[d] + prob * v[kb + d];
-        }
+        let st = red[0];
+        workgroupBarrier();
+        let nm = max(m_run, mt);
+        s_run = s_run * exp(m_run - nm) + st * exp(mt - nm);
+        m_run = nm;
+        k0 = k0 + 64u;
     }
-    for (var d = 0u; d < p.head_dim; d = d + 1u) {
-        out[base + d] = acc[d];
+    let inv = 1.0 / s_run;
+
+    // Pass 2: recompute the tile, normalise, accumulate the weighted V.
+    // The output-element loop is bounded by a count every lane computes, not
+    // by `lane < dim`: a barrier (or `workgroupBarrier`) executed inside a
+    // lane-divergent loop deadlocks the workgroup, which is exactly what a
+    // head_dim below 64 did on the first version of this kernel.
+    let chunks = (dim + 63u) / 64u;
+    var di = 0u;
+    loop {
+        if (di >= chunks) { break; }
+        let d0 = di * 64u + lane;
+        var acc = 0.0;
+        var j0 = 0u;
+        loop {
+            if (j0 > t) { break; }
+            let s = j0 + lane;
+            var pv = 0.0;
+            if (s <= t) {
+                let kb = (s * p.heads + h) * p.head_dim;
+                var dot = 0.0;
+                for (var d = 0u; d < dim; d = d + 1u) { dot = dot + q[base + d] * k[kb + d]; }
+                pv = exp(dot * p.scale - m_run) * inv;
+            }
+            tile[lane] = pv;
+            workgroupBarrier();
+            if (d0 < dim) {
+                // `s` ascends, the CPU reference's accumulation order.
+                for (var j = 0u; j < 64u; j = j + 1u) {
+                    let key = j0 + j;
+                    if (key <= t) {
+                        acc = acc + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                    }
+                }
+            }
+            workgroupBarrier();
+            j0 = j0 + 64u;
+        }
+        if (d0 < dim) { out[base + d0] = acc; }
+        di = di + 1u;
     }
 }
 "#;
 
+// The backward pass recomputes the row instead of reading a stored score
+// matrix: same tile structure as the forward kernel, and it still writes the
+// probabilities and d(score) the dk/dv kernel transposes over.
 const ATTENTION_BWD_A: &str = r#"
 struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
@@ -450,79 +510,113 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
 @group(0) @binding(5) var<storage, read_write> probs: array<f32>;
 @group(0) @binding(6) var<storage, read_write> ds: array<f32>;
 @group(0) @binding(7) var<uniform> p: P;
+
+var<workgroup> red: array<f32, 64>;
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = wid.x;
     let h = wid.y;
     let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
+    let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
     let row = (h * p.seq + t) * p.seq;
-    // `probs` and `ds` are shared by the whole row, and computing them needs
-    // the QK and DO*V dots (reductions over d), so one lane computes them
-    // exactly as the previous single-invocation kernel did: the s order and
-    // the d order are unchanged. The other lanes wait at the barrier.
-    if (lane == 0u) {
-        var mx = -1.0e30;
-        for (var s = 0u; s <= t; s = s + 1u) {
+
+    var m_run = -1.0e30;
+    var s_run = 0.0;
+    var k0 = 0u;
+    loop {
+        if (k0 > t) { break; }
+        let s = k0 + lane;
+        var score = -1.0e30;
+        if (s <= t) {
             let kb = (s * p.heads + h) * p.head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + q[base + d] * k[kb + d];
-            }
-            mx = max(mx, dot * p.scale);
+            var acc = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
+            score = acc * p.scale;
         }
-        // Keep the unnormalised exp values in `probs` so the next pass does
-        // not recompute the QK dot. Dividing `e` by `sum` gives the same f32
-        // value as the old `exp(dot * scale - mx) / sum`.
-        var sum = 0.0;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + q[base + d] * k[kb + d];
-            }
-            let e = exp(dot * p.scale - mx);
-            probs[row + s] = e;
-            sum = sum + e;
+        red[lane] = score;
+        workgroupBarrier();
+        var stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = max(red[lane], red[lane + stride]); }
+            workgroupBarrier();
+            stride = stride / 2u;
         }
-        // First pass: normalise p, and accumulate sum_s(p * dp) for the
-        // softmax Jacobian. `ds` temporarily holds dp, so the second pass does
-        // not recompute the DO*V dot either. Both keep the same s order and
-        // therefore the same f32 result as before.
-        var weighted = 0.0;
-        for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            let prob = probs[row + s] / sum;
-            probs[row + s] = prob;
-            var dpv = 0.0;
-            for (var d = 0u; d < p.head_dim; d = d + 1u) {
-                dpv = dpv + dout[base + d] * v[kb + d];
-            }
-            ds[row + s] = dpv;
-            weighted = weighted + prob * dpv;
+        let mt = red[0];
+        workgroupBarrier();
+        var e = 0.0;
+        if (s <= t) { e = exp(score - mt); }
+        red[lane] = e;
+        workgroupBarrier();
+        stride = 32u;
+        while (stride > 0u) {
+            if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+            workgroupBarrier();
+            stride = stride / 2u;
         }
-        for (var s = 0u; s <= t; s = s + 1u) {
-            ds[row + s] = probs[row + s] * (ds[row + s] - weighted);
-        }
-        for (var s = t + 1u; s < p.seq; s = s + 1u) {
-            probs[row + s] = 0.0;
-            ds[row + s] = 0.0;
-        }
+        let st = red[0];
+        workgroupBarrier();
+        let nm = max(m_run, mt);
+        s_run = s_run * exp(m_run - nm) + st * exp(mt - nm);
+        m_run = nm;
+        k0 = k0 + 64u;
     }
+    let inv = 1.0 / s_run;
+
+    // Recompute the probabilities, and dp[s] = dout[t] . v[s] in the same
+    // pass. weighted = sum_s p[s] * dp[s] accumulates while the keys go by.
+    var weighted_run = 0.0;
+    var j0 = 0u;
+    loop {
+        if (j0 > t) { break; }
+        let s = j0 + lane;
+        if (s <= t) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var dot = 0.0;
+            var dp = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) {
+                dot = dot + q[base + d] * k[kb + d];
+                dp = dp + dout[base + d] * v[kb + d];
+            }
+            let pv = exp(dot * p.scale - m_run) * inv;
+            probs[row + s] = pv;
+            ds[row + s] = dp;
+            weighted_run = weighted_run + pv * dp;
+        }
+        j0 = j0 + 64u;
+    }
+    red[lane] = weighted_run;
     workgroupBarrier();
+    var stride = 32u;
+    while (stride > 0u) {
+        if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    let w = red[0];
+    workgroupBarrier();
+
+    // ds[s] = p[s] * (dp[s] - weighted), then dq from the finished row.
+    var s0 = 0u;
+    loop {
+        if (s0 > t) { break; }
+        let s = s0 + lane;
+        if (s <= t) {
+            ds[row + s] = probs[row + s] * (ds[row + s] - w);
+        }
+        s0 = s0 + 64u;
+    }
     storageBarrier();
-    // dq[t,h,d] only sums over s, so every lane owns a distinct d. Chunking
-    // by 64 keeps head_dim 128/256 correct without truncating any dimension.
-    // The s order is the same as the old per-lane loop, so each output element
-    // is bit-comparable with the previous kernel.
-    for (var d = lane; d < p.head_dim; d = d + 64u) {
+
+    for (var d0 = lane; d0 < dim; d0 = d0 + 64u) {
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
             let kb = (s * p.heads + h) * p.head_dim;
-            acc = acc + ds[row + s] * p.scale * k[kb + d];
+            acc = acc + ds[row + s] * p.scale * k[kb + d0];
         }
-        dq[base + d] = dq[base + d] + acc;
+        dq[base + d0] = dq[base + d0] + acc;
     }
 }
 "#;
@@ -582,20 +676,34 @@ const EMBEDDING_BWD: &str = r#"
 struct P { seq: u32, vocab: u32, hidden: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> ids: array<u32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dtable: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dtable: array<atomic<u32>>;
 @group(0) @binding(3) var<uniform> p: P;
+
+// Scatter, not gather. The old kernel dispatched over the whole vocab x hidden
+// table (25.2M elements) and looped over all seq tokens inside each element:
+// 25.8 billion comparisons per step at seq 1024. Scatter each token position
+// once and add into the table with a CAS float atomic. Duplicate tokens in the
+// window therefore accumulate instead of racing.
+fn atomic_add_f32(idx: u32, value: f32) {
+    var old = atomicLoad(&dtable[idx]);
+    loop {
+        let current = bitcast<f32>(old);
+        let next = bitcast<u32>(current + value);
+        let result = atomicCompareExchangeWeak(&dtable[idx], old, next);
+        if (result.exchanged) { break; }
+        old = result.old_value;
+    }
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let total = p.vocab * p.hidden;
+    let total = p.seq * p.hidden;
     let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
     if (i >= total) { return; }
-    let v = i / p.hidden;
+    let t = i / p.hidden;
     let d = i % p.hidden;
-    var s = 0.0;
-    for (var t = 0u; t < p.seq; t = t + 1u) {
-        if (ids[t] == v) { s = s + dout[t * p.hidden + d]; }
-    }
-    dtable[i] = dtable[i] + s;
+    let v = ids[t];
+    atomic_add_f32(v * p.hidden + d, dout[i]);
 }
 "#;
 
@@ -633,18 +741,147 @@ struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32,
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dscalar: array<f32>;
 @group(0) @binding(3) var<uniform> p: P;
-@compute @workgroup_size(1)
-fn main() {
-    // Deliberately sequential and in ascending index order. The CPU oracle
-    // sums this gradient the same way; a tree reduction changes the low bits,
-    // and Adam divides by |g| + eps, so with |g| ~ 1e-7 the parameter moved
-    // 1.5e-3 differently when the order changed. Exact order costs one thread
-    // over `seq * hidden` per layer and removes that noise.
-    var s = 0.0;
-    for (var i = 0u; i < p.numel; i = i + 1u) {
-        s = s + dout[i] * x[i];
+
+var<workgroup> red: array<f32, 256>;
+
+// One thread over seq * hidden per layer was 513 ms of a 10 s backward: it is
+// a memory-latency-bound serial scan of two 3 MiB buffers. Reduce with 256
+// lanes per layer instead; the tree order differs from the old sequential
+// order, so this is a tolerance-level change.
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    var sum = 0.0;
+    for (var i = lane; i < p.numel; i = i + 256u) {
+        sum = sum + dout[i] * x[i];
     }
-    dscalar[0] = dscalar[0] + s;
+    red[lane] = sum;
+    workgroupBarrier();
+    var stride = 128u;
+    while (stride > 0u) {
+        if (lane < stride) { red[lane] = red[lane] + red[lane + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    if (lane == 0u) {
+        dscalar[0] = dscalar[0] + red[0];
+    }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// MoE row routing and tied-head kernels
+// ---------------------------------------------------------------------------
+
+const ROW_GATHER_FWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read> indices: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    out[i] = input[indices[r] * p.cols + c];
+}
+"#;
+
+const ROW_GATHER_BWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> indices: array<u32>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dinput: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    // Row indices within one gather are unique, so this accumulation has no
+    // write-write race.
+    let dst = indices[r] * p.cols + c;
+    dinput[dst] = dinput[dst] + dout[i];
+}
+"#;
+
+const ROW_SCATTER_SCALE_FWD: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> values: array<f32>;
+@group(0) @binding(1) var<storage, read> scale: array<f32>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    out[indices[r] * p.cols + c] = values[i] * scale[r];
+}
+"#;
+
+const ROW_SCATTER_SCALE_BWD_A: &str = r#"
+struct P { numel: u32, cols: u32, rows: u32, _pad: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> scale: array<f32>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dvalues: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let r = i / p.cols;
+    let c = i % p.cols;
+    dvalues[i] = dout[indices[r] * p.cols + c] * scale[r];
+}
+"#;
+
+const ROW_SCATTER_SCALE_BWD_S: &str = r#"
+struct P { rows: u32, cols: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> values: array<f32>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dscale: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wid.x * 256u + lid.x;
+    if (r >= p.rows) { return; }
+    let base = indices[r] * p.cols;
+    var acc: f32 = 0.0;
+    for (var c: u32 = 0u; c < p.cols; c = c + 1u) {
+        acc = acc + dout[base + c] * values[r * p.cols + c];
+    }
+    dscale[r] = acc;
+}
+"#;
+
+const ROUTER_TOP1_BWD: &str = r#"
+struct P { numel: u32, experts: u32, _pad: u32, _pad2: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> dgate: array<f32>;
+@group(0) @binding(1) var<storage, read> probs: array<f32>;
+@group(0) @binding(2) var<storage, read> selected: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dlogits: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let t = i / p.experts;
+    let j = i % p.experts;
+    let s = selected[t];
+    let ds = dgate[t];
+    let ps = probs[t * p.experts + s];
+    var onehot = 0.0;
+    if (j == s) { onehot = 1.0; }
+    // d logit_j = ds * p_s * (1[j=s] - p_j)
+    dlogits[i] = dlogits[i] + ds * ps * (onehot - probs[i]);
 }
 "#;
 
@@ -676,33 +913,215 @@ pub struct TrainOps {
     layer_scale_fwd: Kernel,
     layer_scale_bwd_x: Kernel,
     layer_scale_bwd_s: Kernel,
+    row_gather_fwd: Kernel,
+    row_gather_bwd: Kernel,
+    row_scatter_scale_fwd: Kernel,
+    row_scatter_scale_bwd_a: Kernel,
+    row_scatter_scale_bwd_s: Kernel,
+    router_top1_bwd: Kernel,
+    /// Tiled products for the LM head and its gradients.
+    sgemm: crate::compute::kernels::sgemm4::Sgemm4Op,
+    params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl TrainOps {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>) -> Self {
         let d = device.as_ref();
+        crate::compute::profile::init(d);
+        let params_pool = crate::compute::params_pool::ParamsPool::new(&device, &queue, 32, 4096)
+            .expect("train ops params pool");
         Self {
-            rmsnorm_fwd: kernel(d, "rmsnorm_no_scale_fwd", RMSNORM_FWD, "main", &[true, false], true),
-            rmsnorm_bwd: kernel(d, "rmsnorm_no_scale_bwd", RMSNORM_BWD, "main", &[true, true, false], true),
-            mul_bcast_fwd: kernel(d, "mul_bcast_fwd", MUL_BCAST_FWD, "main", &[true, true, false], true),
-            mul_bcast_grad_a: kernel(d, "mul_bcast_grad_a", MUL_BCAST_GRAD_A, "main", &[true, true, false], true),
-            mul_bcast_grad_w: kernel(d, "mul_bcast_grad_w", MUL_BCAST_GRAD_W, "main", &[true, true, false], true),
-            silu_mul_fwd: kernel(d, "silu_mul_fwd", SILU_MUL_FWD, "main", &[true, true, false], true),
-            silu_mul_bwd: kernel(d, "silu_mul_bwd", SILU_MUL_BWD, "main", &[true, true, true, false, false], true),
+            rmsnorm_fwd: kernel(
+                d,
+                "rmsnorm_no_scale_fwd",
+                RMSNORM_FWD,
+                "main",
+                &[true, false],
+                true,
+            ),
+            rmsnorm_bwd: kernel(
+                d,
+                "rmsnorm_no_scale_bwd",
+                RMSNORM_BWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            mul_bcast_fwd: kernel(
+                d,
+                "mul_bcast_fwd",
+                MUL_BCAST_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            mul_bcast_grad_a: kernel(
+                d,
+                "mul_bcast_grad_a",
+                MUL_BCAST_GRAD_A,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            mul_bcast_grad_w: kernel(
+                d,
+                "mul_bcast_grad_w",
+                MUL_BCAST_GRAD_W,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            silu_mul_fwd: kernel(
+                d,
+                "silu_mul_fwd",
+                SILU_MUL_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            silu_mul_bwd: kernel(
+                d,
+                "silu_mul_bwd",
+                SILU_MUL_BWD,
+                "main",
+                &[true, true, true, false, false],
+                true,
+            ),
             rope_fwd: kernel(d, "rope_fwd", ROPE_FWD, "main", &[true, false], true),
             rope_bwd: kernel(d, "rope_bwd", ROPE_BWD, "main", &[true, false], true),
-            gqa_fwd: kernel(d, "gqa_expand_fwd", GQA_EXPAND_FWD, "main", &[true, false], true),
-            gqa_bwd: kernel(d, "gqa_expand_bwd", GQA_EXPAND_BWD, "main", &[true, false], true),
-            attention_fwd: kernel(d, "attention_fwd", ATTENTION_FWD, "main", &[true, true, true, false], true),
-            attention_bwd_a: kernel(d, "attention_bwd_a", ATTENTION_BWD_A, "main", &[true, true, true, true, false, false, false], true),
-            attention_bwd_b: kernel(d, "attention_bwd_b", ATTENTION_BWD_B, "main", &[true, true, true, true, false, false], true),
-            embedding_fwd: kernel(d, "embedding_fwd", EMBEDDING_FWD, "main", &[true, true, false], true),
-            embedding_bwd: kernel(d, "embedding_bwd", EMBEDDING_BWD, "main", &[true, true, false], true),
-            layer_scale_fwd: kernel(d, "layer_scale_fwd", LAYER_SCALE_FWD, "main", &[true, true, false], true),
-            layer_scale_bwd_x: kernel(d, "layer_scale_bwd_x", LAYER_SCALE_BWD_X, "main", &[true, true, false], true),
-            layer_scale_bwd_s: kernel(d, "layer_scale_bwd_s", LAYER_SCALE_BWD_S, "main", &[true, true, false], true),
+            gqa_fwd: kernel(
+                d,
+                "gqa_expand_fwd",
+                GQA_EXPAND_FWD,
+                "main",
+                &[true, false],
+                true,
+            ),
+            gqa_bwd: kernel(
+                d,
+                "gqa_expand_bwd",
+                GQA_EXPAND_BWD,
+                "main",
+                &[true, false],
+                true,
+            ),
+            attention_fwd: kernel(
+                d,
+                "attention_fwd",
+                ATTENTION_FWD,
+                "main",
+                &[true, true, true, false],
+                true,
+            ),
+            attention_bwd_a: kernel(
+                d,
+                "attention_bwd_a",
+                ATTENTION_BWD_A,
+                "main",
+                &[true, true, true, true, false, false, false],
+                true,
+            ),
+            attention_bwd_b: kernel(
+                d,
+                "attention_bwd_b",
+                ATTENTION_BWD_B,
+                "main",
+                &[true, true, true, true, false, false],
+                true,
+            ),
+            embedding_fwd: kernel(
+                d,
+                "embedding_fwd",
+                EMBEDDING_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            embedding_bwd: kernel(
+                d,
+                "embedding_bwd",
+                EMBEDDING_BWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            layer_scale_fwd: kernel(
+                d,
+                "layer_scale_fwd",
+                LAYER_SCALE_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            layer_scale_bwd_x: kernel(
+                d,
+                "layer_scale_bwd_x",
+                LAYER_SCALE_BWD_X,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            layer_scale_bwd_s: kernel(
+                d,
+                "layer_scale_bwd_s",
+                LAYER_SCALE_BWD_S,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            row_gather_fwd: kernel(
+                d,
+                "row_gather_fwd",
+                ROW_GATHER_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            row_gather_bwd: kernel(
+                d,
+                "row_gather_bwd",
+                ROW_GATHER_BWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            row_scatter_scale_fwd: kernel(
+                d,
+                "row_scatter_scale_fwd",
+                ROW_SCATTER_SCALE_FWD,
+                "main",
+                &[true, true, true, false],
+                true,
+            ),
+            row_scatter_scale_bwd_a: kernel(
+                d,
+                "row_scatter_scale_bwd_a",
+                ROW_SCATTER_SCALE_BWD_A,
+                "main",
+                &[true, true, true, false],
+                true,
+            ),
+            row_scatter_scale_bwd_s: kernel(
+                d,
+                "row_scatter_scale_bwd_s",
+                ROW_SCATTER_SCALE_BWD_S,
+                "main",
+                &[true, true, true, false],
+                true,
+            ),
+            router_top1_bwd: kernel(
+                d,
+                "router_top1_bwd",
+                ROUTER_TOP1_BWD,
+                "main",
+                &[true, true, true, false],
+                true,
+            ),
+            sgemm: crate::compute::kernels::sgemm4::Sgemm4Op::new(&device, &queue)
+                .expect("train ops sgemm"),
             device,
             queue,
+            params_pool,
         }
     }
 
@@ -711,17 +1130,7 @@ impl TrainOps {
     }
 
     fn params(&self, bytes: &[u8]) -> GpuBuffer {
-        let size = bytes.len().max(16);
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("train_op_params"),
-            size: size as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut padded = bytes.to_vec();
-        padded.resize(size, 0);
-        self.queue.write_buffer(&buffer, 0, &padded);
-        GpuBuffer::from_existing(buffer, size)
+        self.params_pool.write(bytes)
     }
 
     fn dispatch(
@@ -762,9 +1171,10 @@ impl TrainOps {
             layout: &kernel.layout,
             entries: &entries,
         });
+        let token = crate::compute::profile::begin(kernel.label, (elements, 0, 0), false);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("train_op"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(token),
         });
         pass.set_pipeline(&kernel.pipeline);
         pass.set_bind_group(0, &bg, &[]);
@@ -782,8 +1192,9 @@ impl TrainOps {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        let p = params_rms(dim, rows, eps);
-        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (rows, 1, 1))
+        let (gx, gy) = grid(rows);
+        let p = params_rms(dim, rows, eps, gx);
+        self.dispatch(&self.rmsnorm_fwd, enc, &[x, y], &p, rows * dim, (gx, gy, 1))
     }
 
     pub fn rmsnorm_backward(
@@ -796,8 +1207,16 @@ impl TrainOps {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        let p = params_rms(dim, rows, eps);
-        self.dispatch(&self.rmsnorm_bwd, enc, &[dy, x, dx], &p, rows * dim, (rows, 1, 1))
+        let (gx, gy) = grid(rows);
+        let p = params_rms(dim, rows, eps, gx);
+        self.dispatch(
+            &self.rmsnorm_bwd,
+            enc,
+            &[dy, x, dx],
+            &p,
+            rows * dim,
+            (gx, gy, 1),
+        )
     }
 
     pub fn mul_broadcast_forward(
@@ -813,7 +1232,14 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_mul(numel, cols, rows, gx);
-        self.dispatch(&self.mul_bcast_fwd, enc, &[a, w, out], &p, numel, (gx, gy, 1))
+        self.dispatch(
+            &self.mul_bcast_fwd,
+            enc,
+            &[a, w, out],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
     }
 
     pub fn mul_broadcast_backward(
@@ -831,11 +1257,25 @@ impl TrainOps {
         let g_a = groups(numel, 256);
         let (gx_a, gy_a) = grid(g_a);
         let p_a = params_mul(numel, cols, rows, gx_a);
-        self.dispatch(&self.mul_bcast_grad_a, enc, &[dout, w, da], &p_a, numel, (gx_a, gy_a, 1))?;
+        self.dispatch(
+            &self.mul_bcast_grad_a,
+            enc,
+            &[dout, w, da],
+            &p_a,
+            numel,
+            (gx_a, gy_a, 1),
+        )?;
         let g_w = groups(cols, 256);
         let (gx_w, gy_w) = grid(g_w);
         let p_w = params_mul(numel, cols, rows, gx_w);
-        self.dispatch(&self.mul_bcast_grad_w, enc, &[dout, a, dw], &p_w, cols, (gx_w, gy_w, 1))
+        self.dispatch(
+            &self.mul_bcast_grad_w,
+            enc,
+            &[dout, a, dw],
+            &p_w,
+            cols,
+            (gx_w, gy_w, 1),
+        )
     }
 
     pub fn silu_mul_forward(
@@ -849,7 +1289,14 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_n(numel, gx);
-        self.dispatch(&self.silu_mul_fwd, enc, &[gate, up, out], &p, numel, (gx, gy, 1))
+        self.dispatch(
+            &self.silu_mul_fwd,
+            enc,
+            &[gate, up, out],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
     }
 
     pub fn silu_mul_backward(
@@ -964,7 +1411,14 @@ impl TrainOps {
         }
         let p = params_attn(seq, heads, head_dim, scale);
         let elements = seq * heads * head_dim;
-        self.dispatch(&self.attention_fwd, enc, &[q, k, v, out], &p, elements, (seq, heads, 1))
+        self.dispatch(
+            &self.attention_fwd,
+            enc,
+            &[q, k, v, out],
+            &p,
+            elements,
+            (seq, heads, 1),
+        )
     }
 
     /// Backward over pre-expanded K/V. `probs` and `ds` are scratch buffers of
@@ -999,8 +1453,22 @@ impl TrainOps {
         }
         let p = params_attn(seq, heads, head_dim, scale);
         let elements = seq * heads * head_dim;
-        self.dispatch(&self.attention_bwd_a, enc, &[dout, q, k, v, dq, probs, ds], &p, elements, (seq, heads, 1))?;
-        self.dispatch(&self.attention_bwd_b, enc, &[q, dout, probs, ds, dk, dv], &p, elements, (seq, heads, 1))
+        self.dispatch(
+            &self.attention_bwd_a,
+            enc,
+            &[dout, q, k, v, dq, probs, ds],
+            &p,
+            elements,
+            (seq, heads, 1),
+        )?;
+        self.dispatch(
+            &self.attention_bwd_b,
+            enc,
+            &[q, dout, probs, ds, dk, dv],
+            &p,
+            elements,
+            (seq, heads, 1),
+        )
     }
 
     pub fn embedding_forward(
@@ -1017,7 +1485,14 @@ impl TrainOps {
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_emb(seq, vocab, hidden, gx);
-        self.dispatch(&self.embedding_fwd, enc, &[ids, table, out], &p, total, (gx, gy, 1))
+        self.dispatch(
+            &self.embedding_fwd,
+            enc,
+            &[ids, table, out],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
     }
 
     pub fn embedding_backward(
@@ -1030,11 +1505,18 @@ impl TrainOps {
         vocab: u32,
         hidden: u32,
     ) -> Result<()> {
-        let total = vocab * hidden;
+        let total = seq * hidden;
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_emb(seq, vocab, hidden, gx);
-        self.dispatch(&self.embedding_bwd, enc, &[ids, dout, dtable], &p, total, (gx, gy, 1))
+        self.dispatch(
+            &self.embedding_bwd,
+            enc,
+            &[ids, dout, dtable],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
     }
 
     pub fn layer_scale_forward(
@@ -1048,7 +1530,14 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_n(numel, gx);
-        self.dispatch(&self.layer_scale_fwd, enc, &[x, scalar, out], &p, numel, (gx, gy, 1))
+        self.dispatch(
+            &self.layer_scale_fwd,
+            enc,
+            &[x, scalar, out],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )
     }
 
     pub fn layer_scale_backward(
@@ -1064,17 +1553,217 @@ impl TrainOps {
         let g = groups(numel, 256);
         let (gx, gy) = grid(g);
         let p = params_n(numel, gx);
-        self.dispatch(&self.layer_scale_bwd_x, enc, &[dout, scalar, dx], &p, numel, (gx, gy, 1))?;
+        self.dispatch(
+            &self.layer_scale_bwd_x,
+            enc,
+            &[dout, scalar, dx],
+            &p,
+            numel,
+            (gx, gy, 1),
+        )?;
         let p_s = params_n(numel, 1);
-        self.dispatch(&self.layer_scale_bwd_s, enc, &[dout, x, dscalar], &p_s, numel, (1, 1, 1))
+        self.dispatch(
+            &self.layer_scale_bwd_s,
+            enc,
+            &[dout, x, dscalar],
+            &p_s,
+            numel,
+            (1, 1, 1),
+        )
+    }
+
+    pub fn row_gather_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        input: &GpuBuffer,
+        indices: &GpuBuffer,
+        out: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(
+            &self.row_gather_fwd,
+            enc,
+            &[input, indices, out],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn row_gather_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        indices: &GpuBuffer,
+        dout: &GpuBuffer,
+        dinput: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(
+            &self.row_gather_bwd,
+            enc,
+            &[indices, dout, dinput],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn row_scatter_scale_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        values: &GpuBuffer,
+        scale: &GpuBuffer,
+        indices: &GpuBuffer,
+        out: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(
+            &self.row_scatter_scale_fwd,
+            enc,
+            &[values, scale, indices, out],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn row_scatter_scale_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        indices: &GpuBuffer,
+        values: &GpuBuffer,
+        scale: &GpuBuffer,
+        dout: &GpuBuffer,
+        dvalues: &GpuBuffer,
+        dscale: &GpuBuffer,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total = rows * cols;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_mul(total, cols, rows, gx);
+        self.dispatch(
+            &self.row_scatter_scale_bwd_a,
+            enc,
+            &[dout, scale, indices, dvalues],
+            &p,
+            total,
+            (gx, gy, 1),
+        )?;
+        let p_rows = params_mul(rows, cols, 0, 1);
+        let g_rows = groups(rows, 256);
+        self.dispatch(
+            &self.row_scatter_scale_bwd_s,
+            enc,
+            &[dout, values, indices, dscale],
+            &p_rows,
+            rows,
+            (g_rows, 1, 1),
+        )
+    }
+
+    pub fn router_top1_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dgate: &GpuBuffer,
+        probs: &GpuBuffer,
+        selected: &GpuBuffer,
+        dlogits: &GpuBuffer,
+        rows: u32,
+        experts: u32,
+    ) -> Result<()> {
+        let total = rows * experts;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_router(total, experts, gx);
+        self.dispatch(
+            &self.router_top1_bwd,
+            enc,
+            &[dgate, probs, selected, dlogits],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
+    pub fn tied_head_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        hidden: &GpuBuffer,
+        embed: &GpuBuffer,
+        out: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        // `logits[M,N] = hidden[M,K] · embed[N,K]^T`. This was a scalar kernel
+        // with one invocation per logit and a strided global read per FMA; at
+        // the real shape it was the second largest forward term. It is the
+        // blocked NT product, so the tiled kernel runs it.
+        self.sgemm
+            .dispatch_nt_overwrite(enc, hidden, embed, out, m, k, n)
+    }
+
+    pub fn tied_head_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dlogits: &GpuBuffer,
+        embed: &GpuBuffer,
+        hidden: &GpuBuffer,
+        dh: &GpuBuffer,
+        dembed: &GpuBuffer,
+        m: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<()> {
+        // dh[M,K] = dlogits[M,N] · embed[N,K]   (NN; embed is already [K,N])
+        self.sgemm.dispatch_nn(enc, dlogits, embed, dh, m, n, k)?;
+        // dembed[N,K] += dlogits[M,N]^T · hidden[M,K]   (TN, accumulating:
+        // the token-gather scatter writes the same table).
+        self.sgemm
+            .dispatch_tn(enc, dlogits, hidden, dembed, m, n, k)
     }
 }
 
-fn params_rms(dim: u32, rows: u32, eps: f32) -> Vec<u8> {
+fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
+    [
+        numel.to_le_bytes(),
+        experts.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_rms(dim: u32, rows: u32, eps: f32, grid_x: u32) -> Vec<u8> {
     [
         dim.to_le_bytes(),
         rows.to_le_bytes(),
         eps.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
         0u32.to_le_bytes(),
     ]
     .concat()
@@ -1170,6 +1859,29 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{grid, MAX_WORKGROUPS};
+
+    /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
+    /// the 65,535-per-dimension cap. Folding over two dimensions must cover
+    /// every row exactly once.
+    #[test]
+    fn rmsnorm_rows_above_the_grid_cap_fold_into_two_dimensions() {
+        let rows = 8192u32 * 12;
+        assert!(rows > MAX_WORKGROUPS);
+        let (gx, gy) = grid(rows);
+        assert_eq!(gx, MAX_WORKGROUPS);
+        assert_eq!(gy, 2);
+        let mut seen = vec![false; rows as usize];
+        for y in 0..gy {
+            for x in 0..gx {
+                let row = y * gx + x;
+                if row < rows {
+                    assert!(!seen[row as usize], "row {row} dispatched twice");
+                    seen[row as usize] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "some rows were never dispatched");
+    }
 
     #[test]
     fn grid_arithmetic_covers_every_element() {

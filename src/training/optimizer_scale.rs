@@ -52,15 +52,20 @@ impl WeightOptimizer for ScaleOptimizer {
     fn register_matrix(&mut self, name: &str, rows: usize, cols: usize) {
         tracing::debug!(
             event = "scale_register_matrix",
-            name, rows, cols,
-            "SCALE: registering matrix"
-        );
-        self.matrices.insert(name.to_string(), ScaleMatrixState {
+            name,
             rows,
             cols,
-            column_norms: vec![0.0; cols],
-            momentum: None,
-        });
+            "SCALE: registering matrix"
+        );
+        self.matrices.insert(
+            name.to_string(),
+            ScaleMatrixState {
+                rows,
+                cols,
+                column_norms: vec![0.0; cols],
+                momentum: None,
+            },
+        );
     }
 
     fn mark_output_layer(&mut self, name: &str) {
@@ -74,14 +79,25 @@ impl WeightOptimizer for ScaleOptimizer {
     }
 
     fn step(&mut self, name: &str, gradient: &[f32], weights: &mut [f32]) {
-        let state = self.matrices.get_mut(name).unwrap_or_else(|| {
-            panic!("SCALE: matrix '{}' not registered", name)
-        });
+        let state = self
+            .matrices
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("SCALE: matrix '{}' not registered", name));
 
         let rows = state.rows;
         let cols = state.cols;
-        assert_eq!(gradient.len(), rows * cols, "SCALE: gradient size mismatch for '{}'", name);
-        assert_eq!(weights.len(), rows * cols, "SCALE: weight size mismatch for '{}'", name);
+        assert_eq!(
+            gradient.len(),
+            rows * cols,
+            "SCALE: gradient size mismatch for '{}'",
+            name
+        );
+        assert_eq!(
+            weights.len(),
+            rows * cols,
+            "SCALE: weight size mismatch for '{}'",
+            name
+        );
 
         self.timestep += 1;
 
@@ -125,11 +141,17 @@ impl WeightOptimizer for ScaleOptimizer {
     }
 
     fn state_bytes(&self) -> usize {
-        self.matrices.values().map(|s| {
-            let base = s.cols * std::mem::size_of::<f32>(); // column_norms
-            let mom = s.momentum.as_ref().map_or(0, |m| m.len() * std::mem::size_of::<f32>());
-            base + mom
-        }).sum()
+        self.matrices
+            .values()
+            .map(|s| {
+                let base = s.cols * std::mem::size_of::<f32>(); // column_norms
+                let mom = s
+                    .momentum
+                    .as_ref()
+                    .map_or(0, |m| m.len() * std::mem::size_of::<f32>());
+                base + mom
+            })
+            .sum()
     }
 
     fn num_registered(&self) -> usize {
@@ -204,14 +226,18 @@ impl ScaleOptimizer {
         let mut pos = 0usize;
 
         let read_u32 = |data: &[u8], pos: &mut usize| -> Result<u32, String> {
-            if *pos + 4 > data.len() { return Err("Truncated".into()); }
-            let v = u32::from_le_bytes(data[*pos..*pos+4].try_into().unwrap());
+            if *pos + 4 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
             *pos += 4;
             Ok(v)
         };
         let read_u16 = |data: &[u8], pos: &mut usize| -> Result<u16, String> {
-            if *pos + 2 > data.len() { return Err("Truncated".into()); }
-            let v = u16::from_le_bytes(data[*pos..*pos+2].try_into().unwrap());
+            if *pos + 2 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = u16::from_le_bytes(data[*pos..*pos + 2].try_into().unwrap());
             *pos += 2;
             Ok(v)
         };
@@ -229,8 +255,10 @@ impl ScaleOptimizer {
 
         for _ in 0..num_matrices {
             let name_len = read_u16(data, &mut pos)? as usize;
-            if pos + name_len > data.len() { return Err("Truncated name".into()); }
-            let name = String::from_utf8_lossy(&data[pos..pos+name_len]).into_owned();
+            if pos + name_len > data.len() {
+                return Err("Truncated name".into());
+            }
+            let name = String::from_utf8_lossy(&data[pos..pos + name_len]).into_owned();
             pos += name_len;
 
             let rows = read_u32(data, &mut pos)? as usize;
@@ -239,12 +267,14 @@ impl ScaleOptimizer {
             let cn_count = cols.min(data.len().saturating_sub(pos) / 4);
             let mut column_norms = vec![0.0f32; cols];
             for j in 0..cn_count {
-                column_norms[j] = f32::from_le_bytes(data[pos..pos+4].try_into().unwrap());
+                column_norms[j] = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
                 pos += 4;
             }
             pos += (cols.saturating_sub(cn_count)) * 4;
 
-            if pos >= data.len() { return Err("Truncated momentum flag".into()); }
+            if pos >= data.len() {
+                return Err("Truncated momentum flag".into());
+            }
             let has_mom = data[pos];
             pos += 1;
             let momentum = if has_mom == 1 {
@@ -252,7 +282,7 @@ impl ScaleOptimizer {
                 let read_count = count.min(data.len().saturating_sub(pos) / 4);
                 let mut mom = vec![0.0f32; count];
                 for i in 0..read_count {
-                    mom[i] = f32::from_le_bytes(data[pos..pos+4].try_into().unwrap());
+                    mom[i] = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
                     pos += 4;
                 }
                 pos += (count.saturating_sub(read_count)) * 4;
@@ -265,9 +295,15 @@ impl ScaleOptimizer {
                 state.column_norms = column_norms;
                 state.momentum = momentum;
             } else {
-                self.matrices.insert(name, ScaleMatrixState {
-                    rows, cols, column_norms, momentum,
-                });
+                self.matrices.insert(
+                    name,
+                    ScaleMatrixState {
+                        rows,
+                        cols,
+                        column_norms,
+                        momentum,
+                    },
+                );
             }
         }
 
@@ -299,12 +335,22 @@ mod tests {
         let c2 = (45.0f32 + 1e-8).sqrt();
 
         let expected = [
-            -0.01 * 1.0 / c0, -0.01 * 2.0 / c1, -0.01 * 3.0 / c2,
-            -0.01 * 4.0 / c0, -0.01 * 5.0 / c1, -0.01 * 6.0 / c2,
+            -0.01 * 1.0 / c0,
+            -0.01 * 2.0 / c1,
+            -0.01 * 3.0 / c2,
+            -0.01 * 4.0 / c0,
+            -0.01 * 5.0 / c1,
+            -0.01 * 6.0 / c2,
         ];
 
         for (i, (&w, &e)) in weights.iter().zip(expected.iter()).enumerate() {
-            assert!((w - e).abs() < 1e-6, "Mismatch at index {}: got {}, expected {}", i, w, e);
+            assert!(
+                (w - e).abs() < 1e-6,
+                "Mismatch at index {}: got {}, expected {}",
+                i,
+                w,
+                e
+            );
         }
     }
 
@@ -319,14 +365,20 @@ mod tests {
 
         // First step: momentum = (1-β₁)*g̃ = 0.1*g̃
         opt.step("lora_b", &grad, &mut weights);
-        assert!(weights.iter().any(|&w| w != 0.0), "Weights should be updated");
+        assert!(
+            weights.iter().any(|&w| w != 0.0),
+            "Weights should be updated"
+        );
 
         // Verify momentum is being applied (second step should be larger due to momentum)
         let w_after_1 = weights[0];
         opt.step("lora_b", &grad, &mut weights);
         let w_after_2 = weights[0];
         // Second update is larger because momentum has accumulated
-        assert!(w_after_2.abs() > w_after_1.abs(), "Momentum should amplify updates");
+        assert!(
+            w_after_2.abs() > w_after_1.abs(),
+            "Momentum should amplify updates"
+        );
     }
 
     #[test]

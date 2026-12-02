@@ -23,18 +23,18 @@ use super::optimizer::WeightOptimizer;
 
 /// Per-matrix AdaMeM state.
 struct AdaMeMMatrixState {
-    rows: usize,  // m (assume m <= n, else transpose)
-    cols: usize,  // n
+    rows: usize, // m (assume m <= n, else transpose)
+    cols: usize, // n
     /// Projector P [m × r]: top-r left singular vectors of gradient.
-    projector: Vec<f32>,       // [m * r]
+    projector: Vec<f32>, // [m * r]
     /// Momentum M [r × n]: EMA of projected gradients.
-    momentum: Vec<f32>,        // [r * cols]
+    momentum: Vec<f32>, // [r * cols]
     /// Adafactor row 2nd moment [r]: factored 2nd moment for low-rank space.
-    af_row: Vec<f32>,          // [r]
+    af_row: Vec<f32>, // [r]
     /// Adafactor col 2nd moment [n]: factored 2nd moment for low-rank space.
-    af_col: Vec<f32>,          // [cols]
+    af_col: Vec<f32>, // [cols]
     /// OneSided-Adafactor col 2nd moment [n]: for residual gradient.
-    os_col: Vec<f32>,          // [cols]
+    os_col: Vec<f32>, // [cols]
     /// Step counter per matrix (for SVD refresh timing).
     local_step: u32,
     /// Whether projector needs recomputation.
@@ -71,26 +71,36 @@ impl AdaMeMOptimizer {
 impl WeightOptimizer for AdaMeMOptimizer {
     fn register_matrix(&mut self, name: &str, rows: usize, cols: usize) {
         // Ensure m <= n for SVD convention (project from rows side)
-        let (m, n) = if rows <= cols { (rows, cols) } else { (cols, rows) };
+        let (m, n) = if rows <= cols {
+            (rows, cols)
+        } else {
+            (cols, rows)
+        };
         let r = self.rank.min(m);
 
         tracing::debug!(
             event = "adamem_register_matrix",
-            name, rows, cols, rank = r,
+            name,
+            rows,
+            cols,
+            rank = r,
             "AdaMeM: registering matrix"
         );
 
-        self.matrices.insert(name.to_string(), AdaMeMMatrixState {
-            rows: m,
-            cols: n,
-            projector: vec![0.0; m * r],
-            momentum: vec![0.0; r * n],
-            af_row: vec![0.0; r],
-            af_col: vec![0.0; n],
-            os_col: vec![0.0; n],
-            local_step: 0,
-            needs_svd: true, // compute on first step
-        });
+        self.matrices.insert(
+            name.to_string(),
+            AdaMeMMatrixState {
+                rows: m,
+                cols: n,
+                projector: vec![0.0; m * r],
+                momentum: vec![0.0; r * n],
+                af_row: vec![0.0; r],
+                af_col: vec![0.0; n],
+                os_col: vec![0.0; n],
+                local_step: 0,
+                needs_svd: true, // compute on first step
+            },
+        );
     }
 
     fn mark_output_layer(&mut self, _name: &str) {
@@ -100,14 +110,25 @@ impl WeightOptimizer for AdaMeMOptimizer {
 
     fn step(&mut self, name: &str, gradient: &[f32], weights: &mut [f32]) {
         let (m, n, needs_svd, local_step) = {
-            let state = self.matrices.get(name).unwrap_or_else(|| {
-                panic!("AdaMeM: matrix '{}' not registered", name)
-            });
+            let state = self
+                .matrices
+                .get(name)
+                .unwrap_or_else(|| panic!("AdaMeM: matrix '{}' not registered", name));
             (state.rows, state.cols, state.needs_svd, state.local_step)
         };
         let r = self.rank.min(m);
-        assert_eq!(gradient.len(), m * n, "AdaMeM: gradient size mismatch for '{}'", name);
-        assert_eq!(weights.len(), m * n, "AdaMeM: weight size mismatch for '{}'", name);
+        assert_eq!(
+            gradient.len(),
+            m * n,
+            "AdaMeM: gradient size mismatch for '{}'",
+            name
+        );
+        assert_eq!(
+            weights.len(),
+            m * n,
+            "AdaMeM: weight size mismatch for '{}'",
+            name
+        );
 
         self.timestep += 1;
         let local_step = local_step + 1;
@@ -141,10 +162,25 @@ impl WeightOptimizer for AdaMeMOptimizer {
         }
 
         // Step 5: Adafactor preconditioning on momentum in low-rank space
-        let n1 = adafactor_precondition(&momentum, &mut af_row, &mut af_col, r, n, self.beta2, self.epsilon);
+        let n1 = adafactor_precondition(
+            &momentum,
+            &mut af_row,
+            &mut af_col,
+            r,
+            n,
+            self.beta2,
+            self.epsilon,
+        );
 
         // Step 6: OneSided-Adafactor on residual
-        let n2 = one_sided_adafactor_precondition(&residual, &mut os_col, m, n, self.beta2, self.epsilon);
+        let n2 = one_sided_adafactor_precondition(
+            &residual,
+            &mut os_col,
+            m,
+            n,
+            self.beta2,
+            self.epsilon,
+        );
 
         // Step 7: Combine: W += lr · (P·N₁ + N₂)
         apply_update(weights, &n1, &n2, &projector, m, n, r, self.learning_rate);
@@ -162,15 +198,20 @@ impl WeightOptimizer for AdaMeMOptimizer {
     }
 
     fn state_bytes(&self) -> usize {
-        self.matrices.values().map(|s| {
-            let r = self.rank.min(s.rows);
-            (s.rows * r +       // projector [m × r]
+        self.matrices
+            .values()
+            .map(|s| {
+                let r = self.rank.min(s.rows);
+                (
+                    s.rows * r +       // projector [m × r]
              r * s.cols +       // momentum [r × n]
              r +                // af_row [r]
              s.cols +           // af_col [n]
-             s.cols             // os_col [n]
-            ) * std::mem::size_of::<f32>()
-        }).sum()
+             s.cols
+                    // os_col [n]
+                ) * std::mem::size_of::<f32>()
+            })
+            .sum()
     }
 
     fn num_registered(&self) -> usize {
@@ -212,15 +253,25 @@ impl WeightOptimizer for AdaMeMOptimizer {
             buf.extend_from_slice(&[if state.needs_svd { 1u8 } else { 0u8 }]);
 
             // projector [rows × rank]
-            for &v in &state.projector { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &state.projector {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             // momentum [rank × cols]
-            for &v in &state.momentum { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &state.momentum {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             // af_row [rank]
-            for &v in &state.af_row { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &state.af_row {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             // af_col [cols]
-            for &v in &state.af_col { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &state.af_col {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             // os_col [cols]
-            for &v in &state.os_col { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &state.os_col {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
         }
 
         buf
@@ -234,44 +285,68 @@ impl WeightOptimizer for AdaMeMOptimizer {
 
 impl AdaMeMOptimizer {
     fn deserialize_state_inner(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() < 16 { return Err("Data too short".into()); }
+        if data.len() < 16 {
+            return Err("Data too short".into());
+        }
         let mut pos = 0usize;
 
         let read_u32 = |data: &[u8], pos: &mut usize| -> Result<u32, String> {
-            if *pos + 4 > data.len() { return Err("Truncated".into()); }
-            let v = u32::from_le_bytes(data[*pos..*pos+4].try_into().unwrap());
-            *pos += 4; Ok(v)
+            if *pos + 4 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(v)
         };
         let read_u16 = |data: &[u8], pos: &mut usize| -> Result<u16, String> {
-            if *pos + 2 > data.len() { return Err("Truncated".into()); }
-            let v = u16::from_le_bytes(data[*pos..*pos+2].try_into().unwrap());
-            *pos += 2; Ok(v)
+            if *pos + 2 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = u16::from_le_bytes(data[*pos..*pos + 2].try_into().unwrap());
+            *pos += 2;
+            Ok(v)
         };
 
         let magic = read_u32(data, &mut pos)?;
-        if magic != 0x41444D45 { return Err(format!("Invalid magic: {:08X}", magic)); }
+        if magic != 0x41444D45 {
+            return Err(format!("Invalid magic: {:08X}", magic));
+        }
         let version = read_u32(data, &mut pos)?;
-        if version != 1 { return Err(format!("Unsupported version: {}", version)); }
+        if version != 1 {
+            return Err(format!("Unsupported version: {}", version));
+        }
         self.timestep = read_u32(data, &mut pos)?;
         let num = read_u32(data, &mut pos)?;
 
         for _ in 0..num {
             let nl = read_u16(data, &mut pos)? as usize;
-            if pos + nl > data.len() { return Err("Truncated".into()); }
-            let name = String::from_utf8_lossy(&data[pos..pos+nl]).into_owned();
+            if pos + nl > data.len() {
+                return Err("Truncated".into());
+            }
+            let name = String::from_utf8_lossy(&data[pos..pos + nl]).into_owned();
             pos += nl;
             let rows = read_u32(data, &mut pos)? as usize;
             let cols = read_u32(data, &mut pos)? as usize;
             let local_step = read_u32(data, &mut pos)?;
-            if pos >= data.len() { return Err("Truncated".into()); }
-            let needs_svd = data[pos] == 1; pos += 1;
+            if pos >= data.len() {
+                return Err("Truncated".into());
+            }
+            let needs_svd = data[pos] == 1;
+            pos += 1;
 
             let rank = self.rank;
-            let read_vec = |data: &[u8], pos: &mut usize, count: usize| -> Result<Vec<f32>, String> {
-                if *pos + count * 4 > data.len() { return Err("Truncated vec".into()); }
-                let v: Vec<f32> = (0..count).map(|i| {
-                    f32::from_le_bytes(data[*pos + i*4..*pos + i*4 + 4].try_into().unwrap())
-                }).collect();
+            let read_vec = |data: &[u8],
+                            pos: &mut usize,
+                            count: usize|
+             -> Result<Vec<f32>, String> {
+                if *pos + count * 4 > data.len() {
+                    return Err("Truncated vec".into());
+                }
+                let v: Vec<f32> = (0..count)
+                    .map(|i| {
+                        f32::from_le_bytes(data[*pos + i * 4..*pos + i * 4 + 4].try_into().unwrap())
+                    })
+                    .collect();
                 *pos += count * 4;
                 Ok(v)
             };
@@ -291,10 +366,20 @@ impl AdaMeMOptimizer {
                 st.local_step = local_step;
                 st.needs_svd = needs_svd;
             } else {
-                self.matrices.insert(name, AdaMeMMatrixState {
-                    rows, cols, projector, momentum, af_row, af_col, os_col,
-                    local_step, needs_svd,
-                });
+                self.matrices.insert(
+                    name,
+                    AdaMeMMatrixState {
+                        rows,
+                        cols,
+                        projector,
+                        momentum,
+                        af_row,
+                        af_col,
+                        os_col,
+                        local_step,
+                        needs_svd,
+                    },
+                );
             }
         }
 
@@ -324,7 +409,8 @@ fn power_iteration_svd(gradient: &[f32], m: usize, n: usize, r: usize) -> Vec<f3
             }
             // Orthogonalize against previous u's (Gram-Schmidt)
             for prev in 0..k {
-                let dot: f32 = u.iter()
+                let dot: f32 = u
+                    .iter()
                     .zip(projector[prev * m..(prev + 1) * m].iter())
                     .map(|(&a, &b)| a * b)
                     .sum();
@@ -333,7 +419,9 @@ fn power_iteration_svd(gradient: &[f32], m: usize, n: usize, r: usize) -> Vec<f3
                 }
             }
             let norm = (u.iter().map(|x| x * x).sum::<f32>() + 1e-10).sqrt();
-            for i in 0..m { u[i] /= norm; }
+            for i in 0..m {
+                u[i] /= norm;
+            }
 
             // Store left vector
             projector[k * m..(k + 1) * m].copy_from_slice(&u);
@@ -341,11 +429,15 @@ fn power_iteration_svd(gradient: &[f32], m: usize, n: usize, r: usize) -> Vec<f3
             // v = Gᵀ · u  [n]
             for j in 0..n {
                 let mut sum = 0.0f32;
-                for i in 0..m { sum += gradient[i * n + j] * u[i]; }
+                for i in 0..m {
+                    sum += gradient[i * n + j] * u[i];
+                }
                 vs[k][j] = sum;
             }
             let norm = (vs[k].iter().map(|x| x * x).sum::<f32>() + 1e-10).sqrt();
-            for j in 0..n { vs[k][j] /= norm; }
+            for j in 0..n {
+                vs[k][j] /= norm;
+            }
         }
     }
     projector
@@ -367,12 +459,21 @@ fn project_gradient(projector: &[f32], gradient: &[f32], m: usize, n: usize, r: 
 }
 
 /// Compute residual: S = G - P · R  [m × n]
-fn compute_residual(gradient: &[f32], proj_r: &[f32], projector: &[f32], m: usize, n: usize, r: usize) -> Vec<f32> {
+fn compute_residual(
+    gradient: &[f32],
+    proj_r: &[f32],
+    projector: &[f32],
+    m: usize,
+    n: usize,
+    r: usize,
+) -> Vec<f32> {
     let mut residual = gradient.to_vec();
     for i in 0..m {
         for j in 0..n {
             let mut pr = 0.0f32;
-            for k in 0..r { pr += projector[k * m + i] * proj_r[k * n + j]; }
+            for k in 0..r {
+                pr += projector[k * m + i] * proj_r[k * n + j];
+            }
             residual[i * n + j] -= pr;
         }
     }
@@ -382,17 +483,26 @@ fn compute_residual(gradient: &[f32], proj_r: &[f32], projector: &[f32], m: usiz
 /// Adafactor preconditioning: factored 2nd moment on [r × n] matrix.
 /// Updates row_r [r] and col_c [n] in place. Returns preconditioned matrix.
 fn adafactor_precondition(
-    mat: &[f32], row_r: &mut [f32], col_c: &mut [f32],
-    r: usize, n: usize, beta2: f32, epsilon: f32,
+    mat: &[f32],
+    row_r: &mut [f32],
+    col_c: &mut [f32],
+    r: usize,
+    n: usize,
+    beta2: f32,
+    epsilon: f32,
 ) -> Vec<f32> {
     for k in 0..r {
         let mut row_sq = 0.0f32;
-        for j in 0..n { row_sq += mat[k * n + j] * mat[k * n + j]; }
+        for j in 0..n {
+            row_sq += mat[k * n + j] * mat[k * n + j];
+        }
         row_r[k] = beta2 * row_r[k] + (1.0 - beta2) * row_sq / n as f32;
     }
     for j in 0..n {
         let mut col_sq = 0.0f32;
-        for k in 0..r { col_sq += mat[k * n + j] * mat[k * n + j]; }
+        for k in 0..r {
+            col_sq += mat[k * n + j] * mat[k * n + j];
+        }
         col_c[j] = beta2 * col_c[j] + (1.0 - beta2) * col_sq / r as f32;
     }
     let mut out = vec![0.0f32; r * n];
@@ -408,12 +518,18 @@ fn adafactor_precondition(
 /// OneSided-Adafactor: column-only 2nd moment on [m × n] residual.
 /// Updates os_col [n] in place. Returns preconditioned matrix.
 fn one_sided_adafactor_precondition(
-    mat: &[f32], os_col: &mut [f32],
-    m: usize, n: usize, beta2: f32, epsilon: f32,
+    mat: &[f32],
+    os_col: &mut [f32],
+    m: usize,
+    n: usize,
+    beta2: f32,
+    epsilon: f32,
 ) -> Vec<f32> {
     for j in 0..n {
         let mut col_sq = 0.0f32;
-        for i in 0..m { col_sq += mat[i * n + j] * mat[i * n + j]; }
+        for i in 0..m {
+            col_sq += mat[i * n + j] * mat[i * n + j];
+        }
         os_col[j] = beta2 * os_col[j] + (1.0 - beta2) * col_sq / m as f32;
     }
     let mut out = vec![0.0f32; m * n];
@@ -427,13 +543,21 @@ fn one_sided_adafactor_precondition(
 
 /// Apply combined update: W += lr · (P · N₁ + N₂)
 fn apply_update(
-    weights: &mut [f32], n1: &[f32], n2: &[f32],
-    projector: &[f32], m: usize, n: usize, r: usize, lr: f32,
+    weights: &mut [f32],
+    n1: &[f32],
+    n2: &[f32],
+    projector: &[f32],
+    m: usize,
+    n: usize,
+    r: usize,
+    lr: f32,
 ) {
     for i in 0..m {
         for j in 0..n {
             let mut pn1 = 0.0f32;
-            for k in 0..r { pn1 += projector[k * m + i] * n1[k * n + j]; }
+            for k in 0..r {
+                pn1 += projector[k * m + i] * n1[k * n + j];
+            }
             weights[i * n + j] += lr * (pn1 + n2[i * n + j]);
         }
     }
@@ -454,7 +578,10 @@ mod tests {
         opt.step("test", &grad, &mut weights);
 
         // Weights should be updated
-        assert!(weights.iter().any(|&w| w != 0.0), "Weights should be updated after step");
+        assert!(
+            weights.iter().any(|&w| w != 0.0),
+            "Weights should be updated after step"
+        );
     }
 
     #[test]
@@ -491,6 +618,9 @@ mod tests {
         for _ in 0..5 {
             opt.step("test", &grad, &mut weights);
         }
-        assert!(weights.iter().all(|&w| w != 1.0), "Weights should have changed");
+        assert!(
+            weights.iter().all(|&w| w != 1.0),
+            "Weights should have changed"
+        );
     }
 }

@@ -139,18 +139,18 @@ impl BlockDraftModel {
 
         // Project query
         let q = matvec(&self.query_weight, query, hd, hd);
-        let k: Vec<Vec<f32>> = prev_summaries.iter()
+        let k: Vec<Vec<f32>> = prev_summaries
+            .iter()
             .map(|s| matvec(&self.key_weight, &s.embedding, hd, hd))
             .collect();
-        let v: Vec<Vec<f32>> = prev_summaries.iter()
+        let v: Vec<Vec<f32>> = prev_summaries
+            .iter()
             .map(|s| matvec(&self.value_weight, &s.embedding, hd, hd))
             .collect();
 
         // Attention scores
         let scale = 1.0 / (hd as f32).sqrt();
-        let scores: Vec<f32> = k.iter()
-            .map(|ki| dot(&q, ki) * scale)
-            .collect();
+        let scores: Vec<f32> = k.iter().map(|ki| dot(&q, ki) * scale).collect();
         let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let exp_scores: Vec<f32> = scores.iter().map(|s| (s - max_score).exp()).collect();
         let sum_exp: f32 = exp_scores.iter().sum();
@@ -172,18 +172,23 @@ impl BlockDraftModel {
         let gated_silu: Vec<f32> = gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
         let upped = matvec(&self.ff_up, &projected, hd, hd);
         let mut combined = vec![0.0; hd];
-        for d in 0..hd { combined[d] = gated_silu[d] * upped[d]; }
+        for d in 0..hd {
+            combined[d] = gated_silu[d] * upped[d];
+        }
         let ffn_out = matvec(&self.ff_down, &combined, hd, hd);
 
         // Residual
         let mut hidden = vec![0.0; hd];
-        for d in 0..hd { hidden[d] = projected[d] + ffn_out[d]; }
+        for d in 0..hd {
+            hidden[d] = projected[d] + ffn_out[d];
+        }
 
         // Summary prediction head
         let summary = matvec(&self.summary_head, &hidden, hd, hd);
 
         // Confidence based on attention entropy
-        let entropy = -attn_weights.iter()
+        let entropy = -attn_weights
+            .iter()
             .filter(|&&w| w > 1e-8)
             .map(|&w| w * w.ln())
             .sum::<f32>();
@@ -254,17 +259,23 @@ pub struct DraftStats {
 
 impl DraftStats {
     pub fn acceptance_rate(&self) -> f32 {
-        if self.total_drafts == 0 { return 0.0; }
+        if self.total_drafts == 0 {
+            return 0.0;
+        }
         self.accepted_drafts as f32 / self.total_drafts as f32
     }
 
     pub fn avg_similarity(&self) -> f32 {
-        if self.similarity_history.is_empty() { return 0.0; }
+        if self.similarity_history.is_empty() {
+            return 0.0;
+        }
         self.similarity_history.iter().sum::<f32>() / self.similarity_history.len() as f32
     }
 
     pub fn speedup_factor(&self) -> f32 {
-        if self.total_drafts == 0 { return 1.0; }
+        if self.total_drafts == 0 {
+            return 1.0;
+        }
         let accept_rate = self.acceptance_rate();
         1.0 + accept_rate * 7.0 // Each accepted draft saves ~7x tokens
     }
@@ -381,7 +392,9 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let d = dot(a, b);
     let na = dot(a, a).sqrt();
     let nb = dot(b, b).sqrt();
-    if na < 1e-8 || nb < 1e-8 { return 0.0; }
+    if na < 1e-8 || nb < 1e-8 {
+        return 0.0;
+    }
     d / (na * nb)
 }
 
@@ -428,8 +441,16 @@ mod tests {
     fn test_draft_predict_with_context() {
         let model = BlockDraftModel::new(BlockDraftConfig::default());
         let summaries = vec![
-            BlockSummary { embedding: vec![1.0; 256], token_count: 32, confidence: 0.9 },
-            BlockSummary { embedding: vec![0.5; 256], token_count: 32, confidence: 0.8 },
+            BlockSummary {
+                embedding: vec![1.0; 256],
+                token_count: 32,
+                confidence: 0.9,
+            },
+            BlockSummary {
+                embedding: vec![0.5; 256],
+                token_count: 32,
+                confidence: 0.8,
+            },
         ];
         let result = model.predict(&summaries);
         assert_eq!(result.embedding.len(), 256);
@@ -466,7 +487,11 @@ mod tests {
         assert_eq!(decoder.stats().total_drafts, 1);
 
         // Draft with matching main model summary
-        let actual = BlockSummary { embedding: vec![1.0; 256], token_count: 32, confidence: 0.9 };
+        let actual = BlockSummary {
+            embedding: vec![1.0; 256],
+            token_count: 32,
+            confidence: 0.9,
+        };
         let _result = decoder.draft_and_verify(Some(&actual), 1.0, 5.0);
         assert_eq!(decoder.stats().total_drafts, 2);
     }
@@ -496,7 +521,11 @@ mod tests {
         let mut decoder = SpeculativeBlockDecoder::new(config);
 
         // Orthogonal vectors should be rejected
-        let actual = BlockSummary { embedding: vec![0.0; 256], token_count: 32, confidence: 0.9 };
+        let actual = BlockSummary {
+            embedding: vec![0.0; 256],
+            token_count: 32,
+            confidence: 0.9,
+        };
         let result = decoder.draft_and_verify(Some(&actual), 1.0, 5.0);
         // Similarity will likely be low, so rejected
         assert_eq!(result.accepted, result.similarity >= 0.99);
@@ -507,7 +536,11 @@ mod tests {
         let mut decoder = SpeculativeBlockDecoder::new(BlockDraftConfig::default());
 
         // Add some history
-        let actual = BlockSummary { embedding: vec![1.0; 256], token_count: 32, confidence: 0.9 };
+        let actual = BlockSummary {
+            embedding: vec![1.0; 256],
+            token_count: 32,
+            confidence: 0.9,
+        };
         decoder.draft_and_verify(Some(&actual), 1.0, 5.0);
         assert!(!decoder.summary_history.is_empty());
 
@@ -530,9 +563,11 @@ mod tests {
         let model = BlockDraftModel::new(config);
         assert_eq!(model.query_weight.len(), 64 * 64);
 
-        let summaries = vec![
-            BlockSummary { embedding: vec![1.0; 64], token_count: 16, confidence: 0.8 },
-        ];
+        let summaries = vec![BlockSummary {
+            embedding: vec![1.0; 64],
+            token_count: 16,
+            confidence: 0.8,
+        }];
         let result = model.predict(&summaries);
         assert_eq!(result.embedding.len(), 64);
     }

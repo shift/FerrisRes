@@ -211,17 +211,17 @@ impl QuantizedBuffer {
             dtype: QuantDtype::F32,
         })
     }
-    
+
     /// Create new int8 buffer (with scale for dequantization)
     pub fn new_int8(device: &Device, size: usize) -> Result<Self> {
         // Int8 uses 1 byte per element vs 4 for f32
         let buffer_size = size * std::mem::size_of::<i8>();
         let scale_size = size * std::mem::size_of::<f32>();
-        
+
         let buffer = GpuBuffer::new(device, buffer_size, Some("quant_i8"))?;
         let scale = GpuBuffer::new(device, scale_size, Some("quant_i8_scale"))?;
         let zero_point = GpuBuffer::new(device, scale_size, Some("quant_i8_zp"))?;
-        
+
         Ok(Self {
             buffer,
             scale,
@@ -229,17 +229,17 @@ impl QuantizedBuffer {
             dtype: QuantDtype::Int8,
         })
     }
-    
+
     /// Create new int4 buffer (4-bit, packed)
     pub fn new_int4(device: &Device, size: usize) -> Result<Self> {
         // Int4 packs 2 values per byte
         let buffer_size = (size + 1) / 2;
         let scale_size = size * std::mem::size_of::<f32>();
-        
+
         let buffer = GpuBuffer::new(device, buffer_size, Some("quant_i4"))?;
         let scale = GpuBuffer::new(device, scale_size, Some("quant_i4_scale"))?;
         let zero_point = GpuBuffer::new(device, scale_size, Some("quant_i4_zp"))?;
-        
+
         Ok(Self {
             buffer,
             scale,
@@ -247,16 +247,16 @@ impl QuantizedBuffer {
             dtype: QuantDtype::Int4,
         })
     }
-    
+
     /// Create new fp16 buffer
     pub fn new_f16(device: &Device, size: usize) -> Result<Self> {
         let buffer_size = size * std::mem::size_of::<u16>(); // f16 as u16 repr
         let scale_size = size * std::mem::size_of::<f32>(); // scale for upcast
-        
+
         let buffer = GpuBuffer::new(device, buffer_size, Some("quant_f16"))?;
         let scale = GpuBuffer::new(device, scale_size, Some("quant_f16_scale"))?;
         let zero_point = GpuBuffer::new(device, scale_size, Some("quant_f16_zp"))?;
-        
+
         Ok(Self {
             buffer,
             scale,
@@ -273,7 +273,6 @@ impl QuantizedBuffer {
         &self.dtype
     }
 
-
     /// Quantize raw f32 data into a QuantizedBuffer on the GPU.
     /// `device` and `queue` are needed to upload the quantized data.
     pub fn quantize_data(
@@ -287,9 +286,15 @@ impl QuantizedBuffer {
                 let bytes = bytemuck::cast_slice(data);
                 let buffer = GpuBuffer::new(device, bytes.len(), Some("quant_f32"))?;
                 queue.write_buffer(buffer.buffer(), 0, bytes);
-                let scale = GpuBuffer::zeros(device, queue, data.len() * 4, Some("quant_f32_scale"))?;
+                let scale =
+                    GpuBuffer::zeros(device, queue, data.len() * 4, Some("quant_f32_scale"))?;
                 let zp = GpuBuffer::zeros(device, queue, data.len() * 4, Some("quant_f32_zp"))?;
-                Ok(QuantizedBuffer { buffer, scale, zero_point: zp, dtype: QuantDtype::F32 })
+                Ok(QuantizedBuffer {
+                    buffer,
+                    scale,
+                    zero_point: zp,
+                    dtype: QuantDtype::F32,
+                })
             }
             QuantDtype::F16 => {
                 let n = data.len();
@@ -310,7 +315,12 @@ impl QuantizedBuffer {
                 let zp = GpuBuffer::zeros(device, queue, n * 4, Some("quant_f16_zp"))?;
                 queue.write_buffer(zp.buffer(), 0, bytemuck::cast_slice(&zero_points));
 
-                Ok(QuantizedBuffer { buffer, scale, zero_point: zp, dtype: QuantDtype::F16 })
+                Ok(QuantizedBuffer {
+                    buffer,
+                    scale,
+                    zero_point: zp,
+                    dtype: QuantDtype::F16,
+                })
             }
             QuantDtype::Int8 => {
                 let n = data.len();
@@ -333,7 +343,12 @@ impl QuantizedBuffer {
                 let zp = GpuBuffer::zeros(device, queue, n * 4, Some("quant_i8_zp"))?;
                 queue.write_buffer(zp.buffer(), 0, bytemuck::cast_slice(&zero_points));
 
-                Ok(QuantizedBuffer { buffer, scale, zero_point: zp, dtype: QuantDtype::Int8 })
+                Ok(QuantizedBuffer {
+                    buffer,
+                    scale,
+                    zero_point: zp,
+                    dtype: QuantDtype::Int8,
+                })
             }
             QuantDtype::Int4 => {
                 let n = data.len();
@@ -349,7 +364,11 @@ impl QuantizedBuffer {
                     let end = (start + block_size).min(n);
                     let block = &data[start..end];
 
-                    let abs_max = block.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-8);
+                    let abs_max = block
+                        .iter()
+                        .map(|v| v.abs())
+                        .fold(0.0f32, f32::max)
+                        .max(1e-8);
                     let scale = abs_max / 7.0;
 
                     for (j, &val) in block.iter().enumerate() {
@@ -379,7 +398,12 @@ impl QuantizedBuffer {
                 let zp = GpuBuffer::zeros(device, queue, n * 4, Some("quant_i4_zp"))?;
                 queue.write_buffer(zp.buffer(), 0, bytemuck::cast_slice(&zero_points));
 
-                Ok(QuantizedBuffer { buffer, scale, zero_point: zp, dtype: QuantDtype::Int4 })
+                Ok(QuantizedBuffer {
+                    buffer,
+                    scale,
+                    zero_point: zp,
+                    dtype: QuantDtype::Int4,
+                })
             }
         }
     }
@@ -486,7 +510,7 @@ mod tests {
     fn test_int8_quantization_values() {
         // Test quantization math directly
         let data: Vec<f32> = vec![0.0, 1.0, -1.0, 0.5, -0.5];
-        
+
         for &val in &data {
             let abs_max: f32 = val.abs().max(1e-8);
             let scale: f32 = abs_max / 127.0;
@@ -494,26 +518,44 @@ mod tests {
             // Dequantize
             let recovered = q as f32 * scale;
             let error: f32 = (val - recovered).abs();
-            assert!(error < 0.02, "Int8 roundtrip error too large: {} -> {} -> {} (err={})", val, q, recovered, error);
+            assert!(
+                error < 0.02,
+                "Int8 roundtrip error too large: {} -> {} -> {} (err={})",
+                val,
+                q,
+                recovered,
+                error
+            );
         }
     }
 
     #[test]
     fn test_int4_quantization_values() {
         let data: Vec<f32> = vec![0.0, 1.0, -1.0, 0.5, -0.5];
-        
+
         let block_size = 32;
         let mut block = vec![0.0_f32; block_size];
         block[..data.len()].copy_from_slice(&data);
 
-        let abs_max: f32 = block.iter().map(|v| v.abs()).fold(0.0_f32, f32::max).max(1e-8);
+        let abs_max: f32 = block
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max)
+            .max(1e-8);
         let scale: f32 = abs_max / 7.0;
 
         for &val in &data {
             let q = (val / scale).round().clamp(-8.0_f32, 7.0_f32) as i8;
             let recovered = q as f32 * scale;
             let error: f32 = (val - recovered).abs();
-            assert!(error < 0.2, "Int4 roundtrip error too large: {} -> {} -> {} (err={})", val, q, recovered, error);
+            assert!(
+                error < 0.2,
+                "Int4 roundtrip error too large: {} -> {} -> {} (err={})",
+                val,
+                q,
+                recovered,
+                error
+            );
         }
     }
 }

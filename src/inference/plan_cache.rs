@@ -7,8 +7,8 @@
 //! Similarity = 0.6×goal_embedding + 0.3×structural + 0.1×context
 //! Threshold: similarity > 0.7 for reuse suggestion.
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -177,12 +177,7 @@ impl PlanCache {
     // -----------------------------------------------------------------------
 
     /// Extract a template from a concrete plan and store it.
-    pub fn store(
-        &mut self,
-        goal: &str,
-        plan: &[PlanStep],
-        context_tags: Vec<String>,
-    ) -> u64 {
+    pub fn store(&mut self, goal: &str, plan: &[PlanStep], context_tags: Vec<String>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -228,7 +223,12 @@ impl PlanCache {
             .values()
             .filter_map(|t| {
                 // Skip templates with missing tools
-                if !t.signature.tool_sequence.iter().all(|tn| available_tools.contains(tn)) {
+                if !t
+                    .signature
+                    .tool_sequence
+                    .iter()
+                    .all(|tn| available_tools.contains(tn))
+                {
                     return None;
                 }
 
@@ -236,8 +236,7 @@ impl PlanCache {
                 let struct_sim = 0.5; // neutral when no structural query
                 let context_sim = 0.5; // neutral when no context query
 
-                let combined =
-                    0.6 * goal_sim + 0.3 * struct_sim + 0.1 * context_sim;
+                let combined = 0.6 * goal_sim + 0.3 * struct_sim + 0.1 * context_sim;
 
                 if combined >= self.config.similarity_threshold {
                     Some(CacheHit {
@@ -273,7 +272,12 @@ impl PlanCache {
             .templates
             .values()
             .filter_map(|t| {
-                if !t.signature.tool_sequence.iter().all(|tn| available_tools.contains(tn)) {
+                if !t
+                    .signature
+                    .tool_sequence
+                    .iter()
+                    .all(|tn| available_tools.contains(tn))
+                {
                     return None;
                 }
 
@@ -281,8 +285,7 @@ impl PlanCache {
                 let struct_sim = Self::structural_similarity(&query_sig, &t.signature);
                 let context_sim = 0.5;
 
-                let combined =
-                    0.6 * goal_sim + 0.3 * struct_sim + 0.1 * context_sim;
+                let combined = 0.6 * goal_sim + 0.3 * struct_sim + 0.1 * context_sim;
 
                 if combined >= self.config.similarity_threshold {
                     Some(CacheHit {
@@ -364,8 +367,10 @@ impl PlanCache {
         }
 
         let mid = outcomes.len() / 2;
-        let first_half: f32 = outcomes[..mid].iter().map(|o| o.quality_score).sum::<f32>() / mid as f32;
-        let second_half: f32 = outcomes[mid..].iter().map(|o| o.quality_score).sum::<f32>() / (outcomes.len() - mid) as f32;
+        let first_half: f32 =
+            outcomes[..mid].iter().map(|o| o.quality_score).sum::<f32>() / mid as f32;
+        let second_half: f32 = outcomes[mid..].iter().map(|o| o.quality_score).sum::<f32>()
+            / (outcomes.len() - mid) as f32;
 
         let delta = second_half - first_half;
         if delta > 0.05 {
@@ -485,12 +490,15 @@ impl PlanCache {
 
             // Extract literal values (non-$N references) as parameters
             // Simple heuristic: values that look like URLs, paths, or quoted strings
-            let parts: Vec<String> = arg_template.split_whitespace()
-                .map(|s| s.to_string()).collect();
+            let parts: Vec<String> = arg_template
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
             for part in &parts {
                 if !part.starts_with('$') && looks_like_param(part) {
                     let param_name = format!("param_{}", param_idx);
-                    arg_template = arg_template.replace(part.as_str(), &format!("${{{}}}", param_name));
+                    arg_template =
+                        arg_template.replace(part.as_str(), &format!("${{{}}}", param_name));
                     params.push(ParameterSlot {
                         name: param_name,
                         inferred_type: infer_type(part),
@@ -669,7 +677,10 @@ mod tests {
     #[test]
     fn test_signature_computation() {
         let sig = PlanCache::compute_signature(&sample_plan());
-        assert_eq!(sig.tool_sequence, vec!["web_fetch", "json_extract", "format_output"]);
+        assert_eq!(
+            sig.tool_sequence,
+            vec!["web_fetch", "json_extract", "format_output"]
+        );
         assert_eq!(sig.ref_pattern[0], None); // no $N in step 1
         assert_eq!(sig.ref_pattern[1], Some(1)); // $1 in step 2
     }
@@ -688,7 +699,11 @@ mod tests {
         let mut config = PlanCacheConfig::default();
         config.similarity_threshold = 0.5; // Lower threshold for short strings with n-gram embeddings
         let mut cache = PlanCache::new(config);
-        let tools = vec!["web_fetch".into(), "json_extract".into(), "format_output".into()];
+        let tools = vec![
+            "web_fetch".into(),
+            "json_extract".into(),
+            "format_output".into(),
+        ];
         let id = cache.store("get weather forecast for Stockholm", &sample_plan(), vec![]);
 
         let hits = cache.search("weather forecast for Tokyo", &tools);
@@ -699,7 +714,11 @@ mod tests {
     #[test]
     fn test_similarity_threshold() {
         let mut cache = PlanCache::with_defaults();
-        let tools = vec!["web_fetch".into(), "json_extract".into(), "format_output".into()];
+        let tools = vec![
+            "web_fetch".into(),
+            "json_extract".into(),
+            "format_output".into(),
+        ];
         cache.store("get weather forecast for Stockholm", &sample_plan(), vec![]);
 
         // Completely unrelated goal should not match
@@ -713,7 +732,10 @@ mod tests {
         let id = cache.store("get weather for Stockholm", &sample_plan(), vec![]);
 
         let mut params = HashMap::new();
-        params.insert("param_0".into(), "https://api.weather.com/forecast?city=Tokyo".into());
+        params.insert(
+            "param_0".into(),
+            "https://api.weather.com/forecast?city=Tokyo".into(),
+        );
 
         let adapted = cache.adapt(id, &params).unwrap();
         assert!(adapted[0].args.contains("Tokyo"));
@@ -825,12 +847,27 @@ mod tests {
     fn test_search_with_structure() {
         let mut cache = PlanCache::with_defaults();
         let tools = vec!["a".into(), "b".into(), "c".into()];
-        cache.store("process data", &vec![
-            PlanStep { step_num: 1, tool_name: "a".into(), args: "x".into(), retry_on_fail: true },
-            PlanStep { step_num: 2, tool_name: "b".into(), args: "$1".into(), retry_on_fail: true },
-        ], vec![]);
+        cache.store(
+            "process data",
+            &vec![
+                PlanStep {
+                    step_num: 1,
+                    tool_name: "a".into(),
+                    args: "x".into(),
+                    retry_on_fail: true,
+                },
+                PlanStep {
+                    step_num: 2,
+                    tool_name: "b".into(),
+                    args: "$1".into(),
+                    retry_on_fail: true,
+                },
+            ],
+            vec![],
+        );
 
-        let hits = cache.search_with_structure("process data", &vec!["a".into(), "b".into()], &tools);
+        let hits =
+            cache.search_with_structure("process data", &vec!["a".into(), "b".into()], &tools);
         assert!(!hits.is_empty());
     }
 
@@ -840,11 +877,18 @@ mod tests {
         let id = cache.store("test", &sample_plan(), vec![]);
 
         for i in 0..10 {
-            cache.record_outcome(id, PlanOutcome {
-                plan_id: id, success: true, execution_time_ms: 100,
-                step_that_failed: None, quality_score: 0.3 + (i as f32 * 0.07),
-                timestamp: i as u64, goal_description: "test".into(),
-            });
+            cache.record_outcome(
+                id,
+                PlanOutcome {
+                    plan_id: id,
+                    success: true,
+                    execution_time_ms: 100,
+                    step_that_failed: None,
+                    quality_score: 0.3 + (i as f32 * 0.07),
+                    timestamp: i as u64,
+                    goal_description: "test".into(),
+                },
+            );
         }
 
         assert_eq!(cache.quality_trend(id), Some(QualityTrend::Improving));
@@ -856,11 +900,18 @@ mod tests {
         let id = cache.store("test", &sample_plan(), vec![]);
 
         for i in 0..10 {
-            cache.record_outcome(id, PlanOutcome {
-                plan_id: id, success: true, execution_time_ms: 100,
-                step_that_failed: None, quality_score: 1.0 - (i as f32 * 0.08),
-                timestamp: i as u64, goal_description: "test".into(),
-            });
+            cache.record_outcome(
+                id,
+                PlanOutcome {
+                    plan_id: id,
+                    success: true,
+                    execution_time_ms: 100,
+                    step_that_failed: None,
+                    quality_score: 1.0 - (i as f32 * 0.08),
+                    timestamp: i as u64,
+                    goal_description: "test".into(),
+                },
+            );
         }
 
         assert_eq!(cache.quality_trend(id), Some(QualityTrend::Degrading));
@@ -871,21 +922,42 @@ mod tests {
         let mut cache = PlanCache::with_defaults();
         let id = cache.store("test", &sample_plan(), vec![]);
 
-        cache.record_outcome(id, PlanOutcome {
-            plan_id: id, success: false, execution_time_ms: 100,
-            step_that_failed: Some(2), quality_score: 0.0,
-            timestamp: 0, goal_description: "test".into(),
-        });
-        cache.record_outcome(id, PlanOutcome {
-            plan_id: id, success: false, execution_time_ms: 100,
-            step_that_failed: Some(2), quality_score: 0.0,
-            timestamp: 1, goal_description: "test".into(),
-        });
-        cache.record_outcome(id, PlanOutcome {
-            plan_id: id, success: false, execution_time_ms: 100,
-            step_that_failed: Some(1), quality_score: 0.0,
-            timestamp: 2, goal_description: "test".into(),
-        });
+        cache.record_outcome(
+            id,
+            PlanOutcome {
+                plan_id: id,
+                success: false,
+                execution_time_ms: 100,
+                step_that_failed: Some(2),
+                quality_score: 0.0,
+                timestamp: 0,
+                goal_description: "test".into(),
+            },
+        );
+        cache.record_outcome(
+            id,
+            PlanOutcome {
+                plan_id: id,
+                success: false,
+                execution_time_ms: 100,
+                step_that_failed: Some(2),
+                quality_score: 0.0,
+                timestamp: 1,
+                goal_description: "test".into(),
+            },
+        );
+        cache.record_outcome(
+            id,
+            PlanOutcome {
+                plan_id: id,
+                success: false,
+                execution_time_ms: 100,
+                step_that_failed: Some(1),
+                quality_score: 0.0,
+                timestamp: 2,
+                goal_description: "test".into(),
+            },
+        );
 
         assert_eq!(cache.common_failure_step(id), Some(2));
     }

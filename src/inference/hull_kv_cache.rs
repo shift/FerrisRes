@@ -84,13 +84,18 @@ impl HullKVCache {
         }
 
         let mut points = self.all_points.clone();
-        points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)));
+        points.sort_by(|a, b| {
+            a.x.partial_cmp(&b.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+        });
 
         // Build lower hull
         let mut hull: Vec<Point2D> = Vec::new();
         for p in &points {
-            while hull.len() >= 2 && Point2D::cross(&hull[hull.len() - 2], &hull[hull.len() - 1], p) <= 0.0 {
+            while hull.len() >= 2
+                && Point2D::cross(&hull[hull.len() - 2], &hull[hull.len() - 1], p) <= 0.0
+            {
                 hull.pop();
             }
             hull.push(*p);
@@ -99,7 +104,9 @@ impl HullKVCache {
         // Build upper hull
         let lower_len = hull.len() + 1;
         for p in points.iter().rev() {
-            while hull.len() >= lower_len && Point2D::cross(&hull[hull.len() - 2], &hull[hull.len() - 1], p) <= 0.0 {
+            while hull.len() >= lower_len
+                && Point2D::cross(&hull[hull.len() - 2], &hull[hull.len() - 1], p) <= 0.0
+            {
                 hull.pop();
             }
             hull.push(*p);
@@ -171,7 +178,8 @@ impl HullKVCache {
     /// Find all points within a radius of the query point.
     /// Returns indices of matching points.
     pub fn find_within_radius(&self, query: &Point2D, radius: f32) -> Vec<usize> {
-        self.all_points.iter()
+        self.all_points
+            .iter()
             .filter(|p| p.distance_to(query) <= radius)
             .map(|p| p.index)
             .collect()
@@ -230,15 +238,23 @@ impl HullKVCache {
         use std::io::Read;
         let mut buf = Vec::new();
         std::fs::File::open(path)?.read_to_end(&mut buf)?;
-        if buf.len() < 4 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too short")); }
+        if buf.len() < 4 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too short",
+            ));
+        }
         let num_points = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         let mut cache = Self::new(capacity);
         let mut pos = 4usize;
         for _ in 0..num_points {
-            if pos + 12 > buf.len() { break; }
-            let index = u32::from_le_bytes([buf[pos], buf[pos+1], buf[pos+2], buf[pos+3]]) as usize;
-            let x = f32::from_le_bytes([buf[pos+4], buf[pos+5], buf[pos+6], buf[pos+7]]);
-            let y = f32::from_le_bytes([buf[pos+8], buf[pos+9], buf[pos+10], buf[pos+11]]);
+            if pos + 12 > buf.len() {
+                break;
+            }
+            let index =
+                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let x = f32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+            let y = f32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]);
             cache.insert(Point2D::new(x, y, index));
             pos += 12;
         }
@@ -278,12 +294,8 @@ impl Attention2D {
 
     /// Project a key vector to 2D coordinates.
     pub fn project_to_2d(&self, key: &[f32], index: usize) -> Point2D {
-        let x: f32 = key.iter().zip(self.proj_x.iter())
-            .map(|(k, p)| k * p)
-            .sum();
-        let y: f32 = key.iter().zip(self.proj_y.iter())
-            .map(|(k, p)| k * p)
-            .sum();
+        let x: f32 = key.iter().zip(self.proj_x.iter()).map(|(k, p)| k * p).sum();
+        let y: f32 = key.iter().zip(self.proj_y.iter()).map(|(k, p)| k * p).sum();
         Point2D::new(x, y, index)
     }
 

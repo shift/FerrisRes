@@ -44,13 +44,22 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn system(content: &str) -> Self {
-        Self { role: "system".to_string(), content: content.to_string() }
+        Self {
+            role: "system".to_string(),
+            content: content.to_string(),
+        }
     }
     pub fn user(content: &str) -> Self {
-        Self { role: "user".to_string(), content: content.to_string() }
+        Self {
+            role: "user".to_string(),
+            content: content.to_string(),
+        }
     }
     pub fn assistant(content: &str) -> Self {
-        Self { role: "assistant".to_string(), content: content.to_string() }
+        Self {
+            role: "assistant".to_string(),
+            content: content.to_string(),
+        }
     }
 }
 
@@ -114,9 +123,14 @@ impl ChatCompletionResponse {
 
         format!(
             r#"{{"id":"{}","object":"{}","created":{},"model":"{}","choices":[{}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
-            self.id, self.object, self.created, self.model,
+            self.id,
+            self.object,
+            self.created,
+            self.model,
             choices_json.join(","),
-            self.usage.prompt_tokens, self.usage.completion_tokens, self.usage.total_tokens
+            self.usage.prompt_tokens,
+            self.usage.completion_tokens,
+            self.usage.total_tokens
         )
     }
 }
@@ -132,10 +146,10 @@ impl ModelInfo {
 
 fn escape_json(s: &str) -> String {
     s.replace('\\', "\\\\")
-     .replace('"', "\\\"")
-     .replace('\n', "\\n")
-     .replace('\r', "\\r")
-     .replace('\t', "\\t")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +184,9 @@ impl HttpRequest {
         let mut first_line = String::new();
         stream.read_line(&mut first_line).ok()?;
         let parts: Vec<&str> = first_line.trim().split(' ').collect();
-        if parts.len() < 2 { return None; }
+        if parts.len() < 2 {
+            return None;
+        }
 
         let method = parts[0].to_string();
         let path = parts[1].to_string();
@@ -180,13 +196,16 @@ impl HttpRequest {
         loop {
             header_line.clear();
             stream.read_line(&mut header_line).ok()?;
-            if header_line.trim().is_empty() { break; }
+            if header_line.trim().is_empty() {
+                break;
+            }
             if let Some((key, value)) = header_line.trim().split_once(':') {
                 headers.insert(key.trim().to_lowercase(), value.trim().to_string());
             }
         }
 
-        let content_length: usize = headers.get("content-length")
+        let content_length: usize = headers
+            .get("content-length")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
@@ -197,7 +216,12 @@ impl HttpRequest {
         }
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
-        Some(Self { method, path, body, headers })
+        Some(Self {
+            method,
+            path,
+            body,
+            headers,
+        })
     }
 }
 
@@ -373,7 +397,8 @@ fn http_ok(body: String, content_type: &str) -> String {
 fn http_bad(body: &str) -> String {
     format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(), body
+        body.len(),
+        body
     )
 }
 
@@ -404,7 +429,9 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 
     // Skip whitespace
     let trimmed = after_colon.trim_start();
-    if !trimmed.starts_with('"') { return None; }
+    if !trimmed.starts_with('"') {
+        return None;
+    }
     let str_start = 1;
     let str_end = trimmed[1..].find('"')?;
     Some(trimmed[str_start..str_start + str_end].to_string())
@@ -418,12 +445,18 @@ fn extract_json_number(json: &str, key: &str) -> Option<f64> {
     let after_colon = &after_pos(after_key, colon_pos + 1);
     let trimmed = after_colon.trim_start();
 
-    let end = trimmed.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-').unwrap_or(trimmed.len());
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .unwrap_or(trimmed.len());
     trimmed[..end].parse().ok()
 }
 
 fn after_pos(s: &str, pos: usize) -> &str {
-    if pos < s.len() { &s[pos..] } else { "" }
+    if pos < s.len() {
+        &s[pos..]
+    } else {
+        ""
+    }
 }
 
 fn parse_messages(json: &str) -> Option<Vec<ChatMessage>> {
@@ -436,7 +469,9 @@ fn parse_messages(json: &str) -> Option<Vec<ChatMessage>> {
     let mut pos = 0;
     loop {
         let obj_start = array_content[pos..].find("{\"role\"")?;
-        let obj_end = array_content[pos + obj_start..].find("}").unwrap_or(array_content.len() - pos - obj_start);
+        let obj_end = array_content[pos + obj_start..]
+            .find("}")
+            .unwrap_or(array_content.len() - pos - obj_start);
         let obj = &array_content[pos + obj_start..pos + obj_start + obj_end];
         let role = extract_json_string(obj, "role").unwrap_or_default();
         let content = extract_json_string(obj, "content").unwrap_or_default();
@@ -447,7 +482,11 @@ fn parse_messages(json: &str) -> Option<Vec<ChatMessage>> {
         }
     }
 
-    if messages.is_empty() { None } else { Some(messages) }
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +564,10 @@ mod tests {
     #[test]
     fn test_extract_json_string() {
         let json = r#"{"model":"ferrisres","max_tokens":128}"#;
-        assert_eq!(extract_json_string(json, "model"), Some("ferrisres".to_string()));
+        assert_eq!(
+            extract_json_string(json, "model"),
+            Some("ferrisres".to_string())
+        );
     }
 
     #[test]
@@ -581,7 +623,10 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
         };
-        assert_eq!(usage.total_tokens, usage.prompt_tokens + usage.completion_tokens);
+        assert_eq!(
+            usage.total_tokens,
+            usage.prompt_tokens + usage.completion_tokens
+        );
     }
 
     #[test]

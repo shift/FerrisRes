@@ -298,21 +298,19 @@ impl WeightExchange {
         let count = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         let checksum = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
 
-        let check = |field: &'static str,
-                     expected: String,
-                     actual: String|
-         -> Result<(), MultiGpuError> {
-            if expected == actual {
-                Ok(())
-            } else {
-                Err(MultiGpuError::HeaderMismatch {
-                    path: display.clone(),
-                    field,
-                    expected,
-                    actual,
-                })
-            }
-        };
+        let check =
+            |field: &'static str, expected: String, actual: String| -> Result<(), MultiGpuError> {
+                if expected == actual {
+                    Ok(())
+                } else {
+                    Err(MultiGpuError::HeaderMismatch {
+                        path: display.clone(),
+                        field,
+                        expected,
+                        actual,
+                    })
+                }
+            };
         check(
             "world_size",
             self.world_size.to_string(),
@@ -321,7 +319,11 @@ impl WeightExchange {
         let expected_rank = expected_rank.unwrap_or(AVERAGE_RANK);
         check("rank", expected_rank.to_string(), rank.to_string())?;
         check("step", expected_step.to_string(), step.to_string())?;
-        check("element count", expected_count.to_string(), count.to_string())?;
+        check(
+            "element count",
+            expected_count.to_string(),
+            count.to_string(),
+        )?;
 
         let data = &bytes[HEADER_LEN..];
         if data.len() % 4 != 0 {
@@ -497,7 +499,9 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
 
         match rank0.average_step(1, 3).unwrap_err() {
-            MultiGpuError::ChecksumMismatch { expected, actual, .. } => {
+            MultiGpuError::ChecksumMismatch {
+                expected, actual, ..
+            } => {
                 assert_ne!(expected, actual);
             }
             other => panic!("wrong refusal: {other}"),

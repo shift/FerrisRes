@@ -1,0 +1,12 @@
+# Build commands for the FerrisRes verification gate.
+#
+# `scripts/verify.sh` reads this table first. The values mirror what
+# `.github/workflows/ci.yml` runs on a hosted runner; the default `vulkan`
+# feature is kept because that is the only configuration the CI job tests.
+#
+# Usage examples from the default feature set are not run: they open a GPU
+# device, and an unattended gate on a CPU-only host must not depend on one.
+
+[build.commands]
+test = "cargo test --lib --no-default-features --features vulkan"
+lint = "cargo clippy --no-default-features --features vulkan -- -W clippy::correctness -W clippy::suspicious"

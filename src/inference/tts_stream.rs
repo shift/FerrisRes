@@ -41,7 +41,7 @@ impl Default for AudioStreamReconstructorConfig {
             num_codebooks: 8,
             codebook_size: 1024,
             frames_per_chunk: 6,
-            crossfade_samples: 240,  // 10ms at 24kHz
+            crossfade_samples: 240, // 10ms at 24kHz
             sample_rate: 24000,
             frame_rate: 75.0,
         }
@@ -177,7 +177,8 @@ impl AudioStreamReconstructor {
         let mut output = Vec::new();
 
         for frame_idx in 0..num_frames {
-            let frame_tokens: Vec<u32> = all_tokens.iter()
+            let frame_tokens: Vec<u32> = all_tokens
+                .iter()
                 .map(|cb| cb.get(frame_idx).copied().unwrap_or(0))
                 .collect();
             if let Some(pcm) = self.process_frame(&frame_tokens) {
@@ -215,8 +216,8 @@ impl AudioStreamReconstructor {
             }
 
             // Map embedding to waveform samples (simplified: energy → amplitude)
-            let energy: f32 = frame_embedding.iter().map(|&v| v * v).sum::<f32>()
-                / self.embed_dim as f32;
+            let energy: f32 =
+                frame_embedding.iter().map(|&v| v * v).sum::<f32>() / self.embed_dim as f32;
             let amplitude = energy.sqrt() * 0.1; // Scale down
 
             let base = frame_idx * spf;
@@ -307,8 +308,8 @@ impl AudioStreamReconstructor {
                         }
                     }
                 }
-                let energy: f32 = frame_embedding.iter().map(|&v| v * v).sum::<f32>()
-                    / self.embed_dim as f32;
+                let energy: f32 =
+                    frame_embedding.iter().map(|&v| v * v).sum::<f32>() / self.embed_dim as f32;
                 let amplitude = energy.sqrt() * 0.1;
                 let base = frame_idx * spf;
                 for s in 0..spf {
@@ -404,7 +405,11 @@ mod tests {
         let config = AudioStreamReconstructorConfig::default();
         let latency = config.estimated_latency_ms();
         // 6 frames / 75Hz = 80ms chunk + 10ms crossfade ≈ 90ms
-        assert!(latency > 0.0 && latency < 200.0, "Latency {}ms should be <200ms", latency);
+        assert!(
+            latency > 0.0 && latency < 200.0,
+            "Latency {}ms should be <200ms",
+            latency
+        );
     }
 
     #[test]
@@ -423,9 +428,7 @@ mod tests {
 
     #[test]
     fn test_reconstructor_creation() {
-        let recon = AudioStreamReconstructor::new(
-            AudioStreamReconstructorConfig::default(),
-        );
+        let recon = AudioStreamReconstructor::new(AudioStreamReconstructorConfig::default());
         assert_eq!(recon.frames_processed(), 0);
         assert_eq!(recon.chunks_decoded(), 0);
         assert!(recon.pcm_buffer().is_empty());
@@ -433,12 +436,10 @@ mod tests {
 
     #[test]
     fn test_process_frame_no_output_until_chunk_full() {
-        let mut recon = AudioStreamReconstructor::new(
-            AudioStreamReconstructorConfig {
-                frames_per_chunk: 4,
-                ..Default::default()
-            },
-        );
+        let mut recon = AudioStreamReconstructor::new(AudioStreamReconstructorConfig {
+            frames_per_chunk: 4,
+            ..Default::default()
+        });
         // Process 3 frames — not enough for a chunk
         for _ in 0..3 {
             let tokens = vec![0u32; 8];
@@ -449,12 +450,10 @@ mod tests {
 
     #[test]
     fn test_process_frame_output_on_chunk_full() {
-        let mut recon = AudioStreamReconstructor::new(
-            AudioStreamReconstructorConfig {
-                frames_per_chunk: 4,
-                ..Default::default()
-            },
-        );
+        let mut recon = AudioStreamReconstructor::new(AudioStreamReconstructorConfig {
+            frames_per_chunk: 4,
+            ..Default::default()
+        });
         // Process 4 frames — should produce output
         for _ in 0..3 {
             let tokens = vec![0u32; 8];
@@ -544,20 +543,16 @@ mod tests {
 
     #[test]
     fn test_flush_empty() {
-        let mut recon = AudioStreamReconstructor::new(
-            AudioStreamReconstructorConfig::default(),
-        );
+        let mut recon = AudioStreamReconstructor::new(AudioStreamReconstructorConfig::default());
         assert!(recon.flush().is_none());
     }
 
     #[test]
     fn test_reset() {
-        let mut recon = AudioStreamReconstructor::new(
-            AudioStreamReconstructorConfig {
-                frames_per_chunk: 2,
-                ..Default::default()
-            },
-        );
+        let mut recon = AudioStreamReconstructor::new(AudioStreamReconstructorConfig {
+            frames_per_chunk: 2,
+            ..Default::default()
+        });
         for _ in 0..2 {
             recon.process_frame(&vec![0u32; 8]);
         }
@@ -585,10 +580,7 @@ mod tests {
             codebook_size: 4,
             ..Default::default()
         };
-        let codebooks = vec![
-            vec![0.1f32; 4 * 16],
-            vec![0.2f32; 4 * 16],
-        ];
+        let codebooks = vec![vec![0.1f32; 4 * 16], vec![0.2f32; 4 * 16]];
         let recon = AudioStreamReconstructor::with_codebooks(config, codebooks, 16);
         assert_eq!(recon.embed_dim, 16);
     }

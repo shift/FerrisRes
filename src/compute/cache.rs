@@ -1,7 +1,7 @@
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::ops::Range;
-use wgpu::{Device, Queue, CommandEncoder};
+use wgpu::{CommandEncoder, Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
 use crate::error::Result;
@@ -18,11 +18,7 @@ pub struct BlockCache {
 }
 
 impl BlockCache {
-    pub fn new(
-        device: Arc<Device>,
-        hidden_dim: usize,
-        cache_capacity: usize,
-    ) -> Result<Self> {
+    pub fn new(device: Arc<Device>, hidden_dim: usize, cache_capacity: usize) -> Result<Self> {
         let total_size = cache_capacity * hidden_dim * std::mem::size_of::<f32>();
         let buffer = GpuBuffer::new(&device, total_size, Some("ferris_block_cache"))?;
         Ok(Self {
@@ -65,11 +61,7 @@ impl BlockCache {
         self.buffer
     }
 
-    pub fn push(
-        &self,
-        encoder: &mut CommandEncoder,
-        block_rep: &GpuBuffer,
-    ) {
+    pub fn push(&self, encoder: &mut CommandEncoder, block_rep: &GpuBuffer) {
         let head = self.head.load(Ordering::Relaxed);
         let block_bytes = self.hidden_dim * std::mem::size_of::<f32>();
         let src_size = block_rep.size().min(block_bytes);
@@ -188,11 +180,7 @@ impl PipelineScheduler {
             })
             .collect();
 
-        let cache = BlockCache::new(
-            Arc::clone(&device),
-            config.hidden_dim,
-            16,
-        )?;
+        let cache = BlockCache::new(Arc::clone(&device), config.hidden_dim, 16)?;
 
         let transfer_buf_size = config.hidden_dim * std::mem::size_of::<f32>();
         let transfer_buffers: Vec<GpuBuffer> = (0..num_stages)
@@ -234,10 +222,13 @@ impl PipelineScheduler {
         dest_stage: usize,
         block_rep: &GpuBuffer,
     ) {
-        if source_stage >= self.transfer_buffers.len() || dest_stage >= self.transfer_buffers.len() {
+        if source_stage >= self.transfer_buffers.len() || dest_stage >= self.transfer_buffers.len()
+        {
             return;
         }
-        let copy_size = block_rep.size().min(self.transfer_buffers[dest_stage].size());
+        let copy_size = block_rep
+            .size()
+            .min(self.transfer_buffers[dest_stage].size());
         encoder.copy_buffer_to_buffer(
             block_rep.buffer(),
             0,

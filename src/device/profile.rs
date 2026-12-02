@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use super::capability::GpuKind;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceProfile {
@@ -122,9 +122,7 @@ impl DeviceProfile {
                 // Integrated GPUs benefit from smaller workgroups
                 64.min(max_invocations)
             }
-            DeviceProfile::LowEnd => {
-                64.min(max_invocations)
-            }
+            DeviceProfile::LowEnd => 64.min(max_invocations),
             DeviceProfile::MidRange => {
                 // Mid-range GPUs can handle larger workgroups efficiently
                 128.min(max_invocations)
@@ -135,7 +133,7 @@ impl DeviceProfile {
             }
         }
     }
-    
+
     /// Get recommended tile size for tiled matrix multiplication
     pub fn recommended_tile_size(&self) -> (u32, u32) {
         match self {
@@ -145,7 +143,7 @@ impl DeviceProfile {
             DeviceProfile::HighEnd => (64, 64),
         }
     }
-    
+
     /// Get recommended optimizer strategy for this device profile.
     ///
     /// - Integrated / LowEnd → SCALE (12.1 MB state, no SVD, runs on RPi)

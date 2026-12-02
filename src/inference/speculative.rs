@@ -105,7 +105,8 @@ impl NGramDraftModel {
             let mut pairs: Vec<(u32, usize)> = nexts.iter().map(|(&t, &c)| (t, c)).collect();
             pairs.sort_by(|a, b| b.1.cmp(&a.1));
             let total: usize = pairs.iter().map(|(_, c)| *c).sum();
-            pairs.into_iter()
+            pairs
+                .into_iter()
                 .take(k)
                 .map(|(token_id, count)| DraftToken {
                     token_id,
@@ -359,7 +360,8 @@ impl SpeculativeEngine {
 // ---------------------------------------------------------------------------
 
 fn argmax(logits: &[f32]) -> usize {
-    logits.iter()
+    logits
+        .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
@@ -445,15 +447,21 @@ mod tests {
 
     #[test]
     fn test_speculative_verify_all_accepted() {
-        let mut engine = SpeculativeEngine::with_ngram(
-            SpeculativeConfig::new(3),
-            3,
-        );
+        let mut engine = SpeculativeEngine::with_ngram(SpeculativeConfig::new(3), 3);
 
         let draft = vec![
-            DraftToken { token_id: 10, draft_prob: 0.8 },
-            DraftToken { token_id: 20, draft_prob: 0.7 },
-            DraftToken { token_id: 30, draft_prob: 0.6 },
+            DraftToken {
+                token_id: 10,
+                draft_prob: 0.8,
+            },
+            DraftToken {
+                token_id: 20,
+                draft_prob: 0.7,
+            },
+            DraftToken {
+                token_id: 30,
+                draft_prob: 0.6,
+            },
         ];
 
         // Main logits that agree with draft tokens (make them argmax)
@@ -475,14 +483,17 @@ mod tests {
 
     #[test]
     fn test_speculative_verify_rejection() {
-        let mut engine = SpeculativeEngine::with_ngram(
-            SpeculativeConfig::new(3),
-            3,
-        );
+        let mut engine = SpeculativeEngine::with_ngram(SpeculativeConfig::new(3), 3);
 
         let draft = vec![
-            DraftToken { token_id: 10, draft_prob: 0.9 },
-            DraftToken { token_id: 20, draft_prob: 0.8 },
+            DraftToken {
+                token_id: 10,
+                draft_prob: 0.9,
+            },
+            DraftToken {
+                token_id: 20,
+                draft_prob: 0.8,
+            },
         ];
 
         // First logits agree, second disagrees
@@ -501,10 +512,7 @@ mod tests {
 
     #[test]
     fn test_speculative_verify_empty() {
-        let mut engine = SpeculativeEngine::with_ngram(
-            SpeculativeConfig::new(3),
-            3,
-        );
+        let mut engine = SpeculativeEngine::with_ngram(SpeculativeConfig::new(3), 3);
         let result = engine.verify(&[], &[], 100);
         assert!(result.accepted_tokens.is_empty());
         assert_eq!(result.acceptance_rate, 0.0);

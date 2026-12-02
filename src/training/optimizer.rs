@@ -115,7 +115,11 @@ pub struct SgdOptimizer {
 
 impl SgdOptimizer {
     pub fn new(device: Arc<Device>, queue: Arc<Queue>, learning_rate: f32) -> Self {
-        tracing::info!(event = "creating_sgd_optimizer_with_lr", "Creating SGD optimizer with lr={}", learning_rate);
+        tracing::info!(
+            event = "creating_sgd_optimizer_with_lr",
+            "Creating SGD optimizer with lr={}",
+            learning_rate
+        );
         let elementwise = ElementWiseOp::new(&device, &queue);
         Self {
             learning_rate,
@@ -132,15 +136,13 @@ impl SgdOptimizer {
         grad: &GpuBuffer,
         numel: u32,
     ) -> Result<()> {
-        tracing::debug!(
-            "SGD step: lr={} numel={}",
-            self.learning_rate,
-            numel
-        );
+        tracing::debug!("SGD step: lr={} numel={}", self.learning_rate, numel);
 
         let neg_lr = -self.learning_rate;
-        self.elementwise.dispatch_scale(encoder, grad, grad, neg_lr, numel)?;
-        self.elementwise.dispatch_add(encoder, param, grad, param, numel)?;
+        self.elementwise
+            .dispatch_scale(encoder, grad, grad, neg_lr, numel)?;
+        self.elementwise
+            .dispatch_add(encoder, param, grad, param, numel)?;
 
         Ok(())
     }
@@ -150,7 +152,12 @@ impl SgdOptimizer {
     }
 
     pub fn set_learning_rate(&mut self, lr: f32) {
-        tracing::info!(event = "sgd_learning_rate_changed", "SGD learning rate changed: {} -> {}", self.learning_rate, lr);
+        tracing::info!(
+            event = "sgd_learning_rate_changed",
+            "SGD learning rate changed: {} -> {}",
+            self.learning_rate,
+            lr
+        );
         self.learning_rate = lr;
     }
 }
@@ -182,7 +189,10 @@ impl AdamOptimizer {
     ) -> Self {
         tracing::info!(
             "Creating Adam optimizer: lr={} beta1={} beta2={} epsilon={}",
-            learning_rate, beta1, beta2, epsilon
+            learning_rate,
+            beta1,
+            beta2,
+            epsilon
         );
 
         let elementwise = ElementWiseOp::new(&device, &queue);
@@ -236,10 +246,11 @@ impl AdamOptimizer {
             count: None,
         };
 
-        let adam_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Adam Bind Group Layout"),
-            entries: &[read_entry, rw_entry, rw_entry_v, rw_entry_param],
-        });
+        let adam_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Adam Bind Group Layout"),
+                entries: &[read_entry, rw_entry, rw_entry_v, rw_entry_param],
+            });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Adam Pipeline Layout"),
@@ -277,11 +288,26 @@ impl AdamOptimizer {
 
     pub fn register_param(&mut self, name: &str, shape: usize) -> Result<()> {
         let bytes = shape * std::mem::size_of::<f32>();
-        let m_buf = GpuBuffer::zeros(&self.device, &self.queue, bytes, Some(&format!("adam_m_{}", name)))?;
-        let v_buf = GpuBuffer::zeros(&self.device, &self.queue, bytes, Some(&format!("adam_v_{}", name)))?;
+        let m_buf = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            bytes,
+            Some(&format!("adam_m_{}", name)),
+        )?;
+        let v_buf = GpuBuffer::zeros(
+            &self.device,
+            &self.queue,
+            bytes,
+            Some(&format!("adam_v_{}", name)),
+        )?;
         self.m_buffers.insert(name.to_string(), m_buf);
         self.v_buffers.insert(name.to_string(), v_buf);
-        tracing::debug!(event = "adam_registered_param_with_elements", "Adam registered param '{}' with {} elements", name, shape);
+        tracing::debug!(
+            event = "adam_registered_param_with_elements",
+            "Adam registered param '{}' with {} elements",
+            name,
+            shape
+        );
         Ok(())
     }
 
@@ -329,7 +355,11 @@ impl AdamOptimizer {
 
         tracing::debug!(
             "Adam step: param={} numel={} t={} bc_m={:.6} bc_v={:.6}",
-            name, numel, t, bias_correction_m, bias_correction_v
+            name,
+            numel,
+            t,
+            bias_correction_m,
+            bias_correction_v
         );
 
         let m_buf = self.m_buffers.get(name).ok_or_else(|| {
@@ -388,10 +418,12 @@ impl AdamOptimizer {
 
         pass.set_pipeline(&self.adam_pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.set_immediates(
-            0,
-            unsafe { std::slice::from_raw_parts(&params as *const AdamParams as *const u8, std::mem::size_of::<AdamParams>()) },
-        );
+        pass.set_immediates(0, unsafe {
+            std::slice::from_raw_parts(
+                &params as *const AdamParams as *const u8,
+                std::mem::size_of::<AdamParams>(),
+            )
+        });
         pass.dispatch_workgroups(gx, gy, 1);
 
         drop(pass);
@@ -426,8 +458,10 @@ impl AdamOptimizer {
         let v_buf = self.v_buffers.get_mut(name).ok_or_else(|| {
             FerrisResError::Device(format!("Adam: param '{}' not registered", name))
         })?;
-        self.queue.write_buffer(m_buf.buffer(), 0, bytemuck::cast_slice(m));
-        self.queue.write_buffer(v_buf.buffer(), 0, bytemuck::cast_slice(v));
+        self.queue
+            .write_buffer(m_buf.buffer(), 0, bytemuck::cast_slice(m));
+        self.queue
+            .write_buffer(v_buf.buffer(), 0, bytemuck::cast_slice(v));
         Ok(())
     }
 
@@ -468,7 +502,10 @@ pub struct CrossEntropyLoss {
 
 impl CrossEntropyLoss {
     pub fn new(device: Arc<Device>) -> Self {
-        tracing::info!(event = "creating_crossentropyloss_compute_pipeline", "Creating CrossEntropyLoss compute pipeline");
+        tracing::info!(
+            event = "creating_crossentropyloss_compute_pipeline",
+            "Creating CrossEntropyLoss compute pipeline"
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Cross Entropy Loss Shader"),
@@ -586,10 +623,12 @@ impl CrossEntropyLoss {
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.set_immediates(
-            0,
-            unsafe { std::slice::from_raw_parts(&params as *const LossParams as *const u8, std::mem::size_of::<LossParams>()) },
-        );
+        pass.set_immediates(0, unsafe {
+            std::slice::from_raw_parts(
+                &params as *const LossParams as *const u8,
+                std::mem::size_of::<LossParams>(),
+            )
+        });
         pass.dispatch_workgroups(workgroup_count, 1, 1);
 
         drop(pass);
@@ -688,16 +727,12 @@ pub fn optimizer_for_profile(
     learning_rate: f32,
 ) -> Box<dyn WeightOptimizer> {
     match profile.optimizer_hint() {
-        OptimizerHint::Scale => {
-            Box::new(
-                crate::training::optimizer_scale::ScaleOptimizer::new(learning_rate)
-            )
-        }
-        OptimizerHint::AdaMeM { rank } => {
-            Box::new(
-                crate::training::optimizer_adamem::AdaMeMOptimizer::new(learning_rate, rank)
-            )
-        }
+        OptimizerHint::Scale => Box::new(crate::training::optimizer_scale::ScaleOptimizer::new(
+            learning_rate,
+        )),
+        OptimizerHint::AdaMeM { rank } => Box::new(
+            crate::training::optimizer_adamem::AdaMeMOptimizer::new(learning_rate, rank),
+        ),
     }
 }
 
@@ -720,10 +755,22 @@ mod tests {
     #[test]
     fn test_optimizer_hint_routing() {
         use crate::device::profile::DeviceProfile;
-        assert!(matches!(DeviceProfile::Integrated.optimizer_hint(), OptimizerHint::Scale));
-        assert!(matches!(DeviceProfile::LowEnd.optimizer_hint(), OptimizerHint::Scale));
-        assert!(matches!(DeviceProfile::MidRange.optimizer_hint(), OptimizerHint::AdaMeM { .. }));
-        assert!(matches!(DeviceProfile::HighEnd.optimizer_hint(), OptimizerHint::AdaMeM { .. }));
+        assert!(matches!(
+            DeviceProfile::Integrated.optimizer_hint(),
+            OptimizerHint::Scale
+        ));
+        assert!(matches!(
+            DeviceProfile::LowEnd.optimizer_hint(),
+            OptimizerHint::Scale
+        ));
+        assert!(matches!(
+            DeviceProfile::MidRange.optimizer_hint(),
+            OptimizerHint::AdaMeM { .. }
+        ));
+        assert!(matches!(
+            DeviceProfile::HighEnd.optimizer_hint(),
+            OptimizerHint::AdaMeM { .. }
+        ));
     }
 }
 

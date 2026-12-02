@@ -62,7 +62,7 @@ impl LoraConfig {
     pub fn is_target(&self, module_name: &str) -> bool {
         self.target_modules.iter().any(|m| {
             if m.ends_with('*') {
-                module_name.starts_with(&m[..m.len()-1])
+                module_name.starts_with(&m[..m.len() - 1])
             } else {
                 m == module_name
             }
@@ -180,8 +180,7 @@ impl LoraLayer {
             for d in 0..self.in_features {
                 let mut delta = 0.0f32;
                 for r in 0..self.rank {
-                    delta += self.lora_b[o * self.rank + r]
-                        * self.lora_a[r * self.in_features + d];
+                    delta += self.lora_b[o * self.rank + r] * self.lora_a[r * self.in_features + d];
                 }
                 base_weights[o * self.in_features + d] += delta * self.scaling;
             }
@@ -199,8 +198,7 @@ impl LoraLayer {
             for d in 0..self.in_features {
                 let mut delta = 0.0f32;
                 for r in 0..self.rank {
-                    delta += self.lora_b[o * self.rank + r]
-                        * self.lora_a[r * self.in_features + d];
+                    delta += self.lora_b[o * self.rank + r] * self.lora_a[r * self.in_features + d];
                 }
                 base_weights[o * self.in_features + d] -= delta * self.scaling;
             }
@@ -302,12 +300,7 @@ impl LoraLayer {
     /// * `grad_output` — dL/dy, shape [seq_len, out_features]
     /// * `cached_input` — the input that was fed to forward(), shape [seq_len, in_features]
     /// * `seq_len` — sequence length
-    pub fn backward(
-        &mut self,
-        grad_output: &[f32],
-        cached_input: &[f32],
-        seq_len: usize,
-    ) {
+    pub fn backward(&mut self, grad_output: &[f32], cached_input: &[f32], seq_len: usize) {
         let rank = self.rank;
         let in_f = self.in_features;
         let out_f = self.out_features;
@@ -390,7 +383,8 @@ impl LoraManager {
                 layer.num_params(),
                 layer.param_fraction() * 100.0,
             );
-            self.adapters.push((layer_idx, module_name.to_string(), layer));
+            self.adapters
+                .push((layer_idx, module_name.to_string(), layer));
         }
     }
 
@@ -418,7 +412,11 @@ impl LoraManager {
                     "up_proj" => (hidden_dim, intermediate_dim),
                     "down_proj" => (intermediate_dim, hidden_dim),
                     _ => {
-                        tracing::warn!(event = "unknown_lora_target_module", "Unknown LoRA target module: {}", module_name);
+                        tracing::warn!(
+                            event = "unknown_lora_target_module",
+                            "Unknown LoRA target module: {}",
+                            module_name
+                        );
                         continue;
                     }
                 };
@@ -444,7 +442,13 @@ impl LoraManager {
     }
 
     /// Get the LoRA contribution for a specific layer/module.
-    pub fn forward(&self, layer_idx: usize, module_name: &str, input: &[f32], seq_len: usize) -> Option<Vec<f32>> {
+    pub fn forward(
+        &self,
+        layer_idx: usize,
+        module_name: &str,
+        input: &[f32],
+        seq_len: usize,
+    ) -> Option<Vec<f32>> {
         for &(ref l_idx, ref m_name, ref layer) in &self.adapters {
             if *l_idx == layer_idx && m_name == module_name {
                 if layer.is_merged() {
@@ -457,7 +461,10 @@ impl LoraManager {
     }
 
     /// Merge all adapters into base weights.
-    pub fn merge_all(&mut self, base_weight_accessor: &mut dyn FnMut(usize, &str) -> Option<&mut [f32]>) {
+    pub fn merge_all(
+        &mut self,
+        base_weight_accessor: &mut dyn FnMut(usize, &str) -> Option<&mut [f32]>,
+    ) {
         for (layer_idx, module_name, layer) in &mut self.adapters {
             if let Some(weights) = base_weight_accessor(*layer_idx, module_name) {
                 layer.merge_into(weights);
@@ -467,7 +474,10 @@ impl LoraManager {
     }
 
     /// Unmerge all adapters from base weights.
-    pub fn unmerge_all(&mut self, base_weight_accessor: &mut dyn FnMut(usize, &str) -> Option<&mut [f32]>) {
+    pub fn unmerge_all(
+        &mut self,
+        base_weight_accessor: &mut dyn FnMut(usize, &str) -> Option<&mut [f32]>,
+    ) {
         for (layer_idx, module_name, layer) in &mut self.adapters {
             if let Some(weights) = base_weight_accessor(*layer_idx, module_name) {
                 layer.unmerge_from(weights);
@@ -521,17 +531,17 @@ impl LoraManager {
     pub fn compute_all_gradients(
         &mut self,
         per_layer_inputs: &[(usize, Vec<f32>, String)], // (layer_idx, cached_input, module_name)
-        per_layer_grads: &[(usize, Vec<f32>)],           // (layer_idx, d_hidden)
+        per_layer_grads: &[(usize, Vec<f32>)],          // (layer_idx, d_hidden)
         seq_len: usize,
     ) {
         // For each adapter, find the matching gradient and input
         for (layer_idx, module_name, layer) in &mut self.adapters {
             // Find the gradient for this layer
-            let grad = per_layer_grads.iter()
-                .find(|(lidx, _)| *lidx == *layer_idx);
+            let grad = per_layer_grads.iter().find(|(lidx, _)| *lidx == *layer_idx);
 
             // Find the cached input for this layer+module
-            let input = per_layer_inputs.iter()
+            let input = per_layer_inputs
+                .iter()
                 .find(|(lidx, _, mname)| *lidx == *layer_idx && mname == module_name);
 
             if let (Some((_, grad_data)), Some((_, input_data, _))) = (grad, input) {
@@ -560,17 +570,22 @@ impl LoraManager {
 
     /// Iterate over adapters with layer_idx and module_name.
     pub fn adapters_iter(&self) -> impl Iterator<Item = (usize, &str, &LoraLayer)> {
-        self.adapters.iter().map(|(idx, name, layer)| (*idx, name.as_str(), layer))
+        self.adapters
+            .iter()
+            .map(|(idx, name, layer)| (*idx, name.as_str(), layer))
     }
 
     /// Iterate mutably over adapters with layer_idx and module_name.
     pub fn adapters_iter_mut(&mut self) -> impl Iterator<Item = (usize, &str, &mut LoraLayer)> {
-        self.adapters.iter_mut().map(|(idx, name, layer)| (*idx, name.as_str(), layer))
+        self.adapters
+            .iter_mut()
+            .map(|(idx, name, layer)| (*idx, name.as_str(), layer))
     }
 
     /// Get a specific adapter by layer_idx and module_name.
     pub fn get(&self, layer_idx: usize, module_name: &str) -> Option<&LoraLayer> {
-        self.adapters.iter()
+        self.adapters
+            .iter()
             .find(|(idx, name, _)| *idx == layer_idx && name == module_name)
             .map(|(_, _, layer)| layer)
     }
@@ -593,9 +608,13 @@ impl LoraManager {
             buf.extend_from_slice(&layer.scaling().to_le_bytes());
 
             let a = layer.lora_a();
-            for &v in a { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in a {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             let b = layer.lora_b();
-            for &v in b { buf.extend_from_slice(&v.to_le_bytes()); }
+            for &v in b {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
         }
 
         buf
@@ -606,19 +625,28 @@ impl LoraManager {
         let mut pos = 0usize;
 
         let read_u32 = |data: &[u8], pos: &mut usize| -> Result<u32, String> {
-            if *pos + 4 > data.len() { return Err("Truncated".into()); }
-            let v = u32::from_le_bytes(data[*pos..*pos+4].try_into().unwrap());
-            *pos += 4; Ok(v)
+            if *pos + 4 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(v)
         };
         let read_u16 = |data: &[u8], pos: &mut usize| -> Result<u16, String> {
-            if *pos + 2 > data.len() { return Err("Truncated".into()); }
-            let v = u16::from_le_bytes(data[*pos..*pos+2].try_into().unwrap());
-            *pos += 2; Ok(v)
+            if *pos + 2 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = u16::from_le_bytes(data[*pos..*pos + 2].try_into().unwrap());
+            *pos += 2;
+            Ok(v)
         };
         let read_f32 = |data: &[u8], pos: &mut usize| -> Result<f32, String> {
-            if *pos + 4 > data.len() { return Err("Truncated".into()); }
-            let v = f32::from_le_bytes(data[*pos..*pos+4].try_into().unwrap());
-            *pos += 4; Ok(v)
+            if *pos + 4 > data.len() {
+                return Err("Truncated".into());
+            }
+            let v = f32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            Ok(v)
         };
 
         let num = read_u32(data, &mut pos)? as usize;
@@ -627,8 +655,10 @@ impl LoraManager {
         for _ in 0..num {
             let layer_idx = read_u32(data, &mut pos)? as usize;
             let name_len = read_u16(data, &mut pos)? as usize;
-            if pos + name_len > data.len() { return Err("Truncated name".into()); }
-            let name = String::from_utf8_lossy(&data[pos..pos+name_len]).into_owned();
+            if pos + name_len > data.len() {
+                return Err("Truncated name".into());
+            }
+            let name = String::from_utf8_lossy(&data[pos..pos + name_len]).into_owned();
             pos += name_len;
 
             let rank = read_u32(data, &mut pos)? as usize;
@@ -637,15 +667,25 @@ impl LoraManager {
             let _scaling = read_f32(data, &mut pos)?;
 
             let a_count = rank * in_f;
-            if pos + a_count * 4 > data.len() { return Err("Truncated A".into()); }
+            if pos + a_count * 4 > data.len() {
+                return Err("Truncated A".into());
+            }
             let mut a_data = vec![0.0f32; a_count];
-            for i in 0..a_count { a_data[i] = f32::from_le_bytes(data[pos+i*4..pos+i*4+4].try_into().unwrap()); }
+            for i in 0..a_count {
+                a_data[i] =
+                    f32::from_le_bytes(data[pos + i * 4..pos + i * 4 + 4].try_into().unwrap());
+            }
             pos += a_count * 4;
 
             let b_count = out_f * rank;
-            if pos + b_count * 4 > data.len() { return Err("Truncated B".into()); }
+            if pos + b_count * 4 > data.len() {
+                return Err("Truncated B".into());
+            }
             let mut b_data = vec![0.0f32; b_count];
-            for i in 0..b_count { b_data[i] = f32::from_le_bytes(data[pos+i*4..pos+i*4+4].try_into().unwrap()); }
+            for i in 0..b_count {
+                b_data[i] =
+                    f32::from_le_bytes(data[pos + i * 4..pos + i * 4 + 4].try_into().unwrap());
+            }
             pos += b_count * 4;
 
             // Reconstruct LoraLayer
@@ -791,12 +831,17 @@ mod tests {
 
     #[test]
     fn test_lora_backward_gradients_nonzero() {
-        let config = LoraConfig { rank: 2, ..Default::default() };
+        let config = LoraConfig {
+            rank: 2,
+            ..Default::default()
+        };
         let mut layer = LoraLayer::new(4, 3, &config);
 
         // B is initialized to zero by default, so grad_a will be zero.
         // Set B to non-zero to test both gradients.
-        layer.lora_b_mut().copy_from_slice(&[1.0f32, 0.0, 0.0, 1.0, 0.5, 0.5]);
+        layer
+            .lora_b_mut()
+            .copy_from_slice(&[1.0f32, 0.0, 0.0, 1.0, 0.5, 0.5]);
 
         let input = vec![1.0f32, 2.0, 3.0, 4.0]; // [1, 4]
         let grad_output = vec![1.0f32, 0.0, 0.0]; // [1, 3]
@@ -813,7 +858,10 @@ mod tests {
 
     #[test]
     fn test_lora_backward_zero_grad_input() {
-        let config = LoraConfig { rank: 2, ..Default::default() };
+        let config = LoraConfig {
+            rank: 2,
+            ..Default::default()
+        };
         let mut layer = LoraLayer::new(4, 3, &config);
 
         let input = vec![0.0f32; 4];
@@ -831,7 +879,10 @@ mod tests {
 
     #[test]
     fn test_lora_backward_multi_seq() {
-        let config = LoraConfig { rank: 2, ..Default::default() };
+        let config = LoraConfig {
+            rank: 2,
+            ..Default::default()
+        };
         let mut layer = LoraLayer::new(3, 2, &config);
 
         // Set B to non-zero
@@ -851,7 +902,11 @@ mod tests {
     #[test]
     fn test_lora_backward_matches_numerical() {
         // Verify backward matches numerical gradient (finite differences)
-        let config = LoraConfig { rank: 2, alpha: 4.0, ..Default::default() };
+        let config = LoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            ..Default::default()
+        };
         let mut layer = LoraLayer::new(3, 2, &config);
 
         let input = vec![1.0f32, 2.0, 3.0];
@@ -888,7 +943,11 @@ mod tests {
                 assert!(
                     (num_grad - analytical).abs() < 1e-2,
                     "A[{},{}] numerical={} analytical={} diff={}",
-                    r, j, num_grad, analytical, (num_grad - analytical).abs()
+                    r,
+                    j,
+                    num_grad,
+                    analytical,
+                    (num_grad - analytical).abs()
                 );
             }
         }

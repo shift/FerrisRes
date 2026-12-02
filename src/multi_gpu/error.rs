@@ -133,8 +133,5 @@ pub enum MultiGpuError {
         "checkpoint records world_size={recorded} but the resume requested \
          world_size={requested}; refusing instead of silently changing the optimisation"
     )]
-    WorldSizeChanged {
-        recorded: usize,
-        requested: usize,
-    },
+    WorldSizeChanged { recorded: usize, requested: usize },
 }

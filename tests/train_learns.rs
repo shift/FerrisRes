@@ -21,6 +21,10 @@ fn tiny_config() -> F32Config {
         max_seq: 16,
         rope_theta: 10_000.0,
         eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     }
 }
 
@@ -33,7 +37,11 @@ fn fixed_tokens() -> Vec<u32> {
 
 fn temp_checkpoint(name: &str) -> PathBuf {
     std::env::temp_dir()
-        .join(format!("ferrisres-train-learns-{}-{}", std::process::id(), name))
+        .join(format!(
+            "ferrisres-train-learns-{}-{}",
+            std::process::id(),
+            name
+        ))
         .join("checkpoint.bin")
 }
 
@@ -43,12 +51,19 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         seq_len: 16,
         batch_size: 1,
         epochs,
+        tokens: None,
+        val_data: None,
+        val_every: 250,
         learning_rate: 1e-2,
         seed: 42,
         checkpoint_every: 0,
         output,
         resume: None,
         log_every: 0,
+        precision: ferrisres::training::ternary::Precision::F32,
+        ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
     }
 }
 
@@ -62,7 +77,10 @@ fn train_loop_reduces_loss_and_changes_parameters() {
         report.initial_loss, report.final_loss, report.steps_run
     );
 
-    assert!(report.initial_loss.is_finite(), "initial loss is not finite");
+    assert!(
+        report.initial_loss.is_finite(),
+        "initial loss is not finite"
+    );
     assert!(report.final_loss.is_finite(), "final loss is not finite");
     assert!(
         report.final_loss < 0.8 * report.initial_loss,
@@ -72,7 +90,88 @@ fn train_loop_reduces_loss_and_changes_parameters() {
     );
     assert!(report.params_changed, "no parameter changed");
     assert_eq!(report.steps_run, 300);
-    assert!(report.checkpoint.exists(), "final checkpoint was not written");
+    assert!(
+        report.checkpoint.exists(),
+        "final checkpoint was not written"
+    );
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+#[test]
+fn ternary_refresh_every_lags_the_copy_but_still_trains() {
+    use ferrisres::training::ternary::Precision;
+
+    let output_a = temp_checkpoint("ternary-refresh-1");
+    let mut every_step = options(20, output_a.clone());
+    every_step.precision = Precision::Ternary;
+    every_step.ternary_refresh_every = 1;
+    let a = run(&every_step, &fixed_tokens()).expect("refresh-every-1 run failed");
+
+    let output_b = temp_checkpoint("ternary-refresh-10");
+    let mut lagging = options(20, output_b.clone());
+    lagging.precision = Precision::Ternary;
+    lagging.ternary_refresh_every = 10;
+    let b = run(&lagging, &fixed_tokens()).expect("refresh-every-10 run failed");
+
+    // The first step reads the copy built at construction, so the refresh
+    // cadence cannot change the first loss.
+    assert_eq!(
+        a.initial_loss.to_bits(),
+        b.initial_loss.to_bits(),
+        "refresh cadence changed the first step, which it must not"
+    );
+    assert!(b.final_loss.is_finite());
+    assert!(b.params_changed, "the lagging run moved no parameter");
+    // Lagging the quantised copy must not stop the run from learning.
+    assert!(
+        b.final_loss < b.initial_loss,
+        "loss rose with refresh_every=10: initial={} final={}",
+        b.initial_loss,
+        b.final_loss
+    );
+
+    let _ = std::fs::remove_dir_all(output_a.parent().expect("checkpoint has a parent"));
+    let _ = std::fs::remove_dir_all(output_b.parent().expect("checkpoint has a parent"));
+}
+
+#[test]
+fn divergence_aborts_with_named_error_and_keeps_last_finite_checkpoint() {
+    use ferrisres::training::export::read_checkpoint;
+
+    let output = temp_checkpoint("divergence");
+    let first = run(&options(5, output.clone()), &fixed_tokens()).expect("first run failed");
+    assert_eq!(first.total_step, 5);
+    let before = read_checkpoint(&output).expect("first checkpoint must be readable");
+    assert_eq!(before.step, 5, "first run should checkpoint at step 5");
+
+    // Resume with an infinite learning rate. The first optimizer update after
+    // the resume produces non-finite parameters (or a non-finite loss on the
+    // following step), whichever the guard sees first. Both are divergence.
+    let mut diverging = options(50, output.clone());
+    diverging.resume = Some(output.clone());
+    diverging.checkpoint_every = 1;
+    diverging.learning_rate = f32::INFINITY;
+
+    let error = run(&diverging, &fixed_tokens()).expect_err("infinite LR must diverge");
+    let text = error.to_string();
+    assert!(
+        text.contains("training diverged"),
+        "expected a named TrainingDiverged error, got: {text}"
+    );
+
+    let after = read_checkpoint(&output).expect("last good checkpoint must remain readable");
+    assert_eq!(
+        after.step, before.step,
+        "the diverged run overwrote the last finite checkpoint"
+    );
+    assert!(
+        after
+            .tensors
+            .iter()
+            .all(|(_, values)| values.iter().all(|value| value.is_finite())),
+        "the surviving checkpoint contains a non-finite parameter"
+    );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }
@@ -88,16 +187,133 @@ fn resume_restores_the_recorded_step() {
     // Batch of two exercises gradient accumulation, which a single-window
     // step never reaches.
     resumed_options.batch_size = 2;
+    // Five steps of two 16-token windows each. Using --tokens also exercises
+    // the explicit knob: 160 / (2 * 16) = 5 steps from the resume point.
+    resumed_options.tokens = Some(160);
     let resumed = run(&resumed_options, &fixed_tokens()).expect("resume failed");
 
     println!(
         "resumed_from={} total_step={} initial_loss={:.6} final_loss={:.6}",
         resumed.resumed_from, resumed.total_step, resumed.initial_loss, resumed.final_loss
     );
-    assert_eq!(resumed.resumed_from, 5, "resume did not report the saved step");
+    assert_eq!(
+        resumed.resumed_from, 5,
+        "resume did not report the saved step"
+    );
     assert_eq!(resumed.steps_run, 5);
     assert_eq!(resumed.total_step, 10);
     assert!(resumed.initial_loss.is_finite());
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// Two visits of the stored stack and top-1 routing with two experts must
+/// train: loss falls, the parameter count is reported, and the checkpoint
+/// records the looped/MoE shape.
+#[test]
+fn looped_moe_training_reduces_loss() {
+    let output = temp_checkpoint("looped-moe");
+    let mut opts = options(20, output.clone());
+    opts.config.visits = 2;
+    opts.config.experts = 2;
+    opts.config.tie_embeddings = true;
+    let expected_params = opts.config.param_count();
+    let report = run(&opts, &fixed_tokens()).expect("looped/MoE training failed");
+
+    println!(
+        "looped MoE: visits={} experts={} params={} initial_loss={:.6} final_loss={:.6}",
+        opts.config.visits,
+        opts.config.experts,
+        report.parameter_count,
+        report.initial_loss,
+        report.final_loss
+    );
+    assert_eq!(report.parameter_count, expected_params);
+    assert!(report.final_loss < report.initial_loss, "loss did not fall");
+    assert!(report.params_changed);
+
+    // The checkpoint carries visits/experts/tied metadata: resuming with the
+    // same shape works, and changing any of them is refused by name.
+    let mut resume = opts.clone();
+    resume.resume = Some(output.clone());
+    run(&resume, &fixed_tokens()).expect("same-shape resume failed");
+
+    for (field, mutate) in [
+        (
+            "visits",
+            (|c: &mut F32Config| c.visits = 3) as fn(&mut F32Config),
+        ),
+        ("experts", |c: &mut F32Config| c.experts = 1),
+        ("tie_embeddings", |c: &mut F32Config| {
+            c.tie_embeddings = false
+        }),
+    ] {
+        let mut changed = resume.clone();
+        mutate(&mut changed.config);
+        let err = run(&changed, &fixed_tokens()).expect_err("mismatch was accepted");
+        let text = err.to_string();
+        assert!(
+            matches!(
+                err,
+                ferrisres::error::FerrisResError::ArchitectureMismatch(_)
+            ),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains(field),
+            "error does not name `{}`: {}",
+            field,
+            text
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// A validation pass must actually run on a tiny model and produce a finite
+/// held-out loss, and that loss must reach both the CSV and the run summary.
+#[test]
+fn validation_pass_produces_a_finite_held_out_loss() {
+    use ferrisres::training::validation::ValidationData;
+
+    let output = temp_checkpoint("validation");
+    let mut opts = options(20, output.clone());
+    // Three fixed 16-token windows: 49 tokens, not a copy of the training
+    // stream. The periodic pass runs at steps 10 and 20.
+    let val_tokens: Vec<u32> = (0..49u32).map(|i| (i % 4) + 1).collect();
+    opts.val_data = Some(ValidationData::new(val_tokens, 3));
+    opts.val_every = 10;
+
+    let report = run(&opts, &fixed_tokens()).expect("validation run failed");
+    let val_loss = report
+        .final_val_loss
+        .expect("the final step must produce a val_loss");
+    assert!(
+        val_loss.is_finite() && val_loss > 0.0,
+        "val_loss must be a finite positive NLL, got {val_loss}"
+    );
+    assert!(report.final_loss.is_finite());
+
+    let csv_path = std::path::PathBuf::from(format!("{}.loss_curve.csv", output.display()));
+    let csv = std::fs::read_to_string(&csv_path).expect("loss CSV must exist");
+    assert_eq!(csv.lines().next(), Some("step,train_loss,val_loss"));
+    let step_10 = csv
+        .lines()
+        .find(|line| line.starts_with("10,"))
+        .expect("step 10 row");
+    let step_20 = csv
+        .lines()
+        .find(|line| line.starts_with("20,"))
+        .expect("step 20 row");
+    assert!(
+        step_10.split(',').nth(2).is_some_and(|v| !v.is_empty()),
+        "step 10 has no validation column: {step_10}"
+    );
+    assert!(
+        step_20.split(',').nth(2).is_some_and(|v| !v.is_empty()),
+        "step 20 has no validation column: {step_20}"
+    );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }

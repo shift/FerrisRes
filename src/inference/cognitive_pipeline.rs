@@ -18,32 +18,32 @@
 
 use std::path::PathBuf;
 
-use crate::inference::concept_memory::{ConceptMap, ConceptContent, ConceptSource};
-use crate::inference::episodic_memory::{EpisodicMemory, Episode, EpisodeOutcome, ToolTrace};
-use crate::inference::tool_creation::ToolCreationPipeline;
-use crate::inference::plan_executor::PlanExecutor;
-use crate::inference::tool_usage_tracker::ToolUsageTracker;
 use crate::inference::abstraction_engine::AbstractionEngine;
-use crate::inference::intrinsic_motivation::IntrinsicMotivation;
-use crate::inference::proactive_controller::ProactiveController;
+use crate::inference::concept_memory::{ConceptContent, ConceptMap, ConceptSource};
+use crate::inference::consolidation::{ConsolidationEngine, EpisodeSummary};
 use crate::inference::emergence_benchmark::EmergenceBenchmark;
+use crate::inference::episodic_memory::{Episode, EpisodeOutcome, EpisodicMemory, ToolTrace};
 use crate::inference::hull_kv_cache::HullKVCache;
+use crate::inference::intrinsic_motivation::Goal as MotivationGoal;
+use crate::inference::intrinsic_motivation::IntrinsicMotivation;
 use crate::inference::llm_computer::{LlmComputer, LlmComputerConfig};
 use crate::inference::mirror_test::MirrorTestRunner;
+use crate::inference::plan_executor::PlanExecutor;
+use crate::inference::proactive_controller::ProactiveController;
+use crate::inference::tool_creation::ToolCreationPipeline;
 use crate::inference::tool_search::{Tool, ToolCall, ToolRegistry, ToolSearchConfig};
+use crate::inference::tool_usage_tracker::ToolUsageTracker;
 use crate::inference::wasm_sandbox::WasmRuntime;
-use crate::inference::consolidation::{ConsolidationEngine, EpisodeSummary};
-use crate::inference::intrinsic_motivation::Goal as MotivationGoal;
 use crate::training::tool_triggered_lora::{ToolTriggeredLora, ToolTriggeredLoraConfig};
 
 // Phase 19-27 autonomous learning components
 use crate::inference::covo::{self, CovoConfig};
-use crate::inference::skill_kb::{SkillKB, SkillKBConfig};
-use crate::inference::fdal::{FdalSampler, FdalConfig};
 use crate::inference::domain_detector::DomainDetector;
-use crate::inference::subgoal_generator::SubgoalGenerator;
+use crate::inference::fdal::{FdalConfig, FdalSampler};
 use crate::inference::plan_cache::PlanCache;
 use crate::inference::self_modification_guard::SelfModificationGuard;
+use crate::inference::skill_kb::{SkillKB, SkillKBConfig};
+use crate::inference::subgoal_generator::SubgoalGenerator;
 use crate::inference::tool_bootstrapper::ToolBootstrapper;
 
 // ---------------------------------------------------------------------------
@@ -118,7 +118,6 @@ pub struct CognitivePipelineConfig {
     pub emergence_benchmark_path: Option<PathBuf>,
 
     // --- Phase 8: Integration ---
-
     /// Enable consolidation engine (sleep-like replay).
     pub consolidation_enabled: bool,
     /// Consolidation interval in seconds.
@@ -151,7 +150,6 @@ pub struct CognitivePipelineConfig {
     pub learn_preflight_check: bool,
 
     // --- Phase 19-27: Autonomous learning loop ---
-
     /// Enable CoVo reward scoring after generation.
     pub covo_enabled: bool,
     /// CoVo volatility weight (λ).
@@ -365,7 +363,7 @@ pub struct CognitiveGenerationResult {
     /// The tool the model originally requested (if exploration substituted).
     pub tool_exploration_original: Option<String>,
 
-       // --- Phase 19-27: Autonomous learning loop ---
+    // --- Phase 19-27: Autonomous learning loop ---
     /// CoVo reward score (if enabled).
     pub covo_reward: Option<f32>,
     /// Domain detected for this prompt.
@@ -389,12 +387,24 @@ impl CognitivePipeline {
                 if path.exists() {
                     match ConceptMap::load(path) {
                         Ok(m) => {
-                            tracing::info!(event = "concepts_loaded", "Loaded {} concepts from {}", m.len(), path.display());
+                            tracing::info!(
+                                event = "concepts_loaded",
+                                "Loaded {} concepts from {}",
+                                m.len(),
+                                path.display()
+                            );
                             m
                         }
                         Err(e) => {
-                            tracing::warn!(event = "concepts_load_error", "Failed to load concepts: {}, starting fresh", e);
-                            ConceptMap::with_capacity(config.concepts_embedding_dim, config.concepts_max)
+                            tracing::warn!(
+                                event = "concepts_load_error",
+                                "Failed to load concepts: {}, starting fresh",
+                                e
+                            );
+                            ConceptMap::with_capacity(
+                                config.concepts_embedding_dim,
+                                config.concepts_max,
+                            )
                         }
                     }
                 } else {
@@ -414,11 +424,20 @@ impl CognitivePipeline {
                 if path.exists() {
                     match HullKVCache::load(path, config.kv_capacity) {
                         Ok(c) => {
-                            tracing::info!(event = "hull_kv_loaded", "Loaded Hull-KV cache with {} points from {}", c.len(), path.display());
+                            tracing::info!(
+                                event = "hull_kv_loaded",
+                                "Loaded Hull-KV cache with {} points from {}",
+                                c.len(),
+                                path.display()
+                            );
                             c
                         }
                         Err(e) => {
-                            tracing::warn!(event = "hull_kv_load_error", "Failed to load Hull-KV: {}, starting fresh", e);
+                            tracing::warn!(
+                                event = "hull_kv_load_error",
+                                "Failed to load Hull-KV: {}, starting fresh",
+                                e
+                            );
                             HullKVCache::new(config.kv_capacity)
                         }
                     }
@@ -468,11 +487,20 @@ impl CognitivePipeline {
                 if path.exists() {
                     match EpisodicMemory::load(path, epi_config.clone()) {
                         Ok(m) => {
-                            tracing::info!(event = "episodic_loaded", "Loaded {} episodes from {}", m.len(), path.display());
+                            tracing::info!(
+                                event = "episodic_loaded",
+                                "Loaded {} episodes from {}",
+                                m.len(),
+                                path.display()
+                            );
                             Some(m)
                         }
                         Err(e) => {
-                            tracing::warn!(event = "episodic_load_error", "Failed to load episodes: {}, starting fresh", e);
+                            tracing::warn!(
+                                event = "episodic_load_error",
+                                "Failed to load episodes: {}, starting fresh",
+                                e
+                            );
                             Some(EpisodicMemory::new(epi_config))
                         }
                     }
@@ -506,11 +534,19 @@ impl CognitivePipeline {
                 if path.exists() {
                     match ToolUsageTracker::load(path) {
                         Ok(t) => {
-                            tracing::info!(event = "usage_tracker_loaded", "Loaded usage tracker with {} events", t.total_events());
+                            tracing::info!(
+                                event = "usage_tracker_loaded",
+                                "Loaded usage tracker with {} events",
+                                t.total_events()
+                            );
                             Some(t)
                         }
                         Err(e) => {
-                            tracing::warn!(event = "usage_tracker_load_error", "Failed to load usage tracker: {}", e);
+                            tracing::warn!(
+                                event = "usage_tracker_load_error",
+                                "Failed to load usage tracker: {}",
+                                e
+                            );
                             Some(ToolUsageTracker::default_tracker())
                         }
                     }
@@ -551,11 +587,19 @@ impl CognitivePipeline {
                 if path.exists() {
                     match EmergenceBenchmark::load(path) {
                         Ok(b) => {
-                            tracing::info!(event = "emergence_loaded", "Loaded emergence benchmark with {} measurements", b.total_measurements());
+                            tracing::info!(
+                                event = "emergence_loaded",
+                                "Loaded emergence benchmark with {} measurements",
+                                b.total_measurements()
+                            );
                             Some(b)
                         }
                         Err(e) => {
-                            tracing::warn!(event = "emergence_load_error", "Failed to load benchmark: {}", e);
+                            tracing::warn!(
+                                event = "emergence_load_error",
+                                "Failed to load benchmark: {}",
+                                e
+                            );
                             Some(EmergenceBenchmark::default_benchmark())
                         }
                     }
@@ -574,25 +618,34 @@ impl CognitivePipeline {
 
         // Register LLM-Computer as a tool
         if config.llm_computer_enabled {
-            let calm_tool = Tool::new("calm_execute", "Execute a CALM VM program for deterministic computation")
-                .with_category("computation")
-                .with_example("calm_execute(add, 3, 5)");
+            let calm_tool = Tool::new(
+                "calm_execute",
+                "Execute a CALM VM program for deterministic computation",
+            )
+            .with_category("computation")
+            .with_example("calm_execute(add, 3, 5)");
             tool_registry.register(calm_tool);
         }
 
         // Register mirror test as a tool
         if config.mirror_test_enabled {
-            let mirror_tool = Tool::new("mirror_test", "Self-evaluate generated code by generating and running tests")
-                .with_category("verification")
-                .with_example("mirror_test(code, language)");
+            let mirror_tool = Tool::new(
+                "mirror_test",
+                "Self-evaluate generated code by generating and running tests",
+            )
+            .with_category("verification")
+            .with_example("mirror_test(code, language)");
             tool_registry.register(mirror_tool);
         }
 
         // Register concept retrieval as a tool
         if config.concepts_enabled {
-            let concept_tool = Tool::new("concept_lookup", "Retrieve relevant learned concepts from memory")
-                .with_category("memory")
-                .with_example("concept_lookup(embedding)");
+            let concept_tool = Tool::new(
+                "concept_lookup",
+                "Retrieve relevant learned concepts from memory",
+            )
+            .with_category("memory")
+            .with_example("concept_lookup(embedding)");
             tool_registry.register(concept_tool);
         }
 
@@ -600,14 +653,21 @@ impl CognitivePipeline {
         let learn_tool_enabled = config.learn_tool_enabled;
         let consolidation_enabled = config.consolidation_enabled;
         if learn_tool_enabled {
-            let learn_tool = Tool::new("learn", "Learn from current interaction to improve future performance")
-                .with_category("meta")
-                .with_example("learn(concept: sorting)");
+            let learn_tool = Tool::new(
+                "learn",
+                "Learn from current interaction to improve future performance",
+            )
+            .with_category("meta")
+            .with_example("learn(concept: sorting)");
             tool_registry.register(learn_tool);
         }
 
         // Collect tool names for subgoal generator (before tool_registry is moved into Self)
-        let tool_names_for_subgoals = tool_registry.tool_names().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let tool_names_for_subgoals = tool_registry
+            .tool_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
 
         // Extract config values before config is moved into Self
         let covo_enabled = config.covo_enabled;
@@ -726,10 +786,16 @@ impl CognitivePipeline {
         // Build concept context block
         let mut context = String::from("[Retrieved concepts]\n");
         for rc in &retrieved {
-            context.push_str(&format!("- {} (quality: {:.2}): ", rc.concept.name, rc.concept.quality));
+            context.push_str(&format!(
+                "- {} (quality: {:.2}): ",
+                rc.concept.name, rc.concept.quality
+            ));
             match &rc.concept.content {
                 ConceptContent::Code { code, .. } => {
-                    context.push_str(&format!("```{}```", code.chars().take(200).collect::<String>()));
+                    context.push_str(&format!(
+                        "```{}```",
+                        code.chars().take(200).collect::<String>()
+                    ));
                 }
                 ConceptContent::Algorithm { steps, .. } => {
                     context.push_str(&steps.join(" → "));
@@ -846,7 +912,10 @@ impl CognitivePipeline {
             }
         } else if parts.len() >= 3 && parts[0] == "sum" {
             if let Ok(n) = parts[1].parse::<i32>() {
-                let result_reg = parts.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let result_reg = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
                 LlmComputer::compile_sum_program(n, result_reg)
             } else {
                 return ToolExecutionResult {
@@ -858,7 +927,10 @@ impl CognitivePipeline {
             }
         } else {
             return ToolExecutionResult {
-                output: format!("Unknown CALM operation: {:?}. Use: add N M, sum N result_reg", parts.first()),
+                output: format!(
+                    "Unknown CALM operation: {:?}. Use: add N M, sum N result_reg",
+                    parts.first()
+                ),
                 success: false,
                 mirror_quality: None,
                 calm_result: None,
@@ -894,12 +966,14 @@ impl CognitivePipeline {
     fn execute_mirror_test(&mut self, args: &str) -> ToolExecutionResult {
         let runner = match self.mirror_runner.as_ref() {
             Some(r) => r,
-            None => return ToolExecutionResult {
-                output: "MirrorTest not enabled".into(),
-                success: false,
-                mirror_quality: None,
-                calm_result: None,
-            },
+            None => {
+                return ToolExecutionResult {
+                    output: "MirrorTest not enabled".into(),
+                    success: false,
+                    mirror_quality: None,
+                    calm_result: None,
+                }
+            }
         };
 
         // Parse: "code|||test_code|||language"
@@ -928,12 +1002,14 @@ impl CognitivePipeline {
     fn execute_concept_lookup(&mut self, args: &str) -> ToolExecutionResult {
         let concept_map = match self.concept_map.as_mut() {
             Some(m) => m,
-            None => return ToolExecutionResult {
-                output: "Concept memory not enabled".into(),
-                success: false,
-                mirror_quality: None,
-                calm_result: None,
-            },
+            None => {
+                return ToolExecutionResult {
+                    output: "Concept memory not enabled".into(),
+                    success: false,
+                    mirror_quality: None,
+                    calm_result: None,
+                }
+            }
         };
 
         let embedding = prompt_to_embedding(args, self.config.concepts_embedding_dim);
@@ -948,8 +1024,14 @@ impl CognitivePipeline {
             };
         }
 
-        let output = results.iter()
-            .map(|r| format!("{} (similarity: {:.2}, quality: {:.2})", r.concept.name, r.similarity, r.concept.quality))
+        let output = results
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} (similarity: {:.2}, quality: {:.2})",
+                    r.concept.name, r.similarity, r.concept.quality
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -975,16 +1057,23 @@ impl CognitivePipeline {
     ///   5. Post-flight quality comparison + rollback
     fn execute_learn(&mut self, _args: &str) -> ToolExecutionResult {
         // Layer 1: Autonomy gate
-        let can_learn = self.proactive_controller.as_ref()
+        let can_learn = self
+            .proactive_controller
+            .as_ref()
             .map(|pc| {
                 use crate::inference::proactive_controller::AutonomyLevel;
-                matches!(pc.autonomy_level(), AutonomyLevel::SemiAutonomous | AutonomyLevel::FullyAutonomous)
+                matches!(
+                    pc.autonomy_level(),
+                    AutonomyLevel::SemiAutonomous | AutonomyLevel::FullyAutonomous
+                )
             })
             .unwrap_or(true); // If no controller, allow
 
         if !can_learn {
             return ToolExecutionResult {
-                output: "Learning denied: autonomy level too low. Increase to SemiAutonomous or higher.".into(),
+                output:
+                    "Learning denied: autonomy level too low. Increase to SemiAutonomous or higher."
+                        .into(),
                 success: false,
                 mirror_quality: None,
                 calm_result: None,
@@ -999,8 +1088,10 @@ impl CognitivePipeline {
 
         if self.learn_session_count >= self.config.learn_max_per_session {
             return ToolExecutionResult {
-                output: format!("Learning denied: session limit reached ({}/{})", 
-                    self.learn_session_count, self.config.learn_max_per_session),
+                output: format!(
+                    "Learning denied: session limit reached ({}/{})",
+                    self.learn_session_count, self.config.learn_max_per_session
+                ),
                 success: false,
                 mirror_quality: None,
                 calm_result: None,
@@ -1009,13 +1100,17 @@ impl CognitivePipeline {
 
         // Check hourly limit
         let one_hour_ago = now.saturating_sub(3600);
-        let hourly_count = self.learn_recent_timestamps.iter()
+        let hourly_count = self
+            .learn_recent_timestamps
+            .iter()
             .filter(|&&t| t > one_hour_ago)
             .count();
         if hourly_count >= self.config.learn_max_per_hour {
             return ToolExecutionResult {
-                output: format!("Learning denied: hourly limit reached ({}/{})",
-                    hourly_count, self.config.learn_max_per_hour),
+                output: format!(
+                    "Learning denied: hourly limit reached ({}/{})",
+                    hourly_count, self.config.learn_max_per_hour
+                ),
                 success: false,
                 mirror_quality: None,
                 calm_result: None,
@@ -1037,7 +1132,10 @@ impl CognitivePipeline {
 
         // Execute the actual learning
         if let Some(ref mut ttl) = self.tool_triggered_lora {
-            let input_emb = self.last_prompt_embedding.clone().unwrap_or_else(|| vec![0.0; 64]);
+            let input_emb = self
+                .last_prompt_embedding
+                .clone()
+                .unwrap_or_else(|| vec![0.0; 64]);
             let target_emb = vec![0.5; input_emb.len()]; // Simplified target
             let seq_len = 1;
 
@@ -1051,12 +1149,15 @@ impl CognitivePipeline {
                     trigger_embedding: input_emb.clone(),
                     target_embedding: target_emb.clone(),
                 };
-                let autonomy = crate::inference::self_modification_guard::AutonomyLevel::SemiAutonomous;
+                let autonomy =
+                    crate::inference::self_modification_guard::AutonomyLevel::SemiAutonomous;
                 let pre_flight = guard.pre_flight(&request, &autonomy);
                 if pre_flight.requires_human_approval {
                     return ToolExecutionResult {
-                        output: format!("Learning denied by guard: risk={:?} drift={:.3}",
-                            pre_flight.risk, pre_flight.cumulative_drift),
+                        output: format!(
+                            "Learning denied by guard: risk={:?} drift={:.3}",
+                            pre_flight.risk, pre_flight.cumulative_drift
+                        ),
                         success: false,
                         mirror_quality: None,
                         calm_result: None,
@@ -1065,7 +1166,9 @@ impl CognitivePipeline {
             }
 
             if let Some(event) = ttl.learn(
-                &input_emb, &target_emb, seq_len,
+                &input_emb,
+                &target_emb,
+                seq_len,
                 "pipeline_learn".into(),
                 "target".into(),
                 "actual".into(),
@@ -1087,8 +1190,14 @@ impl CognitivePipeline {
                 }
 
                 ToolExecutionResult {
-                    output: format!("Learning complete: quality gate {}",
-                        if event.quality_gate_passed { "PASSED" } else { "FAILED" }),
+                    output: format!(
+                        "Learning complete: quality gate {}",
+                        if event.quality_gate_passed {
+                            "PASSED"
+                        } else {
+                            "FAILED"
+                        }
+                    ),
                     success: event.quality_gate_passed,
                     mirror_quality: Some(new_quality),
                     calm_result: None,
@@ -1118,7 +1227,9 @@ impl CognitivePipeline {
     ///   - Vocabulary diversity (unique/total ratio)
     ///   - Hedge word count ("maybe", "perhaps", "I think")
     pub fn estimate_entropy_from_text(text: &str) -> f32 {
-        if text.is_empty() { return 0.5; }
+        if text.is_empty() {
+            return 0.5;
+        }
 
         let words: Vec<&str> = text.split_whitespace().collect();
         let n = words.len().max(1) as f32;
@@ -1131,8 +1242,11 @@ impl CognitivePipeline {
         let repetition = 1.0 - diversity;
 
         // Hedge word count
-        let hedges = ["maybe", "perhaps", "i think", "possibly", "might", "could be", "not sure"];
-        let hedge_count = words.iter()
+        let hedges = [
+            "maybe", "perhaps", "i think", "possibly", "might", "could be", "not sure",
+        ];
+        let hedge_count = words
+            .iter()
             .filter(|w| hedges.iter().any(|h| w.to_lowercase().contains(h)))
             .count() as f32;
         let hedge_ratio = hedge_count / n;
@@ -1163,7 +1277,11 @@ impl CognitivePipeline {
         }
         let base = self.config.tool_exploration_epsilon;
         use crate::inference::proactive_controller::AutonomyLevel;
-        match self.proactive_controller.as_ref().map(|pc| pc.autonomy_level()) {
+        match self
+            .proactive_controller
+            .as_ref()
+            .map(|pc| pc.autonomy_level())
+        {
             Some(AutonomyLevel::Reactive) => 0.0,
             Some(AutonomyLevel::Suggestive) => base * 0.5,
             Some(AutonomyLevel::SemiAutonomous) => base,
@@ -1174,13 +1292,17 @@ impl CognitivePipeline {
 
     /// Get recent average quality.
     pub fn avg_quality(&self) -> f32 {
-        if self.quality_history.is_empty() { return 0.5; }
+        if self.quality_history.is_empty() {
+            return 0.5;
+        }
         self.quality_history.iter().sum::<f32>() / self.quality_history.len() as f32
     }
 
     /// Check if quality is trending downward.
     pub fn is_quality_degrading(&self) -> bool {
-        if self.quality_history.len() < 5 { return false; }
+        if self.quality_history.len() < 5 {
+            return false;
+        }
         let recent: Vec<f32> = self.quality_history.iter().rev().take(5).copied().collect();
         let avg_recent: f32 = recent.iter().sum::<f32>() / recent.len() as f32;
         avg_recent < 0.4
@@ -1203,9 +1325,16 @@ impl CognitivePipeline {
             embedding,
             content,
             tags,
-            ConceptSource::SelfVerified { test_result: "pipeline_stored".into() },
+            ConceptSource::SelfVerified {
+                test_result: "pipeline_stored".into(),
+            },
         );
-        tracing::debug!(event = "concept_stored", "Stored concept id={} total={}", id, concept_map.len());
+        tracing::debug!(
+            event = "concept_stored",
+            "Stored concept id={} total={}",
+            id,
+            concept_map.len()
+        );
         Some(id)
     }
 
@@ -1223,7 +1352,12 @@ impl CognitivePipeline {
                 let _ = std::fs::create_dir_all(parent);
             }
             map.save(path)?;
-            tracing::info!(event = "concepts_saved", "Saved {} concepts to {}", map.len(), path.display());
+            tracing::info!(
+                event = "concepts_saved",
+                "Saved {} concepts to {}",
+                map.len(),
+                path.display()
+            );
         }
 
         if let (Some(ref kv), Some(ref path)) = (&self.hull_kv, &self.config.kv_persist_path) {
@@ -1231,31 +1365,58 @@ impl CognitivePipeline {
                 let _ = std::fs::create_dir_all(parent);
             }
             kv.save(path).map_err(|e| format!("{}", e))?;
-            tracing::info!(event = "hull_kv_saved", "Saved Hull-KV ({} points) to {}", kv.len(), path.display());
+            tracing::info!(
+                event = "hull_kv_saved",
+                "Saved Hull-KV ({} points) to {}",
+                kv.len(),
+                path.display()
+            );
         }
 
-        if let (Some(ref mem), Some(ref path)) = (&self.episodic_memory, &self.config.episodic_memory_path) {
+        if let (Some(ref mem), Some(ref path)) =
+            (&self.episodic_memory, &self.config.episodic_memory_path)
+        {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             mem.save(path).map_err(|e| e.to_string())?;
-            tracing::info!(event = "episodes_saved", "Saved {} episodes to {}", mem.len(), path.display());
+            tracing::info!(
+                event = "episodes_saved",
+                "Saved {} episodes to {}",
+                mem.len(),
+                path.display()
+            );
         }
 
-        if let (Some(ref tracker), Some(ref path)) = (&self.tool_usage_tracker, &self.config.tool_usage_path) {
+        if let (Some(ref tracker), Some(ref path)) =
+            (&self.tool_usage_tracker, &self.config.tool_usage_path)
+        {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             tracker.save(path)?;
-            tracing::info!(event = "usage_tracker_saved", "Saved usage tracker ({} events) to {}", tracker.total_events(), path.display());
+            tracing::info!(
+                event = "usage_tracker_saved",
+                "Saved usage tracker ({} events) to {}",
+                tracker.total_events(),
+                path.display()
+            );
         }
 
-        if let (Some(ref benchmark), Some(ref path)) = (&self.emergence_benchmark, &self.config.emergence_benchmark_path) {
+        if let (Some(ref benchmark), Some(ref path)) = (
+            &self.emergence_benchmark,
+            &self.config.emergence_benchmark_path,
+        ) {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             benchmark.save(path)?;
-            tracing::info!(event = "emergence_saved", "Saved emergence benchmark ({} measurements) to {}", benchmark.total_measurements(), path.display());
+            tracing::info!(
+                event = "emergence_saved",
+                "Saved emergence benchmark ({} measurements) to {}",
+                benchmark.total_measurements(),
+                path.display()
+            );
         }
 
         Ok(())
@@ -1499,7 +1660,10 @@ impl CognitivePipeline {
                         ctx.push_str(&format!("Preferred tools: {}\n", tools.join(", ")));
                     }
                     if !bias.concept_categories.is_empty() {
-                        ctx.push_str(&format!("Concept categories: {}\n", bias.concept_categories.join(", ")));
+                        ctx.push_str(&format!(
+                            "Concept categories: {}\n",
+                            bias.concept_categories.join(", ")
+                        ));
                     }
                     ctx.push_str("[/Domain]\n");
                     ctx
@@ -1515,7 +1679,12 @@ impl CognitivePipeline {
         let mut plan_cache_hit = false;
         let mut _plan_cache_template_id = None;
         if let Some(ref cache) = self.plan_cache {
-            let available_tools: Vec<String> = self.tool_registry.tool_names().iter().map(|s| s.to_string()).collect();
+            let available_tools: Vec<String> = self
+                .tool_registry
+                .tool_names()
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
             let hits = cache.search(prompt, &available_tools);
             if let Some(hit) = hits.first() {
                 if hit.success_rate >= 0.7 {
@@ -1536,7 +1705,10 @@ impl CognitivePipeline {
         if let Some(ref kb) = self.skill_kb {
             let skills = kb.retrieve(prompt, 1);
             if let Some(skill) = skills.first() {
-                if skill.passes_quality_gate(self.config.skill_kb_min_attempts, self.config.skill_kb_min_success_rate) {
+                if skill.passes_quality_gate(
+                    self.config.skill_kb_min_attempts,
+                    self.config.skill_kb_min_success_rate,
+                ) {
                     skill_matched = Some(skill.name.clone());
                 }
             }
@@ -1594,7 +1766,10 @@ impl CognitivePipeline {
             let (name, args) = if let Some(paren) = call_text.find('(') {
                 (
                     call_text[..paren].trim().to_string(),
-                    call_text[paren + 1..].trim_end_matches(')').trim().to_string(),
+                    call_text[paren + 1..]
+                        .trim_end_matches(')')
+                        .trim()
+                        .to_string(),
                 )
             } else {
                 (call_text.trim().to_string(), String::new())
@@ -1615,7 +1790,9 @@ impl CognitivePipeline {
             });
 
             // Step 4: Self-evaluate with retry
-            if self.config.self_correction_enabled && result.mirror_quality.unwrap_or(1.0) < self.config.mirror_quality_threshold {
+            if self.config.self_correction_enabled
+                && result.mirror_quality.unwrap_or(1.0) < self.config.mirror_quality_threshold
+            {
                 for retry_idx in 0..self.config.mirror_max_retries {
                     retries += 1;
                     let retry_result = self.execute_tool(&name, &args);
@@ -1626,8 +1803,11 @@ impl CognitivePipeline {
                         success: retry_result.success,
                         step: retry_idx + 1,
                     });
-                    if retry_result.mirror_quality.unwrap_or(1.0) >= self.config.mirror_quality_threshold {
-                        final_output = format!("{}\n\nTool result: {}", output, retry_result.output);
+                    if retry_result.mirror_quality.unwrap_or(1.0)
+                        >= self.config.mirror_quality_threshold
+                    {
+                        final_output =
+                            format!("{}\n\nTool result: {}", output, retry_result.output);
                         mirror_quality = retry_result.mirror_quality;
                         break;
                     }
@@ -1646,10 +1826,9 @@ impl CognitivePipeline {
                     let tool_name_created = attempt.spec.name.clone();
                     let quality = attempt.quality;
                     if let Some(ref spec) = creation.get_created_tool(&tool_name_created) {
-                        let tool = crate::inference::tool_search::Tool::new(
-                            &spec.name, &spec.description,
-                        )
-                            .with_category(&spec.category);
+                        let tool =
+                            crate::inference::tool_search::Tool::new(&spec.name, &spec.description)
+                                .with_category(&spec.category);
                         self.tool_registry.register(tool);
                         tracing::info!(
                             event = "auto_created_tool",
@@ -1669,7 +1848,8 @@ impl CognitivePipeline {
         }
 
         // Step 4c: Record tool usage
-        if let (Some(ref mut tracker), Some(ref tname)) = (&mut self.tool_usage_tracker, &tool_name) {
+        if let (Some(ref mut tracker), Some(ref tname)) = (&mut self.tool_usage_tracker, &tool_name)
+        {
             let embedding = prompt_to_embedding(prompt, self.config.concepts_embedding_dim);
             let quality = mirror_quality.unwrap_or(0.5);
             tracker.record(tname, &embedding, quality);
@@ -1683,13 +1863,16 @@ impl CognitivePipeline {
             let output_bytes = final_output.as_bytes();
             let block_size = 32;
             let hidden_dim = 64;
-            let blocks: Vec<Vec<f32>> = output_bytes.chunks(block_size).map(|chunk| {
-                let mut h = vec![0.0f32; hidden_dim];
-                for (i, &b) in chunk.iter().cycle().take(hidden_dim).enumerate() {
-                    h[i] = b as f32 / 255.0;
-                }
-                h
-            }).collect();
+            let blocks: Vec<Vec<f32>> = output_bytes
+                .chunks(block_size)
+                .map(|chunk| {
+                    let mut h = vec![0.0f32; hidden_dim];
+                    for (i, &b) in chunk.iter().cycle().take(hidden_dim).enumerate() {
+                        h[i] = b as f32 / 255.0;
+                    }
+                    h
+                })
+                .collect();
 
             if blocks.len() >= 2 {
                 let final_logits = vec![0.0f32; 256]; // synthetic logits
@@ -1735,10 +1918,13 @@ impl CognitivePipeline {
         if let Some(quality) = mirror_quality {
             if quality >= 0.7 {
                 if let Some(id) = self.store_learning(
-                    format!("learning_{}", std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)),
+                    format!(
+                        "learning_{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    ),
                     prompt,
                     ConceptContent::Algorithm {
                         steps: vec![final_output.chars().take(500).collect()],
@@ -1758,7 +1944,10 @@ impl CognitivePipeline {
         let estimated_entropy = Self::estimate_entropy_from_text(&final_output);
 
         // Step 5c: Store last prompt embedding for learn tool
-        self.last_prompt_embedding = Some(prompt_to_embedding(prompt, self.config.concepts_embedding_dim));
+        self.last_prompt_embedding = Some(prompt_to_embedding(
+            prompt,
+            self.config.concepts_embedding_dim,
+        ));
 
         // Step 5d: Quality propagation to all modules
         let mut concepts_updated = 0;
@@ -1773,10 +1962,12 @@ impl CognitivePipeline {
 
             if self.config.quality_propagation_enabled {
                 // Strengthen/weaken retrieved concepts + collect concept IDs
-                let concept_updates: Vec<(u64, bool)> = if let Some(ref mut cmap) = self.concept_map {
+                let concept_updates: Vec<(u64, bool)> = if let Some(ref mut cmap) = self.concept_map
+                {
                     let embedding = prompt_to_embedding(prompt, self.config.concepts_embedding_dim);
                     let retrieved = cmap.retrieve(&embedding, 5);
-                    let updates: Vec<(u64, bool)> = retrieved.iter()
+                    let updates: Vec<(u64, bool)> = retrieved
+                        .iter()
                         .map(|rc| (rc.concept.id, quality > 0.5))
                         .collect();
                     for &(cid, success) in &updates {
@@ -1856,7 +2047,7 @@ impl CognitivePipeline {
                 logit_entropy: estimated_entropy, // Phase 8: use estimated entropy
                 confidence: quality,
                 importance: 0.0, // Auto-computed by compute_importance
-                timestamp: 0, // Auto-assigned by store
+                timestamp: 0,    // Auto-assigned by store
                 tags: vec!["auto".into()],
                 compressed_from: vec![],
                 consolidated: false,
@@ -1877,7 +2068,11 @@ impl CognitivePipeline {
             if mem.should_compress() {
                 let compressed = mem.compress();
                 if compressed > 0 {
-                    tracing::info!(event = "episodes_auto_compressed", count = compressed, "Auto-compressed episodes");
+                    tracing::info!(
+                        event = "episodes_auto_compressed",
+                        count = compressed,
+                        "Auto-compressed episodes"
+                    );
                 }
             }
         }
@@ -1898,18 +2093,21 @@ impl CognitivePipeline {
 
             if should_consolidate {
                 if let Some(ref mem) = self.episodic_memory {
-                    let summaries: Vec<EpisodeSummary> = mem.iter().map(|ep| EpisodeSummary {
-                        id: ep.id,
-                        importance: ep.importance,
-                        quality_score: ep.quality_score,
-                        outcome: ep.outcome,
-                        tags: ep.tags.clone(),
-                        embedding: ep.context_embedding.clone(),
-                        prompt: ep.prompt.clone(),
-                        output: ep.output.clone(),
-                        consolidated: ep.consolidated,
-                        timestamp: ep.timestamp,
-                    }).collect();
+                    let summaries: Vec<EpisodeSummary> = mem
+                        .iter()
+                        .map(|ep| EpisodeSummary {
+                            id: ep.id,
+                            importance: ep.importance,
+                            quality_score: ep.quality_score,
+                            outcome: ep.outcome,
+                            tags: ep.tags.clone(),
+                            embedding: ep.context_embedding.clone(),
+                            prompt: ep.prompt.clone(),
+                            output: ep.output.clone(),
+                            consolidated: ep.consolidated,
+                            timestamp: ep.timestamp,
+                        })
+                        .collect();
 
                     if let Some(ref mut engine) = self.consolidation_engine {
                         let result = engine.consolidate(&summaries);
@@ -1955,7 +2153,11 @@ impl CognitivePipeline {
         // Step 7: Persist
         let kv_persisted = self.hull_kv.is_some() && self.config.kv_persist_path.is_some();
         if let Err(e) = self.persist() {
-            tracing::warn!(event = "pipeline_persist_error", "Failed to persist cognitive state: {}", e);
+            tracing::warn!(
+                event = "pipeline_persist_error",
+                "Failed to persist cognitive state: {}",
+                e
+            );
         }
 
         CognitiveGenerationResult {
@@ -2151,15 +2353,24 @@ mod tests {
         let _id = pipeline.store_learning(
             "test_sort".into(),
             "sort algorithm",
-            ConceptContent::Code { language: "rust".into(), code: "fn sort() {}".into() },
+            ConceptContent::Code {
+                language: "rust".into(),
+                code: "fn sort() {}".into(),
+            },
             vec!["sort".into()],
         );
 
         // Augment should find the concept
         let (augmented, count) = pipeline.augment_with_concepts("sort algorithm");
         assert!(count > 0, "Should retrieve stored concept");
-        assert!(augmented.contains("[Retrieved concepts]"), "Should have concept header");
-        assert!(augmented.contains("sort algorithm"), "Original prompt should be preserved");
+        assert!(
+            augmented.contains("[Retrieved concepts]"),
+            "Should have concept header"
+        );
+        assert!(
+            augmented.contains("sort algorithm"),
+            "Original prompt should be preserved"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2200,7 +2411,10 @@ mod tests {
 
         let result = pipeline.execute_tool("mirror_test", &args);
         assert!(result.success, "Mirror test should pass");
-        assert!(result.mirror_quality.unwrap_or(0.0) > 0.5, "Quality should be high for passing test");
+        assert!(
+            result.mirror_quality.unwrap_or(0.0) > 0.5,
+            "Quality should be high for passing test"
+        );
     }
 
     #[test]
@@ -2225,7 +2439,10 @@ mod tests {
             pipeline.store_learning(
                 "test_concept".into(),
                 "test query",
-                ConceptContent::Code { language: "rust".into(), code: "fn test() {}".into() },
+                ConceptContent::Code {
+                    language: "rust".into(),
+                    code: "fn test() {}".into(),
+                },
                 vec!["test".into()],
             );
             pipeline.persist().expect("persist should work");
@@ -2252,9 +2469,8 @@ mod tests {
 
         let mut pipeline = CognitivePipeline::new(config);
 
-        let result = pipeline.process_generation("test prompt", |_prompt| {
-            "generated output".to_string()
-        });
+        let result =
+            pipeline.process_generation("test prompt", |_prompt| "generated output".to_string());
 
         assert_eq!(result.output, "generated output");
         assert!(!result.tool_called);
@@ -2294,7 +2510,10 @@ mod tests {
         }
         // Different input → different embedding
         let diff: f32 = e1.iter().zip(e3.iter()).map(|(a, b)| (a - b).powi(2)).sum();
-        assert!(diff > 0.0, "Different prompts should produce different embeddings");
+        assert!(
+            diff > 0.0,
+            "Different prompts should produce different embeddings"
+        );
     }
 
     #[test]
@@ -2317,18 +2536,21 @@ mod tests {
         let mut pipeline = CognitivePipeline::new(config);
 
         // First generation — stores episode
-        let result = pipeline.process_generation("test query", |_prompt| {
-            "test output".to_string()
-        });
+        let result = pipeline.process_generation("test query", |_prompt| "test output".to_string());
         assert_eq!(result.output, "test output");
         assert_eq!(result.episodes_stored, 1, "Should store 1 episode");
-        assert_eq!(result.episodes_retrieved, 0, "First generation has no past episodes");
+        assert_eq!(
+            result.episodes_retrieved, 0,
+            "First generation has no past episodes"
+        );
 
         // Second generation — should retrieve the episode
-        let result2 = pipeline.process_generation("test query", |_prompt| {
-            "test output 2".to_string()
-        });
-        assert_eq!(result2.episodes_retrieved, 1, "Should retrieve past episode");
+        let result2 =
+            pipeline.process_generation("test query", |_prompt| "test output 2".to_string());
+        assert_eq!(
+            result2.episodes_retrieved, 1,
+            "Should retrieve past episode"
+        );
 
         // Verify persistence
         pipeline.persist().unwrap();

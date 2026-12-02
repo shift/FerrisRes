@@ -9,7 +9,7 @@
 //!
 //! Fallback: If IMMEDIATES not supported, use the traditional uniform buffer path.
 
-use wgpu::{Device, ComputePass};
+use wgpu::{ComputePass, Device};
 
 /// Check if the device supports IMMEDIATES.
 pub fn device_supports_immediates(device: &Device) -> bool {

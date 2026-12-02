@@ -7,9 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ferrisres::inference::prefix_cache_wiring::{
-    artifact_fingerprint, PrefixSession,
-};
+use ferrisres::inference::prefix_cache_wiring::{artifact_fingerprint, PrefixSession};
 use ferrisres::model::cpu_block_attn_res::{
     BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel,
 };
@@ -71,9 +69,21 @@ fn tiny_model() -> CpuBlockAttnResModel {
         v_norm: CpuRmsNorm::from_weight(vec![1.0f32; head_dim], 1e-6),
         post_attn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
         pre_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
-        ffn_gate: Some(CpuLinear::from_weight(weight(hd * inter, seed + 4.0, 1.0), hd, inter)),
-        ffn_up: Some(CpuLinear::from_weight(weight(hd * inter, seed + 5.0, 1.0), hd, inter)),
-        ffn_down: Some(CpuLinear::from_weight(weight(inter * hd, seed + 6.0, 1.0), inter, hd)),
+        ffn_gate: Some(CpuLinear::from_weight(
+            weight(hd * inter, seed + 4.0, 1.0),
+            hd,
+            inter,
+        )),
+        ffn_up: Some(CpuLinear::from_weight(
+            weight(hd * inter, seed + 5.0, 1.0),
+            hd,
+            inter,
+        )),
+        ffn_down: Some(CpuLinear::from_weight(
+            weight(inter * hd, seed + 6.0, 1.0),
+            inter,
+            hd,
+        )),
         moe: None,
         post_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
         layer_scalar: 1.0,
@@ -94,6 +104,10 @@ fn tiny_model() -> CpuBlockAttnResModel {
         hidden_dim: hd,
         vocab_size: VOCAB,
         num_layers: layers,
+        visits: 1,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+        kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing::PerVisit,
+        local_window: 0,
         final_logit_softcapping: None,
         ple_model_projection: None,
         ple_projection_norm: None,
@@ -117,10 +131,7 @@ fn prompt() -> (Vec<u32>, Vec<u32>) {
         .map(|i| ((i as u32).wrapping_mul(2654435761) + 11) % VOCAB as u32)
         .collect();
     let mut full = shared.clone();
-    full.extend(
-        (0..TOTAL - SHARED)
-            .map(|i| ((i as u32).wrapping_mul(40503) + 7) % VOCAB as u32),
-    );
+    full.extend((0..TOTAL - SHARED).map(|i| ((i as u32).wrapping_mul(40503) + 7) % VOCAB as u32));
     (shared, full)
 }
 
@@ -205,16 +216,27 @@ fn prefix_cache_wiring_warm_prefix_prefills_only_the_suffix() {
     );
 
     assert_eq!(warm.covered_len, SHARED, "the shared prefix must be reused");
-    assert_eq!(warm.prefilled_tokens, TOTAL - SHARED, "only the suffix may be prefilled");
+    assert_eq!(
+        warm.prefilled_tokens,
+        TOTAL - SHARED,
+        "only the suffix may be prefilled"
+    );
     assert!(
         second.stats().disk_hits >= 1,
         "the prefix must come from the persisted tier of a second process"
     );
-    assert_eq!(warm.cache.seq_len(), TOTAL, "the cache must be decode-ready");
+    assert_eq!(
+        warm.cache.seq_len(),
+        TOTAL,
+        "the cache must be decode-ready"
+    );
 
     let diff = max_abs_diff(&warm.logits, reference);
     eprintln!("warm vs cold prefill: max |dlogit| = {diff:e}");
-    assert!(diff <= 1e-5, "the cached prefill changed the logits: {diff:e} > 1e-5");
+    assert!(
+        diff <= 1e-5,
+        "the cached prefill changed the logits: {diff:e} > 1e-5"
+    );
 
     // With the flag on but an empty cache, the same numbers must come out of
     // the uncached code path (which prefill_with_prefix runs as a decode chain).
@@ -225,7 +247,10 @@ fn prefix_cache_wiring_warm_prefix_prefills_only_the_suffix() {
     assert_eq!(cold.prefilled_tokens, TOTAL);
     let cold_diff = max_abs_diff(&cold.logits, reference);
     eprintln!("cold (cache on, empty) vs cold prefill: max |dlogit| = {cold_diff:e}");
-    assert!(cold_diff <= 1e-4, "an empty cache changed the answer: {cold_diff:e}");
+    assert!(
+        cold_diff <= 1e-4,
+        "an empty cache changed the answer: {cold_diff:e}"
+    );
 }
 
 #[test]
@@ -247,9 +272,16 @@ fn prefix_cache_wiring_different_principal_is_a_miss() {
         bob_prefill.prefilled_tokens,
         bob.stats().disk_hits
     );
-    assert_eq!(bob_prefill.covered_len, 0, "bob must not see alice's prefix");
+    assert_eq!(
+        bob_prefill.covered_len, 0,
+        "bob must not see alice's prefix"
+    );
     assert_eq!(bob_prefill.prefilled_tokens, TOTAL);
-    assert_eq!(bob.stats().disk_hits, 0, "bob must not even read alice's files");
+    assert_eq!(
+        bob.stats().disk_hits,
+        0,
+        "bob must not even read alice's files"
+    );
 
     // A session with no principal is a separate scope too.
     let mut anonymous = session(dir.path(), "tiny-weights-v1", "tok-v1", None);
@@ -276,5 +308,8 @@ fn prefix_cache_wiring_different_principal_is_a_miss() {
     let before = artifact_fingerprint(&[&weights, &config]).unwrap();
     std::fs::write(&weights, b"weights-two-different").unwrap();
     let after = artifact_fingerprint(&[&weights, &config]).unwrap();
-    assert_ne!(before, after, "a changed weights file must change the fingerprint");
+    assert_ne!(
+        before, after,
+        "a changed weights file must change the fingerprint"
+    );
 }

@@ -166,7 +166,7 @@ mod tests {
         assert!(!iter.observe(&[0.0f32; 64], 1, 64)); // layer 2
         assert!(!iter.observe(&[0.0f32; 64], 1, 64)); // layer 3
         assert!(!iter.observe(&[0.0f32; 64], 1, 64)); // layer 4
-        assert!(iter.observe(&[0.0f32; 64], 1, 64));  // layer 5 = boundary
+        assert!(iter.observe(&[0.0f32; 64], 1, 64)); // layer 5 = boundary
     }
 
     #[test]
@@ -183,8 +183,11 @@ mod tests {
         // High entropy at every layer, but min_patch_size = 5
         let high_entropy_hidden = vec![10.0f32; 64]; // High variance = high entropy
         for layer in 1..5 {
-            assert!(!iter.observe(&high_entropy_hidden, 1, 64),
-                "Layer {} should not be boundary (min_patch_size=5)", layer);
+            assert!(
+                !iter.observe(&high_entropy_hidden, 1, 64),
+                "Layer {} should not be boundary (min_patch_size=5)",
+                layer
+            );
         }
     }
 
@@ -204,15 +207,21 @@ mod tests {
             let _ = iter.observe(&low_entropy_hidden, 1, 64);
         }
         // Layer 5 should force a boundary (max_patch_size = 5)
-        assert!(iter.observe(&low_entropy_hidden, 1, 64),
-            "Should force boundary at max_patch_size");
+        assert!(
+            iter.observe(&low_entropy_hidden, 1, 64),
+            "Should force boundary at max_patch_size"
+        );
     }
 
     #[test]
     fn test_entropy_proxy_low() {
         let hidden = vec![1.0f32; 64]; // Zero variance
         let entropy = hidden_entropy_proxy(&hidden, 1, 64);
-        assert!(entropy < 0.1, "Low variance should give low entropy proxy, got {}", entropy);
+        assert!(
+            entropy < 0.1,
+            "Low variance should give low entropy proxy, got {}",
+            entropy
+        );
     }
 
     #[test]
@@ -222,7 +231,11 @@ mod tests {
             hidden[i] = (i as f32 - 32.0) * 10.0; // High variance
         }
         let entropy = hidden_entropy_proxy(&hidden, 1, 64);
-        assert!(entropy > 1.0, "High variance should give high entropy proxy, got {}", entropy);
+        assert!(
+            entropy > 1.0,
+            "High variance should give high entropy proxy, got {}",
+            entropy
+        );
     }
 
     #[test]

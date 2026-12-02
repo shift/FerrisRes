@@ -173,7 +173,11 @@ impl RecurrentKVCache {
         let fp32_bytes = effective * self.num_layers * self.recent_kv.kv_dim * 4 * 2;
         let actual = self.memory_bytes();
 
-        if actual > 0 { fp32_bytes as f32 / actual as f32 } else { 1.0 }
+        if actual > 0 {
+            fp32_bytes as f32 / actual as f32
+        } else {
+            1.0
+        }
     }
 
     /// Get recent KV for a range at a given layer.
@@ -215,11 +219,11 @@ mod tests {
 
     fn make_cache() -> RecurrentKVCache {
         RecurrentKVCache::new(
-            2,    // num_layers
-            8,    // hidden_dim
-            4,    // kv_dim
-            4,    // window_size
-            2,    // layers_per_block
+            2,       // num_layers
+            8,       // hidden_dim
+            4,       // kv_dim
+            4,       // window_size
+            2,       // layers_per_block
             vec![1], // boundary_layers
         )
     }
@@ -321,11 +325,11 @@ mod tests {
     #[test]
     fn test_memory_budget() {
         let mut cache = RecurrentKVCache::new(
-            35,     // num_layers (Gemma 4 E2B)
-            1536,   // hidden_dim
-            256,    // kv_dim (1 KV head × 256 head_dim)
-            512,    // window_size
-            5,      // layers_per_block
+            35,   // num_layers (Gemma 4 E2B)
+            1536, // hidden_dim
+            256,  // kv_dim (1 KV head × 256 head_dim)
+            512,  // window_size
+            5,    // layers_per_block
             vec![4, 9, 14, 19, 24, 29, 34],
         );
 

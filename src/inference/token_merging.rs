@@ -155,11 +155,7 @@ impl ToMeMerger {
         let set_b_indices: Vec<usize> = (1..n_tokens).step_by(2).collect();
 
         // Compute pairwise cosine similarity between A and B
-        let matches = bipartite_match(
-            tokens, dim,
-            &set_a_indices, &set_b_indices,
-            r,
-        );
+        let matches = bipartite_match(tokens, dim, &set_a_indices, &set_b_indices, r);
 
         // Build merge map: for each matched pair, merge B into A
         let mut merged_into = vec![None; n_tokens]; // merged_into[b] = Some(a)
@@ -219,7 +215,9 @@ impl ToMeMerger {
 
         (
             result_tokens,
-            TokenSizes { sizes: result_sizes },
+            TokenSizes {
+                sizes: result_sizes,
+            },
         )
     }
 
@@ -227,8 +225,8 @@ impl ToMeMerger {
     /// Returns merged keys and updated token sizes.
     pub fn merge_keys(
         &self,
-        keys: &[f32],    // [N, D_head]
-        values: &[f32],  // [N, D]
+        keys: &[f32],   // [N, D_head]
+        values: &[f32], // [N, D]
         sizes: &TokenSizes,
         n_tokens: usize,
         d_head: usize,
@@ -243,11 +241,7 @@ impl ToMeMerger {
         let set_a_indices: Vec<usize> = (0..n_tokens).step_by(2).collect();
         let set_b_indices: Vec<usize> = (1..n_tokens).step_by(2).collect();
 
-        let matches = bipartite_match(
-            keys, d_head,
-            &set_a_indices, &set_b_indices,
-            r,
-        );
+        let matches = bipartite_match(keys, d_head, &set_a_indices, &set_b_indices, r);
 
         let mut merged_into = vec![None; n_tokens];
         for m in &matches {
@@ -268,10 +262,13 @@ impl ToMeMerger {
             let total = size_a + size_b;
 
             for d in 0..d_head {
-                result_keys.push((keys[a * d_head + d] * size_a + keys[b * d_head + d] * size_b) / total);
+                result_keys
+                    .push((keys[a * d_head + d] * size_a + keys[b * d_head + d] * size_b) / total);
             }
             for d in 0..d_model {
-                result_values.push((values[a * d_model + d] * size_a + values[b * d_model + d] * size_b) / total);
+                result_values.push(
+                    (values[a * d_model + d] * size_a + values[b * d_model + d] * size_b) / total,
+                );
             }
             result_sizes.push(total);
             merged_a_written[a] = true;
@@ -280,8 +277,12 @@ impl ToMeMerger {
         // Unmatched A
         for &a in &set_a_indices {
             if !merged_a_written[a] {
-                for d in 0..d_head { result_keys.push(keys[a * d_head + d]); }
-                for d in 0..d_model { result_values.push(values[a * d_model + d]); }
+                for d in 0..d_head {
+                    result_keys.push(keys[a * d_head + d]);
+                }
+                for d in 0..d_model {
+                    result_values.push(values[a * d_model + d]);
+                }
                 result_sizes.push(sizes.get(a));
             }
         }
@@ -289,18 +290,30 @@ impl ToMeMerger {
         // Unmatched B
         for &b in &set_b_indices {
             if merged_into[b].is_none() {
-                for d in 0..d_head { result_keys.push(keys[b * d_head + d]); }
-                for d in 0..d_model { result_values.push(values[b * d_model + d]); }
+                for d in 0..d_head {
+                    result_keys.push(keys[b * d_head + d]);
+                }
+                for d in 0..d_model {
+                    result_values.push(values[b * d_model + d]);
+                }
                 result_sizes.push(sizes.get(b));
             }
         }
 
         tracing::debug!(
             "ToMe merge_keys: {} → {} tokens ({} pairs merged)",
-            n_tokens, result_sizes.len(), r,
+            n_tokens,
+            result_sizes.len(),
+            r,
         );
 
-        (result_keys, result_values, TokenSizes { sizes: result_sizes })
+        (
+            result_keys,
+            result_values,
+            TokenSizes {
+                sizes: result_sizes,
+            },
+        )
     }
 }
 
@@ -344,7 +357,11 @@ fn bipartite_match(
     }
 
     // Sort by similarity descending
-    similarities.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    similarities.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     // Greedy match: take top-r non-conflicting pairs
     let mut used_a = vec![false; set_a.iter().max().unwrap_or(&0) + 1];
@@ -415,17 +432,17 @@ mod tests {
         // 4 tokens dim=2: A0=[1,0], A1=[0,1], B0=[0.99,0], B1=[0,0.99]
         // A0 and B0 should match (high similarity)
         let tokens = vec![
-            1.0, 0.0,   // A0 (index 0)
-            0.99, 0.0,  // B0 (index 1)
-            0.0, 1.0,   // A1 (index 2)
-            0.0, 0.99,  // B1 (index 3)
+            1.0, 0.0, // A0 (index 0)
+            0.99, 0.0, // B0 (index 1)
+            0.0, 1.0, // A1 (index 2)
+            0.0, 0.99, // B1 (index 3)
         ];
         let sizes = TokenSizes::uniform(4);
         let (merged, merged_sizes) = merger.merge(&tokens, &sizes, 4, 2);
 
         assert_eq!(merged_sizes.len(), 3); // 4 - 1 = 3
-        // The merged token should be the average of A0 and B0
-        // which are both ~[1, 0]
+                                           // The merged token should be the average of A0 and B0
+                                           // which are both ~[1, 0]
         assert_eq!(merged.len(), 3 * 2);
         let merged_0 = &merged[0..2];
         assert!((merged_0[0] - 0.995).abs() < 0.01);
@@ -451,7 +468,9 @@ mod tests {
         let merger = ToMeMerger::new(config);
 
         let keys = vec![1.0, 0.0, 0.99, 0.0, 0.0, 1.0, 0.0, 0.99]; // 4 × d_head=2
-        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]; // 4 × d_model=3
+        let values = vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ]; // 4 × d_model=3
         let sizes = TokenSizes::uniform(4);
 
         let (mk, mv, ms) = merger.merge_keys(&keys, &values, &sizes, 4, 2, 3);
@@ -471,7 +490,10 @@ mod tests {
         let (_, merged_sizes) = merger.merge(&tokens, &sizes, 4, 2);
 
         // One pair merged: one size should be 2.0, others 1.0
-        assert!(merged_sizes.as_slice().iter().any(|&s| (s - 2.0).abs() < 0.01));
+        assert!(merged_sizes
+            .as_slice()
+            .iter()
+            .any(|&s| (s - 2.0).abs() < 0.01));
     }
 
     #[test]

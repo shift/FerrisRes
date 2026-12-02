@@ -64,7 +64,11 @@ use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
 /// On-disk file magic. Changes only with an incompatible format.
 const DISK_MAGIC: &[u8; 8] = b"FRKVKVC1";
 /// Layout version for the snapshot payload.
-const SNAPSHOT_VERSION: u32 = 1;
+///
+/// Bumped to 2 when `ModelKVCache::block_reps` became visit-major
+/// (`Vec<Vec<Vec<f32>>>`); a version-1 file would be misparsed by the nested
+/// reader, so old snapshots are rejected rather than guessed at.
+const SNAPSHOT_VERSION: u32 = 2;
 /// Domain separation for the key hash.
 const KEY_DOMAIN: &[u8] = b"ferrisres/prefix-kv/v1";
 
@@ -152,7 +156,7 @@ pub struct KvSnapshot {
     pub layers_per_block: usize,
     pub block_token_count: usize,
     pub layers: Vec<LayerSnapshot>,
-    pub block_reps: Vec<Vec<f32>>,
+    pub block_reps: Vec<Vec<Vec<f32>>>,
     pub ple_prefix: Option<Vec<f32>>,
     pub cached_token_ids: Vec<u32>,
     pub shared_kv_sources: Vec<(usize, usize)>,
@@ -161,8 +165,11 @@ pub struct KvSnapshot {
 impl KvSnapshot {
     /// Copy a populated cache into a snapshot.
     pub fn from_cache(cache: &ModelKVCache) -> Self {
-        let mut shared_kv_sources: Vec<(usize, usize)> =
-            cache.shared_kv_sources.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut shared_kv_sources: Vec<(usize, usize)> = cache
+            .shared_kv_sources
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
         shared_kv_sources.sort_unstable();
         Self {
             covered_len: cache.seq_len(),
@@ -223,8 +230,11 @@ impl KvSnapshot {
         for l in &self.layers {
             bytes += std::mem::size_of::<LayerSnapshot>() + (l.k.len() + l.v.len()) * 4;
         }
-        for r in &self.block_reps {
-            bytes += std::mem::size_of::<Vec<f32>>() + r.len() * 4;
+        for visit in &self.block_reps {
+            bytes += std::mem::size_of::<Vec<Vec<f32>>>();
+            for r in visit {
+                bytes += std::mem::size_of::<Vec<f32>>() + r.len() * 4;
+            }
         }
         if let Some(p) = &self.ple_prefix {
             bytes += std::mem::size_of::<Vec<f32>>() + p.len() * 4;
@@ -254,9 +264,12 @@ impl KvSnapshot {
         }
 
         w.u64(self.block_reps.len() as u64);
-        for r in &self.block_reps {
-            w.u64(r.len() as u64);
-            w.f32s(r);
+        for visit in &self.block_reps {
+            w.u64(visit.len() as u64);
+            for r in visit {
+                w.u64(r.len() as u64);
+                w.f32s(r);
+            }
         }
 
         match &self.ple_prefix {
@@ -303,7 +316,12 @@ impl KvSnapshot {
             let k = r.f32s(k_len)?;
             let v_len = r.u64()? as usize;
             let v = r.f32s(v_len)?;
-            layers.push(LayerSnapshot { hidden_dim: l_hidden, kv_dim, k, v });
+            layers.push(LayerSnapshot {
+                hidden_dim: l_hidden,
+                kv_dim,
+                k,
+                v,
+            });
         }
 
         let rep_count = r.u64()? as usize;
@@ -312,8 +330,16 @@ impl KvSnapshot {
         }
         let mut block_reps = Vec::with_capacity(rep_count);
         for _ in 0..rep_count {
-            let len = r.u64()? as usize;
-            block_reps.push(r.f32s(len)?);
+            let entries = r.u64()? as usize;
+            if entries > 4096 {
+                return None;
+            }
+            let mut visit = Vec::with_capacity(entries);
+            for _ in 0..entries {
+                let len = r.u64()? as usize;
+                visit.push(r.f32s(len)?);
+            }
+            block_reps.push(visit);
         }
 
         let ple_prefix = match r.u8()? {
@@ -441,11 +467,17 @@ impl PrefixKvCache {
                 self.clock += 1;
                 entry.last_used = self.clock;
                 self.stats.hits += 1;
-                return Some(CacheHit { covered_len: k, cache: entry.snapshot.restore() });
+                return Some(CacheHit {
+                    covered_len: k,
+                    cache: entry.snapshot.restore(),
+                });
             }
             if let Some(entry) = self.load_from_disk(&digest, &ids[..k], scope) {
                 self.stats.disk_hits += 1;
-                let hit = CacheHit { covered_len: k, cache: entry.snapshot.restore() };
+                let hit = CacheHit {
+                    covered_len: k,
+                    cache: entry.snapshot.restore(),
+                };
                 self.admit(digest, entry);
                 return Some(hit);
             }
@@ -472,11 +504,17 @@ impl PrefixKvCache {
                 self.clock += 1;
                 entry.last_used = self.clock;
                 self.stats.hits += 1;
-                return Some(CacheHit { covered_len: k, cache: entry.snapshot.restore() });
+                return Some(CacheHit {
+                    covered_len: k,
+                    cache: entry.snapshot.restore(),
+                });
             }
             if let Some(entry) = self.load_from_disk(&digest, &ids[..k], scope) {
                 self.stats.disk_hits += 1;
-                let hit = CacheHit { covered_len: k, cache: entry.snapshot.restore() };
+                let hit = CacheHit {
+                    covered_len: k,
+                    cache: entry.snapshot.restore(),
+                };
                 self.admit(digest, entry);
                 return Some(hit);
             }
@@ -499,7 +537,10 @@ impl PrefixKvCache {
             return Ok(());
         }
         if cache.seq_len() != ids.len() || cache.cached_token_ids != ids {
-            return Err(PrefixKvError::PrefixMismatch { ids: ids.len(), cached: cache.seq_len() });
+            return Err(PrefixKvError::PrefixMismatch {
+                ids: ids.len(),
+                cached: cache.seq_len(),
+            });
         }
         let snapshot = KvSnapshot::from_cache(cache);
         if snapshot.covered_len != ids.len() {
@@ -622,7 +663,11 @@ impl PrefixKvCache {
 
     fn evict_to_budget(&mut self) {
         while self.stats.bytes > self.config.byte_budget && !self.entries.is_empty() {
-            let victim = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(d, _)| *d);
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(d, _)| *d);
             let Some(victim) = victim else { break };
             if let Some(entry) = self.entries.remove(&victim) {
                 self.stats.bytes = self.stats.bytes.saturating_sub(entry.bytes);
@@ -640,8 +685,12 @@ impl PrefixKvCache {
         let name = Self::file_name(&entry.digest);
         let final_path = dir.join(&name);
         self.disk_counter += 1;
-        let tmp_path =
-            dir.join(format!(".{}.tmp-{}-{}", name, std::process::id(), self.disk_counter));
+        let tmp_path = dir.join(format!(
+            ".{}.tmp-{}-{}",
+            name,
+            std::process::id(),
+            self.disk_counter
+        ));
 
         let mut writer = Writer::default();
         writer.u64(entry.prefix_ids.len() as u64);
@@ -723,7 +772,10 @@ impl PrefixKvCache {
             return None;
         }
 
-        let mut r = Reader { buf: payload, pos: 0 };
+        let mut r = Reader {
+            buf: payload,
+            pos: 0,
+        };
         let id_count = r.u64()? as usize;
         if id_count > (1 << 24) {
             return None;
@@ -794,7 +846,11 @@ pub fn prefill_with_prefix(
     scope: Option<&str>,
 ) -> PrefixPrefill {
     if token_ids.is_empty() {
-        return PrefixPrefill { logits: Vec::new(), covered_len: 0, prefilled_tokens: 0 };
+        return PrefixPrefill {
+            logits: Vec::new(),
+            covered_len: 0,
+            prefilled_tokens: 0,
+        };
     }
 
     let hit = store.lookup(token_ids, scope);
@@ -816,7 +872,11 @@ pub fn prefill_with_prefix(
     // in the stats and must not fail the generation.
     let _ = store.insert(token_ids, &cache, scope);
 
-    PrefixPrefill { logits, covered_len, prefilled_tokens: token_ids.len() - covered_len }
+    PrefixPrefill {
+        logits,
+        covered_len,
+        prefilled_tokens: token_ids.len() - covered_len,
+    }
 }
 
 /// PLE is computed from the initial embedding of each token, so it is a
@@ -865,7 +925,11 @@ fn extend_ple_for_suffix(
 
 /// An empty [`ModelKVCache`] shaped for `model`.
 pub fn empty_cache_for(model: &CpuBlockAttnResModel) -> ModelKVCache {
-    let kv_dims: Vec<usize> = model.layers.iter().map(|l| l.num_kv_heads * l.head_dim).collect();
+    let kv_dims: Vec<usize> = model
+        .layers
+        .iter()
+        .map(|l| l.num_kv_heads * l.head_dim)
+        .collect();
     ModelKVCache::new(
         model.num_layers,
         model.hidden_dim,
@@ -935,10 +999,12 @@ impl<'a> Reader<'a> {
         self.take(1).map(|b| b[0])
     }
     fn u32(&mut self) -> Option<u32> {
-        self.take(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+        self.take(4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
     }
     fn u64(&mut self) -> Option<u64> {
-        self.take(8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        self.take(8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
     }
     fn bytes(&mut self) -> Option<&'a [u8]> {
         let len = self.u64()? as usize;
@@ -948,7 +1014,9 @@ impl<'a> Reader<'a> {
         let raw = self.take(len.checked_mul(4)?)?;
         let mut out = Vec::with_capacity(len);
         for chunk in raw.chunks_exact(4) {
-            out.push(f32::from_le_bytes(chunk.try_into().expect("chunks_exact(4)")));
+            out.push(f32::from_le_bytes(
+                chunk.try_into().expect("chunks_exact(4)"),
+            ));
         }
         Some(out)
     }
@@ -1010,9 +1078,21 @@ mod tests {
             v_norm: CpuRmsNorm::from_weight(vec![1.0f32; head_dim], 1e-6),
             post_attn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
             pre_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
-            ffn_gate: Some(CpuLinear::from_weight(weight(hd * inter, seed + 4.0, 1.0), hd, inter)),
-            ffn_up: Some(CpuLinear::from_weight(weight(hd * inter, seed + 5.0, 1.0), hd, inter)),
-            ffn_down: Some(CpuLinear::from_weight(weight(inter * hd, seed + 6.0, 1.0), inter, hd)),
+            ffn_gate: Some(CpuLinear::from_weight(
+                weight(hd * inter, seed + 4.0, 1.0),
+                hd,
+                inter,
+            )),
+            ffn_up: Some(CpuLinear::from_weight(
+                weight(hd * inter, seed + 5.0, 1.0),
+                hd,
+                inter,
+            )),
+            ffn_down: Some(CpuLinear::from_weight(
+                weight(inter * hd, seed + 6.0, 1.0),
+                inter,
+                hd,
+            )),
             moe: None,
             post_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
             layer_scalar: 1.0,
@@ -1033,6 +1113,10 @@ mod tests {
             hidden_dim: hd,
             vocab_size: vocab,
             num_layers: layers,
+            visits: 1,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+            kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
+            local_window: 0,
             final_logit_softcapping: None,
             ple_model_projection: None,
             ple_projection_norm: None,
@@ -1042,7 +1126,11 @@ mod tests {
             block_config: BlockConfig {
                 num_blocks: 1,
                 layers_per_block: layers.max(1),
-                boundary_layers: if layers > 1 { vec![layers - 1] } else { Vec::new() },
+                boundary_layers: if layers > 1 {
+                    vec![layers - 1]
+                } else {
+                    Vec::new()
+                },
                 attn_res_proj: weight(hd * hd, seed + 9.0, 1.0),
                 attn_res_norm: vec![1.0f32; hd],
             },
@@ -1164,13 +1252,21 @@ mod tests {
         prefill(&a, &mut store);
         prefill(&ab, &mut store);
 
-        let hit = store.lookup(&ac, Some("alice")).expect("A must be a cached prefix of A+C");
+        let hit = store
+            .lookup(&ac, Some("alice"))
+            .expect("A must be a cached prefix of A+C");
         assert_eq!(hit.covered_len, a.len());
 
         let hit_b = store.lookup(&ab, Some("alice")).expect("A+B lookup");
         // Exact match is returned by longest_prefix, not by lookup.
         assert_eq!(hit_b.covered_len, a.len());
-        assert_eq!(store.longest_prefix(&ab, Some("alice")).unwrap().covered_len, ab.len());
+        assert_eq!(
+            store
+                .longest_prefix(&ab, Some("alice"))
+                .unwrap()
+                .covered_len,
+            ab.len()
+        );
     }
 
     #[test]
@@ -1359,14 +1455,23 @@ mod tests {
         assert!(store.lookup(&probe, Some("bob")).is_none());
         assert!(store.lookup(&probe, None).is_none());
         assert!(store.lookup(&probe, Some("alice")).is_some());
-        assert_eq!(store.longest_prefix(&ids, Some("alice")).unwrap().covered_len, ids.len());
+        assert_eq!(
+            store
+                .longest_prefix(&ids, Some("alice"))
+                .unwrap()
+                .covered_len,
+            ids.len()
+        );
         assert!(store.stats().hits >= 1);
         assert!(store.stats().misses >= 2);
     }
 
     fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
-        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
     }
 
     #[test]
@@ -1393,14 +1498,20 @@ mod tests {
 
         let diff = max_abs_diff(&cached.logits, reference);
         eprintln!("prefix+suffix vs full prefill: max |dlogit| = {diff:e}");
-        assert!(diff <= 1e-5, "cached answer changed the logits: max diff {diff:e} > 1e-5");
+        assert!(
+            diff <= 1e-5,
+            "cached answer changed the logits: max diff {diff:e} > 1e-5"
+        );
 
         // The uncached default path must agree with the reference too.
         let plain = model.forward(&full);
         let plain_last = &plain[(full.len() - 1) * vs..];
         let plain_diff = max_abs_diff(plain_last, reference);
         eprintln!("forward vs forward_prefill: max |dlogit| = {plain_diff:e}");
-        assert!(plain_diff <= 1e-4, "baseline kernels disagree: max diff {plain_diff:e}");
+        assert!(
+            plain_diff <= 1e-4,
+            "baseline kernels disagree: max diff {plain_diff:e}"
+        );
     }
 
     #[test]
@@ -1461,8 +1572,9 @@ mod tests {
         let vocab = model.vocab_size;
         let shared = 1500usize;
         let total = 2000usize;
-        let mut prompt_ids: Vec<u32> =
-            (0..shared).map(|i| (i as u32 * 7919 + 13) % vocab as u32).collect();
+        let mut prompt_ids: Vec<u32> = (0..shared)
+            .map(|i| (i as u32 * 7919 + 13) % vocab as u32)
+            .collect();
         prompt_ids.extend((0..total - shared).map(|i| (i as u32 * 104729 + 7) % vocab as u32));
         assert_eq!(prompt_ids.len(), total);
 
@@ -1470,7 +1582,9 @@ mod tests {
         let mut warm_cache = empty_cache_for(&model);
         let t_pre = Instant::now();
         model.forward_prefill(&prompt_ids[..shared], &mut warm_cache);
-        warm_store.insert(&prompt_ids[..shared], &warm_cache, Some("bench")).unwrap();
+        warm_store
+            .insert(&prompt_ids[..shared], &warm_cache, Some("bench"))
+            .unwrap();
         let warm_insert_time = t_pre.elapsed();
 
         // Cold turn: an empty store, no cache for this prompt.

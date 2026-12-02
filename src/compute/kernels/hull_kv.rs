@@ -170,8 +170,13 @@ pub fn convex_hull_cpu(points_xy: &[f32]) -> Vec<usize> {
     indices.sort_by(|&a, &b| {
         let px = points_xy[a * 2];
         let qx = points_xy[b * 2];
-        px.partial_cmp(&qx).unwrap_or(std::cmp::Ordering::Equal)
-            .then(points_xy[a * 2 + 1].partial_cmp(&points_xy[b * 2 + 1]).unwrap_or(std::cmp::Ordering::Equal))
+        px.partial_cmp(&qx)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                points_xy[a * 2 + 1]
+                    .partial_cmp(&points_xy[b * 2 + 1])
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
     });
 
     let mut hull = Vec::new();
@@ -256,11 +261,11 @@ mod tests {
     fn test_hull_search_nearest() {
         let query = vec![3.0f32, 3.0];
         let hull = vec![
-            0.0, 0.0,  // vertex 0
+            0.0, 0.0, // vertex 0
             10.0, 0.0, // vertex 1
             10.0, 10.0, // vertex 2
-            0.0, 10.0,  // vertex 3
-            5.0, 5.0,   // vertex 4
+            0.0, 10.0, // vertex 3
+            5.0, 5.0, // vertex 4
         ];
 
         let (idx, dist) = hull_search_cpu(&query, &hull, 5);
@@ -271,11 +276,7 @@ mod tests {
     #[test]
     fn test_hull_search_exact_match() {
         let query = vec![5.0f32, 5.0];
-        let hull = vec![
-            0.0, 0.0,
-            10.0, 0.0,
-            5.0, 5.0,
-        ];
+        let hull = vec![0.0, 0.0, 10.0, 0.0, 5.0, 5.0];
 
         let (idx, dist) = hull_search_cpu(&query, &hull, 3);
         assert_eq!(idx, 2);
@@ -285,11 +286,11 @@ mod tests {
     #[test]
     fn test_convex_hull_square() {
         let points = &[
-            0.0f32, 0.0,  // point 0
-            1.0, 0.0,     // point 1
-            1.0, 1.0,     // point 2
-            0.0, 1.0,     // point 3
-            0.5, 0.5,     // point 4 (interior)
+            0.0f32, 0.0, // point 0
+            1.0, 0.0, // point 1
+            1.0, 1.0, // point 2
+            0.0, 1.0, // point 3
+            0.5, 0.5, // point 4 (interior)
         ];
 
         let hull = convex_hull_cpu(points);
@@ -299,11 +300,7 @@ mod tests {
 
     #[test]
     fn test_convex_hull_triangle() {
-        let points = &[
-            0.0f32, 0.0,
-            2.0, 0.0,
-            1.0, 2.0,
-        ];
+        let points = &[0.0f32, 0.0, 2.0, 0.0, 1.0, 2.0];
 
         let hull = convex_hull_cpu(points);
         assert_eq!(hull.len(), 3);
@@ -311,11 +308,7 @@ mod tests {
 
     #[test]
     fn test_convex_hull_collinear() {
-        let points = &[
-            0.0f32, 0.0,
-            1.0, 0.0,
-            2.0, 0.0,
-        ];
+        let points = &[0.0f32, 0.0, 1.0, 0.0, 2.0, 0.0];
 
         let hull = convex_hull_cpu(points);
         assert!(hull.len() >= 2);

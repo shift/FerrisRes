@@ -25,7 +25,9 @@
 use std::time::{Duration, Instant};
 
 use ferrisres::inference::student_kv_cache::ModelKVCache;
-use ferrisres::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel};
+use ferrisres::model::cpu_block_attn_res::{
+    BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing,
+};
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use ferrisres::model::cpu_moe::{CpuMoELayer, TernaryExpert};
 use ferrisres::model::ternary::pack_ternary;
@@ -65,13 +67,21 @@ impl Rng {
 }
 
 fn ternary_linear(rng: &mut Rng, in_features: usize, out_features: usize) -> CpuLinear {
-    let values: Vec<i8> = (0..in_features * out_features).map(|_| rng.ternary()).collect();
+    let values: Vec<i8> = (0..in_features * out_features)
+        .map(|_| rng.ternary())
+        .collect();
     CpuLinear::from_ternary(values, 0.02, in_features, out_features)
 }
 
 fn ternary_expert(rng: &mut Rng, rows: usize, cols: usize) -> TernaryExpert {
     let values: Vec<i8> = (0..rows * cols).map(|_| rng.ternary()).collect();
-    TernaryExpert { packed: pack_ternary(&values), values, scale: 0.02, rows, cols }
+    TernaryExpert {
+        packed: pack_ternary(&values),
+        values,
+        scale: 0.02,
+        rows,
+        cols,
+    }
 }
 
 /// Small-shaped configuration: hidden 768, 8 layers, 8/2 GQA heads,
@@ -92,10 +102,8 @@ fn small_model() -> CpuBlockAttnResModel {
             layer.k_proj = ternary_linear(&mut rng, hd, kv_dim);
             layer.v_proj = ternary_linear(&mut rng, hd, kv_dim);
             layer.out_proj = ternary_linear(&mut rng, q_dim, hd);
-            layer.attn_norm = CpuRmsNorm::from_weight(
-                (0..hd).map(|_| 1.0 + rng.unit() * 0.01).collect(),
-                1e-6,
-            );
+            layer.attn_norm =
+                CpuRmsNorm::from_weight((0..hd).map(|_| 1.0 + rng.unit() * 0.01).collect(), 1e-6);
             layer.post_attn_norm = CpuRmsNorm::new(hd, 1e-6);
             layer.pre_ffn_norm = CpuRmsNorm::new(hd, 1e-6);
             layer.post_ffn_norm = CpuRmsNorm::new(hd, 1e-6);
@@ -109,12 +117,15 @@ fn small_model() -> CpuBlockAttnResModel {
             let mut moe = CpuMoELayer::new(hd, INTERMEDIATE, EXPERTS, TOP_K);
             moe.use_gelu = true;
             moe.gate_weights = (0..EXPERTS * hd).map(|_| rng.unit() * 0.1).collect();
-            moe.expert_gate =
-                (0..EXPERTS).map(|_| ternary_expert(&mut rng, INTERMEDIATE, hd)).collect();
-            moe.expert_up =
-                (0..EXPERTS).map(|_| ternary_expert(&mut rng, INTERMEDIATE, hd)).collect();
-            moe.expert_down =
-                (0..EXPERTS).map(|_| ternary_expert(&mut rng, hd, INTERMEDIATE)).collect();
+            moe.expert_gate = (0..EXPERTS)
+                .map(|_| ternary_expert(&mut rng, INTERMEDIATE, hd))
+                .collect();
+            moe.expert_up = (0..EXPERTS)
+                .map(|_| ternary_expert(&mut rng, INTERMEDIATE, hd))
+                .collect();
+            moe.expert_down = (0..EXPERTS)
+                .map(|_| ternary_expert(&mut rng, hd, INTERMEDIATE))
+                .collect();
             layer.moe = Some(moe);
             layer
         })
@@ -133,6 +144,10 @@ fn small_model() -> CpuBlockAttnResModel {
         hidden_dim: hd,
         vocab_size: VOCAB,
         num_layers: LAYERS,
+        visits: 1,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+        kv_sharing: KvSharing::PerVisit,
+        local_window: 0,
         final_logit_softcapping: Some(30.0),
         ple_model_projection: None,
         ple_projection_norm: None,
@@ -157,8 +172,7 @@ fn active_macs_per_token() -> u64 {
     let kv_dim = (KV_HEADS * HEAD_DIM) as u64;
     let id = INTERMEDIATE as u64;
     let per_layer_attn = hd * q_dim + 2 * hd * kv_dim + q_dim * hd;
-    let per_layer_moe =
-        TOP_K as u64 * (hd * id + hd * id + id * hd) + hd * EXPERTS as u64;
+    let per_layer_moe = TOP_K as u64 * (hd * id + hd * id + id * hd) + hd * EXPERTS as u64;
     (per_layer_attn + per_layer_moe) * LAYERS as u64 + hd * VOCAB as u64
 }
 
@@ -181,7 +195,9 @@ fn fresh_cache(model: &CpuBlockAttnResModel, seq: usize) -> ModelKVCache {
 
 fn tokens(seq: usize) -> Vec<u32> {
     let mut rng = Rng(0x70_0E_05 + seq as u64);
-    (0..seq).map(|_| (rng.next_u64() >> 40) as u32 % VOCAB as u32).collect()
+    (0..seq)
+        .map(|_| (rng.next_u64() >> 40) as u32 % VOCAB as u32)
+        .collect()
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -195,7 +211,10 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Absolute kernel rates, so a slow prefill can be attributed to the kernel
@@ -232,11 +251,15 @@ fn micro(pool: &rayon::ThreadPool) {
             );
         };
 
-        run("ternary serial", &|| ternary_matmul(&values, 0.02, &input, rows, cols, seq));
+        run("ternary serial", &|| {
+            ternary_matmul(&values, 0.02, &input, rows, cols, seq)
+        });
         run("ternary parallel", &|| {
             ternary_matmul_parallel(&values, 0.02, &input, rows, cols, seq)
         });
-        run("fp32 matrixmultiply", &|| matmul(&input, &fp32_weights, seq, cols, rows));
+        run("fp32 matrixmultiply", &|| {
+            matmul(&input, &fp32_weights, seq, cols, rows)
+        });
     }
 
     // The MoE prefill grouping, in isolation. One layer at the bench shape:
@@ -246,12 +269,15 @@ fn micro(pool: &rayon::ThreadPool) {
         let mut moe = CpuMoELayer::new(HIDDEN, INTERMEDIATE, EXPERTS, TOP_K);
         moe.use_gelu = true;
         moe.gate_weights = (0..EXPERTS * HIDDEN).map(|_| rng.unit() * 0.1).collect();
-        moe.expert_gate =
-            (0..EXPERTS).map(|_| ternary_expert(&mut rng, INTERMEDIATE, HIDDEN)).collect();
-        moe.expert_up =
-            (0..EXPERTS).map(|_| ternary_expert(&mut rng, INTERMEDIATE, HIDDEN)).collect();
-        moe.expert_down =
-            (0..EXPERTS).map(|_| ternary_expert(&mut rng, HIDDEN, INTERMEDIATE)).collect();
+        moe.expert_gate = (0..EXPERTS)
+            .map(|_| ternary_expert(&mut rng, INTERMEDIATE, HIDDEN))
+            .collect();
+        moe.expert_up = (0..EXPERTS)
+            .map(|_| ternary_expert(&mut rng, INTERMEDIATE, HIDDEN))
+            .collect();
+        moe.expert_down = (0..EXPERTS)
+            .map(|_| ternary_expert(&mut rng, HIDDEN, INTERMEDIATE))
+            .collect();
         moe
     };
 
@@ -289,7 +315,9 @@ fn main() {
         .num_threads(4)
         .build()
         .expect("rayon pool");
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
 
     if std::env::var("PREFILL_MICRO").is_ok() {
         micro(&pool);
@@ -302,7 +330,10 @@ fn main() {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
 
-    eprintln!("building Small-shaped model ({} layers, hidden {})", LAYERS, HIDDEN);
+    eprintln!(
+        "building Small-shaped model ({} layers, hidden {})",
+        LAYERS, HIDDEN
+    );
     let build_start = Instant::now();
     let model = small_model();
     eprintln!("model built in {:.2}s", build_start.elapsed().as_secs_f64());
@@ -439,7 +470,11 @@ impl StageTotals {
             println!(
                 "  {name:<12} {:.3} ms  {:>5.1}%",
                 s * 1e3,
-                if sum > 0.0 { s * reps / sum * 100.0 } else { 0.0 }
+                if sum > 0.0 {
+                    s * reps / sum * 100.0
+                } else {
+                    0.0
+                }
             );
         }
     }

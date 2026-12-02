@@ -1,6 +1,6 @@
-use wgpu::{Adapter, Device, Queue, ShaderModule, ComputePipeline};
+use crate::device::{Capability, DeviceProfile};
 use crate::error::{FerrisResError, Result};
-use crate::device::{DeviceProfile, Capability};
+use wgpu::{Adapter, ComputePipeline, Device, Queue, ShaderModule};
 
 /// The backends `devices` and adapter selection enumerate.
 ///
@@ -8,10 +8,7 @@ use crate::device::{DeviceProfile, Capability};
 /// so an index printed by `ferrisres devices` always refers to the same list
 /// a worker sees.
 pub fn device_backends() -> wgpu::Backends {
-    wgpu::Backends::VULKAN
-        | wgpu::Backends::METAL
-        | wgpu::Backends::DX12
-        | wgpu::Backends::GL
+    wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12 | wgpu::Backends::GL
 }
 
 fn new_instance() -> wgpu::Instance {
@@ -104,10 +101,7 @@ fn sorted_adapters(adapters: Vec<Adapter>) -> Vec<Adapter> {
     let backends: Vec<String> = infos.iter().map(|i| format!("{:?}", i.backend)).collect();
     let order = sort_order(&names, &bus_ids, &backends);
     let mut slots: Vec<Option<Adapter>> = adapters.into_iter().map(Some).collect();
-    order
-        .into_iter()
-        .filter_map(|i| slots[i].take())
-        .collect()
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// Enumerate every adapter on the configured backends, sorted by name.
@@ -225,17 +219,27 @@ pub struct WgpuCompute {
 /// Limits to request for a device, given the adapter's limits and the features
 /// we enable.
 ///
-/// `wgpu::Limits::default()` carries `max_immediate_size: 0`. If `IMMEDIATES`
-/// is enabled while that limit stays 0, every pipeline layout that declares
-/// immediate data fails validation with
+/// Start from the adapter's real limits, not `wgpu::Limits::default()`.
+/// `default()` caps `max_buffer_size` at 256 MiB and
+/// `max_storage_buffer_binding_size` at 128 MiB; a seq-1024 logits buffer is
+/// exactly 128 MiB and only fits by luck, while seq 2048 (256 MiB) is rejected
+/// on hardware that reports far more (`Buffer binding ... exceeds
+/// max_*_buffer_binding_size limit`). The trainer's 8k target needs the real
+/// numbers.
+///
+/// `wgpu::Limits::default()` also carries `max_immediate_size: 0`. If
+/// `IMMEDIATES` is enabled while that limit stays 0, every pipeline layout that
+/// declares immediate data fails validation with
 /// `Immediate data has size N which exceeds device immediate data size limit
 /// 0..0`. The adapter reports the real size (Vulkan push-constant bytes), so
 /// take it whenever the feature is on. With the feature off the limit stays 0,
 /// which is correct: no layout may declare immediate data.
 pub(crate) fn device_limits(adapter: &wgpu::Limits, features: wgpu::Features) -> wgpu::Limits {
-    let mut limits = wgpu::Limits::default();
+    let mut limits = adapter.clone();
     if features.contains(wgpu::Features::IMMEDIATES) {
         limits.max_immediate_size = adapter.max_immediate_size;
+    } else {
+        limits.max_immediate_size = 0;
     }
     limits
 }
@@ -279,28 +283,36 @@ impl WgpuCompute {
                     compatible_surface: None,
                 })
                 .await
-                .map_err(|e| {
-                    FerrisResError::Device(format!("Failed to find adapter: {}", e))
-                })?,
+                .map_err(|e| FerrisResError::Device(format!("Failed to find adapter: {}", e)))?,
         };
 
-        let required_features = if adapter.features().contains(wgpu::Features::IMMEDIATES) {
+        let mut required_features = if adapter.features().contains(wgpu::Features::IMMEDIATES) {
             wgpu::Features::IMMEDIATES
         } else {
             wgpu::Features::empty()
         };
+        // Profiling only; no pass requests timestamps unless
+        // `FERRISRES_KERNEL_PROFILE` is set, so enabling the feature costs
+        // nothing on a normal run.
+        if adapter
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+        {
+            // `create_query_set` checks the base feature by name even though
+            // the passes feature implies it; request both.
+            required_features |=
+                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        }
 
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("FerrisRes Device"),
-                    required_features,
-                    required_limits: device_limits(&adapter.limits(), required_features),
-                    memory_hints: wgpu::MemoryHints::default(),
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                },
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("FerrisRes Device"),
+                required_features,
+                required_limits: device_limits(&adapter.limits(), required_features),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            })
             .await
             .map_err(|e| FerrisResError::Device(format!("Failed to request device: {}", e)))?;
 
@@ -335,22 +347,17 @@ impl WgpuCompute {
     pub fn detect_capability(&self) -> Capability {
         let limits = self.adapter_limits();
         let info = self.adapter_info();
-        Capability::detect()
-            .with_adapter_limits(&limits, &info)
+        Capability::detect().with_adapter_limits(&limits, &info)
     }
-    
+
     /// Get optimized compute parameters based on detected hardware
     pub fn get_optimal_params(&self) -> ComputeParams {
         let capability = self.detect_capability();
-        let profile = DeviceProfile::from_vram_and_kind(
-            capability.vram_mb, 
-            capability.gpu_kind
-        );
-        
+        let profile = DeviceProfile::from_vram_and_kind(capability.vram_mb, capability.gpu_kind);
+
         ComputeParams {
-            workgroup_size: profile.recommended_workgroup_size(
-                capability.max_compute_invocations_per_workgroup
-            ),
+            workgroup_size: profile
+                .recommended_workgroup_size(capability.max_compute_invocations_per_workgroup),
             tile_size: profile.recommended_tile_size(),
             batch_size: profile.recommended_batch_size(),
             use_async: matches!(profile, DeviceProfile::HighEnd | DeviceProfile::MidRange),
@@ -372,22 +379,39 @@ impl WgpuCompute {
 
         // Emit startup summary log.
         let adapter_info = self.adapter_info();
-        tracing::info!(event = "ferrisres_device_profile", "=== FerrisRes Device Profile ===");
+        tracing::info!(
+            event = "ferrisres_device_profile",
+            "=== FerrisRes Device Profile ==="
+        );
         tracing::info!(event = "gpu", "  GPU: {}", adapter_info.name);
         tracing::info!(event = "profile", "  Profile: {:?}", profile);
-        tracing::info!(event = "compute_mode", "  Compute mode: {:?}", profile.compute_mode());
-        tracing::info!(event = "batch_size", "  Batch size: {}", profile.recommended_batch_size());
-        tracing::info!(event = "cache_size_mb", "  Cache size: {} MB", profile.cache_size() / (1024 * 1024));
+        tracing::info!(
+            event = "compute_mode",
+            "  Compute mode: {:?}",
+            profile.compute_mode()
+        );
+        tracing::info!(
+            event = "batch_size",
+            "  Batch size: {}",
+            profile.recommended_batch_size()
+        );
+        tracing::info!(
+            event = "cache_size_mb",
+            "  Cache size: {} MB",
+            profile.cache_size() / (1024 * 1024)
+        );
         tracing::info!(event = "", "================================");
 
         profile
     }
 
     pub fn create_shader_module(&self, wgsl: &str) -> Result<ShaderModule> {
-        Ok(self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("FerrisRes Shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        }))
+        Ok(self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("FerrisRes Shader"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            }))
     }
 
     pub fn create_compute_pipeline(
@@ -421,7 +445,7 @@ impl WgpuCompute {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_limits, pick_adapter, sort_order};
+    use super::{device_limits, pick_adapter, sort_order, WgpuCompute};
     use wgpu::DeviceType;
 
     /// The regression this module exists for: `Limits::default()` reports no
@@ -430,6 +454,48 @@ mod tests {
     #[test]
     fn default_limits_have_no_immediate_space() {
         assert_eq!(wgpu::Limits::default().max_immediate_size, 0);
+    }
+
+    #[test]
+    fn request_device_accepts_the_adapter_limits() {
+        // Constructing the real device with the adapter's limits is the part a
+        // unit test on the function cannot cover: wgpu rejects a request it
+        // cannot satisfy. Skips (loudly) on a host with no adapter.
+        let compute = match pollster::block_on(WgpuCompute::new()) {
+            Ok(compute) => compute,
+            Err(e) => {
+                eprintln!("skipped: no adapter ({e})");
+                return;
+            }
+        };
+        let granted = compute.device().limits();
+        assert!(
+            granted.max_buffer_size >= wgpu::Limits::default().max_buffer_size,
+            "a device built from the adapter reported a smaller buffer limit than the default"
+        );
+        assert!(
+            granted.max_storage_buffer_binding_size
+                >= wgpu::Limits::default().max_storage_buffer_binding_size,
+            "binding limit was clamped below the default"
+        );
+    }
+
+    #[test]
+    fn memory_limits_come_from_the_adapter() {
+        // A T4 reports more than the defaults; the device request must keep it.
+        let adapter = wgpu::Limits {
+            max_buffer_size: 2 * 1024 * 1024 * 1024,
+            max_storage_buffer_binding_size: 2 * 1024 * 1024 * 1024,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits(&adapter, wgpu::Features::empty());
+        assert_eq!(limits.max_buffer_size, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            limits.max_storage_buffer_binding_size,
+            2 * 1024 * 1024 * 1024
+        );
+        // And the defaults really are the bottleneck this test guards.
+        assert_eq!(wgpu::Limits::default().max_buffer_size, 256 * 1024 * 1024);
     }
 
     #[test]
@@ -513,8 +579,14 @@ mod tests {
         let err = pick_adapter(&names, &kinds, 2, false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("2 usable adapter"), "missing count: {msg}");
-        assert!(msg.contains("GPU A") && msg.contains("GPU B"), "missing names: {msg}");
-        assert!(!msg.contains("llvmpipe"), "software must not be listed: {msg}");
+        assert!(
+            msg.contains("GPU A") && msg.contains("GPU B"),
+            "missing names: {msg}"
+        );
+        assert!(
+            !msg.contains("llvmpipe"),
+            "software must not be listed: {msg}"
+        );
     }
 
     /// Exercises `ferrisres devices` on this host with the Intel ICD:

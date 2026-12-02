@@ -1,87 +1,102 @@
-pub mod kv_cache;
-pub mod two_phase;
-pub mod sampling;
-pub mod generator;
-pub mod logit_processors;
-pub mod turboquant_kv;
-pub mod recurrent_kv;
-pub mod prompt_templates;
-pub mod context_extension;
-pub mod rag;
-pub mod unified_generator;
-pub mod decs;
-pub mod hull_kv_cache;
-pub mod llm_computer;
-pub mod token_merging;
-pub mod matryoshka;
-pub mod paca;
-pub mod tool_search;
-pub mod speculative;
-pub mod paged_attention;
-pub mod cross_modal;
-pub mod circular_kv;
-pub mod video_compression;
-pub mod host_tools;
-pub mod lsp_tools;
-pub mod wasm_sandbox;
-pub mod mirror_test;
-pub mod block_draft;
-pub mod concept_memory;
-pub mod pdf_ingestion;
-pub mod student_kv_cache;
-pub mod prefix_kv_cache;
-pub mod prefix_cache_wiring;
-pub mod acp;
-pub mod tts_stream;
-pub mod vla;
-pub mod scientific;
-pub mod tactile;
-pub mod ee;
-pub mod science2;
-pub mod episodic_memory;
-pub mod diff_llm_computer;
-pub mod cognitive_pipeline;
-pub mod tool_creation;
-pub mod plan_executor;
-pub mod tool_usage_tracker;
 pub mod abstraction_engine;
-pub mod intrinsic_motivation;
-pub mod proactive_controller;
-pub mod emergence_benchmark;
+pub mod acp;
+pub mod block_draft;
+pub mod circular_kv;
+pub mod cognitive_pipeline;
+pub mod concept_memory;
 pub mod consolidation;
-pub mod subgoal_generator;
-pub mod plan_cache;
-pub mod tool_bootstrapper;
-pub mod domain_detector;
+pub mod context_extension;
 pub mod cpu_generator;
+pub mod cross_modal;
+pub mod decs;
+pub mod diff_llm_computer;
+pub mod domain_detector;
+pub mod ee;
+pub mod emergence_benchmark;
+pub mod episodic_memory;
+pub mod generator;
+pub mod host_tools;
+pub mod hull_kv_cache;
+pub mod intrinsic_motivation;
+pub mod kv_cache;
+pub mod llm_computer;
+pub mod logit_processors;
+pub mod lsp_tools;
+pub mod matryoshka;
+pub mod mirror_test;
+pub mod paca;
+pub mod paged_attention;
+pub mod pdf_ingestion;
+pub mod plan_cache;
+pub mod plan_executor;
+pub mod prefix_cache_wiring;
+pub mod prefix_kv_cache;
+pub mod proactive_controller;
+pub mod prompt_templates;
+pub mod rag;
+pub mod recurrent_kv;
+pub mod sampling;
+pub mod science2;
+pub mod scientific;
 pub mod self_modification_guard;
+pub mod speculative;
+pub mod student_kv_cache;
+pub mod subgoal_generator;
+pub mod tactile;
+pub mod token_merging;
+pub mod tool_bootstrapper;
+pub mod tool_creation;
+pub mod tool_search;
+pub mod tool_usage_tracker;
+pub mod tts_stream;
+pub mod turboquant_kv;
+pub mod two_phase;
+pub mod unified_generator;
+pub mod video_compression;
+pub mod vla;
+pub mod wasm_sandbox;
 
-pub use cpu_generator::{CpuTokenGenerator, CpuGenerateConfig, CpuLayerKVCache, CpuModelKVCache};
+pub use cpu_generator::{CpuGenerateConfig, CpuLayerKVCache, CpuModelKVCache, CpuTokenGenerator};
 
+pub use cognitive_pipeline::{
+    CalmResult, CognitiveGenerationResult, CognitivePipeline, CognitivePipelineConfig,
+    ToolExecutionResult,
+};
+pub use context_extension::{
+    AttentionSinkManager, ContextExtensionConfig, ContextExtensionEngine, ExtensionMethod,
+    YarnParams,
+};
+pub use decs::{DecsConfig, DecsOptimizer, ReasoningChain, ReasoningMetrics, StopReason};
+pub use diff_llm_computer::{
+    DiffLlmComputer, DiffLlmComputerConfig, DiffMemoryBank, DiffProgramResult, DiffStepResult,
+    OpLogits,
+};
+pub use episodic_memory::{
+    Episode, EpisodeOutcome, EpisodicMemory, EpisodicMemoryConfig, EpisodicMemoryStats,
+    RetrievedEpisode, ToolTrace,
+};
+pub use generator::{GenerateConfig, TokenGenerator};
+pub use hull_kv_cache::{Attention2D, HullKVCache, Point2D};
 pub use kv_cache::{LayerKVCache, ModelKVCache};
-pub use two_phase::{TwoPhaseConfig, TwoPhaseInference, KVCache, Sampler, GenerationState};
-pub use generator::{TokenGenerator, GenerateConfig};
+pub use llm_computer::{CalmInstruction, CalmOp, LlmComputer, LlmComputerConfig, VmState};
 pub use logit_processors::{LogitProcessor, LogitProcessorConfig, TokenHistory};
-pub use prompt_templates::{PromptTemplateRegistry, TemplateFormat, ChatMessage, Role};
-pub use context_extension::{ContextExtensionConfig, ContextExtensionEngine, ExtensionMethod, YarnParams, AttentionSinkManager};
-pub use rag::{RagStore, RagConfig, Document, RetrievedDocument, RetrievalMethod, InContextLearner, cosine_similarity};
-pub use tool_search::{ToolRegistry, ToolSearchConfig, Tool, SelectedTool, ToolCall, ToolResult};
-pub use decs::{DecsOptimizer, DecsConfig, ReasoningChain, ReasoningMetrics, StopReason};
-pub use hull_kv_cache::{HullKVCache, Point2D, Attention2D};
-pub use llm_computer::{LlmComputer, LlmComputerConfig, CalmInstruction, CalmOp, VmState};
-pub use sampling::{sample_argmax, sample_temperature, sample_top_k, sample_top_p};
-pub use token_merging::{ToMeMerger, ToMeConfig, TokenSizes, cosine_sim};
 pub use matryoshka::ElasticRagStore;
-pub use paca::{PacaEngine, PacaConfig, ClusterMethod, ClusterAssignment};
-pub use episodic_memory::{EpisodicMemory, EpisodicMemoryConfig, Episode, EpisodeOutcome, ToolTrace, RetrievedEpisode, EpisodicMemoryStats};
-pub use diff_llm_computer::{DiffLlmComputer, DiffLlmComputerConfig, OpLogits, DiffMemoryBank, DiffProgramResult, DiffStepResult};
-pub use cognitive_pipeline::{CognitivePipeline, CognitivePipelineConfig, CognitiveGenerationResult, ToolExecutionResult, CalmResult};
-pub mod prescope;
+pub use paca::{ClusterAssignment, ClusterMethod, PacaConfig, PacaEngine};
+pub use prompt_templates::{ChatMessage, PromptTemplateRegistry, Role, TemplateFormat};
+pub use rag::{
+    cosine_similarity, Document, InContextLearner, RagConfig, RagStore, RetrievalMethod,
+    RetrievedDocument,
+};
+pub use sampling::{sample_argmax, sample_temperature, sample_top_k, sample_top_p};
+pub use token_merging::{cosine_sim, ToMeConfig, ToMeMerger, TokenSizes};
+pub use tool_search::{SelectedTool, Tool, ToolCall, ToolRegistry, ToolResult, ToolSearchConfig};
+pub use two_phase::{GenerationState, KVCache, Sampler, TwoPhaseConfig, TwoPhaseInference};
+pub mod adaptive_blocks;
 pub mod buddy_moe;
 pub mod compressed_kv;
 pub mod covo;
-pub mod skill_kb;
-pub mod fdal;
 pub mod elastic_expert;
+pub mod fdal;
 pub mod positional_uncertainty;
-pub mod adaptive_blocks;
+pub mod prescope;
+pub mod skill_kb;

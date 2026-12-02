@@ -1,10 +1,10 @@
-use std::sync::Arc;
-use wgpu::{
-    BufferDescriptor, BufferUsages, BindGroupLayoutEntry, BindingType, BufferBindingType,
-    Device, ShaderStages,
-};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    ShaderStages,
+};
 
 /// Prefill multi-head self-attention kernel.
 ///
@@ -249,7 +249,7 @@ impl PrefillAttnOp {
         });
 
         // Workgroup size is (16, 16); dispatch covers (seq_len, num_heads).
-        let wg_x = (seq_len  + 15) / 16;
+        let wg_x = (seq_len + 15) / 16;
         let wg_y = (num_heads + 15) / 16;
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -265,7 +265,9 @@ impl PrefillAttnOp {
 
         tracing::debug!(
             "PrefillAttnOp dispatched: seq_len={} num_heads={} head_dim={}",
-            seq_len, num_heads, head_dim
+            seq_len,
+            num_heads,
+            head_dim
         );
 
         Ok(())

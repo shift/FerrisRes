@@ -91,6 +91,14 @@ pub fn fertility(tokenizer_path: &Path, text_path: &Path) -> Result<FertilityRep
         .map_err(|e| anyhow::anyhow!("encode {}: {e}", text_path.display()))?;
     let tokens = encoding.len();
     let bytes = text.len();
-    let tokens_per_byte = if bytes == 0 { 0.0 } else { tokens as f64 / bytes as f64 };
-    Ok(FertilityReport { tokens, bytes, tokens_per_byte })
+    let tokens_per_byte = if bytes == 0 {
+        0.0
+    } else {
+        tokens as f64 / bytes as f64
+    };
+    Ok(FertilityReport {
+        tokens,
+        bytes,
+        tokens_per_byte,
+    })
 }

@@ -42,45 +42,47 @@ impl EntropyPredictor {
             patch_boundaries: vec![0],
         }
     }
-    
+
     /// Compute Shannon entropy of a probability distribution
     pub fn compute_entropy(&self, probabilities: &[f32]) -> f32 {
-        probabilities.iter()
+        probabilities
+            .iter()
             .filter(|&&p| p > 0.0)
             .map(|&p| -p * p.log2())
             .sum()
     }
-    
+
     /// Predict next patch boundary based on entropy
     pub fn predict_boundary(&mut self, token_probs: &[f32], current_pos: usize) -> usize {
         let entropy = self.compute_entropy(token_probs);
-        
+
         // Update running average
-        self.running_entropy = self.config.smoothing_factor * self.running_entropy 
+        self.running_entropy = self.config.smoothing_factor * self.running_entropy
             + (1.0 - self.config.smoothing_factor) * entropy;
-        
+
         // Start new patch if entropy crosses threshold
-        if self.running_entropy > self.config.entropy_threshold 
-            && current_pos - *self.patch_boundaries.last().unwrap() >= self.config.min_patch_size {
+        if self.running_entropy > self.config.entropy_threshold
+            && current_pos - *self.patch_boundaries.last().unwrap() >= self.config.min_patch_size
+        {
             self.patch_boundaries.push(current_pos);
         }
-        
+
         // Cap at max patch size
         let patch_size = current_pos - self.patch_boundaries.last().unwrap();
         if patch_size >= self.config.max_patch_size {
             self.patch_boundaries.push(current_pos);
         }
-        
+
         self.patch_boundaries.last().copied().unwrap_or(0)
     }
-    
+
     /// Reset predictor state
     pub fn reset(&mut self) {
         self.running_entropy = 0.0;
         self.patch_boundaries.clear();
         self.patch_boundaries.push(0);
     }
-    
+
     /// Get computed patch boundaries
     pub fn boundaries(&self) -> &[usize] {
         &self.patch_boundaries

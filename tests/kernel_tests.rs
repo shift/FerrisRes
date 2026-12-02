@@ -1,12 +1,11 @@
-use std::sync::Arc;
-use ferrisres::compute::{
-    GpuBuffer, WgpuCompute, MatMulOp, MatMulDoubleBufferOp, FusedPatchEmbedOp,
-    FlashDecodeOp, FlashDecodeTiledOp,
-    RmsNormOp, SoftmaxOp, ElementWiseOp, MoEGatingOp, MoEExpertOp,
-};
 use ferrisres::compute::kernels::moe::{MOE_DISPATCH_WGSL, MOE_GATHER_WGSL};
-use ferrisres::model::{BlockAttnResConfig, BlockAttnResLayer};
+use ferrisres::compute::{
+    ElementWiseOp, FlashDecodeOp, FlashDecodeTiledOp, FusedPatchEmbedOp, GpuBuffer,
+    MatMulDoubleBufferOp, MatMulOp, MoEExpertOp, MoEGatingOp, RmsNormOp, SoftmaxOp, WgpuCompute,
+};
 use ferrisres::inference::rag::{Document, ElasticRagStore, EmbedProfile};
+use ferrisres::model::{BlockAttnResConfig, BlockAttnResLayer};
+use std::sync::Arc;
 
 async fn create_test_compute() -> (WgpuCompute, Arc<wgpu::Device>, Arc<wgpu::Queue>) {
     let compute = WgpuCompute::new().await.unwrap();
@@ -20,7 +19,9 @@ fn create_filled_buffer(device: &wgpu::Device, data: &[f32]) -> GpuBuffer {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("test buffer"),
         size: bytes as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
     });
     buffer
@@ -35,17 +36,15 @@ fn create_output_buffer(device: &wgpu::Device, size: usize) -> GpuBuffer {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("test output"),
         size: size as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     GpuBuffer::from_existing(buffer, size)
 }
 
-fn read_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &GpuBuffer,
-) -> Vec<f32> {
+fn read_buffer(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &GpuBuffer) -> Vec<f32> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging"),
         size: buffer.size() as u64,
@@ -73,11 +72,7 @@ fn read_buffer(
     floats
 }
 
-fn read_buffer_u32(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buffer: &GpuBuffer,
-) -> Vec<u32> {
+fn read_buffer_u32(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &GpuBuffer) -> Vec<u32> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging u32"),
         size: buffer.size() as u64,
@@ -119,7 +114,9 @@ async fn test_matmul_2x2() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("matmul 2x2"),
     });
-    matmul.dispatch(&mut encoder, &a_buf, &b_buf, &c_buf, 2, 2, 2).unwrap();
+    matmul
+        .dispatch(&mut encoder, &a_buf, &b_buf, &c_buf, 2, 2, 2)
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &c_buf);
@@ -148,7 +145,9 @@ async fn test_matmul_non_square() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("matmul non-square"),
     });
-    matmul.dispatch(&mut encoder, &a_buf, &b_buf, &c_buf, 1, 2, 1).unwrap();
+    matmul
+        .dispatch(&mut encoder, &a_buf, &b_buf, &c_buf, 1, 2, 1)
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &c_buf);
@@ -173,7 +172,8 @@ async fn test_elementwise_add() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("ew add"),
     });
-    ew.dispatch_add(&mut encoder, &a_buf, &b_buf, &c_buf, 3).unwrap();
+    ew.dispatch_add(&mut encoder, &a_buf, &b_buf, &c_buf, 3)
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &c_buf);
@@ -200,7 +200,8 @@ async fn test_elementwise_scale() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("ew scale"),
     });
-    ew.dispatch_scale(&mut encoder, &a_buf, &c_buf, 0.5, 3).unwrap();
+    ew.dispatch_scale(&mut encoder, &a_buf, &c_buf, 0.5, 3)
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &c_buf);
@@ -227,7 +228,9 @@ async fn test_rmsnorm() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("rmsnorm"),
     });
-    rmsnorm.dispatch(&device, &queue, &mut encoder, &in_buf, &out_buf, 1, 2).unwrap();
+    rmsnorm
+        .dispatch(&device, &queue, &mut encoder, &in_buf, &out_buf, 1, 2)
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &out_buf);
@@ -262,7 +265,9 @@ async fn test_softmax() {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("softmax"),
     });
-    softmax.dispatch(&mut encoder, &in_buf, &out_buf, 1, 3).unwrap();
+    softmax
+        .dispatch(&mut encoder, &in_buf, &out_buf, 1, 3)
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &out_buf);
@@ -293,13 +298,26 @@ async fn test_moe_gating_top_k() {
     let hidden_dim: u32 = 0;
 
     let logits_buf = create_filled_buffer(&device, gate_logits);
-    let weights_buf = create_output_buffer(&device, num_experts as usize * std::mem::size_of::<f32>());
-    let indices_buf = create_output_buffer(&device, num_experts as usize * std::mem::size_of::<u32>());
+    let weights_buf =
+        create_output_buffer(&device, num_experts as usize * std::mem::size_of::<f32>());
+    let indices_buf =
+        create_output_buffer(&device, num_experts as usize * std::mem::size_of::<u32>());
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("moe gating top_k"),
     });
-    gating.dispatch_top_k(&mut encoder, &logits_buf, &weights_buf, &indices_buf, batch_size, num_experts, top_k, hidden_dim).unwrap();
+    gating
+        .dispatch_top_k(
+            &mut encoder,
+            &logits_buf,
+            &weights_buf,
+            &indices_buf,
+            batch_size,
+            num_experts,
+            top_k,
+            hidden_dim,
+        )
+        .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let result = read_buffer(&device, &queue, &weights_buf);
@@ -335,10 +353,46 @@ async fn test_moe_dispatch_top_k() {
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("MoE Dispatch BGL"),
         entries: &[
-            wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -363,8 +417,14 @@ async fn test_moe_dispatch_top_k() {
     let top_k: u32 = 2;
 
     let logits_buf = create_filled_buffer(&device, gate_logits);
-    let selected_buf = create_output_buffer(&device, (batch_size * top_k) as usize * std::mem::size_of::<u32>());
-    let weights_buf = create_output_buffer(&device, (batch_size * top_k) as usize * std::mem::size_of::<f32>());
+    let selected_buf = create_output_buffer(
+        &device,
+        (batch_size * top_k) as usize * std::mem::size_of::<u32>(),
+    );
+    let weights_buf = create_output_buffer(
+        &device,
+        (batch_size * top_k) as usize * std::mem::size_of::<f32>(),
+    );
 
     let params: [u32; 4] = [num_experts, top_k, batch_size, 0];
     let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -373,17 +433,32 @@ async fn test_moe_dispatch_top_k() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
     });
-    params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&params));
+    params_buf
+        .slice(..)
+        .get_mapped_range_mut()
+        .copy_from_slice(bytemuck::cast_slice(&params));
     params_buf.unmap();
 
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("MoE Dispatch BG"),
         layout: &bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: logits_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: selected_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: weights_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: logits_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: selected_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: weights_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: params_buf.as_entire_binding(),
+            },
         ],
     });
 
@@ -401,8 +476,16 @@ async fn test_moe_dispatch_top_k() {
     queue.submit(std::iter::once(encoder.finish()));
 
     let experts = read_buffer_u32(&device, &queue, &selected_buf);
-    assert_eq!(experts[0], 3, "moe dispatch: expected expert 3, got {}", experts[0]);
-    assert_eq!(experts[1], 1, "moe dispatch: expected expert 1, got {}", experts[1]);
+    assert_eq!(
+        experts[0], 3,
+        "moe dispatch: expected expert 3, got {}",
+        experts[0]
+    );
+    assert_eq!(
+        experts[1], 1,
+        "moe dispatch: expected expert 1, got {}",
+        experts[1]
+    );
 
     let weights = read_buffer(&device, &queue, &weights_buf);
     // After softmax over K=2 selected logits [0.9, 0.5]:
@@ -416,12 +499,14 @@ async fn test_moe_dispatch_top_k() {
     assert!(
         (weights[0] - expected_w0).abs() < 1e-3,
         "moe dispatch weight[0]: got {}, want {} (softmax-normalised)",
-        weights[0], expected_w0,
+        weights[0],
+        expected_w0,
     );
     assert!(
         (weights[1] - expected_w1).abs() < 1e-3,
         "moe dispatch weight[1]: got {}, want {} (softmax-normalised)",
-        weights[1], expected_w1,
+        weights[1],
+        expected_w1,
     );
 }
 
@@ -437,14 +522,86 @@ async fn test_moe_expert_gather() {
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("MoE Gather BGL"),
         entries: &[
-            wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -475,19 +632,25 @@ async fn test_moe_expert_gather() {
     let logits_buf = create_filled_buffer(&device, gate_logits);
     let input_buf = create_filled_buffer(&device, input);
 
-    let selected_buf = create_output_buffer(&device, (batch_size * top_k) as usize * std::mem::size_of::<u32>());
-    let weights_buf = create_output_buffer(&device, (batch_size * top_k) as usize * std::mem::size_of::<f32>());
-    let output_buf = create_output_buffer(&device, (batch_size * top_k * hidden_dim) as usize * std::mem::size_of::<f32>());
-    let scratch_buf = create_output_buffer(&device, (batch_size * top_k * intermediate_dim) as usize * std::mem::size_of::<f32>());
+    let selected_buf = create_output_buffer(
+        &device,
+        (batch_size * top_k) as usize * std::mem::size_of::<u32>(),
+    );
+    let weights_buf = create_output_buffer(
+        &device,
+        (batch_size * top_k) as usize * std::mem::size_of::<f32>(),
+    );
+    let output_buf = create_output_buffer(
+        &device,
+        (batch_size * top_k * hidden_dim) as usize * std::mem::size_of::<f32>(),
+    );
+    let scratch_buf = create_output_buffer(
+        &device,
+        (batch_size * top_k * intermediate_dim) as usize * std::mem::size_of::<f32>(),
+    );
 
-    let expert_up: &[f32] = &[
-        1.0, 0.0, 0.0, 1.0,
-        1.0, 0.0, 0.0, 1.0,
-    ];
-    let expert_down: &[f32] = &[
-        1.0, 0.0, 0.0, 1.0,
-        1.0, 0.0, 0.0, 1.0,
-    ];
+    let expert_up: &[f32] = &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
+    let expert_down: &[f32] = &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
     let up_buf = create_filled_buffer(&device, expert_up);
     let down_buf = create_filled_buffer(&device, expert_down);
 
@@ -498,7 +661,10 @@ async fn test_moe_expert_gather() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
     });
-    gather_params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&gather_params));
+    gather_params_buf
+        .slice(..)
+        .get_mapped_range_mut()
+        .copy_from_slice(bytemuck::cast_slice(&gather_params));
     gather_params_buf.unmap();
 
     let dispatch_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -509,10 +675,46 @@ async fn test_moe_expert_gather() {
     let dispatch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("MoE Dispatch BGL"),
         entries: &[
-            wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -538,17 +740,32 @@ async fn test_moe_expert_gather() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
     });
-    dispatch_params_buf.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&dispatch_params));
+    dispatch_params_buf
+        .slice(..)
+        .get_mapped_range_mut()
+        .copy_from_slice(bytemuck::cast_slice(&dispatch_params));
     dispatch_params_buf.unmap();
 
     let dispatch_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("MoE Dispatch BG"),
         layout: &dispatch_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: logits_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: selected_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: weights_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: dispatch_params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: logits_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: selected_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: weights_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: dispatch_params_buf.as_entire_binding(),
+            },
         ],
     });
 
@@ -556,14 +773,38 @@ async fn test_moe_expert_gather() {
         label: Some("MoE Gather BG"),
         layout: &bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: input_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: selected_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: weights_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: up_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: down_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: output_buf.buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: gather_params_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 7, resource: scratch_buf.buffer().as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: input_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: selected_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: weights_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: up_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: down_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: output_buf.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: gather_params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: scratch_buf.buffer().as_entire_binding(),
+            },
         ],
     });
 
@@ -671,8 +912,7 @@ async fn test_moe_small_num_experts() {
         (batch_size * top_k) as usize * std::mem::size_of::<f32>(),
     );
 
-    let moe_expert_op = MoEExpertOp::new(&device)
-        .expect("MoEExpertOp::new should succeed");
+    let moe_expert_op = MoEExpertOp::new(&device).expect("MoEExpertOp::new should succeed");
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("moe small num_experts"),
@@ -772,7 +1012,9 @@ fn reference_patch_embed(
     image: &[f32],
     weight: &[f32],
     bias: Option<&[f32]>,
-    h: u32, w: u32, c: u32,
+    h: u32,
+    w: u32,
+    c: u32,
     patch_size: u32,
     embed_dim: u32,
 ) -> Vec<f32> {
@@ -821,30 +1063,46 @@ async fn test_fused_patch_embed_matches_reference_no_bias() {
 
     // Small image: 8×8 RGB, patch_size=4, embed_dim=8
     let (h, w, c, p, d) = (8u32, 8u32, 3u32, 4u32, 8u32);
-    let n_patches = (h / p) * (w / p);             // 2×2 = 4
-    let k_size    = (p * p * c) as usize;           // 4*4*3 = 48
-    let d_size    = d as usize;
+    let n_patches = (h / p) * (w / p); // 2×2 = 4
+    let k_size = (p * p * c) as usize; // 4*4*3 = 48
+    let d_size = d as usize;
 
     // Deterministic image: pixel at (y,x,ch) = (y*w + x)*c + ch as f32 * 0.01
     let mut image = vec![0.0f32; (h * w * c) as usize];
-    for i in 0..image.len() { image[i] = i as f32 * 0.01; }
+    for i in 0..image.len() {
+        image[i] = i as f32 * 0.01;
+    }
 
     // Random-ish weight: w[k,d] = (k*d_size + d) as f32 * 0.001
     let mut weight = vec![0.0f32; k_size * d_size];
-    for i in 0..weight.len() { weight[i] = i as f32 * 0.001; }
+    for i in 0..weight.len() {
+        weight[i] = i as f32 * 0.001;
+    }
 
     let expected = reference_patch_embed(&image, &weight, None, h, w, c, p, d);
 
     // GPU buffers
     let img_buf = create_filled_buffer(&device, &image);
-    let w_buf   = create_filled_buffer(&device, &weight);
+    let w_buf = create_filled_buffer(&device, &weight);
     let out_buf = create_output_buffer(&device, (n_patches * d) as usize * 4);
 
     let op = FusedPatchEmbedOp::new(&device, &queue);
-    let mut encoder = device.create_command_encoder(
-        &wgpu::CommandEncoderDescriptor { label: Some("fused_patch_test") }
-    );
-    op.dispatch(&mut encoder, &img_buf, &w_buf, None, &out_buf, h, w, c, p, d).unwrap();
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("fused_patch_test"),
+    });
+    op.dispatch(
+        &mut encoder,
+        &img_buf,
+        &w_buf,
+        None,
+        &out_buf,
+        h,
+        w,
+        c,
+        p,
+        d,
+    )
+    .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let actual = read_buffer(&device, &queue, &out_buf);
@@ -853,7 +1111,10 @@ async fn test_fused_patch_embed_matches_reference_no_bias() {
     for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
         assert!(
             (a - e).abs() < 1e-3,
-            "fused_patch_embed mismatch at index {}: got {} expected {}", i, a, e
+            "fused_patch_embed mismatch at index {}: got {} expected {}",
+            i,
+            a,
+            e
         );
     }
 }
@@ -864,32 +1125,47 @@ async fn test_fused_patch_embed_matches_reference_with_bias() {
 
     let (h, w, c, p, d) = (8u32, 8u32, 1u32, 4u32, 4u32);
     let n_patches = (h / p) * (w / p);
-    let k_size    = (p * p * c) as usize;
-    let d_size    = d as usize;
+    let k_size = (p * p * c) as usize;
+    let d_size = d as usize;
 
-    let image  = vec![1.0f32; (h * w * c) as usize];
+    let image = vec![1.0f32; (h * w * c) as usize];
     let weight = vec![0.5f32; k_size * d_size];
-    let bias   = vec![0.25f32; d_size];
+    let bias = vec![0.25f32; d_size];
 
     let expected = reference_patch_embed(&image, &weight, Some(&bias), h, w, c, p, d);
 
-    let img_buf  = create_filled_buffer(&device, &image);
-    let w_buf    = create_filled_buffer(&device, &weight);
-    let b_buf    = create_filled_buffer(&device, &bias);
-    let out_buf  = create_output_buffer(&device, (n_patches * d) as usize * 4);
+    let img_buf = create_filled_buffer(&device, &image);
+    let w_buf = create_filled_buffer(&device, &weight);
+    let b_buf = create_filled_buffer(&device, &bias);
+    let out_buf = create_output_buffer(&device, (n_patches * d) as usize * 4);
 
     let op = FusedPatchEmbedOp::new(&device, &queue);
-    let mut encoder = device.create_command_encoder(
-        &wgpu::CommandEncoderDescriptor { label: Some("fused_patch_bias_test") }
-    );
-    op.dispatch(&mut encoder, &img_buf, &w_buf, Some(&b_buf), &out_buf, h, w, c, p, d).unwrap();
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("fused_patch_bias_test"),
+    });
+    op.dispatch(
+        &mut encoder,
+        &img_buf,
+        &w_buf,
+        Some(&b_buf),
+        &out_buf,
+        h,
+        w,
+        c,
+        p,
+        d,
+    )
+    .unwrap();
     queue.submit(std::iter::once(encoder.finish()));
 
     let actual = read_buffer(&device, &queue, &out_buf);
     for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
         assert!(
             (a - e).abs() < 1e-3,
-            "fused_patch_embed(bias) mismatch at {}: got {} expected {}", i, a, e
+            "fused_patch_embed(bias) mismatch at {}: got {} expected {}",
+            i,
+            a,
+            e
         );
     }
 }
@@ -897,10 +1173,11 @@ async fn test_fused_patch_embed_matches_reference_with_bias() {
 #[tokio::test]
 async fn test_fused_patch_embed_output_byte_size() {
     // Static helper — no GPU needed.
-    assert_eq!(FusedPatchEmbedOp::output_byte_size(224, 224, 16, 768),
-               (14 * 14 * 768 * 4));   // 196 patches × 768 × 4 bytes
-    assert_eq!(FusedPatchEmbedOp::output_byte_size(8, 8, 4, 8),
-               (4 * 8 * 4));           // (2×2) patches × 8 dims × 4 bytes
+    assert_eq!(
+        FusedPatchEmbedOp::output_byte_size(224, 224, 16, 768),
+        (14 * 14 * 768 * 4)
+    ); // 196 patches × 768 × 4 bytes
+    assert_eq!(FusedPatchEmbedOp::output_byte_size(8, 8, 4, 8), (4 * 8 * 4)); // (2×2) patches × 8 dims × 4 bytes
 }
 
 // =============================================================================
@@ -913,7 +1190,9 @@ fn matmul_ref(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     for i in 0..m {
         for j in 0..n {
             let mut acc = 0.0f32;
-            for l in 0..k { acc += a[i * k + l] * b[l * n + j]; }
+            for l in 0..k {
+                acc += a[i * k + l] * b[l * n + j];
+            }
             c[i * n + j] = acc;
         }
     }
@@ -924,8 +1203,8 @@ fn matmul_ref(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 async fn test_matmul_double_buf_2x2() {
     let (_, device, queue) = create_test_compute().await;
 
-    let a = vec![1.0f32, 2.0, 3.0, 4.0];  // 2×2
-    let b = vec![5.0f32, 6.0, 7.0, 8.0];  // 2×2
+    let a = vec![1.0f32, 2.0, 3.0, 4.0]; // 2×2
+    let b = vec![5.0f32, 6.0, 7.0, 8.0]; // 2×2
     let expected = matmul_ref(&a, &b, 2, 2, 2);
 
     let a_buf = create_filled_buffer(&device, &a);
@@ -933,15 +1212,22 @@ async fn test_matmul_double_buf_2x2() {
     let c_buf = create_output_buffer(&device, 4 * 4);
 
     let op = MatMulDoubleBufferOp::new(&device, &queue);
-    let mut enc = device.create_command_encoder(
-        &wgpu::CommandEncoderDescriptor { label: Some("mm_db_2x2") }
-    );
-    op.dispatch(&mut enc, &a_buf, &b_buf, &c_buf, 2, 2, 2).unwrap();
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("mm_db_2x2"),
+    });
+    op.dispatch(&mut enc, &a_buf, &b_buf, &c_buf, 2, 2, 2)
+        .unwrap();
     queue.submit(std::iter::once(enc.finish()));
 
     let actual = read_buffer(&device, &queue, &c_buf);
     for (i, (a, e)) in actual[..4].iter().zip(expected.iter()).enumerate() {
-        assert!((a - e).abs() < 1e-4, "mm_db[{}]: got {} expected {}", i, a, e);
+        assert!(
+            (a - e).abs() < 1e-4,
+            "mm_db[{}]: got {} expected {}",
+            i,
+            a,
+            e
+        );
     }
 }
 
@@ -954,21 +1240,29 @@ async fn test_matmul_double_buf_matches_single_buf_32x64x32() {
     let a: Vec<f32> = (0..m * k).map(|i| i as f32 * 0.001).collect();
     let b: Vec<f32> = (0..k * n).map(|i| i as f32 * 0.001).collect();
 
-    let a_buf  = create_filled_buffer(&device, &a);
-    let b_buf  = create_filled_buffer(&device, &b);
+    let a_buf = create_filled_buffer(&device, &a);
+    let b_buf = create_filled_buffer(&device, &b);
     let c1_buf = create_output_buffer(&device, m * n * 4);
     let c2_buf = create_output_buffer(&device, m * n * 4);
 
     let single = MatMulOp::new(&device, &queue);
     let double = MatMulDoubleBufferOp::new(&device, &queue);
 
-    let mut enc = device.create_command_encoder(
-        &wgpu::CommandEncoderDescriptor { label: Some("mm_compare") }
-    );
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("mm_compare"),
+    });
     // Explicit naive path: `MatMulOp::dispatch` now selects the 32x32 kernel
     // for this shape, which would make this a double-vs-double comparison.
-    single.dispatch_naive(&mut enc, &a_buf, &b_buf, &c1_buf, m as u32, k as u32, n as u32).unwrap();
-    double.dispatch(&mut enc, &a_buf, &b_buf, &c2_buf, m as u32, k as u32, n as u32).unwrap();
+    single
+        .dispatch_naive(
+            &mut enc, &a_buf, &b_buf, &c1_buf, m as u32, k as u32, n as u32,
+        )
+        .unwrap();
+    double
+        .dispatch(
+            &mut enc, &a_buf, &b_buf, &c2_buf, m as u32, k as u32, n as u32,
+        )
+        .unwrap();
     queue.submit(std::iter::once(enc.finish()));
 
     let r1 = read_buffer(&device, &queue, &c1_buf);
@@ -977,7 +1271,10 @@ async fn test_matmul_double_buf_matches_single_buf_32x64x32() {
     for (i, (a, b)) in r1.iter().zip(r2.iter()).enumerate() {
         assert!(
             (a - b).abs() < 1e-3,
-            "mm_double_buf vs single_buf mismatch at [{}]: {} vs {}", i, a, b
+            "mm_double_buf vs single_buf mismatch at [{}]: {} vs {}",
+            i,
+            a,
+            b
         );
     }
 }
@@ -1022,13 +1319,23 @@ async fn test_matmul_selected_kernel_matches_naive_and_cpu() {
         let selected_buf = create_output_buffer(&device, m * n * 4);
         let naive_buf = create_output_buffer(&device, m * n * 4);
 
-        let mut enc = device.create_command_encoder(
-            &wgpu::CommandEncoderDescriptor { label: Some("mm_selected_vs_naive") },
-        );
-        op.dispatch(&mut enc, &a_buf, &b_buf, &selected_buf, m as u32, k as u32, n as u32)
-            .unwrap();
-        op.dispatch_naive(&mut enc, &a_buf, &b_buf, &naive_buf, m as u32, k as u32, n as u32)
-            .unwrap();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mm_selected_vs_naive"),
+        });
+        op.dispatch(
+            &mut enc,
+            &a_buf,
+            &b_buf,
+            &selected_buf,
+            m as u32,
+            k as u32,
+            n as u32,
+        )
+        .unwrap();
+        op.dispatch_naive(
+            &mut enc, &a_buf, &b_buf, &naive_buf, m as u32, k as u32, n as u32,
+        )
+        .unwrap();
         queue.submit(std::iter::once(enc.finish()));
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 
@@ -1063,16 +1370,18 @@ async fn test_matmul_selected_kernel_matches_naive_and_cpu() {
 // ElasticRagStore tests (task d7a18c03)
 // =============================================================================
 
-fn embed(vals: &[f32]) -> Vec<f32> { vals.to_vec() }
+fn embed(vals: &[f32]) -> Vec<f32> {
+    vals.to_vec()
+}
 
 #[test]
 fn test_elastic_rag_profile_query_dims() {
     assert_eq!(EmbedProfile::Integrated.query_dim(768), 64);
-    assert_eq!(EmbedProfile::LowEnd.query_dim(768),     128);
-    assert_eq!(EmbedProfile::MidRange.query_dim(768),   256);
-    assert_eq!(EmbedProfile::HighEnd.query_dim(768),    768);
+    assert_eq!(EmbedProfile::LowEnd.query_dim(768), 128);
+    assert_eq!(EmbedProfile::MidRange.query_dim(768), 256);
+    assert_eq!(EmbedProfile::HighEnd.query_dim(768), 768);
     // Clamp to d_max
-    assert_eq!(EmbedProfile::Integrated.query_dim(32),  32);
+    assert_eq!(EmbedProfile::Integrated.query_dim(32), 32);
 }
 
 #[test]
@@ -1150,13 +1459,14 @@ use ferrisres::compute::kernels::tome_merge::bipartite_match;
 
 /// CPU reference: single-query attention with causal mask (all positions visible).
 fn flash_decode_ref(
-    query:     &[f32],   // [num_heads, head_dim]
+    query: &[f32],       // [num_heads, head_dim]
     key_cache: &[f32],   // [seq_len, num_heads, head_dim]
-    value_cache:&[f32],  // [seq_len, num_heads, head_dim]
+    value_cache: &[f32], // [seq_len, num_heads, head_dim]
     seq_len: usize,
     num_heads: usize,
     head_dim: usize,
-) -> Vec<f32> {           // [num_heads, head_dim]
+) -> Vec<f32> {
+    // [num_heads, head_dim]
     let scale = 1.0 / (head_dim as f32).sqrt();
     let mut output = vec![0.0f32; num_heads * head_dim];
 
@@ -1167,7 +1477,9 @@ fn flash_decode_ref(
         for s in 0..seq_len {
             let k_base = s * num_heads * head_dim + h * head_dim;
             let mut dot = 0.0f32;
-            for d in 0..head_dim { dot += query[q_base + d] * key_cache[k_base + d]; }
+            for d in 0..head_dim {
+                dot += query[q_base + d] * key_cache[k_base + d];
+            }
             max_score = max_score.max(dot * scale);
         }
         // Pass 2: weighted sum
@@ -1176,14 +1488,20 @@ fn flash_decode_ref(
         for s in 0..seq_len {
             let k_base = s * num_heads * head_dim + h * head_dim;
             let mut dot = 0.0f32;
-            for d in 0..head_dim { dot += query[q_base + d] * key_cache[k_base + d]; }
+            for d in 0..head_dim {
+                dot += query[q_base + d] * key_cache[k_base + d];
+            }
             let weight = (dot * scale - max_score).exp();
             sum_exp += weight;
             let v_base = s * num_heads * head_dim + h * head_dim;
-            for d in 0..head_dim { acc[d] += weight * value_cache[v_base + d]; }
+            for d in 0..head_dim {
+                acc[d] += weight * value_cache[v_base + d];
+            }
         }
         let inv = 1.0 / sum_exp;
-        for d in 0..head_dim { output[h * head_dim + d] = acc[d] * inv; }
+        for d in 0..head_dim {
+            output[h * head_dim + d] = acc[d] * inv;
+        }
     }
     output
 }
@@ -1199,13 +1517,23 @@ async fn test_flash_decode_tiled_matches_reference() {
     let mut query = vec![0.0f32; (num_heads * head_dim) as usize];
     let mut kc = vec![0.0f32; (seq_len * num_heads * head_dim) as usize];
     let mut vc = vec![0.0f32; (seq_len * num_heads * head_dim) as usize];
-    for i in 0..query.len()  { query[i] = (i as f32 * 0.1).sin(); }
-    for i in 0..kc.len()     { kc[i]    = (i as f32 * 0.05).cos(); }
-    for i in 0..vc.len()     { vc[i]    = (i as f32 * 0.07).sin(); }
+    for i in 0..query.len() {
+        query[i] = (i as f32 * 0.1).sin();
+    }
+    for i in 0..kc.len() {
+        kc[i] = (i as f32 * 0.05).cos();
+    }
+    for i in 0..vc.len() {
+        vc[i] = (i as f32 * 0.07).sin();
+    }
 
     let expected = flash_decode_ref(
-        &query, &kc, &vc,
-        seq_len as usize, num_heads as usize, head_dim as usize,
+        &query,
+        &kc,
+        &vc,
+        seq_len as usize,
+        num_heads as usize,
+        head_dim as usize,
     );
 
     let q_buf = create_filled_buffer(&device, &query);
@@ -1214,10 +1542,13 @@ async fn test_flash_decode_tiled_matches_reference() {
     let o_buf = create_output_buffer(&device, (num_heads * head_dim) as usize * 4);
 
     let op = FlashDecodeTiledOp::new(&device, &queue).unwrap();
-    let mut enc = device.create_command_encoder(
-        &wgpu::CommandEncoderDescriptor { label: Some("tiled_decode_test") }
-    );
-    op.dispatch(&mut enc, &q_buf, &k_buf, &v_buf, &o_buf, seq_len, num_heads, head_dim, 4).unwrap();
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tiled_decode_test"),
+    });
+    op.dispatch(
+        &mut enc, &q_buf, &k_buf, &v_buf, &o_buf, seq_len, num_heads, head_dim, 4,
+    )
+    .unwrap();
     queue.submit(std::iter::once(enc.finish()));
 
     let actual = read_buffer(&device, &queue, &o_buf);
@@ -1225,7 +1556,10 @@ async fn test_flash_decode_tiled_matches_reference() {
     for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
         assert!(
             (a - e).abs() < 1e-3,
-            "tiled_decode mismatch [{}]: got {} expected {}", i, a, e
+            "tiled_decode mismatch [{}]: got {} expected {}",
+            i,
+            a,
+            e
         );
     }
 }
@@ -1241,9 +1575,15 @@ async fn test_flash_decode_tiled_vs_original() {
     let mut query = vec![0.0f32; (num_heads * head_dim) as usize];
     let mut kc = vec![0.0f32; (seq_len * num_heads * head_dim) as usize];
     let mut vc = vec![0.0f32; (seq_len * num_heads * head_dim) as usize];
-    for i in 0..query.len()  { query[i] = (i as f32 * 0.11).sin(); }
-    for i in 0..kc.len()     { kc[i]    = (i as f32 * 0.03).cos(); }
-    for i in 0..vc.len()     { vc[i]    = (i as f32 * 0.09).sin(); }
+    for i in 0..query.len() {
+        query[i] = (i as f32 * 0.11).sin();
+    }
+    for i in 0..kc.len() {
+        kc[i] = (i as f32 * 0.03).cos();
+    }
+    for i in 0..vc.len() {
+        vc[i] = (i as f32 * 0.09).sin();
+    }
 
     let q_buf = create_filled_buffer(&device, &query);
     let k_buf = create_filled_buffer(&device, &kc);
@@ -1254,11 +1594,18 @@ async fn test_flash_decode_tiled_vs_original() {
     let orig = FlashDecodeOp::new(&device, &queue).unwrap();
     let tiled = FlashDecodeTiledOp::new(&device, &queue).unwrap();
 
-    let mut enc = device.create_command_encoder(
-        &wgpu::CommandEncoderDescriptor { label: Some("decode_compare") }
-    );
-    orig.dispatch(&mut enc, &q_buf, &k_buf, &v_buf, &o1, seq_len, num_heads, head_dim).unwrap();
-    tiled.dispatch(&mut enc, &q_buf, &k_buf, &v_buf, &o2, seq_len, num_heads, head_dim, 4).unwrap();
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("decode_compare"),
+    });
+    orig.dispatch(
+        &mut enc, &q_buf, &k_buf, &v_buf, &o1, seq_len, num_heads, head_dim,
+    )
+    .unwrap();
+    tiled
+        .dispatch(
+            &mut enc, &q_buf, &k_buf, &v_buf, &o2, seq_len, num_heads, head_dim, 4,
+        )
+        .unwrap();
     queue.submit(std::iter::once(enc.finish()));
 
     let r1 = read_buffer(&device, &queue, &o1);
@@ -1267,7 +1614,10 @@ async fn test_flash_decode_tiled_vs_original() {
     for (i, (a, b)) in r1.iter().zip(r2.iter()).enumerate() {
         assert!(
             (a - b).abs() < 1e-3,
-            "tiled vs original mismatch [{}]: {} vs {}", i, a, b
+            "tiled vs original mismatch [{}]: {} vs {}",
+            i,
+            a,
+            b
         );
     }
 }
@@ -1276,17 +1626,16 @@ async fn test_flash_decode_tiled_vs_original() {
 // ToMe bipartite matching tests (task c9e2d541)
 // =============================================================================
 
-
 #[test]
 fn test_bipartite_match_merge_count() {
     // 8 tokens, merge top 2 pairs → 6 output tokens
     let keys: Vec<f32> = vec![
-        1.0, 0.0,  // token 0
-        0.9, 0.1,  // token 1 (similar to 0)
-        0.0, 1.0,  // token 2
-        0.1, 0.9,  // token 3 (similar to 2)
-        1.0, 1.0,  // token 4
-        0.5, 0.5,  // token 5
+        1.0, 0.0, // token 0
+        0.9, 0.1, // token 1 (similar to 0)
+        0.0, 1.0, // token 2
+        0.1, 0.9, // token 3 (similar to 2)
+        1.0, 1.0, // token 4
+        0.5, 0.5, // token 5
         -1.0, 0.0, // token 6
         0.0, -1.0, // token 7
     ];
@@ -1303,24 +1652,27 @@ fn test_bipartite_match_no_merge() {
     assert_eq!(result.n_out, 4);
     // All tokens should be copies (pair_a == pair_b)
     for i in 0..4 {
-        assert_eq!(result.pair_a[i], result.pair_b[i], "token {} should be unmerged", i);
+        assert_eq!(
+            result.pair_a[i], result.pair_b[i],
+            "token {} should be unmerged",
+            i
+        );
     }
 }
 
 #[test]
 fn test_bipartite_match_similar_tokens_merged() {
     // Two identical pairs: (0,1) and (2,3)
-    let keys: Vec<f32> = vec![
-        1.0, 0.0,
-        1.0, 0.0,
-        0.0, 1.0,
-        0.0, 1.0,
-    ];
+    let keys: Vec<f32> = vec![1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0];
     let result = bipartite_match(&keys, 4, 2, 2);
     assert_eq!(result.n_out, 2, "should merge 2 pairs from 4 tokens");
     // Check that the merged pairs have different source indices
-    let merged_count = result.pair_a.iter().zip(result.pair_b.iter())
-        .filter(|(a, b)| a != b).count();
+    let merged_count = result
+        .pair_a
+        .iter()
+        .zip(result.pair_b.iter())
+        .filter(|(a, b)| a != b)
+        .count();
     assert_eq!(merged_count, 2, "both outputs should be merged pairs");
 }
 

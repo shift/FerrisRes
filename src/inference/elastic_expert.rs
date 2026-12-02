@@ -240,9 +240,9 @@ mod tests {
     fn test_elastic_top_k_batch() {
         // 3 tokens, 4 experts
         let logits = vec![
-            0.1f32, 0.5, 0.3, 0.8,  // token 0
-            0.9, 0.2, 0.1, 0.3,     // token 1
-            0.4, 0.4, 0.4, 0.4,     // token 2 (tie)
+            0.1f32, 0.5, 0.3, 0.8, // token 0
+            0.9, 0.2, 0.1, 0.3, // token 1
+            0.4, 0.4, 0.4, 0.4, // token 2 (tie)
         ];
         let config = ElasticMoEConfig::full();
         let (selected, weights) = elastic_top_k_batch(&logits, 3, 4, &config);
@@ -252,7 +252,12 @@ mod tests {
         // Each pair should sum to ~1.0
         for t in 0..3 {
             let sum: f32 = weights[t * 2..t * 2 + 2].iter().sum();
-            assert!((sum - 1.0).abs() < 1e-5, "Token {} weights don't sum to 1.0: {}", t, sum);
+            assert!(
+                (sum - 1.0).abs() < 1e-5,
+                "Token {} weights don't sum to 1.0: {}",
+                t,
+                sum
+            );
         }
     }
 
@@ -261,7 +266,11 @@ mod tests {
         let full = ElasticMoEConfig::full();
         let minimal = ElasticMoEConfig::minimal();
         let savings = compute_savings(&minimal, &full);
-        assert!((savings - 0.5).abs() < 1e-5, "Expected 50% savings, got {}", savings);
+        assert!(
+            (savings - 0.5).abs() < 1e-5,
+            "Expected 50% savings, got {}",
+            savings
+        );
     }
 
     #[test]

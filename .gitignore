@@ -24,3 +24,7 @@ papers_research/raw/*.pdf
 *.checkpoint.bin
 *.loss_curve.csv
 training_data.txt
+
+# Python bytecode (never commit notebook/Kaggle caches)
+__pycache__/
+*.pyc

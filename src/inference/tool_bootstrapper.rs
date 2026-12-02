@@ -13,8 +13,8 @@
 //!   - Level limit: max 3
 //!   - Divergence detection: rolling quality per level
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -103,7 +103,11 @@ pub struct EmaTracker {
 
 impl EmaTracker {
     pub fn new(alpha: f32) -> Self {
-        Self { value: 0.5, alpha, samples: 0 }
+        Self {
+            value: 0.5,
+            alpha,
+            samples: 0,
+        }
     }
 
     pub fn update(&mut self, value: f32) {
@@ -251,7 +255,10 @@ impl ToolBootstrapper {
         // Check that constituent tools exist
         for step in &plan_template {
             if !self.registry.contains_key(&step.tool_name) {
-                return Err(format!("Constituent tool '{}' not found in registry", step.tool_name));
+                return Err(format!(
+                    "Constituent tool '{}' not found in registry",
+                    step.tool_name
+                ));
             }
         }
 
@@ -290,7 +297,10 @@ impl ToolBootstrapper {
 
         // Monotonicity check: composed must be >= best constituent - delta
         if !constituent_qualities.is_empty() {
-            let best_constituent = constituent_qualities.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let best_constituent = constituent_qualities
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
             if quality < best_constituent - self.config.min_quality_delta {
                 return Err(format!(
                     "Monotonicity violation: quality {:.3} < best constituent {:.3} - {:.3}",
@@ -324,7 +334,10 @@ impl ToolBootstrapper {
         self.active_version.insert(tool.name.clone(), version);
 
         // Update level quality tracker
-        let tracker = self.level_quality.entry(tool.level as u32).or_insert_with(|| EmaTracker::new(0.2));
+        let tracker = self
+            .level_quality
+            .entry(tool.level as u32)
+            .or_insert_with(|| EmaTracker::new(0.2));
         tracker.update(quality);
 
         Ok(())
@@ -387,7 +400,10 @@ impl ToolBootstrapper {
                         lower_level_quality: lq,
                         message: format!(
                             "Level {} quality ({:.3}) significantly below level {} ({:.3})",
-                            level, cq, level - 1, lq
+                            level,
+                            cq,
+                            level - 1,
+                            lq
                         ),
                     });
                 }
@@ -412,7 +428,8 @@ impl ToolBootstrapper {
                     }
                     // Update quality with EMA
                     let alpha = 0.2;
-                    version.quality = alpha * (success as u32 as f32) + (1.0 - alpha) * version.quality;
+                    version.quality =
+                        alpha * (success as u32 as f32) + (1.0 - alpha) * version.quality;
 
                     // Auto-rollback if quality drops too much
                     if version.quality < 0.3 && version.success_count + version.failure_count >= 5 {
@@ -427,7 +444,10 @@ impl ToolBootstrapper {
     pub fn tool_quality(&self, tool_name: &str) -> Option<f32> {
         let &v = self.active_version.get(tool_name)?;
         let versions = self.registry.get(tool_name)?;
-        versions.iter().find(|ver| ver.version == v).map(|ver| ver.quality)
+        versions
+            .iter()
+            .find(|ver| ver.version == v)
+            .map(|ver| ver.quality)
     }
 
     // -----------------------------------------------------------------------
@@ -445,7 +465,8 @@ impl ToolBootstrapper {
                     }
                 }
                 // Roll back to previous
-                self.active_version.insert(tool_name.to_string(), current_v - 1);
+                self.active_version
+                    .insert(tool_name.to_string(), current_v - 1);
                 return true;
             }
         }
@@ -459,14 +480,19 @@ impl ToolBootstrapper {
 
     /// Get all versions for a tool.
     pub fn tool_versions(&self, tool_name: &str) -> Vec<&ToolVersion> {
-        self.registry.get(tool_name).map(|v| v.iter().collect()).unwrap_or_default()
+        self.registry
+            .get(tool_name)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default()
     }
 
     /// Check if a tool is quarantined.
     pub fn is_quarantined(&self, tool_name: &str) -> bool {
         if let Some(&v) = self.active_version.get(tool_name) {
             if let Some(versions) = self.registry.get(tool_name) {
-                return versions.iter().any(|ver| ver.version == v && ver.quarantined);
+                return versions
+                    .iter()
+                    .any(|ver| ver.version == v && ver.quarantined);
             }
         }
         false
@@ -526,14 +552,19 @@ mod tests {
         let mut bs = ToolBootstrapper::with_defaults();
         bs.register_host_tool("host_tool", "A host tool");
 
-        let tool = bs.compose(
-            "composed_1",
-            "Composed tool",
-            vec![PlanStepDef { tool_name: "host_tool".into(), arg_template: "x".into() }],
-            vec![],
-            0,
-            CompositionLevel::Composed,
-        ).unwrap();
+        let tool = bs
+            .compose(
+                "composed_1",
+                "Composed tool",
+                vec![PlanStepDef {
+                    tool_name: "host_tool".into(),
+                    arg_template: "x".into(),
+                }],
+                vec![],
+                0,
+                CompositionLevel::Composed,
+            )
+            .unwrap();
 
         assert_eq!(tool.name, "composed_1");
         assert_eq!(tool.level, CompositionLevel::Composed);
@@ -554,7 +585,10 @@ mod tests {
         let result = bs.compose(
             "bad_composed",
             "Uses nonexistent tool",
-            vec![PlanStepDef { tool_name: "nonexistent".into(), arg_template: "x".into() }],
+            vec![PlanStepDef {
+                tool_name: "nonexistent".into(),
+                arg_template: "x".into(),
+            }],
             vec![],
             0,
             CompositionLevel::Composed,
@@ -603,18 +637,25 @@ mod tests {
             bs.compose(
                 &format!("tool_{}", i),
                 "desc",
-                vec![PlanStepDef { tool_name: "h".into(), arg_template: "x".into() }],
+                vec![PlanStepDef {
+                    tool_name: "h".into(),
+                    arg_template: "x".into(),
+                }],
                 vec![],
                 0,
                 CompositionLevel::Composed,
-            ).unwrap();
+            )
+            .unwrap();
         }
 
         // Third should fail
         let result = bs.compose(
             "tool_2",
             "desc",
-            vec![PlanStepDef { tool_name: "h".into(), arg_template: "x".into() }],
+            vec![PlanStepDef {
+                tool_name: "h".into(),
+                arg_template: "x".into(),
+            }],
             vec![],
             0,
             CompositionLevel::Composed,
@@ -633,7 +674,10 @@ mod tests {
         let result = bs.compose(
             "meta_tool",
             "desc",
-            vec![PlanStepDef { tool_name: "h".into(), arg_template: "x".into() }],
+            vec![PlanStepDef {
+                tool_name: "h".into(),
+                arg_template: "x".into(),
+            }],
             vec![],
             0,
             CompositionLevel::Meta, // level 3 > max 2
@@ -727,7 +771,8 @@ mod tests {
 
         for i in 0..5 {
             let t = make_composed("capped_tool", CompositionLevel::ModelCreated);
-            bs.register_composed(t, 0.5 + (i as f32 * 0.1), &[]).unwrap();
+            bs.register_composed(t, 0.5 + (i as f32 * 0.1), &[])
+                .unwrap();
         }
 
         // Should have at most 3 versions (old ones pruned)
@@ -810,8 +855,30 @@ mod tests {
         let mut bs = ToolBootstrapper::with_defaults();
         bs.register_host_tool("h", "desc");
 
-        bs.compose("c1", "d", vec![PlanStepDef { tool_name: "h".into(), arg_template: "x".into() }], vec![], 0, CompositionLevel::Composed).unwrap();
-        bs.compose("c2", "d", vec![PlanStepDef { tool_name: "h".into(), arg_template: "x".into() }], vec![], 0, CompositionLevel::Composed).unwrap();
+        bs.compose(
+            "c1",
+            "d",
+            vec![PlanStepDef {
+                tool_name: "h".into(),
+                arg_template: "x".into(),
+            }],
+            vec![],
+            0,
+            CompositionLevel::Composed,
+        )
+        .unwrap();
+        bs.compose(
+            "c2",
+            "d",
+            vec![PlanStepDef {
+                tool_name: "h".into(),
+                arg_template: "x".into(),
+            }],
+            vec![],
+            0,
+            CompositionLevel::Composed,
+        )
+        .unwrap();
 
         assert_eq!(bs.session_composition_count(), 2);
     }

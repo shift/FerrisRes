@@ -1,7 +1,10 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 const ELEMENTWISE_WGSL: &str = r#"
 struct EW { param: u32, grid_x: u32, _a: u32, _b: u32 }
@@ -87,11 +90,18 @@ pub struct ElementWiseOp {
     mul_bind_group_layout: wgpu::BindGroupLayout,
     device: Arc<Device>,
     queue: Arc<Queue>,
+    params_pool: crate::compute::params_pool::ParamsPool,
 }
 
 impl ElementWiseOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
-        tracing::debug!(event = "creating_elementwiseop_compute_pipelines", "Creating ElementWiseOp compute pipelines");
+        tracing::debug!(
+            event = "creating_elementwiseop_compute_pipelines",
+            "Creating ElementWiseOp compute pipelines"
+        );
+        crate::compute::profile::init(device);
+        let params_pool = crate::compute::params_pool::ParamsPool::new(device, queue, 16, 4096)
+            .expect("elementwise params pool");
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ElementWise Shader"),
@@ -142,10 +152,16 @@ impl ElementWiseOp {
             count: None,
         };
 
-        let add_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ElementWise Add Bind Group Layout"),
-            entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone(), uniform_entry.clone()],
-        });
+        let add_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ElementWise Add Bind Group Layout"),
+                entries: &[
+                    read_entry.clone(),
+                    read_entry_b.clone(),
+                    rw_entry.clone(),
+                    uniform_entry.clone(),
+                ],
+            });
 
         let add_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ElementWise Add Pipeline Layout"),
@@ -162,16 +178,18 @@ impl ElementWiseOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        let scale_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ElementWise Scale Bind Group Layout"),
-            entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
-        });
+        let scale_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ElementWise Scale Bind Group Layout"),
+                entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
+            });
 
-        let scale_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ElementWise Scale Pipeline Layout"),
-            bind_group_layouts: &[Some(&scale_bind_group_layout)],
-            immediate_size: 0,
-        });
+        let scale_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ElementWise Scale Pipeline Layout"),
+                bind_group_layouts: &[Some(&scale_bind_group_layout)],
+                immediate_size: 0,
+            });
 
         let scale_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("ElementWise Scale Pipeline"),
@@ -182,10 +200,11 @@ impl ElementWiseOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        let copy_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ElementWise Copy Bind Group Layout"),
-            entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
-        });
+        let copy_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ElementWise Copy Bind Group Layout"),
+                entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
+            });
 
         let copy_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ElementWise Copy Pipeline Layout"),
@@ -202,10 +221,11 @@ impl ElementWiseOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        let relu_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ElementWise ReLU Bind Group Layout"),
-            entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
-        });
+        let relu_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ElementWise ReLU Bind Group Layout"),
+                entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
+            });
 
         let relu_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ElementWise ReLU Pipeline Layout"),
@@ -223,10 +243,11 @@ impl ElementWiseOp {
         });
 
         // GELU pipeline uses same BGL as ReLU (a + c bindings)
-        let gelu_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ElementWise GELU BGL"),
-            entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
-        });
+        let gelu_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ElementWise GELU BGL"),
+                entries: &[read_entry.clone(), rw_entry.clone(), uniform_entry.clone()],
+            });
 
         let gelu_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ElementWise GELU Pipeline Layout"),
@@ -244,10 +265,16 @@ impl ElementWiseOp {
         });
 
         // Multiply pipeline uses a + b + c bindings (same as add)
-        let mul_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ElementWise Mul BGL"),
-            entries: &[read_entry.clone(), read_entry_b.clone(), rw_entry.clone(), uniform_entry.clone()],
-        });
+        let mul_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ElementWise Mul BGL"),
+                entries: &[
+                    read_entry.clone(),
+                    read_entry_b.clone(),
+                    rw_entry.clone(),
+                    uniform_entry.clone(),
+                ],
+            });
 
         let mul_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ElementWise Mul Pipeline Layout"),
@@ -264,7 +291,10 @@ impl ElementWiseOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::debug!(event = "elementwiseop_pipelines_created_successfully", "ElementWiseOp pipelines created successfully");
+        tracing::debug!(
+            event = "elementwiseop_pipelines_created_successfully",
+            "ElementWiseOp pipelines created successfully"
+        );
 
         Self {
             add_pipeline,
@@ -281,13 +311,14 @@ impl ElementWiseOp {
             mul_bind_group_layout,
             device: Arc::clone(device),
             queue: Arc::clone(queue),
+            params_pool,
         }
     }
 
     /// Uniform params shared by every elementwise entry point: the op's own
     /// scalar (`param`) and the fast grid dimension the shader uses to flatten
     /// the 2D dispatch back into one element index.
-    fn params(&self, param: u32, grid_x: u32, label: &str) -> wgpu::Buffer {
+    fn params(&self, param: u32, grid_x: u32, _label: &str) -> wgpu::Buffer {
         let data = [
             param.to_le_bytes(),
             grid_x.to_le_bytes(),
@@ -295,14 +326,7 @@ impl ElementWiseOp {
             0u32.to_le_bytes(),
         ]
         .concat();
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some(label),
-            size: 16,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, &data);
-        buffer
+        self.params_pool.write(&data).buffer().clone()
     }
 
     pub fn dispatch_add(
@@ -315,27 +339,35 @@ impl ElementWiseOp {
     ) -> Result<()> {
         let same_buf = std::ptr::eq(a.buffer() as *const _, c.buffer() as *const _);
         if same_buf {
-            let tmp = GpuBuffer::new(
-                &self.device,
-                c.size(),
-                Some("ew_add_tmp"),
-            )?;
+            let tmp = GpuBuffer::new(&self.device, c.size(), Some("ew_add_tmp"))?;
             self.dispatch_add_impl(encoder, a, b, &tmp, numel)?;
             let workgroup_count = (numel + 255) / 256;
             let (gx, gy) = grid(workgroup_count);
             let params_buffer = self.params(0, gx, "ElementWise Add Copy Params");
-            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ElementWise Add Copy Pass"),
-                timestamp_writes: None,
-            });
+            let mut cp =
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ElementWise Add Copy Pass"),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("ew_add_tmp", (0, 0, 0), false),
+                    ),
+                });
             cp.set_pipeline(&self.copy_pipeline);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ElementWise Add Copy BG"),
                 layout: &self.copy_bind_group_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: tmp.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: c.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tmp.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: c.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: params_buffer.as_entire_binding(),
+                    },
                 ],
             });
             cp.set_bind_group(0, &bg, &[]);
@@ -371,7 +403,10 @@ impl ElementWiseOp {
 
         tracing::debug!(
             "ElementWiseOp::dispatch_add numel={} stride={} workgroups={}x{}",
-            numel, stride, gx, gy
+            numel,
+            stride,
+            gx,
+            gy
         );
 
         let params_buffer = self.params(stride, gx, "ElementWise Add Params");
@@ -401,7 +436,11 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Add Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "ew_add",
+                (0, 0, 0),
+                false,
+            )),
         });
 
         pass.set_pipeline(&self.add_pipeline);
@@ -423,27 +462,35 @@ impl ElementWiseOp {
     ) -> Result<()> {
         let same_buf = std::ptr::eq(a.buffer() as *const _, c.buffer() as *const _);
         if same_buf {
-            let tmp = GpuBuffer::new(
-                &self.device,
-                c.size(),
-                Some("ew_scale_tmp"),
-            )?;
+            let tmp = GpuBuffer::new(&self.device, c.size(), Some("ew_scale_tmp"))?;
             self.dispatch_scale_impl(encoder, a, &tmp, scale, numel)?;
             let workgroup_count = (numel + 255) / 256;
             let (gx, gy) = grid(workgroup_count);
             let params_buffer = self.params(0, gx, "ElementWise Scale Copy Params");
-            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ElementWise Scale Copy Pass"),
-                timestamp_writes: None,
-            });
+            let mut cp =
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ElementWise Scale Copy Pass"),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("ew_scale_tmp", (0, 0, 0), false),
+                    ),
+                });
             cp.set_pipeline(&self.copy_pipeline);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ElementWise Scale Copy BG"),
                 layout: &self.copy_bind_group_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: tmp.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: c.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tmp.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: c.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: params_buffer.as_entire_binding(),
+                    },
                 ],
             });
             cp.set_bind_group(0, &bg, &[]);
@@ -467,7 +514,10 @@ impl ElementWiseOp {
 
         tracing::debug!(
             "ElementWiseOp::dispatch_scale numel={} scale={} workgroups={}x{}",
-            numel, scale, gx, gy
+            numel,
+            scale,
+            gx,
+            gy
         );
 
         let params_buffer = self.params(scale.to_bits(), gx, "ElementWise Scale Params");
@@ -493,7 +543,11 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Scale Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "ew_scale",
+                (0, 0, 0),
+                false,
+            )),
         });
 
         pass.set_pipeline(&self.scale_pipeline);
@@ -517,7 +571,9 @@ impl ElementWiseOp {
 
         tracing::debug!(
             "ElementWiseOp::dispatch_copy numel={} workgroups={}x{}",
-            numel, gx, gy
+            numel,
+            gx,
+            gy
         );
 
         let params_buffer = self.params(0, gx, "ElementWise Copy Params");
@@ -542,7 +598,11 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Copy Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "ew_copy",
+                (0, 0, 0),
+                false,
+            )),
         });
 
         pass.set_pipeline(&self.copy_pipeline);
@@ -566,32 +626,42 @@ impl ElementWiseOp {
 
         tracing::debug!(
             "ElementWiseOp::dispatch_relu numel={} workgroups={}x{}",
-            numel, gx, gy
+            numel,
+            gx,
+            gy
         );
 
         // wgpu forbids binding the same buffer as both read-only and read-write
         // in the same dispatch scope. When in-place (a == c), use a temporary.
         let same_buf = std::ptr::eq(a.buffer() as *const _, c.buffer() as *const _);
         if same_buf {
-            let tmp = GpuBuffer::new(
-                &self.device,
-                c.size(),
-                Some("ew_relu_tmp"),
-            )?;
+            let tmp = GpuBuffer::new(&self.device, c.size(), Some("ew_relu_tmp"))?;
             self.dispatch_relu_impl(encoder, a, &tmp, numel)?;
             let params_buffer = self.params(0, gx, "ElementWise ReLU Copy Params");
-            let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ElementWise ReLU Copy Pass"),
-                timestamp_writes: None,
-            });
+            let mut cp =
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ElementWise ReLU Copy Pass"),
+                    timestamp_writes: crate::compute::profile::writes(
+                        crate::compute::profile::begin("ew_relu_tmp", (0, 0, 0), false),
+                    ),
+                });
             cp.set_pipeline(&self.copy_pipeline);
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ElementWise ReLU Copy BG"),
                 layout: &self.copy_bind_group_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: tmp.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: c.buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tmp.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: c.buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: params_buffer.as_entire_binding(),
+                    },
                 ],
             });
             cp.set_bind_group(0, &bg, &[]);
@@ -633,7 +703,11 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise ReLU Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "ew_relu",
+                (0, 0, 0),
+                false,
+            )),
         });
 
         pass.set_pipeline(&self.relu_pipeline);
@@ -677,7 +751,11 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise GELU Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "ew_gelu",
+                (0, 0, 0),
+                false,
+            )),
         });
 
         pass.set_pipeline(&self.gelu_pipeline);
@@ -726,7 +804,11 @@ impl ElementWiseOp {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ElementWise Mul Compute Pass"),
-            timestamp_writes: None,
+            timestamp_writes: crate::compute::profile::writes(crate::compute::profile::begin(
+                "ew_mul",
+                (0, 0, 0),
+                false,
+            )),
         });
 
         pass.set_pipeline(&self.mul_pipeline);

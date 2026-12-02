@@ -154,9 +154,11 @@ impl DiffMemoryBank {
     pub fn new(memory_size: usize, memory_dim: usize) -> Self {
         // Initialize memory with small random values
         let memory = (0..memory_size)
-            .map(|_| (0..memory_dim)
-                .map(|_| (rand::random::<f32>() - 0.5) * 0.01)
-                .collect())
+            .map(|_| {
+                (0..memory_dim)
+                    .map(|_| (rand::random::<f32>() - 0.5) * 0.01)
+                    .collect()
+            })
             .collect();
 
         Self {
@@ -325,7 +327,11 @@ impl DiffLlmComputer {
 
         // 2. Decode operation (for Compute type)
         let op_probs = gumbel_softmax(&logits.op_logits, self.current_temperature);
-        let op_idx = if self.config.use_ste { argmax(&op_probs) } else { weighted_sample(&op_probs) };
+        let op_idx = if self.config.use_ste {
+            argmax(&op_probs)
+        } else {
+            weighted_sample(&op_probs)
+        };
 
         // 3. Decode registers
         let reg_a_probs = gumbel_softmax(&logits.reg_a_logits, self.current_temperature);
@@ -404,7 +410,13 @@ impl DiffLlmComputer {
 
         // Execute using soft registers (continuous)
         let output = match &step.instruction {
-            CalmInstruction::Compute { op, a_reg, b_reg, output_reg, .. } => {
+            CalmInstruction::Compute {
+                op,
+                a_reg,
+                b_reg,
+                output_reg,
+                ..
+            } => {
                 let a = self.soft_read(*a_reg);
                 let b = self.soft_read(*b_reg);
                 // Differentiable op approximation
@@ -412,7 +424,10 @@ impl DiffLlmComputer {
                 self.soft_write(*output_reg, result);
                 result
             }
-            CalmInstruction::Move { input_reg, output_reg } => {
+            CalmInstruction::Move {
+                input_reg,
+                output_reg,
+            } => {
                 let val = self.soft_read(*input_reg);
                 self.soft_write(*output_reg, val);
                 val
@@ -422,7 +437,11 @@ impl DiffLlmComputer {
                 self.soft_write(*output_reg, v);
                 v
             }
-            CalmInstruction::LookUp { key_reg, output_reg, .. } => {
+            CalmInstruction::LookUp {
+                key_reg,
+                output_reg,
+                ..
+            } => {
                 let key = self.soft_read(*key_reg);
                 // Use soft read from memory bank
                 let query = vec![key; self.config.memory_dim];
@@ -431,7 +450,10 @@ impl DiffLlmComputer {
                 self.soft_write(*output_reg, val);
                 val
             }
-            CalmInstruction::Append { addr_reg, value_reg } => {
+            CalmInstruction::Append {
+                addr_reg,
+                value_reg,
+            } => {
                 let addr = self.soft_read(*addr_reg) as usize;
                 let val = self.soft_read(*value_reg);
                 if addr < self.config.memory_dim {
@@ -486,21 +508,31 @@ impl DiffLlmComputer {
     ///   1. Entropy regularization (don't collapse to one op)
     ///   2. Program length regularization (prefer shorter programs)
     ///   3. Convergence (output should stabilize)
-    pub fn auxiliary_loss(step_results: &[DiffStepResult], target_output: f32, actual_output: f32) -> f32 {
+    pub fn auxiliary_loss(
+        step_results: &[DiffStepResult],
+        target_output: f32,
+        actual_output: f32,
+    ) -> f32 {
         // 1. MSE loss on output
         let output_loss = (actual_output - target_output).powi(2);
 
         // 2. Entropy regularization: encourage exploration
         let mut entropy_loss = 0.0f32;
         for step in step_results {
-            let entropy = -step.instruction_type_probs.iter()
+            let entropy = -step
+                .instruction_type_probs
+                .iter()
                 .filter(|&&p| p > 1e-8)
                 .map(|&p| p * p.ln())
                 .sum::<f32>();
             // We want to maximize entropy (minimize negative entropy)
             entropy_loss -= entropy;
         }
-        let avg_entropy_reg = if step_results.is_empty() { 0.0 } else { entropy_loss / step_results.len() as f32 };
+        let avg_entropy_reg = if step_results.is_empty() {
+            0.0
+        } else {
+            entropy_loss / step_results.len() as f32
+        };
 
         // 3. Length regularization
         let length_loss = step_results.len() as f32 * 0.01;
@@ -510,7 +542,10 @@ impl DiffLlmComputer {
 
     /// Soft read from register file.
     fn soft_read(&self, reg: u32) -> f32 {
-        self.soft_registers.get(reg as usize).copied().unwrap_or(0.0)
+        self.soft_registers
+            .get(reg as usize)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Soft write to register file.
@@ -603,13 +638,14 @@ fn gumbel_softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     }
 
     // Add Gumbel noise
-    let noisy: Vec<f32> = logits.iter()
-        .map(|&l| l + sample_gumbel())
-        .collect();
+    let noisy: Vec<f32> = logits.iter().map(|&l| l + sample_gumbel()).collect();
 
     // Softmax with temperature
     let max_val = noisy.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = noisy.iter().map(|&x| ((x - max_val) / temperature).exp()).collect();
+    let exps: Vec<f32> = noisy
+        .iter()
+        .map(|&x| ((x - max_val) / temperature).exp())
+        .collect();
     let sum: f32 = exps.iter().sum();
 
     if sum < 1e-8 {
@@ -632,7 +668,8 @@ fn sample_gumbel() -> f32 {
 // ---------------------------------------------------------------------------
 
 fn argmax(v: &[f32]) -> usize {
-    v.iter().enumerate()
+    v.iter()
+        .enumerate()
         .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
         .unwrap_or(0)
@@ -693,10 +730,18 @@ fn diff_op_execute(op: &CalmOp, a: f32, b: f32) -> f32 {
         CalmOp::Sub => a - b,
         CalmOp::Mul => a * b,
         CalmOp::Div => {
-            if b.abs() < 1e-8 { 0.0 } else { a / b }
+            if b.abs() < 1e-8 {
+                0.0
+            } else {
+                a / b
+            }
         }
         CalmOp::Mod => {
-            if b.abs() < 1e-8 { 0.0 } else { a - b * (a / b).floor() }
+            if b.abs() < 1e-8 {
+                0.0
+            } else {
+                a - b * (a / b).floor()
+            }
         }
         // Sigmoid relaxation for comparisons
         CalmOp::Eq => sigmoid(10.0 * (1.0 - (a - b).abs())),
@@ -706,7 +751,7 @@ fn diff_op_execute(op: &CalmOp, a: f32, b: f32) -> f32 {
         // Bitwise: approximated as soft versions
         CalmOp::And => a * b / (a.abs().max(b.abs()) + 1e-8), // Soft AND
         CalmOp::Or => a + b - a * b / (a.abs().max(b.abs()) + 1e-8), // Soft OR
-        CalmOp::Xor => (a - b).abs(), // Soft XOR
+        CalmOp::Xor => (a - b).abs(),                         // Soft XOR
         CalmOp::Shl => a * (2.0_f32.powf(b)),
         CalmOp::Shr => a / (2.0_f32.powf(b) + 1e-8),
     }
@@ -744,8 +789,15 @@ mod tests {
 
         assert_eq!(probs.len(), 4);
         let sum: f32 = probs.iter().sum();
-        assert!((sum - 1.0).abs() < 0.01, "Probs should sum to 1, got {}", sum);
-        assert!(probs.iter().all(|&p| p >= 0.0), "All probs should be non-negative");
+        assert!(
+            (sum - 1.0).abs() < 0.01,
+            "Probs should sum to 1, got {}",
+            sum
+        );
+        assert!(
+            probs.iter().all(|&p| p >= 0.0),
+            "All probs should be non-negative"
+        );
     }
 
     #[test]
@@ -753,7 +805,11 @@ mod tests {
         let logits = vec![0.0, 0.0, 10.0, 0.0]; // Strong preference for index 2
         let probs = gumbel_softmax(&logits, 0.01); // Very low temperature
 
-        assert!(probs[2] > 0.99, "Low temperature should be nearly one-hot, got {}", probs[2]);
+        assert!(
+            probs[2] > 0.99,
+            "Low temperature should be nearly one-hot, got {}",
+            probs[2]
+        );
     }
 
     #[test]
@@ -763,7 +819,11 @@ mod tests {
 
         // Should be roughly uniform
         for &p in &probs {
-            assert!((p - 0.25).abs() < 0.1, "High temperature should be uniform, got {}", p);
+            assert!(
+                (p - 0.25).abs() < 0.1,
+                "High temperature should be uniform, got {}",
+                p
+            );
         }
     }
 
@@ -786,7 +846,13 @@ mod tests {
         logits.reg_out_logits[2] = 5.0;
 
         let result = computer.decode_step(&logits);
-        assert!(matches!(result.instruction, CalmInstruction::Compute { op: CalmOp::Add, .. }));
+        assert!(matches!(
+            result.instruction,
+            CalmInstruction::Compute {
+                op: CalmOp::Add,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -836,7 +902,10 @@ mod tests {
         let result = bank.read(&key, 0);
         // Should retrieve something close to the written value
         // (may not be exact due to soft addressing)
-        assert!(result.last().copied().unwrap_or(0.0) > 0.0, "Read should return non-zero");
+        assert!(
+            result.last().copied().unwrap_or(0.0) > 0.0,
+            "Read should return non-zero"
+        );
     }
 
     #[test]
@@ -862,10 +931,18 @@ mod tests {
     fn test_diff_op_execute_comparisons() {
         // Sigmoid relaxation
         let eq_result = diff_op_execute(&CalmOp::Eq, 5.0, 5.0);
-        assert!(eq_result > 0.9, "Equal values should give high sigmoid, got {}", eq_result);
+        assert!(
+            eq_result > 0.9,
+            "Equal values should give high sigmoid, got {}",
+            eq_result
+        );
 
         let lt_result = diff_op_execute(&CalmOp::Lt, 3.0, 5.0);
-        assert!(lt_result > 0.9, "3 < 5 should give high sigmoid, got {}", lt_result);
+        assert!(
+            lt_result > 0.9,
+            "3 < 5 should give high sigmoid, got {}",
+            lt_result
+        );
     }
 
     #[test]
@@ -967,7 +1044,10 @@ mod tests {
         ]);
 
         assert_eq!(result.len(), 4);
-        assert!(matches!(result.instructions.last(), Some(CalmInstruction::Halt)));
+        assert!(matches!(
+            result.instructions.last(),
+            Some(CalmInstruction::Halt)
+        ));
     }
 
     #[test]

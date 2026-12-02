@@ -122,7 +122,10 @@ impl SmilesState {
     /// Check if state is consistent (all rings closed, no negative capacities).
     pub fn is_valid(&self) -> bool {
         self.open_rings.is_empty()
-            && self.atom_capacities.iter().all(|&c| c > 0 || self.atom_capacities.len() <= 1)
+            && self
+                .atom_capacities
+                .iter()
+                .all(|&c| c > 0 || self.atom_capacities.len() <= 1)
     }
 
     /// Get max valence for an element symbol.
@@ -228,7 +231,9 @@ impl ChemicalValidator {
 }
 
 impl Default for ChemicalValidator {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScientificOracle for ChemicalValidator {
@@ -254,14 +259,18 @@ impl ScientificOracle for ChemicalValidator {
             } else if idx == 21 {
                 state.branch_depth += 1;
             } else if idx == 22 {
-                if state.branch_depth == 0 { return false; }
+                if state.branch_depth == 0 {
+                    return false;
+                }
                 state.branch_depth -= 1;
             }
         }
         state.is_valid() && !state.atom_capacities.is_empty()
     }
 
-    fn name(&self) -> &str { "ChemicalValidator" }
+    fn name(&self) -> &str {
+        "ChemicalValidator"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -281,20 +290,28 @@ pub struct MeshHeadConfig {
 
 impl Default for MeshHeadConfig {
     fn default() -> Self {
-        Self { grid_resolution: 32, iso_value: 0.0, hidden_dim: 256 }
+        Self {
+            grid_resolution: 32,
+            iso_value: 0.0,
+            hidden_dim: 256,
+        }
     }
 }
 
 /// A 3D vertex in a mesh.
 #[derive(Debug, Clone, Copy)]
 pub struct Vertex {
-    pub x: f32, pub y: f32, pub z: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
 }
 
 /// A triangle face (3 vertex indices).
 #[derive(Debug, Clone, Copy)]
 pub struct Triangle {
-    pub v0: usize, pub v1: usize, pub v2: usize,
+    pub v0: usize,
+    pub v1: usize,
+    pub v2: usize,
 }
 
 /// A generated 3D mesh.
@@ -306,7 +323,10 @@ pub struct Mesh {
 
 impl Mesh {
     pub fn new() -> Self {
-        Self { vertices: Vec::new(), triangles: Vec::new() }
+        Self {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+        }
     }
 
     /// Export to Wavefront .obj format.
@@ -323,9 +343,13 @@ impl Mesh {
     }
 
     /// Number of vertices.
-    pub fn num_vertices(&self) -> usize { self.vertices.len() }
+    pub fn num_vertices(&self) -> usize {
+        self.vertices.len()
+    }
     /// Number of triangles.
-    pub fn num_triangles(&self) -> usize { self.triangles.len() }
+    pub fn num_triangles(&self) -> usize {
+        self.triangles.len()
+    }
 }
 
 /// Marching Cubes extraction from an SDF grid.
@@ -339,7 +363,10 @@ pub struct MarchingCubes {
 
 impl MarchingCubes {
     pub fn new(grid_resolution: usize, iso_value: f32) -> Self {
-        Self { grid_resolution, iso_value }
+        Self {
+            grid_resolution,
+            iso_value,
+        }
     }
 
     /// Extract mesh from an SDF grid.
@@ -350,16 +377,17 @@ impl MarchingCubes {
         let iso = self.iso_value;
         let mut mesh = Mesh::new();
 
-        if sdf.len() < res * res * res { return mesh; }
+        if sdf.len() < res * res * res {
+            return mesh;
+        }
 
         // Iterate over all cubes in the grid
         for z in 0..(res - 1) {
             for y in 0..(res - 1) {
                 for x in 0..(res - 1) {
                     // Get 8 corner values
-                    let idx = |x: usize, y: usize, z: usize| -> usize {
-                        z * res * res + y * res + x
-                    };
+                    let idx =
+                        |x: usize, y: usize, z: usize| -> usize { z * res * res + y * res + x };
 
                     let corners = [
                         sdf[idx(x, y, z)],
@@ -381,14 +409,14 @@ impl MarchingCubes {
                     }
 
                     // Skip empty cubes
-                    if cube_index == 0 || cube_index == 255 { continue; }
+                    if cube_index == 0 || cube_index == 255 {
+                        continue;
+                    }
 
                     // Edge table lookup (simplified: for each active edge,
                     // interpolate and add triangle)
                     // Using a simplified approach with basic triangulation
-                    let edge_vertices = self.interpolate_edges(
-                        x, y, z, res, &corners, iso,
-                    );
+                    let edge_vertices = self.interpolate_edges(x, y, z, res, &corners, iso);
 
                     // Add triangles based on cube_index (simplified)
                     // Full implementation would use the 256-entry lookup table
@@ -402,32 +430,39 @@ impl MarchingCubes {
 
     /// Interpolate edge crossings for a cube.
     fn interpolate_edges(
-        &self, x: usize, y: usize, z: usize, _res: usize,
-        corners: &[f32; 8], iso: f32,
+        &self,
+        x: usize,
+        y: usize,
+        z: usize,
+        _res: usize,
+        corners: &[f32; 8],
+        iso: f32,
     ) -> [Option<Vertex>; 12] {
         let xf = x as f32;
         let yf = y as f32;
         let zf = z as f32;
 
         let interp = |v1: f32, v2: f32, p1: f32, p2: f32| -> f32 {
-            if (v2 - v1).abs() < 1e-10 { return p1; }
+            if (v2 - v1).abs() < 1e-10 {
+                return p1;
+            }
             p1 + (iso - v1) / (v2 - v1) * (p2 - p1)
         };
 
         // 12 edges of a cube, each connecting two vertices
         let edge_pairs: [(usize, usize, f32, f32, f32, f32, f32, f32); 12] = [
-            (0,1, xf, yf, zf, xf+1.0, yf, zf),     // edge 0
-            (1,2, xf+1.0, yf, zf, xf+1.0, yf+1.0, zf), // edge 1
-            (2,3, xf+1.0, yf+1.0, zf, xf, yf+1.0, zf), // edge 2
-            (3,0, xf, yf+1.0, zf, xf, yf, zf),        // edge 3
-            (4,5, xf, yf, zf+1.0, xf+1.0, yf, zf+1.0), // edge 4
-            (5,6, xf+1.0, yf, zf+1.0, xf+1.0, yf+1.0, zf+1.0), // edge 5
-            (6,7, xf+1.0, yf+1.0, zf+1.0, xf, yf+1.0, zf+1.0), // edge 6
-            (7,4, xf, yf+1.0, zf+1.0, xf, yf, zf+1.0), // edge 7
-            (0,4, xf, yf, zf, xf, yf, zf+1.0),        // edge 8
-            (1,5, xf+1.0, yf, zf, xf+1.0, yf, zf+1.0), // edge 9
-            (2,6, xf+1.0, yf+1.0, zf, xf+1.0, yf+1.0, zf+1.0), // edge 10
-            (3,7, xf, yf+1.0, zf, xf, yf+1.0, zf+1.0), // edge 11
+            (0, 1, xf, yf, zf, xf + 1.0, yf, zf),             // edge 0
+            (1, 2, xf + 1.0, yf, zf, xf + 1.0, yf + 1.0, zf), // edge 1
+            (2, 3, xf + 1.0, yf + 1.0, zf, xf, yf + 1.0, zf), // edge 2
+            (3, 0, xf, yf + 1.0, zf, xf, yf, zf),             // edge 3
+            (4, 5, xf, yf, zf + 1.0, xf + 1.0, yf, zf + 1.0), // edge 4
+            (5, 6, xf + 1.0, yf, zf + 1.0, xf + 1.0, yf + 1.0, zf + 1.0), // edge 5
+            (6, 7, xf + 1.0, yf + 1.0, zf + 1.0, xf, yf + 1.0, zf + 1.0), // edge 6
+            (7, 4, xf, yf + 1.0, zf + 1.0, xf, yf, zf + 1.0), // edge 7
+            (0, 4, xf, yf, zf, xf, yf, zf + 1.0),             // edge 8
+            (1, 5, xf + 1.0, yf, zf, xf + 1.0, yf, zf + 1.0), // edge 9
+            (2, 6, xf + 1.0, yf + 1.0, zf, xf + 1.0, yf + 1.0, zf + 1.0), // edge 10
+            (3, 7, xf, yf + 1.0, zf, xf, yf + 1.0, zf + 1.0), // edge 11
         ];
 
         let mut result = [None; 12];
@@ -447,10 +482,15 @@ impl MarchingCubes {
 
     /// Add triangles for a cube configuration (simplified).
     fn add_triangles_for_cube(
-        &self, _cube_index: u32, edges: &[Option<Vertex>; 12], mesh: &mut Mesh,
+        &self,
+        _cube_index: u32,
+        edges: &[Option<Vertex>; 12],
+        mesh: &mut Mesh,
     ) {
         // Simplified: for each pair of edge crossings, add a triangle
-        let active_edges: Vec<(usize, Vertex)> = edges.iter().enumerate()
+        let active_edges: Vec<(usize, Vertex)> = edges
+            .iter()
+            .enumerate()
             .filter_map(|(i, v)| v.map(|v| (i, v)))
             .collect();
 
@@ -489,16 +529,22 @@ impl GCodeCommand {
     /// Follows Klipper's regex pattern: split on uppercase letters.
     pub fn parse(line: &str) -> Option<Self> {
         let line = line.split(';').next()?.trim();
-        if line.is_empty() { return None; }
+        if line.is_empty() {
+            return None;
+        }
 
         // Extract command (first letter + number)
         let line = line.trim();
         let cmd_char = line.chars().next()?.to_ascii_uppercase();
-        if !cmd_char.is_ascii_alphabetic() { return None; }
+        if !cmd_char.is_ascii_alphabetic() {
+            return None;
+        }
 
         let rest = &line[1..];
         let cmd_num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if cmd_num.is_empty() { return None; }
+        if cmd_num.is_empty() {
+            return None;
+        }
 
         let command = format!("{}{}", cmd_char, cmd_num);
 
@@ -520,7 +566,9 @@ impl GCodeCommand {
                 current_param = ch.to_ascii_uppercase().to_string();
                 in_val = false;
             } else if ch == ' ' || ch == '\t' {
-                if !current_val.is_empty() { in_val = false; }
+                if !current_val.is_empty() {
+                    in_val = false;
+                }
             } else {
                 current_val.push(ch);
                 in_val = true;
@@ -538,7 +586,9 @@ impl GCodeCommand {
 
     /// Get a parameter value by name.
     pub fn get_param(&self, name: &str) -> Option<f32> {
-        params_iter(&self.params).find(|(n, _)| *n == name).map(|(_, v)| v)
+        params_iter(&self.params)
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v)
     }
 }
 
@@ -571,13 +621,25 @@ impl MachineEnvelope {
             ],
             max_feed_rate: 15000.0,
             allowed_g_commands: vec![
-                "G0".into(), "G1".into(), "G2".into(), "G3".into(),
-                "G4".into(), "G28".into(), "G90".into(), "G91".into(),
+                "G0".into(),
+                "G1".into(),
+                "G2".into(),
+                "G3".into(),
+                "G4".into(),
+                "G28".into(),
+                "G90".into(),
+                "G91".into(),
                 "G92".into(),
             ],
             allowed_m_commands: vec![
-                "M3".into(), "M5".into(), "M104".into(), "M106".into(),
-                "M107".into(), "M109".into(), "M140".into(), "M190".into(),
+                "M3".into(),
+                "M5".into(),
+                "M104".into(),
+                "M106".into(),
+                "M107".into(),
+                "M109".into(),
+                "M140".into(),
+                "M190".into(),
             ],
         }
     }
@@ -595,8 +657,7 @@ impl GCodeValidator {
 
     /// Parse and validate a G-Code program (one line at a time).
     pub fn validate_line(&self, line: &str) -> Result<GCodeCommand, String> {
-        let cmd = GCodeCommand::parse(line)
-            .ok_or_else(|| format!("Failed to parse: {}", line))?;
+        let cmd = GCodeCommand::parse(line).ok_or_else(|| format!("Failed to parse: {}", line))?;
 
         // Check command is allowed
         if cmd.command.starts_with('G') {
@@ -614,20 +675,28 @@ impl GCodeValidator {
         // Check feed rate
         if let Some(f) = cmd.get_param("F") {
             if f < 0.0 || f > self.envelope.max_feed_rate {
-                return Err(format!("Feed rate {} exceeds max {}", f, self.envelope.max_feed_rate));
+                return Err(format!(
+                    "Feed rate {} exceeds max {}",
+                    f, self.envelope.max_feed_rate
+                ));
             }
         }
 
         // Check axis bounds
         for axis_idx in 0..self.envelope.axis_limits.len() {
             let axis_name = match axis_idx {
-                0 => "X", 1 => "Y", 2 => "Z", 3 => "E", _ => continue,
+                0 => "X",
+                1 => "Y",
+                2 => "Z",
+                3 => "E",
+                _ => continue,
             };
             if let Some(val) = cmd.get_param(axis_name) {
                 let (min, max) = self.envelope.axis_limits[axis_idx];
                 if val < min || val > max {
                     return Err(format!(
-                        "{}={} outside bounds [{}, {}]", axis_name, val, min, max
+                        "{}={} outside bounds [{}, {}]",
+                        axis_name, val, min, max
                     ));
                 }
             }
@@ -646,14 +715,18 @@ impl GCodeValidator {
 
     /// Validate an entire G-Code program.
     pub fn validate_program(&self, program: &str) -> Vec<Result<GCodeCommand, String>> {
-        program.lines().map(|line| self.validate_line(line)).collect()
+        program
+            .lines()
+            .map(|line| self.validate_line(line))
+            .collect()
     }
 }
 
 impl ScientificOracle for GCodeValidator {
     fn validate_sequence(&self, tokens: &[u32]) -> bool {
         // Treat tokens as byte values of a G-Code string
-        let s: String = tokens.iter()
+        let s: String = tokens
+            .iter()
             .filter_map(|&t| if t < 128 { Some(t as u8 as char) } else { None })
             .collect();
         s.lines().all(|line| {
@@ -662,7 +735,9 @@ impl ScientificOracle for GCodeValidator {
         })
     }
 
-    fn name(&self) -> &str { "GCodeValidator" }
+    fn name(&self) -> &str {
+        "GCodeValidator"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -693,9 +768,7 @@ const COMMAND_TOKENS: &[&str] = &[
     "G0", "G1", "G2", "G3", "G4", "G28", "G90", "G91", "G92", "M3",
 ];
 
-const AXIS_TOKENS: &[&str] = &[
-    "X", "Y", "Z", "E", "F", "I", "J", "S",
-];
+const AXIS_TOKENS: &[&str] = &["X", "Y", "Z", "E", "F", "I", "J", "S"];
 
 /// Decode a single token ID to its string fragment.
 pub fn gcode_token_decode(token_id: u32) -> &'static str {
@@ -724,8 +797,12 @@ pub fn gcode_token_decode(token_id: u32) -> &'static str {
 pub fn gcode_tokens_to_string(tokens: &[u32]) -> String {
     let mut out = String::new();
     for &t in tokens {
-        if t == TOKEN_EOS { break; }
-        if t == TOKEN_PAD { continue; }
+        if t == TOKEN_EOS {
+            break;
+        }
+        if t == TOKEN_PAD {
+            continue;
+        }
         if t == TOKEN_NEWLINE {
             out.push('\n');
             continue;
@@ -777,20 +854,29 @@ impl GCodeGenerator {
             })
             .collect();
         let biases = vec![0.0; VOCAB_SIZE];
-        Self { weights, biases, hidden_dim, validator }
+        Self {
+            weights,
+            biases,
+            hidden_dim,
+            validator,
+        }
     }
 
     /// Project hidden state to logits over vocabulary.
     pub fn forward(&self, hidden: &[f32]) -> Vec<f32> {
         debug_assert_eq!(hidden.len(), self.hidden_dim);
         let hd = self.hidden_dim;
-        self.weights.iter().zip(self.biases.iter()).map(|(w, &b)| {
-            let mut sum = b;
-            for h in 0..hd {
-                sum += hidden[h] * w[h];
-            }
-            sum
-        }).collect()
+        self.weights
+            .iter()
+            .zip(self.biases.iter())
+            .map(|(w, &b)| {
+                let mut sum = b;
+                for h in 0..hd {
+                    sum += hidden[h] * w[h];
+                }
+                sum
+            })
+            .collect()
     }
 
     /// Auto-regressive generate: produce a G-Code program token by token.
@@ -826,13 +912,17 @@ impl GCodeGenerator {
             // Apply temperature
             if temperature > 0.0 {
                 let inv_t = 1.0 / temperature;
-                for l in logits.iter_mut() { *l *= inv_t; }
+                for l in logits.iter_mut() {
+                    *l *= inv_t;
+                }
             }
 
             // Greedy argmax
             let token = argmax(&logits);
 
-            if token == TOKEN_EOS { break; }
+            if token == TOKEN_EOS {
+                break;
+            }
             tokens.push(token);
         }
 
@@ -860,15 +950,20 @@ impl GCodeGenerator {
     }
 
     /// Vocab size.
-    pub fn vocab_size(&self) -> usize { VOCAB_SIZE }
+    pub fn vocab_size(&self) -> usize {
+        VOCAB_SIZE
+    }
 
     /// Hidden dim.
-    pub fn hidden_dim(&self) -> usize { self.hidden_dim }
+    pub fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
 }
 
 /// Argmax over a slice.
 fn argmax(logits: &[f32]) -> u32 {
-    logits.iter()
+    logits
+        .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i as u32)
@@ -943,7 +1038,7 @@ mod tests {
         state.add_atom(4); // Carbon with 4 capacity
         assert!(cv.is_valid_continuation(10, &state)); // Double bond
         assert!(cv.is_valid_continuation(11, &state)); // Triple bond (4 >= 3)
-        // After using bonds
+                                                       // After using bonds
         state.use_bond(3);
         assert!(!cv.is_valid_continuation(10, &state)); // Only 1 left
     }
@@ -1017,10 +1112,26 @@ mod tests {
     #[test]
     fn test_mesh_to_obj() {
         let mut mesh = Mesh::new();
-        mesh.vertices.push(Vertex { x: 0.0, y: 0.0, z: 0.0 });
-        mesh.vertices.push(Vertex { x: 1.0, y: 0.0, z: 0.0 });
-        mesh.vertices.push(Vertex { x: 0.0, y: 1.0, z: 0.0 });
-        mesh.triangles.push(Triangle { v0: 0, v1: 1, v2: 2 });
+        mesh.vertices.push(Vertex {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        });
+        mesh.vertices.push(Vertex {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        });
+        mesh.vertices.push(Vertex {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        });
+        mesh.triangles.push(Triangle {
+            v0: 0,
+            v1: 1,
+            v2: 2,
+        });
         let obj = mesh.to_obj();
         assert!(obj.contains("v 0 0 0"));
         assert!(obj.contains("f 1 2 3"));
@@ -1126,14 +1237,14 @@ mod tests {
 
     #[test]
     fn test_gcode_token_decode() {
-        assert_eq!(gcode_token_decode(0), "");     // PAD
-        assert_eq!(gcode_token_decode(1), "");     // EOS
-        assert_eq!(gcode_token_decode(2), "G0");   // first command
-        assert_eq!(gcode_token_decode(11), "M3");  // last command
-        assert_eq!(gcode_token_decode(12), "X");   // first axis
-        assert_eq!(gcode_token_decode(20), "0");   // digit 0
-        assert_eq!(gcode_token_decode(29), "9");   // digit 9
-        assert_eq!(gcode_token_decode(30), ".");   // decimal point
+        assert_eq!(gcode_token_decode(0), ""); // PAD
+        assert_eq!(gcode_token_decode(1), ""); // EOS
+        assert_eq!(gcode_token_decode(2), "G0"); // first command
+        assert_eq!(gcode_token_decode(11), "M3"); // last command
+        assert_eq!(gcode_token_decode(12), "X"); // first axis
+        assert_eq!(gcode_token_decode(20), "0"); // digit 0
+        assert_eq!(gcode_token_decode(29), "9"); // digit 9
+        assert_eq!(gcode_token_decode(30), "."); // decimal point
     }
 
     #[test]
@@ -1168,7 +1279,7 @@ mod tests {
         let hidden = vec![0.5f32; 64];
         let logits = gen.forward(&hidden);
         assert_eq!(logits.len(), 32); // VOCAB_SIZE
-        // Logits should be finite
+                                      // Logits should be finite
         assert!(logits.iter().all(|l| l.is_finite()));
     }
 

@@ -31,8 +31,8 @@
 use std::path::Path;
 
 use crate::error::{FerrisResError, Result};
-use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
-use crate::model::safetensors::{TensorToWrite, SafeDtype, write_safetensors};
+use crate::model::cpu_block_attn_res::{CpuBlockAttnResModel, KvSharing};
+use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 
 /// Model configuration stored as JSON alongside the safetensors weights.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -50,8 +50,32 @@ pub struct BlockMoeResConfig {
     pub num_blocks: usize,
     pub layers_per_block: usize,
     pub boundary_layers: Vec<usize>,
+    /// How many times the stored layer stack is applied (looped depth).
+    /// `1` is a plain transformer; the weights are shared, never copied.
+    #[serde(default = "default_visits")]
+    pub visits: usize,
+    /// How loop visits share the KV cache. Persisted because it is learned
+    /// behaviour: a per-visit model must not be decoded shared, and the reverse
+    /// is equally wrong.
+    #[serde(default)]
+    pub kv_sharing: KvSharing,
+    /// Positions each later visit keeps in a private ring in shared mode.
+    #[serde(default)]
+    pub local_window: usize,
+    /// The LM head is the transposed embedding table; no `lm_head` tensor is
+    /// stored. Set by `export` for a checkpoint trained with `--tie-embeddings`.
+    #[serde(default)]
+    pub tie_embeddings: bool,
     // Per-layer config (compressed — only stores deviations from defaults)
     pub layer_configs: Vec<LayerConfig>,
+}
+
+fn default_visits() -> usize {
+    1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -66,6 +90,12 @@ pub struct LayerConfig {
     pub has_moe: bool,
     pub num_experts: usize,
     pub top_k: usize,
+    /// Divide the selected experts' weights by their sum (standard top-k
+    /// renormalisation). The reference trainer scales each top-1 expert by its
+    /// raw softmax probability, so an exported trainer checkpoint sets this to
+    /// false. Defaults to true for existing models.
+    #[serde(default = "default_true")]
+    pub moe_renormalize_topk: bool,
     pub inter_dim: usize,
 }
 
@@ -75,6 +105,12 @@ pub struct LayerConfig {
 /// - `{path}.safetensors` — model weights
 /// - `{path}.json` — model configuration
 pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
+    if model.attention != crate::model::linear_attention::AttentionPattern::Full {
+        return Err(crate::error::FerrisResError::Unsupported(format!(
+            "save_model: {} has no constant-state layer tensors in the safetensors format",
+            model.attention.name()
+        )));
+    }
     let st_path = format!("{}.safetensors", path);
     let json_path = format!("{}.json", path);
 
@@ -281,7 +317,10 @@ pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
     if let Some(ref proj) = model.ple_model_projection {
         tensors.push(TensorToWrite {
             name: "ple_model_projection".into(),
-            shape: vec![model.hidden_dim, model.hidden_size_per_layer_input * model.num_layers],
+            shape: vec![
+                model.hidden_dim,
+                model.hidden_size_per_layer_input * model.num_layers,
+            ],
             dtype: SafeDtype::BF16,
             data_f32: proj.clone(),
         });
@@ -320,20 +359,61 @@ pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
 /// Reads:
 /// - `{path}.safetensors` — model weights
 /// - `{path}.json` — model configuration
+///
+/// The checkpoint's saved loop KV mode is honoured as-is. Use
+/// [`load_model_with_kv_sharing`] when the run has its own configured mode and
+/// a mismatch must fail.
 pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
-    use crate::model::safetensors::MmapedSafetensors;
+    load_model_impl(path, None)
+}
+
+/// Load a checkpoint and require its saved loop KV mode to match the runtime.
+///
+/// KV sharing is learned behaviour (`docs/looped-inference-memory.md` §5): a
+/// per-visit-trained checkpoint decoded shared, or the reverse, evaluates a
+/// different architecture. The mismatch is a named error, like
+/// [`FerrisResError::ArchitectureMismatch`].
+///
+/// The expected mode comes from `--kv-sharing` / `--local-window` on `infer`.
+/// The f32 trainer only produces per-visit checkpoints.
+pub fn load_model_with_kv_sharing(
+    path: &str,
+    kv_sharing: KvSharing,
+    local_window: usize,
+) -> Result<CpuBlockAttnResModel> {
+    load_model_impl(path, Some((kv_sharing, local_window)))
+}
+
+fn load_model_impl(
+    path: &str,
+    expected_kv: Option<(KvSharing, usize)>,
+) -> Result<CpuBlockAttnResModel> {
+    use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer};
     use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
     use crate::model::cpu_moe::CpuMoELayer;
-    use crate::model::cpu_block_attn_res::{CpuBlockAttnResLayer, BlockConfig};
+    use crate::model::safetensors::MmapedSafetensors;
 
     let st_path = format!("{}.safetensors", path);
     let json_path = format!("{}.json", path);
 
     // Read config
-    let config_json = std::fs::read_to_string(&json_path)
-        .map_err(|e| FerrisResError::Shape(format!("Failed to read config {}: {}", json_path, e)))?;
+    let config_json = std::fs::read_to_string(&json_path).map_err(|e| {
+        FerrisResError::Shape(format!("Failed to read config {}: {}", json_path, e))
+    })?;
     let config: BlockMoeResConfig = serde_json::from_str(&config_json)
         .map_err(|e| FerrisResError::Shape(format!("Failed to parse config: {}", e)))?;
+
+    if let Some((expected_mode, expected_window)) = expected_kv {
+        let window_differs =
+            expected_mode == KvSharing::FirstVisitShared && config.local_window != expected_window;
+        if config.kv_sharing != expected_mode || window_differs {
+            return Err(FerrisResError::KvSharingMismatch(format!(
+                "checkpoint '{}' was saved with kv_sharing={:?}, local_window={}; \
+                 this run is configured for kv_sharing={:?}, local_window={}",
+                path, config.kv_sharing, config.local_window, expected_mode, expected_window
+            )));
+        }
+    }
 
     // Mmap safetensors
     let mmap = MmapedSafetensors::open(Path::new(&st_path))
@@ -346,13 +426,17 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
     };
 
     // Helper: try loading a tensor (returns None if not found)
-    let try_load = |name: &str| -> Option<Vec<f32>> {
-        mmap.get_tensor_f32(name).ok()
-    };
+    let try_load = |name: &str| -> Option<Vec<f32>> { mmap.get_tensor_f32(name).ok() };
 
     // Embedding
     let embed_tokens = load("embed_tokens")?;
-    let lm_head = load("lm_head")?;
+    // A tied head has no `lm_head` tensor: the forward pass multiplies by the
+    // transposed embedding table directly.
+    let lm_head = if config.tie_embeddings {
+        Vec::new()
+    } else {
+        load("lm_head")?
+    };
     let final_norm = load("final_norm")?;
 
     // Block config
@@ -368,20 +452,38 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
     for (i, lc) in config.layer_configs.iter().enumerate() {
         let pfx = format!("layers.{}", i);
 
-        let q_proj = CpuLinear::from_weight(load(&format!("{}.q_proj", pfx))?, config.hidden_dim, config.num_heads * config.head_dim);
-        let k_proj = CpuLinear::from_weight(load(&format!("{}.k_proj", pfx))?, config.hidden_dim, config.num_kv_heads * config.head_dim);
-        let v_proj = CpuLinear::from_weight(load(&format!("{}.v_proj", pfx))?, config.hidden_dim, config.num_kv_heads * config.head_dim);
-        let out_proj = CpuLinear::from_weight(load(&format!("{}.out_proj", pfx))?, config.num_heads * config.head_dim, config.hidden_dim);
+        let q_proj = CpuLinear::from_weight(
+            load(&format!("{}.q_proj", pfx))?,
+            config.hidden_dim,
+            config.num_heads * config.head_dim,
+        );
+        let k_proj = CpuLinear::from_weight(
+            load(&format!("{}.k_proj", pfx))?,
+            config.hidden_dim,
+            config.num_kv_heads * config.head_dim,
+        );
+        let v_proj = CpuLinear::from_weight(
+            load(&format!("{}.v_proj", pfx))?,
+            config.hidden_dim,
+            config.num_kv_heads * config.head_dim,
+        );
+        let out_proj = CpuLinear::from_weight(
+            load(&format!("{}.out_proj", pfx))?,
+            config.num_heads * config.head_dim,
+            config.hidden_dim,
+        );
 
         let attn_norm = CpuRmsNorm::from_weight(load(&format!("{}.attn_norm", pfx))?, 1e-6);
-        let post_attn_norm = CpuRmsNorm::from_weight(load(&format!("{}.post_attn_norm", pfx))?, 1e-6);
+        let post_attn_norm =
+            CpuRmsNorm::from_weight(load(&format!("{}.post_attn_norm", pfx))?, 1e-6);
         let pre_ffn_norm = CpuRmsNorm::from_weight(load(&format!("{}.pre_ffn_norm", pfx))?, 1e-6);
         let post_ffn_norm = CpuRmsNorm::from_weight(load(&format!("{}.post_ffn_norm", pfx))?, 1e-6);
 
         let q_norm = CpuRmsNorm::from_weight(load(&format!("{}.q_norm", pfx))?, 1e-6);
         let k_norm = CpuRmsNorm::from_weight(load(&format!("{}.k_norm", pfx))?, 1e-6);
         // v_norm — may not be stored, create default
-        let v_norm_data = mmap.get_tensor_f32(&format!("{}.v_norm", pfx))
+        let v_norm_data = mmap
+            .get_tensor_f32(&format!("{}.v_norm", pfx))
             .unwrap_or_else(|_| vec![1.0f32; config.num_kv_heads * config.head_dim]);
         let v_norm = CpuRmsNorm::from_weight(v_norm_data, 1e-6);
 
@@ -395,9 +497,21 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
                 let gate_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.gate", pfx, e))?;
                 let up_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.up", pfx, e))?;
                 let down_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.down", pfx, e))?;
-                expert_gate.push(crate::model::cpu_moe::TernaryExpert::from_fp32(&gate_fp32, lc.inter_dim, config.hidden_dim));
-                expert_up.push(crate::model::cpu_moe::TernaryExpert::from_fp32(&up_fp32, lc.inter_dim, config.hidden_dim));
-                expert_down.push(crate::model::cpu_moe::TernaryExpert::from_fp32(&down_fp32, config.hidden_dim, lc.inter_dim));
+                expert_gate.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
+                    &gate_fp32,
+                    lc.inter_dim,
+                    config.hidden_dim,
+                ));
+                expert_up.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
+                    &up_fp32,
+                    lc.inter_dim,
+                    config.hidden_dim,
+                ));
+                expert_down.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
+                    &down_fp32,
+                    config.hidden_dim,
+                    lc.inter_dim,
+                ));
             }
             Some(CpuMoELayer {
                 gate_weights,
@@ -406,6 +520,7 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
                 expert_down,
                 num_experts: lc.num_experts,
                 top_k: lc.top_k,
+                renormalize_topk: lc.moe_renormalize_topk,
                 intermediate_dim: lc.inter_dim,
                 hidden_dim: config.hidden_dim,
                 use_gelu: lc.use_gelu,
@@ -414,14 +529,34 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
             None
         };
 
-        let ffn_gate = if !lc.has_moe { try_load(&format!("{}.ffn_gate", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim)) } else { None };
-        let ffn_up = if !lc.has_moe { try_load(&format!("{}.ffn_up", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim)) } else { None };
-        let ffn_down = if !lc.has_moe { try_load(&format!("{}.ffn_down", pfx)).map(|w| CpuLinear::from_weight(w, lc.inter_dim, config.hidden_dim)) } else { None };
+        let ffn_gate = if !lc.has_moe {
+            try_load(&format!("{}.ffn_gate", pfx))
+                .map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim))
+        } else {
+            None
+        };
+        let ffn_up = if !lc.has_moe {
+            try_load(&format!("{}.ffn_up", pfx))
+                .map(|w| CpuLinear::from_weight(w, config.hidden_dim, lc.inter_dim))
+        } else {
+            None
+        };
+        let ffn_down = if !lc.has_moe {
+            try_load(&format!("{}.ffn_down", pfx))
+                .map(|w| CpuLinear::from_weight(w, lc.inter_dim, config.hidden_dim))
+        } else {
+            None
+        };
 
         // PLE
-        let ple_input_gate = try_load(&format!("{}.ple_gate", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_dim, config.hidden_size_per_layer_input));
-        let ple_projection = try_load(&format!("{}.ple_proj", pfx)).map(|w| CpuLinear::from_weight(w, config.hidden_size_per_layer_input, config.hidden_dim));
-        let ple_post_norm = try_load(&format!("{}.ple_norm", pfx)).map(|w| CpuRmsNorm::from_weight(w, 1e-6));
+        let ple_input_gate = try_load(&format!("{}.ple_gate", pfx)).map(|w| {
+            CpuLinear::from_weight(w, config.hidden_dim, config.hidden_size_per_layer_input)
+        });
+        let ple_projection = try_load(&format!("{}.ple_proj", pfx)).map(|w| {
+            CpuLinear::from_weight(w, config.hidden_size_per_layer_input, config.hidden_dim)
+        });
+        let ple_post_norm =
+            try_load(&format!("{}.ple_norm", pfx)).map(|w| CpuRmsNorm::from_weight(w, 1e-6));
 
         layers.push(CpuBlockAttnResLayer {
             layer_number: i,
@@ -430,12 +565,25 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
             intermediate_dim: lc.inter_dim,
-            attn_norm, q_proj, k_proj, v_proj, out_proj,
-            q_norm, k_norm, v_norm,
+            attn_norm,
+            q_proj,
+            k_proj,
+            v_proj,
+            out_proj,
+            q_norm,
+            k_norm,
+            v_norm,
             post_attn_norm,
-            pre_ffn_norm, ffn_gate, ffn_up, ffn_down, moe, post_ffn_norm,
+            pre_ffn_norm,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+            moe,
+            post_ffn_norm,
             layer_scalar: lc.layer_scalar,
-            ple_input_gate, ple_projection, ple_post_norm,
+            ple_input_gate,
+            ple_projection,
+            ple_post_norm,
             rope_theta: lc.rope_theta,
             partial_rotary_factor: lc.partial_rotary_factor,
             use_gelu: lc.use_gelu,
@@ -450,6 +598,10 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
         hidden_dim: config.hidden_dim,
         vocab_size: config.vocab_size,
         num_layers: config.num_layers,
+        visits: config.visits.max(1),
+        attention: crate::model::linear_attention::AttentionPattern::Full,
+        kv_sharing: config.kv_sharing,
+        local_window: config.local_window,
         final_logit_softcapping: config.final_logit_softcapping,
         hidden_size_per_layer_input: config.hidden_size_per_layer_input,
         num_kv_shared_layers: config.num_kv_shared_layers,
@@ -479,8 +631,10 @@ pub fn load_model(path: &str) -> Result<CpuBlockAttnResModel> {
 
 /// Extract serializable config from model.
 fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
-    let layer_configs: Vec<LayerConfig> = model.layers.iter().map(|layer| {
-        LayerConfig {
+    let layer_configs: Vec<LayerConfig> = model
+        .layers
+        .iter()
+        .map(|layer| LayerConfig {
             use_gelu: layer.use_gelu,
             kv_shared: layer.kv_shared,
             is_full_attention: layer.head_dim != model.hidden_dim / layer.num_heads,
@@ -491,11 +645,19 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
             has_moe: layer.moe.is_some(),
             num_experts: layer.moe.as_ref().map(|m| m.num_experts).unwrap_or(0),
             top_k: layer.moe.as_ref().map(|m| m.top_k).unwrap_or(0),
-            inter_dim: layer.moe.as_ref().map(|m| m.intermediate_dim)
+            moe_renormalize_topk: layer
+                .moe
+                .as_ref()
+                .map(|m| m.renormalize_topk)
+                .unwrap_or(true),
+            inter_dim: layer
+                .moe
+                .as_ref()
+                .map(|m| m.intermediate_dim)
                 .or(layer.ffn_gate.as_ref().map(|g| g.out_features()))
                 .unwrap_or(0),
-        }
-    }).collect();
+        })
+        .collect();
 
     BlockMoeResConfig {
         hidden_dim: model.hidden_dim,
@@ -510,6 +672,10 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         num_blocks: model.block_config.num_blocks,
         layers_per_block: model.block_config.layers_per_block,
         boundary_layers: model.block_config.boundary_layers.clone(),
+        visits: model.visits,
+        kv_sharing: model.kv_sharing,
+        local_window: model.local_window,
+        tie_embeddings: model.lm_head.is_empty(),
         layer_configs,
     }
 }
@@ -532,6 +698,10 @@ mod tests {
             num_blocks: 7,
             layers_per_block: 5,
             boundary_layers: vec![4, 9, 14, 19, 24, 29, 34],
+            visits: 1,
+            kv_sharing: KvSharing::PerVisit,
+            local_window: 0,
+            tie_embeddings: false,
             layer_configs: vec![],
         };
         let json = serde_json::to_string(&config).unwrap();

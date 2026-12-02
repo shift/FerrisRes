@@ -54,7 +54,11 @@ impl PlanStep {
     }
 
     /// Create with no retry on failure.
-    pub fn no_retry(step_num: usize, tool_name: impl Into<String>, args: impl Into<String>) -> Self {
+    pub fn no_retry(
+        step_num: usize,
+        tool_name: impl Into<String>,
+        args: impl Into<String>,
+    ) -> Self {
         Self {
             step_num,
             tool_name: tool_name.into(),
@@ -146,21 +150,26 @@ impl ToolPlan {
                     // Parse [label: ...]
                     if let Some(lstart) = step_content.find("[label:") {
                         if let Some(lend) = step_content[lstart..].find(']') {
-                            label = Some(step_content[lstart + 7..lstart + lend].trim().to_string());
+                            label =
+                                Some(step_content[lstart + 7..lstart + lend].trim().to_string());
                         }
                     }
 
                     // Parse [if: ...]
                     if let Some(cstart) = step_content.find("[if:") {
                         if let Some(cend) = step_content[cstart..].find(']') {
-                            condition = Some(step_content[cstart + 4..cstart + cend].trim().to_string());
+                            condition =
+                                Some(step_content[cstart + 4..cstart + cend].trim().to_string());
                         }
                     }
 
                     // Parse [retry: N]
                     if let Some(rstart) = step_content.find("[retry:") {
                         if let Some(rend) = step_content[rstart..].find(']') {
-                            if let Ok(n) = step_content[rstart + 7..rstart + rend].trim().parse::<usize>() {
+                            if let Ok(n) = step_content[rstart + 7..rstart + rend]
+                                .trim()
+                                .parse::<usize>()
+                            {
                                 max_retries = n;
                                 retry_on_fail = n > 0;
                             }
@@ -392,17 +401,22 @@ impl PlanExecutor {
                 step_num: None,
                 message: "Plan has no steps".into(),
             });
-            return PlanValidation { valid: false, errors, warnings };
+            return PlanValidation {
+                valid: false,
+                errors,
+                warnings,
+            };
         }
 
         for step in &plan.steps {
             // Check tool exists
-            if !self.available_tools.is_empty()
-                && !self.available_tools.contains(&step.tool_name)
-            {
+            if !self.available_tools.is_empty() && !self.available_tools.contains(&step.tool_name) {
                 errors.push(PlanValidationError {
                     step_num: Some(step.step_num),
-                    message: format!("Unknown tool '{}' in step {}", step.tool_name, step.step_num),
+                    message: format!(
+                        "Unknown tool '{}' in step {}",
+                        step.tool_name, step.step_num
+                    ),
                 });
             }
 
@@ -414,7 +428,9 @@ impl PlanExecutor {
                         step_num: Some(step.step_num),
                         message: format!(
                             "Step {} references ${}, but only steps 1-{} exist at that point",
-                            step.step_num, ref_num, step.step_num - 1
+                            step.step_num,
+                            ref_num,
+                            step.step_num - 1
                         ),
                     });
                 }
@@ -447,7 +463,8 @@ impl PlanExecutor {
             if step_nums[i] != step_nums[i - 1] + 1 {
                 warnings.push(format!(
                     "Step numbering gap: {} → {}",
-                    step_nums[i - 1], step_nums[i]
+                    step_nums[i - 1],
+                    step_nums[i]
                 ));
             }
         }
@@ -474,11 +491,7 @@ impl PlanExecutor {
     /// Execute a plan using the provided tool execution function.
     ///
     /// The `execute_fn` takes (tool_name, args) and returns (output, success, quality).
-    pub fn execute_plan<F>(
-        &mut self,
-        plan: ToolPlan,
-        execute_fn: F,
-    ) -> PlanResult
+    pub fn execute_plan<F>(&mut self, plan: ToolPlan, execute_fn: F) -> PlanResult
     where
         F: Fn(&str, &str) -> (String, bool, Option<f32>),
     {
@@ -758,9 +771,7 @@ impl PlanExecutor {
 
     /// Compute average quality across step results.
     fn compute_avg_quality(results: &[StepResult]) -> f32 {
-        let qualities: Vec<f32> = results.iter()
-            .filter_map(|r| r.quality)
-            .collect();
+        let qualities: Vec<f32> = results.iter().filter_map(|r| r.quality).collect();
         if qualities.is_empty() {
             1.0 // No quality data = assume success
         } else {
@@ -775,7 +786,11 @@ impl PlanExecutor {
         let total = self.history.len();
         let successful = self.history.iter().filter(|r| r.success).count();
         let avg_steps = if total > 0 {
-            self.history.iter().map(|r| r.step_results.len()).sum::<usize>() as f32 / total as f32
+            self.history
+                .iter()
+                .map(|r| r.step_results.len())
+                .sum::<usize>() as f32
+                / total as f32
         } else {
             0.0
         };
@@ -811,7 +826,8 @@ mod tests {
     fn simple_execute(tool: &str, args: &str) -> (String, bool, Option<f32>) {
         match tool {
             "add" => {
-                let nums: Vec<i32> = args.split_whitespace()
+                let nums: Vec<i32> = args
+                    .split_whitespace()
                     .filter_map(|s| s.parse().ok())
                     .collect();
                 let sum: i32 = nums.iter().sum();
@@ -821,7 +837,11 @@ mod tests {
             "fail" => ("error".into(), false, Some(0.0)),
             "quality_check" => {
                 let quality: f32 = args.parse().unwrap_or(0.5);
-                (format!("quality={}", quality), quality >= 0.5, Some(quality))
+                (
+                    format!("quality={}", quality),
+                    quality >= 0.5,
+                    Some(quality),
+                )
             }
             _ => (format!("unknown tool: {}", tool), false, None),
         }
@@ -864,10 +884,13 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["add", "echo"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "add", "3 5"),
-            PlanStep::new(2, "echo", "$1"),
-        ], "test plan");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "add", "3 5"),
+                PlanStep::new(2, "echo", "$1"),
+            ],
+            "test plan",
+        );
 
         let result = executor.execute_plan(plan, simple_execute);
         assert!(result.success);
@@ -881,10 +904,10 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["add", "fail"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "add", "1 2"),
-            PlanStep::new(2, "fail", ""),
-        ], "will fail");
+        let plan = ToolPlan::new(
+            vec![PlanStep::new(1, "add", "1 2"), PlanStep::new(2, "fail", "")],
+            "will fail",
+        );
 
         let result = executor.execute_plan(plan, simple_execute);
         assert!(!result.success);
@@ -895,8 +918,8 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["fail"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep {
+        let plan = ToolPlan::new(
+            vec![PlanStep {
                 step_num: 1,
                 tool_name: "fail".into(),
                 args: String::new(),
@@ -904,8 +927,9 @@ Step 2: echo($1) [if: $1.success]
                 max_retries: 3,
                 condition: None,
                 label: None,
-            },
-        ], "retry test");
+            }],
+            "retry test",
+        );
 
         let result = executor.execute_plan(plan, simple_execute);
         assert!(!result.success);
@@ -915,26 +939,32 @@ Step 2: echo($1) [if: $1.success]
     #[test]
     fn test_reference_resolution() {
         let outputs = HashMap::from([
-            (1, StepResult {
-                step_num: 1,
-                tool_name: "add".into(),
-                resolved_args: "3 5".into(),
-                output: "8".into(),
-                success: true,
-                quality: Some(0.9),
-                retries_used: 0,
-                timestamp: 0,
-            }),
-            (2, StepResult {
-                step_num: 2,
-                tool_name: "echo".into(),
-                resolved_args: "8".into(),
-                output: "8".into(),
-                success: true,
-                quality: Some(1.0),
-                retries_used: 0,
-                timestamp: 0,
-            }),
+            (
+                1,
+                StepResult {
+                    step_num: 1,
+                    tool_name: "add".into(),
+                    resolved_args: "3 5".into(),
+                    output: "8".into(),
+                    success: true,
+                    quality: Some(0.9),
+                    retries_used: 0,
+                    timestamp: 0,
+                },
+            ),
+            (
+                2,
+                StepResult {
+                    step_num: 2,
+                    tool_name: "echo".into(),
+                    resolved_args: "8".into(),
+                    output: "8".into(),
+                    success: true,
+                    quality: Some(1.0),
+                    retries_used: 0,
+                    timestamp: 0,
+                },
+            ),
         ]);
 
         let resolved = PlanExecutor::resolve_refs("$1 + $2 = result", &outputs);
@@ -960,10 +990,13 @@ Step 2: echo($1) [if: $1.success]
     #[test]
     fn test_validate_plan_success() {
         let executor = PlanExecutor::default_executor();
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "add", "1 2"),
-            PlanStep::new(2, "echo", "$1"),
-        ], "valid plan");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "add", "1 2"),
+                PlanStep::new(2, "echo", "$1"),
+            ],
+            "valid plan",
+        );
 
         // No tools registered = no tool validation
         let validation = executor.validate_plan(&plan);
@@ -975,26 +1008,38 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["add"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "add", "1 2"),
-            PlanStep::new(2, "nonexistent", "$1"),
-        ], "invalid tool");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "add", "1 2"),
+                PlanStep::new(2, "nonexistent", "$1"),
+            ],
+            "invalid tool",
+        );
 
         let validation = executor.validate_plan(&plan);
         assert!(!validation.valid);
-        assert!(validation.errors.iter().any(|e| e.message.contains("nonexistent")));
+        assert!(validation
+            .errors
+            .iter()
+            .any(|e| e.message.contains("nonexistent")));
     }
 
     #[test]
     fn test_validate_plan_forward_reference() {
         let executor = PlanExecutor::default_executor();
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "echo", "$2"), // References future step!
-        ], "forward ref");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "echo", "$2"), // References future step!
+            ],
+            "forward ref",
+        );
 
         let validation = executor.validate_plan(&plan);
         assert!(!validation.valid);
-        assert!(validation.errors.iter().any(|e| e.message.contains("references $2")));
+        assert!(validation
+            .errors
+            .iter()
+            .any(|e| e.message.contains("references $2")));
     }
 
     #[test]
@@ -1008,8 +1053,9 @@ Step 2: echo($1) [if: $1.success]
 
     #[test]
     fn test_evaluate_condition_true() {
-        let outputs = HashMap::from([
-            (1, StepResult {
+        let outputs = HashMap::from([(
+            1,
+            StepResult {
                 step_num: 1,
                 tool_name: "add".into(),
                 resolved_args: String::new(),
@@ -1018,8 +1064,8 @@ Step 2: echo($1) [if: $1.success]
                 quality: Some(0.9),
                 retries_used: 0,
                 timestamp: 0,
-            }),
-        ]);
+            },
+        )]);
         assert!(PlanExecutor::evaluate_condition("true", &outputs));
         assert!(PlanExecutor::evaluate_condition("$1.success", &outputs));
         assert!(!PlanExecutor::evaluate_condition("false", &outputs));
@@ -1027,8 +1073,9 @@ Step 2: echo($1) [if: $1.success]
 
     #[test]
     fn test_evaluate_condition_failure() {
-        let outputs = HashMap::from([
-            (1, StepResult {
+        let outputs = HashMap::from([(
+            1,
+            StepResult {
                 step_num: 1,
                 tool_name: "fail".into(),
                 resolved_args: String::new(),
@@ -1037,8 +1084,8 @@ Step 2: echo($1) [if: $1.success]
                 quality: Some(0.0),
                 retries_used: 0,
                 timestamp: 0,
-            }),
-        ]);
+            },
+        )]);
         assert!(!PlanExecutor::evaluate_condition("$1.success", &outputs));
     }
 
@@ -1047,21 +1094,29 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["add", "fail", "echo"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "fail", ""),
-            PlanStep::new(2, "echo", "done"),
-        ], "needs replan");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "fail", ""),
+                PlanStep::new(2, "echo", "done"),
+            ],
+            "needs replan",
+        );
 
         // Replan: replace step 1 with "add"
         let result = executor.execute_plan_with_replan(
             plan,
             simple_execute,
-            Some(|_plan: &ToolPlan, _results: &[StepResult], _failed: usize| {
-                Some(ToolPlan::new(vec![
-                    PlanStep::new(1, "add", "1 2"),
-                    PlanStep::new(2, "echo", "done"),
-                ], "replanned"))
-            }),
+            Some(
+                |_plan: &ToolPlan, _results: &[StepResult], _failed: usize| {
+                    Some(ToolPlan::new(
+                        vec![
+                            PlanStep::new(1, "add", "1 2"),
+                            PlanStep::new(2, "echo", "done"),
+                        ],
+                        "replanned",
+                    ))
+                },
+            ),
         );
 
         assert!(result.success);
@@ -1072,14 +1127,24 @@ Step 2: echo($1) [if: $1.success]
     fn test_compute_avg_quality() {
         let results = vec![
             StepResult {
-                step_num: 1, tool_name: "a".into(), resolved_args: String::new(),
-                output: String::new(), success: true, quality: Some(0.8),
-                retries_used: 0, timestamp: 0,
+                step_num: 1,
+                tool_name: "a".into(),
+                resolved_args: String::new(),
+                output: String::new(),
+                success: true,
+                quality: Some(0.8),
+                retries_used: 0,
+                timestamp: 0,
             },
             StepResult {
-                step_num: 2, tool_name: "b".into(), resolved_args: String::new(),
-                output: String::new(), success: true, quality: Some(1.0),
-                retries_used: 0, timestamp: 0,
+                step_num: 2,
+                tool_name: "b".into(),
+                resolved_args: String::new(),
+                output: String::new(),
+                success: true,
+                quality: Some(1.0),
+                retries_used: 0,
+                timestamp: 0,
             },
         ];
         let avg = PlanExecutor::compute_avg_quality(&results);
@@ -1088,13 +1153,16 @@ Step 2: echo($1) [if: $1.success]
 
     #[test]
     fn test_compute_avg_quality_no_data() {
-        let results = vec![
-            StepResult {
-                step_num: 1, tool_name: "a".into(), resolved_args: String::new(),
-                output: String::new(), success: true, quality: None,
-                retries_used: 0, timestamp: 0,
-            },
-        ];
+        let results = vec![StepResult {
+            step_num: 1,
+            tool_name: "a".into(),
+            resolved_args: String::new(),
+            output: String::new(),
+            success: true,
+            quality: None,
+            retries_used: 0,
+            timestamp: 0,
+        }];
         assert_eq!(PlanExecutor::compute_avg_quality(&results), 1.0);
     }
 
@@ -1143,9 +1211,12 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::new(config);
         executor.register_tools(&["quality_check"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "quality_check", "0.3"), // Below threshold
-        ], "quality test");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "quality_check", "0.3"), // Below threshold
+            ],
+            "quality test",
+        );
 
         let result = executor.execute_plan(plan, simple_execute);
         // Quality 0.3 < threshold 0.7, so step fails
@@ -1159,11 +1230,14 @@ Step 2: echo($1) [if: $1.success]
             ..Default::default()
         };
         let executor = PlanExecutor::new(config);
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "add", "1 2"),
-            PlanStep::new(2, "add", "3 4"),
-            PlanStep::new(3, "add", "5 6"),
-        ], "too many steps");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "add", "1 2"),
+                PlanStep::new(2, "add", "3 4"),
+                PlanStep::new(3, "add", "5 6"),
+            ],
+            "too many steps",
+        );
 
         let validation = executor.validate_plan(&plan);
         assert!(!validation.valid);
@@ -1174,9 +1248,10 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["echo"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "echo", "first").with_condition("false"),
-        ], "skip test");
+        let plan = ToolPlan::new(
+            vec![PlanStep::new(1, "echo", "first").with_condition("false")],
+            "skip test",
+        );
 
         let result = executor.execute_plan(plan, simple_execute);
         assert!(result.success);
@@ -1188,11 +1263,14 @@ Step 2: echo($1) [if: $1.success]
         let mut executor = PlanExecutor::default_executor();
         executor.register_tools(&["add", "echo"]);
 
-        let plan = ToolPlan::new(vec![
-            PlanStep::new(1, "add", "3 5"),
-            PlanStep::new(2, "add", "$1 2"),
-            PlanStep::new(3, "echo", "Result: $2"),
-        ], "chain");
+        let plan = ToolPlan::new(
+            vec![
+                PlanStep::new(1, "add", "3 5"),
+                PlanStep::new(2, "add", "$1 2"),
+                PlanStep::new(3, "echo", "Result: $2"),
+            ],
+            "chain",
+        );
 
         let result = executor.execute_plan(plan, simple_execute);
         assert!(result.success);

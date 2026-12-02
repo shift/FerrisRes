@@ -15,19 +15,27 @@ use crate::inference::tool_search::{Tool, ToolCall, ToolResult};
 /// Create the web_fetch tool definition.
 /// Fetches live content from a URL to provide real-time context.
 pub fn create_web_fetch_tool() -> Tool {
-    Tool::new("web_fetch", "Fetches live content from a URL to provide real-time context.")
-        .with_parameters(r#"{"url": "string", "selector": "optional CSS selector to extract"}"#)
-        .with_category("research")
-        .with_example(r#"TOOL_CALL:web_fetch({"url": "https://news.ycombinator.com", "selector": ".titleline"})"#)
+    Tool::new(
+        "web_fetch",
+        "Fetches live content from a URL to provide real-time context.",
+    )
+    .with_parameters(r#"{"url": "string", "selector": "optional CSS selector to extract"}"#)
+    .with_category("research")
+    .with_example(
+        r#"TOOL_CALL:web_fetch({"url": "https://news.ycombinator.com", "selector": ".titleline"})"#,
+    )
 }
 
 /// Create the math_eval tool definition.
 /// Uses the LLM-Computer VM to evaluate mathematical expressions deterministically.
 pub fn create_math_eval_tool() -> Tool {
-    Tool::new("math_eval", "Evaluates a mathematical expression using deterministic VM execution.")
-        .with_parameters(r#"{"expression": "string, e.g. '2+3*4' or 'sum(1..100)'"}"#)
-        .with_category("computation")
-        .with_example(r#"TOOL_CALL:math_eval({"expression": "2+3*4"})"#)
+    Tool::new(
+        "math_eval",
+        "Evaluates a mathematical expression using deterministic VM execution.",
+    )
+    .with_parameters(r#"{"expression": "string, e.g. '2+3*4' or 'sum(1..100)'"}"#)
+    .with_category("computation")
+    .with_example(r#"TOOL_CALL:math_eval({"expression": "2+3*4"})"#)
 }
 
 /// Create the file_read tool definition.
@@ -43,7 +51,9 @@ pub fn create_file_write_tool() -> Tool {
     Tool::new("file_write", "Writes content to a file on disk.")
         .with_parameters(r#"{"path": "string, file path", "content": "string, content to write"}"#)
         .with_category("filesystem")
-        .with_example(r#"TOOL_CALL:file_write({"path": "/tmp/output.txt", "content": "Hello world"})"#)
+        .with_example(
+            r#"TOOL_CALL:file_write({"path": "/tmp/output.txt", "content": "Hello world"})"#,
+        )
 }
 
 /// Create the shell_exec tool definition.
@@ -67,10 +77,17 @@ pub fn create_search_tool() -> Tool {
 /// Create the code_interpreter tool definition.
 /// Executes Python-like expressions in a sandboxed evaluator.
 pub fn create_code_interpreter_tool() -> Tool {
-    Tool::new("code_interpreter", "Interprets and executes code expressions (calculator, string ops, list ops).")
-        .with_parameters(r#"{"code": "string, expression to evaluate", "language": "optional: calc, json, regex"}"#)
-        .with_category("computation")
-        .with_example(r#"TOOL_CALL:code_interpreter({"code": "[x**2 for x in range(10)]", "language": "calc"})"#)
+    Tool::new(
+        "code_interpreter",
+        "Interprets and executes code expressions (calculator, string ops, list ops).",
+    )
+    .with_parameters(
+        r#"{"code": "string, expression to evaluate", "language": "optional: calc, json, regex"}"#,
+    )
+    .with_category("computation")
+    .with_example(
+        r#"TOOL_CALL:code_interpreter({"code": "[x**2 for x in range(10)]", "language": "calc"})"#,
+    )
 }
 
 /// Create all built-in host tools.
@@ -94,16 +111,18 @@ pub fn all_builtin_tools() -> Vec<Tool> {
 /// Returns the response body as text, truncated to max_bytes.
 pub fn execute_web_fetch(call: &ToolCall) -> ToolResult {
     // Parse URL from arguments (simple JSON extraction)
-    let url = extract_json_string(&call.arguments, "url")
-        .unwrap_or_else(|| call.arguments.clone());
+    let url = extract_json_string(&call.arguments, "url").unwrap_or_else(|| call.arguments.clone());
 
     // Validate URL
     if url.is_empty() {
         return ToolResult::error(&call.call_id, "web_fetch", "Missing 'url' parameter");
     }
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        return ToolResult::error(&call.call_id, "web_fetch",
-            format!("Invalid URL (must start with http:// or https://): {}", url));
+        return ToolResult::error(
+            &call.call_id,
+            "web_fetch",
+            format!("Invalid URL (must start with http:// or https://): {}", url),
+        );
     }
 
     // Synchronous fetch using ureq (lightweight, no async runtime needed)
@@ -112,17 +131,19 @@ pub fn execute_web_fetch(call: &ToolCall) -> ToolResult {
         .call()
     {
         Ok(response) => {
-            let _max_bytes: usize = extract_json_number(&call.arguments, "max_bytes")
-                .unwrap_or(65536.0) as usize;
+            let _max_bytes: usize =
+                extract_json_number(&call.arguments, "max_bytes").unwrap_or(65536.0) as usize;
             let mut text_buf = String::new();
             match response.into_reader().read_to_string(&mut text_buf) {
                 Ok(_) => ToolResult::success(&call.call_id, "web_fetch", text_buf),
-                Err(e) => ToolResult::error(&call.call_id, "web_fetch",
-                    format!("Failed to read response: {}", e)),
+                Err(e) => ToolResult::error(
+                    &call.call_id,
+                    "web_fetch",
+                    format!("Failed to read response: {}", e),
+                ),
             }
         }
-        Err(e) => ToolResult::error(&call.call_id, "web_fetch",
-            format!("Fetch failed: {}", e)),
+        Err(e) => ToolResult::error(&call.call_id, "web_fetch", format!("Fetch failed: {}", e)),
     }
 }
 
@@ -130,12 +151,16 @@ pub fn execute_web_fetch(call: &ToolCall) -> ToolResult {
 pub fn execute_math_eval(call: &ToolCall) -> ToolResult {
     let expr = match extract_json_string(&call.arguments, "expression") {
         Some(e) => e,
-        None => return ToolResult::error(&call.call_id, "math_eval", "Missing 'expression' parameter"),
+        None => {
+            return ToolResult::error(&call.call_id, "math_eval", "Missing 'expression' parameter")
+        }
     };
 
     // Simple expression evaluator: parse basic arithmetic
     match eval_simple_expr(&expr) {
-        Ok(result) => ToolResult::success(&call.call_id, "math_eval", format!("{} = {}", expr, result)),
+        Ok(result) => {
+            ToolResult::success(&call.call_id, "math_eval", format!("{} = {}", expr, result))
+        }
         Err(msg) => ToolResult::error(&call.call_id, "math_eval", msg),
     }
 }
@@ -147,20 +172,27 @@ pub fn execute_file_read(call: &ToolCall) -> ToolResult {
         None => return ToolResult::error(&call.call_id, "file_read", "Missing 'path' parameter"),
     };
 
-    let max_bytes: usize = extract_json_number(&call.arguments, "max_bytes")
-        .unwrap_or(65536.0) as usize;
+    let max_bytes: usize =
+        extract_json_number(&call.arguments, "max_bytes").unwrap_or(65536.0) as usize;
 
     match std::fs::read_to_string(&path) {
         Ok(content) => {
             let truncated = if content.len() > max_bytes {
-                format!("{}... (truncated to {} bytes)", &content[..max_bytes], max_bytes)
+                format!(
+                    "{}... (truncated to {} bytes)",
+                    &content[..max_bytes],
+                    max_bytes
+                )
             } else {
                 content
             };
             ToolResult::success(&call.call_id, "file_read", truncated)
         }
-        Err(e) => ToolResult::error(&call.call_id, "file_read",
-            format!("Failed to read '{}': {}", path, e)),
+        Err(e) => ToolResult::error(
+            &call.call_id,
+            "file_read",
+            format!("Failed to read '{}': {}", path, e),
+        ),
     }
 }
 
@@ -170,8 +202,7 @@ pub fn execute_file_write(call: &ToolCall) -> ToolResult {
         Some(p) => p,
         None => return ToolResult::error(&call.call_id, "file_write", "Missing 'path' parameter"),
     };
-    let content = extract_json_string(&call.arguments, "content")
-        .unwrap_or_default();
+    let content = extract_json_string(&call.arguments, "content").unwrap_or_default();
 
     // Create parent directories if needed
     if let Some(parent) = std::path::Path::new(&path).parent() {
@@ -179,10 +210,16 @@ pub fn execute_file_write(call: &ToolCall) -> ToolResult {
     }
 
     match std::fs::write(&path, &content) {
-        Ok(()) => ToolResult::success(&call.call_id, "file_write",
-            format!("Wrote {} bytes to {}", content.len(), path)),
-        Err(e) => ToolResult::error(&call.call_id, "file_write",
-            format!("Failed to write '{}': {}", path, e)),
+        Ok(()) => ToolResult::success(
+            &call.call_id,
+            "file_write",
+            format!("Wrote {} bytes to {}", content.len(), path),
+        ),
+        Err(e) => ToolResult::error(
+            &call.call_id,
+            "file_write",
+            format!("Failed to write '{}': {}", path, e),
+        ),
     }
 }
 
@@ -190,18 +227,23 @@ pub fn execute_file_write(call: &ToolCall) -> ToolResult {
 pub fn execute_shell_exec(call: &ToolCall) -> ToolResult {
     let command = match extract_json_string(&call.arguments, "command") {
         Some(c) => c,
-        None => return ToolResult::error(&call.call_id, "shell_exec", "Missing 'command' parameter"),
+        None => {
+            return ToolResult::error(&call.call_id, "shell_exec", "Missing 'command' parameter")
+        }
     };
 
-    let _timeout_secs: u64 = extract_json_number(&call.arguments, "timeout_secs")
-        .unwrap_or(30.0) as u64;
+    let _timeout_secs: u64 =
+        extract_json_number(&call.arguments, "timeout_secs").unwrap_or(30.0) as u64;
 
     // Blocklisted commands for safety
     let dangerous = ["rm -rf /", "mkfs", "dd if=", ":(){:|:&};:", "fork bomb"];
     for d in &dangerous {
         if command.contains(d) {
-            return ToolResult::error(&call.call_id, "shell_exec",
-                format!("Blocked dangerous command pattern: {}", d));
+            return ToolResult::error(
+                &call.call_id,
+                "shell_exec",
+                format!("Blocked dangerous command pattern: {}", d),
+            );
         }
     }
 
@@ -237,8 +279,11 @@ pub fn execute_shell_exec(call: &ToolCall) -> ToolResult {
                 ToolResult::error(&call.call_id, "shell_exec", result)
             }
         }
-        Err(e) => ToolResult::error(&call.call_id, "shell_exec",
-            format!("Failed to execute: {}", e)),
+        Err(e) => ToolResult::error(
+            &call.call_id,
+            "shell_exec",
+            format!("Failed to execute: {}", e),
+        ),
     }
 }
 
@@ -250,8 +295,10 @@ pub fn execute_search(call: &ToolCall) -> ToolResult {
     };
 
     // Try SearXNG locally, then fall back to a DuckDuckGo HTML scrape
-    let url = format!("https://html.duckduckgo.com/html/?q={}",
-        urlencoding(&query));
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        urlencoding(&query)
+    );
 
     match ureq::get(&url)
         .timeout(std::time::Duration::from_secs(15))
@@ -264,18 +311,27 @@ pub fn execute_search(call: &ToolCall) -> ToolResult {
                     // Extract basic results from DDG HTML
                     let results = extract_ddg_results(&html_buf, 5);
                     if results.is_empty() {
-                        ToolResult::success(&call.call_id, "search",
-                            format!("No results found for: {}", query))
+                        ToolResult::success(
+                            &call.call_id,
+                            "search",
+                            format!("No results found for: {}", query),
+                        )
                     } else {
                         ToolResult::success(&call.call_id, "search", results)
                     }
                 }
-                Err(e) => ToolResult::error(&call.call_id, "search",
-                    format!("Failed to read search results: {}", e)),
+                Err(e) => ToolResult::error(
+                    &call.call_id,
+                    "search",
+                    format!("Failed to read search results: {}", e),
+                ),
             }
         }
-        Err(e) => ToolResult::error(&call.call_id, "search",
-            format!("Search request failed: {}", e)),
+        Err(e) => ToolResult::error(
+            &call.call_id,
+            "search",
+            format!("Search request failed: {}", e),
+        ),
     }
 }
 
@@ -283,13 +339,22 @@ pub fn execute_search(call: &ToolCall) -> ToolResult {
 pub fn execute_code_interpreter(call: &ToolCall) -> ToolResult {
     let code = match extract_json_string(&call.arguments, "code") {
         Some(c) => c,
-        None => return ToolResult::error(&call.call_id, "code_interpreter", "Missing 'code' parameter"),
+        None => {
+            return ToolResult::error(
+                &call.call_id,
+                "code_interpreter",
+                "Missing 'code' parameter",
+            )
+        }
     };
 
     // For safety, only support math expressions
     match eval_simple_expr(&code) {
-        Ok(result) => ToolResult::success(&call.call_id, "code_interpreter",
-            format!("{} = {}", code, result)),
+        Ok(result) => ToolResult::success(
+            &call.call_id,
+            "code_interpreter",
+            format!("{} = {}", code, result),
+        ),
         Err(msg) => ToolResult::error(&call.call_id, "code_interpreter", msg),
     }
 }
@@ -304,8 +369,7 @@ pub fn dispatch_tool(call: &ToolCall) -> ToolResult {
         "shell_exec" => execute_shell_exec(call),
         "search" => execute_search(call),
         "code_interpreter" => execute_code_interpreter(call),
-        other => ToolResult::error(&call.call_id, other,
-            format!("Unknown tool: {}", other)),
+        other => ToolResult::error(&call.call_id, other, format!("Unknown tool: {}", other)),
     }
 }
 
@@ -339,7 +403,8 @@ fn extract_json_number(json: &str, key: &str) -> Option<f64> {
     let colon_pos = after_key.find(':')?;
     let after_colon = after_key[colon_pos + 1..].trim_start();
     // Read digits and optional decimal
-    let num_str: String = after_colon.chars()
+    let num_str: String = after_colon
+        .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
         .collect();
     num_str.parse().ok()
@@ -347,13 +412,15 @@ fn extract_json_number(json: &str, key: &str) -> Option<f64> {
 
 /// URL-encode a string (basic implementation).
 fn urlencoding(s: &str) -> String {
-    s.chars().map(|c| {
-        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~' {
-            c.to_string()
-        } else {
-            format!("%{:02X}", c as u8)
-        }
-    }).collect()
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~' {
+                c.to_string()
+            } else {
+                format!("%{:02X}", c as u8)
+            }
+        })
+        .collect()
 }
 
 /// Extract basic results from DuckDuckGo HTML.
@@ -361,7 +428,9 @@ fn extract_ddg_results(html: &str, max: usize) -> String {
     let mut results = Vec::new();
     // Look for result links in DDG HTML
     for line in html.lines() {
-        if results.len() >= max { break; }
+        if results.len() >= max {
+            break;
+        }
         if line.contains("result__a") || line.contains("result__snippet") {
             // Strip HTML tags
             let text = strip_html_tags(line);
@@ -475,7 +544,8 @@ fn parse_factor(s: &str, pos: usize) -> Result<(f64, usize), String> {
             return Err(format!("Expected number at position {}", pos));
         }
         let num_str = &s[start..end];
-        num_str.parse::<f64>()
+        num_str
+            .parse::<f64>()
             .map(|n| (n, end))
             .map_err(|e| format!("Invalid number '{}': {}", num_str, e))
     }
@@ -541,13 +611,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test_file.txt");
 
-        let write_call = ToolCall::new("file_write",
-            format!(r#"{{"path": "{}", "content": "hello world"}}"#, path.display()));
+        let write_call = ToolCall::new(
+            "file_write",
+            format!(
+                r#"{{"path": "{}", "content": "hello world"}}"#,
+                path.display()
+            ),
+        );
         let write_result = execute_file_write(&write_call);
         assert!(write_result.success);
 
-        let read_call = ToolCall::new("file_read",
-            format!(r#"{{"path": "{}"}}"#, path.display()));
+        let read_call = ToolCall::new("file_read", format!(r#"{{"path": "{}"}}"#, path.display()));
         let read_result = execute_file_read(&read_call);
         assert!(read_result.success);
         assert!(read_result.output.contains("hello world"));
@@ -589,8 +663,14 @@ mod tests {
     #[test]
     fn test_extract_json_string() {
         let json = r#"{"url": "https://example.com", "selector": ".title"}"#;
-        assert_eq!(extract_json_string(json, "url"), Some("https://example.com".to_string()));
-        assert_eq!(extract_json_string(json, "selector"), Some(".title".to_string()));
+        assert_eq!(
+            extract_json_string(json, "url"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            extract_json_string(json, "selector"),
+            Some(".title".to_string())
+        );
         assert_eq!(extract_json_string(json, "missing"), None);
     }
 

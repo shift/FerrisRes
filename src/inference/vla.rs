@@ -36,12 +36,18 @@ pub struct RobotDof {
 impl RobotDof {
     /// Standard 6-DoF + gripper.
     pub fn standard_6dof() -> Self {
-        Self { num_joints: 6, has_gripper: 1 }
+        Self {
+            num_joints: 6,
+            has_gripper: 1,
+        }
     }
 
     /// 7-DoF arm + gripper (e.g., Franka Panda).
     pub fn panda_7dof() -> Self {
-        Self { num_joints: 7, has_gripper: 1 }
+        Self {
+            num_joints: 7,
+            has_gripper: 1,
+        }
     }
 
     /// Total action dimensions for CartesianDelta mode.
@@ -73,7 +79,11 @@ pub struct RobotAction {
 impl RobotAction {
     /// Create a zero action with given dimensions.
     pub fn zeros(dims: usize, mode: ControlMode) -> Self {
-        Self { values: vec![0.0; dims], mode, timestamp: 0.0 }
+        Self {
+            values: vec![0.0; dims],
+            mode,
+            timestamp: 0.0,
+        }
     }
 
     /// Clamp all values to [-max, max].
@@ -106,17 +116,21 @@ pub struct BinnedAction {
 impl BinnedAction {
     /// Decode binned tokens to continuous values in [-1, 1].
     pub fn decode(&self) -> Vec<f32> {
-        self.tokens.iter().map(|&t| {
-            (t as f32 / (self.num_bins - 1).max(1) as f32) * 2.0 - 1.0
-        }).collect()
+        self.tokens
+            .iter()
+            .map(|&t| (t as f32 / (self.num_bins - 1).max(1) as f32) * 2.0 - 1.0)
+            .collect()
     }
 
     /// Encode continuous values to binned tokens.
     pub fn encode(values: &[f32], num_bins: usize) -> Self {
-        let tokens: Vec<usize> = values.iter().map(|&v| {
-            let normalized = (v.clamp(-1.0, 1.0) + 1.0) / 2.0;
-            (normalized * (num_bins - 1) as f32).round() as usize
-        }).collect();
+        let tokens: Vec<usize> = values
+            .iter()
+            .map(|&v| {
+                let normalized = (v.clamp(-1.0, 1.0) + 1.0) / 2.0;
+                (normalized * (num_bins - 1) as f32).round() as usize
+            })
+            .collect();
         Self { tokens, num_bins }
     }
 }
@@ -217,11 +231,13 @@ impl ActionHead {
                     .collect()
             })
             .collect();
-        let biases: Vec<Vec<f32>> = (0..config.num_action_dims)
-            .map(|_| vec![0.0; od])
-            .collect();
+        let biases: Vec<Vec<f32>> = (0..config.num_action_dims).map(|_| vec![0.0; od]).collect();
 
-        Self { config, weights, biases }
+        Self {
+            config,
+            weights,
+            biases,
+        }
     }
 
     /// Forward: predict action from a single hidden state.
@@ -231,29 +247,35 @@ impl ActionHead {
         let max_val = self.config.max_action;
 
         if self.config.binned {
-            let tokens: Vec<usize> = (0..self.config.num_action_dims).map(|dof| {
-                let od = self.config.num_bins;
-                let w = &self.weights[dof];
-                let b = &self.biases[dof];
-                let mut best_idx = 0;
-                let mut best_val = f32::NEG_INFINITY;
-                for c in 0..od {
-                    let mut s = b[c];
-                    for h in 0..hd {
-                        s += hidden[h] * w[h * od + c];
+            let tokens: Vec<usize> = (0..self.config.num_action_dims)
+                .map(|dof| {
+                    let od = self.config.num_bins;
+                    let w = &self.weights[dof];
+                    let b = &self.biases[dof];
+                    let mut best_idx = 0;
+                    let mut best_val = f32::NEG_INFINITY;
+                    for c in 0..od {
+                        let mut s = b[c];
+                        for h in 0..hd {
+                            s += hidden[h] * w[h * od + c];
+                        }
+                        if s > best_val {
+                            best_val = s;
+                            best_idx = c;
+                        }
                     }
-                    if s > best_val {
-                        best_val = s;
-                        best_idx = c;
-                    }
-                }
-                best_idx
-            }).collect();
+                    best_idx
+                })
+                .collect();
 
-            let values: Vec<f32> = tokens.iter().map(|&t| {
-                let normalized = (t as f32 / (self.config.num_bins - 1).max(1) as f32) * 2.0 - 1.0;
-                normalized * max_val
-            }).collect();
+            let values: Vec<f32> = tokens
+                .iter()
+                .map(|&t| {
+                    let normalized =
+                        (t as f32 / (self.config.num_bins - 1).max(1) as f32) * 2.0 - 1.0;
+                    normalized * max_val
+                })
+                .collect();
 
             RobotAction {
                 values,
@@ -261,15 +283,17 @@ impl ActionHead {
                 timestamp: 0.0,
             }
         } else {
-            let values: Vec<f32> = (0..self.config.num_action_dims).map(|dof| {
-                let w = &self.weights[dof];
-                let b = &self.biases[dof];
-                let mut s = b[0];
-                for h in 0..hd {
-                    s += hidden[h] * w[h];
-                }
-                s.tanh() * max_val
-            }).collect();
+            let values: Vec<f32> = (0..self.config.num_action_dims)
+                .map(|dof| {
+                    let w = &self.weights[dof];
+                    let b = &self.biases[dof];
+                    let mut s = b[0];
+                    for h in 0..hd {
+                        s += hidden[h] * w[h];
+                    }
+                    s.tanh() * max_val
+                })
+                .collect();
 
             RobotAction {
                 values,
@@ -281,18 +305,29 @@ impl ActionHead {
 
     /// Predict binned tokens directly (for token-based training).
     pub fn forward_binned(&self, hidden: &[f32]) -> Option<BinnedAction> {
-        if !self.config.binned { return None; }
+        if !self.config.binned {
+            return None;
+        }
         let action = self.forward(hidden);
-        let tokens: Vec<usize> = action.values.iter().map(|&v| {
-            let normalized = (v / self.config.max_action + 1.0) / 2.0;
-            ((normalized * (self.config.num_bins - 1) as f32).round() as usize)
-                .min(self.config.num_bins - 1)
-        }).collect();
-        Some(BinnedAction { tokens, num_bins: self.config.num_bins })
+        let tokens: Vec<usize> = action
+            .values
+            .iter()
+            .map(|&v| {
+                let normalized = (v / self.config.max_action + 1.0) / 2.0;
+                ((normalized * (self.config.num_bins - 1) as f32).round() as usize)
+                    .min(self.config.num_bins - 1)
+            })
+            .collect();
+        Some(BinnedAction {
+            tokens,
+            num_bins: self.config.num_bins,
+        })
     }
 
     /// Config accessor.
-    pub fn config(&self) -> &ActionHeadConfig { &self.config }
+    pub fn config(&self) -> &ActionHeadConfig {
+        &self.config
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +354,12 @@ impl VlaObservation {
         joint_state: Vec<f32>,
         instruction_tokens: Vec<u32>,
     ) -> Self {
-        Self { vision_tokens, joint_state, instruction_tokens, timestamp: 0.0 }
+        Self {
+            vision_tokens,
+            joint_state,
+            instruction_tokens,
+            timestamp: 0.0,
+        }
     }
 
     /// Number of vision tokens.
@@ -390,7 +430,11 @@ impl VlaSafetyChecker {
 
         // Check action norm
         if action.norm() > self.max_action_norm {
-            reason = Some(format!("Action norm {} exceeds max {}", action.norm(), self.max_action_norm));
+            reason = Some(format!(
+                "Action norm {} exceeds max {}",
+                action.norm(),
+                self.max_action_norm
+            ));
         }
 
         // Check NaN/Inf
@@ -405,7 +449,10 @@ impl VlaSafetyChecker {
         }
 
         // Check joint limits (if joint mode)
-        if matches!(action.mode, ControlMode::JointVelocity | ControlMode::JointTorque) {
+        if matches!(
+            action.mode,
+            ControlMode::JointVelocity | ControlMode::JointTorque
+        ) {
             for (i, &delta) in action.values.iter().enumerate() {
                 if i < current_joint_state.len() && i < self.joint_limits.len() {
                     let new_pos = current_joint_state[i] + delta;
@@ -432,8 +479,7 @@ impl VlaSafetyChecker {
             }
         }
 
-        let safe = violated_joints.is_empty() && !collision && !out_of_bounds
-            && reason.is_none();
+        let safe = violated_joints.is_empty() && !collision && !out_of_bounds && reason.is_none();
 
         SafetyCheckResult {
             safe,
@@ -488,15 +534,27 @@ mod tests {
 
     #[test]
     fn test_robot_action_validity() {
-        let valid = RobotAction { values: vec![0.5, -0.3], mode: ControlMode::CartesianDelta, timestamp: 0.0 };
+        let valid = RobotAction {
+            values: vec![0.5, -0.3],
+            mode: ControlMode::CartesianDelta,
+            timestamp: 0.0,
+        };
         assert!(valid.is_valid());
-        let invalid = RobotAction { values: vec![f32::NAN], mode: ControlMode::CartesianDelta, timestamp: 0.0 };
+        let invalid = RobotAction {
+            values: vec![f32::NAN],
+            mode: ControlMode::CartesianDelta,
+            timestamp: 0.0,
+        };
         assert!(!invalid.is_valid());
     }
 
     #[test]
     fn test_robot_action_norm() {
-        let action = RobotAction { values: vec![3.0, 4.0], mode: ControlMode::CartesianDelta, timestamp: 0.0 };
+        let action = RobotAction {
+            values: vec![3.0, 4.0],
+            mode: ControlMode::CartesianDelta,
+            timestamp: 0.0,
+        };
         assert!((action.norm() - 5.0).abs() < 1e-5);
     }
 
@@ -506,7 +564,7 @@ mod tests {
         let binned = BinnedAction::encode(&values, 256);
         assert_eq!(binned.num_bins, 256);
         assert_eq!(binned.tokens.len(), 3);
-        assert_eq!(binned.tokens[0], 0);   // -1.0 → bin 0
+        assert_eq!(binned.tokens[0], 0); // -1.0 → bin 0
         assert_eq!(binned.tokens[1], 128); // 0.0 → bin 128
         assert_eq!(binned.tokens[2], 255); // 1.0 → bin 255
 
@@ -565,11 +623,7 @@ mod tests {
 
     #[test]
     fn test_vla_observation() {
-        let obs = VlaObservation::new(
-            vec![vec![1.0; 256]; 10],
-            vec![0.0; 7],
-            vec![1, 2, 3],
-        );
+        let obs = VlaObservation::new(vec![vec![1.0; 256]; 10], vec![0.0; 7], vec![1, 2, 3]);
         assert_eq!(obs.num_vision_tokens(), 10);
         assert_eq!(obs.num_joints(), 7);
     }

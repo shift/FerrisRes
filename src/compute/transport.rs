@@ -35,7 +35,9 @@ impl std::fmt::Display for TransportError {
             Self::ReceiveFailed(s) => write!(f, "Receive failed: {}", s),
             Self::Timeout => write!(f, "Timeout"),
             Self::NodeNotFound(s) => write!(f, "Node not found: {}", s),
-            Self::SizeMismatch { expected, got } => write!(f, "Size mismatch: expected {} got {}", expected, got),
+            Self::SizeMismatch { expected, got } => {
+                write!(f, "Size mismatch: expected {} got {}", expected, got)
+            }
         }
     }
 }
@@ -62,10 +64,20 @@ pub trait Transport: Send + Sync {
     fn broadcast(&self, data: &mut [f32], root: usize) -> Result<(), TransportError>;
 
     /// Scatter data from root to all nodes.
-    fn scatter(&self, send_data: &[f32], recv_buf: &mut [f32], root: usize) -> Result<(), TransportError>;
+    fn scatter(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        root: usize,
+    ) -> Result<(), TransportError>;
 
     /// Gather data from all nodes to root.
-    fn gather(&self, send_data: &[f32], recv_buf: &mut [f32], root: usize) -> Result<(), TransportError>;
+    fn gather(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        root: usize,
+    ) -> Result<(), TransportError>;
 
     /// Number of connected nodes (including self).
     fn world_size(&self) -> usize;
@@ -139,7 +151,12 @@ impl Transport for SimulatedTransport {
         Ok(())
     }
 
-    fn scatter(&self, send_data: &[f32], recv_buf: &mut [f32], _root: usize) -> Result<(), TransportError> {
+    fn scatter(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        _root: usize,
+    ) -> Result<(), TransportError> {
         let shard_size = send_data.len() / self.world_size;
         let start = self.rank * shard_size;
         let end = (start + shard_size).min(send_data.len());
@@ -148,7 +165,12 @@ impl Transport for SimulatedTransport {
         Ok(())
     }
 
-    fn gather(&self, send_data: &[f32], recv_buf: &mut [f32], _root: usize) -> Result<(), TransportError> {
+    fn gather(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        _root: usize,
+    ) -> Result<(), TransportError> {
         let shard_size = send_data.len();
         let start = self.rank * shard_size;
         let n = recv_buf.len().min(shard_size);
@@ -194,13 +216,18 @@ pub struct SingleNodeTransport {
 impl SingleNodeTransport {
     pub fn new(world_size: usize, rank: usize, buffer_size: usize) -> Self {
         let staging = (0..world_size).map(|_| vec![0.0f32; buffer_size]).collect();
-        Self { world_size, rank, staging: std::sync::Mutex::new(staging) }
+        Self {
+            world_size,
+            rank,
+            staging: std::sync::Mutex::new(staging),
+        }
     }
 }
 
 impl Transport for SingleNodeTransport {
     fn send(&self, node_id: &str, data: &[f32]) -> Result<(), TransportError> {
-        let target_rank: usize = node_id.strip_prefix("gpu:")
+        let target_rank: usize = node_id
+            .strip_prefix("gpu:")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| TransportError::NodeNotFound(node_id.to_string()))?;
 
@@ -243,7 +270,12 @@ impl Transport for SingleNodeTransport {
         Ok(())
     }
 
-    fn scatter(&self, send_data: &[f32], recv_buf: &mut [f32], _root: usize) -> Result<(), TransportError> {
+    fn scatter(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        _root: usize,
+    ) -> Result<(), TransportError> {
         let shard_size = send_data.len() / self.world_size;
         let start = self.rank * shard_size;
         let n = recv_buf.len().min(shard_size).min(send_data.len() - start);
@@ -251,7 +283,12 @@ impl Transport for SingleNodeTransport {
         Ok(())
     }
 
-    fn gather(&self, send_data: &[f32], recv_buf: &mut [f32], _root: usize) -> Result<(), TransportError> {
+    fn gather(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        _root: usize,
+    ) -> Result<(), TransportError> {
         let shard_size = send_data.len();
         let start = self.rank * shard_size;
         let n = recv_buf.len().min(shard_size);
@@ -370,7 +407,12 @@ impl Transport for TcpTransport {
         Ok(())
     }
 
-    fn scatter(&self, send_data: &[f32], recv_buf: &mut [f32], _root: usize) -> Result<(), TransportError> {
+    fn scatter(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        _root: usize,
+    ) -> Result<(), TransportError> {
         let shard_size = send_data.len() / self.world_size;
         let start = self.rank * shard_size;
         let n = recv_buf.len().min(shard_size).min(send_data.len() - start);
@@ -378,7 +420,12 @@ impl Transport for TcpTransport {
         Ok(())
     }
 
-    fn gather(&self, send_data: &[f32], recv_buf: &mut [f32], _root: usize) -> Result<(), TransportError> {
+    fn gather(
+        &self,
+        send_data: &[f32],
+        recv_buf: &mut [f32],
+        _root: usize,
+    ) -> Result<(), TransportError> {
         let shard_size = send_data.len();
         let start = self.rank * shard_size;
         let n = recv_buf.len().min(shard_size);
@@ -437,16 +484,19 @@ pub enum CloudMessage {
         gpu_util: f32,
     },
     /// Coordinator requests shutdown.
-    Shutdown {
-        reason: String,
-    },
+    Shutdown { reason: String },
 }
 
 impl CloudMessage {
     /// Serialize to bytes (simple binary format for TCP transport).
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Register { worker_id, gpu_type, gpu_count, memory_mb } => {
+            Self::Register {
+                worker_id,
+                gpu_type,
+                gpu_count,
+                memory_mb,
+            } => {
                 let mut buf = vec![0u8]; // type tag
                 buf.extend_from_slice(&(worker_id.len() as u32).to_le_bytes());
                 buf.extend_from_slice(worker_id.as_bytes());
@@ -456,14 +506,21 @@ impl CloudMessage {
                 buf.extend_from_slice(&(*memory_mb as u32).to_le_bytes());
                 buf
             }
-            Self::AssignShard { shard_idx, shard_bytes } => {
+            Self::AssignShard {
+                shard_idx,
+                shard_bytes,
+            } => {
                 let mut buf = vec![1u8];
                 buf.extend_from_slice(&(*shard_idx as u32).to_le_bytes());
                 buf.extend_from_slice(&(shard_bytes.len() as u32).to_le_bytes());
                 buf.extend_from_slice(shard_bytes);
                 buf
             }
-            Self::GradientShard { worker_id, shard_idx, gradient } => {
+            Self::GradientShard {
+                worker_id,
+                shard_idx,
+                gradient,
+            } => {
                 let mut buf = vec![2u8];
                 buf.extend_from_slice(&(worker_id.len() as u32).to_le_bytes());
                 buf.extend_from_slice(worker_id.as_bytes());
@@ -473,7 +530,11 @@ impl CloudMessage {
                 buf.extend_from_slice(&grad_bytes);
                 buf
             }
-            Self::Heartbeat { worker_id, step, gpu_util } => {
+            Self::Heartbeat {
+                worker_id,
+                step,
+                gpu_util,
+            } => {
                 let mut buf = vec![3u8];
                 buf.extend_from_slice(&(worker_id.len() as u32).to_le_bytes());
                 buf.extend_from_slice(worker_id.as_bytes());
@@ -492,28 +553,37 @@ impl CloudMessage {
 
     /// Deserialize from bytes.
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        if data.is_empty() { return None; }
+        if data.is_empty() {
+            return None;
+        }
         match data[0] {
             0 => {
                 let mut pos = 1;
-                let id_len = u32::from_le_bytes(data.get(pos..pos+4)?.try_into().ok()?) as usize;
+                let id_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
                 pos += 4;
-                let worker_id = String::from_utf8_lossy(&data[pos..pos+id_len]).into_owned();
+                let worker_id = String::from_utf8_lossy(&data[pos..pos + id_len]).into_owned();
                 pos += id_len;
-                let gpu_len = u32::from_le_bytes(data.get(pos..pos+4)?.try_into().ok()?) as usize;
+                let gpu_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
                 pos += 4;
-                let gpu_type = String::from_utf8_lossy(&data[pos..pos+gpu_len]).into_owned();
+                let gpu_type = String::from_utf8_lossy(&data[pos..pos + gpu_len]).into_owned();
                 pos += gpu_len;
-                let gpu_count = u32::from_le_bytes(data.get(pos..pos+4)?.try_into().ok()?) as usize;
+                let gpu_count =
+                    u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
                 pos += 4;
-                let memory_mb = u32::from_le_bytes(data.get(pos..pos+4)?.try_into().ok()?) as usize;
-                Some(Self::Register { worker_id, gpu_type, gpu_count, memory_mb })
+                let memory_mb =
+                    u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
+                Some(Self::Register {
+                    worker_id,
+                    gpu_type,
+                    gpu_count,
+                    memory_mb,
+                })
             }
             4 => {
                 let mut pos = 1;
-                let len = u32::from_le_bytes(data.get(pos..pos+4)?.try_into().ok()?) as usize;
+                let len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
                 pos += 4;
-                let reason = String::from_utf8_lossy(&data[pos..pos+len]).into_owned();
+                let reason = String::from_utf8_lossy(&data[pos..pos + len]).into_owned();
                 Some(Self::Shutdown { reason })
             }
             _ => None, // Other message types: placeholder for full implementation
@@ -658,7 +728,13 @@ mod tests {
         assert_eq!(bytes[0], 0); // type tag
 
         let decoded = CloudMessage::from_bytes(&bytes).unwrap();
-        if let CloudMessage::Register { worker_id, gpu_type, gpu_count, memory_mb } = decoded {
+        if let CloudMessage::Register {
+            worker_id,
+            gpu_type,
+            gpu_count,
+            memory_mb,
+        } = decoded
+        {
             assert_eq!(worker_id, "w0");
             assert_eq!(gpu_type, "A100");
             assert_eq!(gpu_count, 4);
@@ -670,7 +746,9 @@ mod tests {
 
     #[test]
     fn test_cloud_message_shutdown() {
-        let msg = CloudMessage::Shutdown { reason: "spot preempted".to_string() };
+        let msg = CloudMessage::Shutdown {
+            reason: "spot preempted".to_string(),
+        };
         let bytes = msg.to_bytes();
         let decoded = CloudMessage::from_bytes(&bytes).unwrap();
         if let CloudMessage::Shutdown { reason } = decoded {

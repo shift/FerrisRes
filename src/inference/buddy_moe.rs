@@ -115,24 +115,31 @@ impl BuddyMoE {
 
         let loaded_set: std::collections::HashSet<usize> = loaded.iter().copied().collect();
 
-        missing.iter().map(|&miss_expert| {
-            // Try buddy substitution
-            if let Some(buddy) = self.get_buddy(layer, miss_expert) {
-                if loaded_set.contains(&buddy) {
-                    self.stats.substitutions += 1;
-                    return (miss_expert, Some(buddy));
+        missing
+            .iter()
+            .map(|&miss_expert| {
+                // Try buddy substitution
+                if let Some(buddy) = self.get_buddy(layer, miss_expert) {
+                    if loaded_set.contains(&buddy) {
+                        self.stats.substitutions += 1;
+                        return (miss_expert, Some(buddy));
+                    }
                 }
-            }
 
-            // No buddy available — need sync load
-            self.stats.fallback_loads += 1;
-            (miss_expert, None)
-        }).collect()
+                // No buddy available — need sync load
+                self.stats.fallback_loads += 1;
+                (miss_expert, None)
+            })
+            .collect()
     }
 
     /// Set buddy map for a layer (from calibration).
     pub fn set_buddy_map(&mut self, layer: usize, map: LayerBuddyMap) {
-        assert_eq!(map.len(), self.num_experts, "buddy map must have num_experts entries");
+        assert_eq!(
+            map.len(),
+            self.num_experts,
+            "buddy map must have num_experts entries"
+        );
         self.buddy_maps[layer] = map;
     }
 
@@ -260,7 +267,10 @@ mod tests {
         buddy.set_enabled(false);
 
         assert_eq!(buddy.get_buddy(0, 0), None);
-        assert!(buddy.substitute(0, &[0], &[2]).iter().all(|(_, s)| s.is_none()));
+        assert!(buddy
+            .substitute(0, &[0], &[2])
+            .iter()
+            .all(|(_, s)| s.is_none()));
     }
 
     #[test]
@@ -272,10 +282,10 @@ mod tests {
         let coact = vec![
             // [i * 4 + j] layout
             vec![
-                0.0, 0.1, 0.9, 0.2,  // expert 0: best buddy = 2 (0.9)
-                0.1, 0.0, 0.3, 0.8,  // expert 1: best buddy = 3 (0.8)
-                0.9, 0.3, 0.0, 0.1,  // expert 2: best buddy = 0 (0.9)
-                0.2, 0.8, 0.1, 0.0,  // expert 3: best buddy = 1 (0.8)
+                0.0, 0.1, 0.9, 0.2, // expert 0: best buddy = 2 (0.9)
+                0.1, 0.0, 0.3, 0.8, // expert 1: best buddy = 3 (0.8)
+                0.9, 0.3, 0.0, 0.1, // expert 2: best buddy = 0 (0.9)
+                0.2, 0.8, 0.1, 0.0, // expert 3: best buddy = 1 (0.8)
             ],
         ];
 

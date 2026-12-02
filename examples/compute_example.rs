@@ -22,21 +22,21 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     println!("Initializing FerrisRes compute example...");
-    
+
     let mut compute = WgpuCompute::new().await?;
     println!("GPU initialized");
-    
+
     let shader = compute.create_shader_module(ADD_WGSL)?;
     println!("Shader compiled");
-    
+
     let pipeline = compute.create_compute_pipeline(&shader, "main")?;
     println!("Pipeline created: {:?}", pipeline);
-    
+
     println!("\nCompute example complete!");
     println!("This demonstrates:");
     println!("  1. WGPU Vulkan backend initialization");
     println!("  2. WGSL shader compilation");
     println!("  3. Compute pipeline creation");
-    
+
     Ok(())
 }

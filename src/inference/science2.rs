@@ -54,9 +54,29 @@ impl Nucleotide {
 /// Amino acid types (20 standard + special).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AminoAcid {
-    Ala, Arg, Asn, Asp, Cys, Gln, Glu, Gly, His, Ile,
-    Leu, Lys, Met, Phe, Pro, Ser, Thr, Trp, Tyr, Val,
-    Start, Stop, Unknown,
+    Ala,
+    Arg,
+    Asn,
+    Asp,
+    Cys,
+    Gln,
+    Glu,
+    Gly,
+    His,
+    Ile,
+    Leu,
+    Lys,
+    Met,
+    Phe,
+    Pro,
+    Ser,
+    Thr,
+    Trp,
+    Tyr,
+    Val,
+    Start,
+    Stop,
+    Unknown,
 }
 
 impl AminoAcid {
@@ -84,16 +104,23 @@ impl AminoAcid {
 /// can be processed in a single forward pass.
 pub struct NucleotideEncoder {
     pub is_rna: bool,
-    pub kmer_size: usize,   // k-mer size for tokenization (default 1)
+    pub kmer_size: usize, // k-mer size for tokenization (default 1)
     pub embedding_dim: usize,
 }
 
 impl NucleotideEncoder {
     pub fn new(embedding_dim: usize) -> Self {
-        Self { is_rna: false, kmer_size: 1, embedding_dim }
+        Self {
+            is_rna: false,
+            kmer_size: 1,
+            embedding_dim,
+        }
     }
 
-    pub fn with_rna(mut self) -> Self { self.is_rna = true; self }
+    pub fn with_rna(mut self) -> Self {
+        self.is_rna = true;
+        self
+    }
 
     /// Parse a FASTA file and return sequences.
     pub fn parse_fasta(&self, fasta: &str) -> Vec<(String, Vec<Nucleotide>)> {
@@ -108,7 +135,11 @@ impl NucleotideEncoder {
                     sequences.push((current_name.clone(), current_seq.clone()));
                     current_seq.clear();
                 }
-                current_name = trimmed[1..].split_whitespace().next().unwrap_or("unknown").to_string();
+                current_name = trimmed[1..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("unknown")
+                    .to_string();
             } else {
                 for c in trimmed.chars() {
                     if let Some(nuc) = Nucleotide::from_char(c) {
@@ -155,7 +186,7 @@ pub struct Atom3D {
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    pub element: &'static str,  // "C", "N", "O", "S"
+    pub element: &'static str,     // "C", "N", "O", "S"
     pub van_der_waals_radius: f64, // Angstroms
 }
 
@@ -169,11 +200,16 @@ pub struct TorsionAngles {
 
 /// Van der Waals radii for common protein atoms (Angstroms).
 const VDW_RADII: &[(&str, f64)] = &[
-    ("H", 1.20), ("C", 1.70), ("N", 1.55), ("O", 1.52), ("S", 1.80),
+    ("H", 1.20),
+    ("C", 1.70),
+    ("N", 1.55),
+    ("O", 1.52),
+    ("S", 1.80),
 ];
 
 fn vdw_radius(element: &str) -> f64 {
-    VDW_RADII.iter()
+    VDW_RADII
+        .iter()
         .find(|(e, _)| *e == element)
         .map(|(_, r)| *r)
         .unwrap_or(1.70)
@@ -196,7 +232,11 @@ impl ProteinFoldingHead {
         for w in &mut weights {
             *w = (crate::inference::ee::rand_simple() as f32 - 0.5) * scale;
         }
-        Self { hidden_dim, weights, bias: [0.0; 3] }
+        Self {
+            hidden_dim,
+            weights,
+            bias: [0.0; 3],
+        }
     }
 
     /// Forward pass: predict torsion angles for each residue.
@@ -216,7 +256,11 @@ impl ProteinFoldingHead {
                 // Tanh squashing to [-π, π]
                 *angle = val.tanh() * std::f32::consts::PI;
             }
-            output.push(TorsionAngles { phi: angles[0], psi: angles[1], omega: angles[2] });
+            output.push(TorsionAngles {
+                phi: angles[0],
+                psi: angles[1],
+                omega: angles[2],
+            });
         }
         output
     }
@@ -236,13 +280,31 @@ impl ProteinFoldingHead {
         for (_i, ang) in angles.iter().enumerate() {
             let d_phi = ang.phi as f64 * 0.1;
             let d_psi = ang.psi as f64 * 0.1;
-            atoms.push(Atom3D { x, y, z, element: "N", van_der_waals_radius: vdw_radius("N") });
+            atoms.push(Atom3D {
+                x,
+                y,
+                z,
+                element: "N",
+                van_der_waals_radius: vdw_radius("N"),
+            });
             x += n_ca * d_phi.cos();
             y += n_ca * d_phi.sin();
-            atoms.push(Atom3D { x, y, z, element: "C", van_der_waals_radius: vdw_radius("C") });
+            atoms.push(Atom3D {
+                x,
+                y,
+                z,
+                element: "C",
+                van_der_waals_radius: vdw_radius("C"),
+            });
             x += ca_c * d_psi.cos();
             z += ca_c * d_psi.sin();
-            atoms.push(Atom3D { x, y, z, element: "C", van_der_waals_radius: vdw_radius("C") });
+            atoms.push(Atom3D {
+                x,
+                y,
+                z,
+                element: "C",
+                van_der_waals_radius: vdw_radius("C"),
+            });
             x += c_n * 0.5;
         }
         atoms
@@ -256,7 +318,9 @@ pub struct FoldValidator {
 
 impl FoldValidator {
     pub fn new() -> Self {
-        Self { clash_distance_factor: 0.75 }
+        Self {
+            clash_distance_factor: 0.75,
+        }
     }
 
     /// Check for steric clashes in a 3D structure.
@@ -264,7 +328,8 @@ impl FoldValidator {
     pub fn check_clashes(&self, atoms: &[Atom3D]) -> Vec<(usize, usize, f64)> {
         let mut clashes = Vec::new();
         for i in 0..atoms.len() {
-            for j in (i + 2)..atoms.len() { // skip bonded neighbors
+            for j in (i + 2)..atoms.len() {
+                // skip bonded neighbors
                 let dx = atoms[i].x - atoms[j].x;
                 let dy = atoms[i].y - atoms[j].y;
                 let dz = atoms[i].z - atoms[j].z;
@@ -297,7 +362,7 @@ pub struct PacketHeader {
     pub ethertype: u16,
     pub src_ip: Option<[u8; 4]>,
     pub dst_ip: Option<[u8; 4]>,
-    pub protocol: u8,  // 6=TCP, 17=UDP, 1=ICMP
+    pub protocol: u8, // 6=TCP, 17=UDP, 1=ICMP
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
     pub payload_len: usize,
@@ -314,36 +379,61 @@ pub struct PcapStreamEncoder {
 
 impl PcapStreamEncoder {
     pub fn new(embedding_dim: usize) -> Self {
-        Self { max_payload_bytes: 1500, embedding_dim }
+        Self {
+            max_payload_bytes: 1500,
+            embedding_dim,
+        }
     }
 
     /// Parse a simplified Ethernet+IP+TCP/UDP packet from raw bytes.
     pub fn parse_packet(&self, data: &[u8]) -> Option<PacketHeader> {
-        if data.len() < 14 { return None; } // Minimum Ethernet header
+        if data.len() < 14 {
+            return None;
+        } // Minimum Ethernet header
 
         let dst_mac = [data[0], data[1], data[2], data[3], data[4], data[5]];
         let src_mac = [data[6], data[7], data[8], data[9], data[10], data[11]];
         let ethertype = u16::from_be_bytes([data[12], data[13]]);
 
         let mut header = PacketHeader {
-            src_mac, dst_mac, ethertype,
-            src_ip: None, dst_ip: None,
+            src_mac,
+            dst_mac,
+            ethertype,
+            src_ip: None,
+            dst_ip: None,
             protocol: 0,
-            src_port: None, dst_port: None,
+            src_port: None,
+            dst_port: None,
             payload_len: 0,
         };
 
         // IPv4
         if ethertype == 0x0800 && data.len() >= 34 {
             let ip_start = 14;
-            header.src_ip = Some([data[ip_start+12], data[ip_start+13], data[ip_start+14], data[ip_start+15]]);
-            header.dst_ip = Some([data[ip_start+16], data[ip_start+17], data[ip_start+18], data[ip_start+19]]);
+            header.src_ip = Some([
+                data[ip_start + 12],
+                data[ip_start + 13],
+                data[ip_start + 14],
+                data[ip_start + 15],
+            ]);
+            header.dst_ip = Some([
+                data[ip_start + 16],
+                data[ip_start + 17],
+                data[ip_start + 18],
+                data[ip_start + 19],
+            ]);
             header.protocol = data[ip_start + 9];
             let ihl = (data[ip_start] & 0x0F) as usize * 4;
             let transport_start = ip_start + ihl;
             if data.len() > transport_start + 4 {
-                header.src_port = Some(u16::from_be_bytes([data[transport_start], data[transport_start + 1]]));
-                header.dst_port = Some(u16::from_be_bytes([data[transport_start + 2], data[transport_start + 3]]));
+                header.src_port = Some(u16::from_be_bytes([
+                    data[transport_start],
+                    data[transport_start + 1],
+                ]));
+                header.dst_port = Some(u16::from_be_bytes([
+                    data[transport_start + 2],
+                    data[transport_start + 3],
+                ]));
             }
             let ip_total_len = u16::from_be_bytes([data[16], data[17]]) as usize;
             header.payload_len = ip_total_len.saturating_sub(ihl + 20); // rough
@@ -379,8 +469,10 @@ impl PcapStreamEncoder {
 
     /// Format MAC address as string.
     pub fn format_mac(mac: &[u8; 6]) -> String {
-        format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
+        format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        )
     }
 }
 
@@ -399,7 +491,10 @@ pub struct EbpfInstruction {
 pub enum FirewallAction {
     Allow,
     Drop,
-    Redirect { target_ip: [u8; 4], target_port: u16 },
+    Redirect {
+        target_ip: [u8; 4],
+        target_port: u16,
+    },
 }
 
 /// Firewall action head.
@@ -417,7 +512,10 @@ impl FirewallActionHead {
         for w in &mut weights {
             *w = (crate::inference::ee::rand_simple() as f32 - 0.5) * scale;
         }
-        Self { hidden_dim, weights }
+        Self {
+            hidden_dim,
+            weights,
+        }
     }
 
     /// Forward pass: predict firewall action.
@@ -437,7 +535,10 @@ impl FirewallActionHead {
         let action = if probs[1] > probs[0] && probs[1] > probs[2] {
             FirewallAction::Drop
         } else if probs[2] > probs[0] && probs[2] > probs[1] {
-            FirewallAction::Redirect { target_ip: [0, 0, 0, 0], target_port: 0 }
+            FirewallAction::Redirect {
+                target_ip: [0, 0, 0, 0],
+                target_port: 0,
+            }
         } else {
             FirewallAction::Allow
         };
@@ -454,9 +555,9 @@ impl FirewallActionHead {
 #[derive(Debug, Clone)]
 pub struct GeoBand {
     pub name: String,
-    pub wavelength_nm: Option<f64>,   // for optical bands
-    pub resolution_m: f64,             // ground sample distance in meters
-    pub data: Vec<f32>,                // raster data, row-major
+    pub wavelength_nm: Option<f64>, // for optical bands
+    pub resolution_m: f64,          // ground sample distance in meters
+    pub data: Vec<f32>,             // raster data, row-major
     pub width: usize,
     pub height: usize,
 }
@@ -473,7 +574,11 @@ pub struct GeoSpatialEncoder {
 
 impl GeoSpatialEncoder {
     pub fn new(band_count: usize, embedding_dim: usize) -> Self {
-        Self { embedding_dim, band_count, patch_size: 16 }
+        Self {
+            embedding_dim,
+            band_count,
+            patch_size: 16,
+        }
     }
 
     /// Extract patches from a single band.
@@ -490,7 +595,9 @@ impl GeoSpatialEncoder {
                         let py = y + dy;
                         let val = if px < band.width && py < band.height {
                             band.data.get(py * band.width + px).copied().unwrap_or(0.0)
-                        } else { 0.0 };
+                        } else {
+                            0.0
+                        };
                         patch.push(val);
                     }
                 }
@@ -503,10 +610,15 @@ impl GeoSpatialEncoder {
     /// Compute NDVI (Normalized Difference Vegetation Index) from Red and NIR bands.
     /// NDVI = (NIR - Red) / (NIR + Red)
     pub fn ndvi(red: &[f32], nir: &[f32]) -> Vec<f32> {
-        red.iter().zip(nir.iter())
+        red.iter()
+            .zip(nir.iter())
             .map(|(&r, &n)| {
                 let denom = n + r;
-                if denom.abs() < 1e-6 { 0.0 } else { (n - r) / denom }
+                if denom.abs() < 1e-6 {
+                    0.0
+                } else {
+                    (n - r) / denom
+                }
             })
             .collect()
     }
@@ -530,10 +642,23 @@ impl GeoSpatialEncoder {
 /// GeoJSON geometry types.
 #[derive(Debug, Clone)]
 pub enum GeoJsonGeometry {
-    Point { lat: f64, lon: f64 },
-    LineString { coords: Vec<(f64, f64)> },
-    Polygon { outer: Vec<(f64, f64)>, holes: Vec<Vec<(f64, f64)>> },
-    BoundingBox { min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64 },
+    Point {
+        lat: f64,
+        lon: f64,
+    },
+    LineString {
+        coords: Vec<(f64, f64)>,
+    },
+    Polygon {
+        outer: Vec<(f64, f64)>,
+        holes: Vec<Vec<(f64, f64)>>,
+    },
+    BoundingBox {
+        min_lat: f64,
+        min_lon: f64,
+        max_lat: f64,
+        max_lon: f64,
+    },
 }
 
 /// A detected feature in satellite imagery.
@@ -549,29 +674,44 @@ pub struct GeoFeature {
 /// Predicts GeoJSON features (bounding boxes, polygons) from geospatial hidden states.
 pub struct VectorMapHead {
     pub hidden_dim: usize,
-    pub num_classes: usize,  // number of feature types (deforestation, crop, building, etc.)
+    pub num_classes: usize, // number of feature types (deforestation, crop, building, etc.)
 }
 
 impl VectorMapHead {
     pub fn new(hidden_dim: usize, num_classes: usize) -> Self {
-        Self { hidden_dim, num_classes }
+        Self {
+            hidden_dim,
+            num_classes,
+        }
     }
 
     /// Generate GeoJSON from detected features.
     pub fn to_geojson(&self, features: &[GeoFeature]) -> String {
         let mut json = String::from("{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n");
         for (i, feat) in features.iter().enumerate() {
-            if i > 0 { json.push_str(",\n"); }
+            if i > 0 {
+                json.push_str(",\n");
+            }
             json.push_str("    {\n");
             json.push_str("      \"type\": \"Feature\",\n");
-            json.push_str(&format!("      \"properties\": {{ \"label\": \"{}\", \"confidence\": {:.3} }},\n",
-                feat.label, feat.confidence));
+            json.push_str(&format!(
+                "      \"properties\": {{ \"label\": \"{}\", \"confidence\": {:.3} }},\n",
+                feat.label, feat.confidence
+            ));
             json.push_str("      \"geometry\": ");
             match &feat.geometry {
                 GeoJsonGeometry::Point { lat, lon } => {
-                    json.push_str(&format!("{{ \"type\": \"Point\", \"coordinates\": [{}, {}] }}", lon, lat));
+                    json.push_str(&format!(
+                        "{{ \"type\": \"Point\", \"coordinates\": [{}, {}] }}",
+                        lon, lat
+                    ));
                 }
-                GeoJsonGeometry::BoundingBox { min_lat, min_lon, max_lat, max_lon } => {
+                GeoJsonGeometry::BoundingBox {
+                    min_lat,
+                    min_lon,
+                    max_lat,
+                    max_lon,
+                } => {
                     // GeoJSON polygon: 5 coordinate pairs forming a rectangle
                     json.push_str(&format!(
                         "{{ \"type\": \"Polygon\", \"coordinates\": [[[{:.6},{:.6}],[{:.6},{:.6}],[{:.6},{:.6}],[{:.6},{:.6}],[{:.6},{:.6}]]] }}",
@@ -585,7 +725,9 @@ impl VectorMapHead {
                 GeoJsonGeometry::Polygon { outer, .. } => {
                     json.push_str("{ \"type\": \"Polygon\", \"coordinates\": [[");
                     for (j, (lon, lat)) in outer.iter().enumerate() {
-                        if j > 0 { json.push_str(", "); }
+                        if j > 0 {
+                            json.push_str(", ");
+                        }
                         json.push_str(&format!("[{}, {}]", lon, lat));
                     }
                     json.push_str("]] }");
@@ -593,7 +735,9 @@ impl VectorMapHead {
                 GeoJsonGeometry::LineString { coords } => {
                     json.push_str("{ \"type\": \"LineString\", \"coordinates\": [");
                     for (j, (lon, lat)) in coords.iter().enumerate() {
-                        if j > 0 { json.push_str(", "); }
+                        if j > 0 {
+                            json.push_str(", ");
+                        }
                         json.push_str(&format!("[{}, {}]", lon, lat));
                     }
                     json.push_str("] }");
@@ -613,13 +757,13 @@ impl VectorMapHead {
 /// Quantum gate types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuantumGate {
-    H { qubit: usize },          // Hadamard
-    X { qubit: usize },          // Pauli-X (NOT)
-    Y { qubit: usize },          // Pauli-Y
-    Z { qubit: usize },          // Pauli-Z
-    S { qubit: usize },          // S gate (π/2 phase)
-    T { qubit: usize },          // T gate (π/4 phase)
-    Rz { qubit: usize, angle: f64 }, // Z rotation
+    H { qubit: usize },                   // Hadamard
+    X { qubit: usize },                   // Pauli-X (NOT)
+    Y { qubit: usize },                   // Pauli-Y
+    Z { qubit: usize },                   // Pauli-Z
+    S { qubit: usize },                   // S gate (π/2 phase)
+    T { qubit: usize },                   // T gate (π/4 phase)
+    Rz { qubit: usize, angle: f64 },      // Z rotation
     Cx { control: usize, target: usize }, // CNOT
     Cz { control: usize, target: usize }, // CZ
     Swap { qubit_a: usize, qubit_b: usize },
@@ -639,11 +783,39 @@ impl QuantumTopology {
         Self {
             num_qubits: 27,
             coupling_map: vec![
-                (0,1),(1,2),(2,3),(3,4),(4,5),(5,6),(6,7),(7,8),
-                (9,10),(10,11),(11,12),(12,13),(13,14),(14,15),(15,16),(16,17),
-                (18,19),(19,20),(20,21),(21,22),(22,23),(23,24),(24,25),(25,26),
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 4),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 8),
+                (9, 10),
+                (10, 11),
+                (11, 12),
+                (12, 13),
+                (13, 14),
+                (14, 15),
+                (15, 16),
+                (16, 17),
+                (18, 19),
+                (19, 20),
+                (20, 21),
+                (21, 22),
+                (22, 23),
+                (23, 24),
+                (24, 25),
+                (25, 26),
                 // Cross-resonance connections
-                (1,10),(3,12),(5,14),(7,16),(10,19),(12,21),(14,23),(16,25),
+                (1, 10),
+                (3, 12),
+                (5, 14),
+                (7, 16),
+                (10, 19),
+                (12, 21),
+                (14, 23),
+                (16, 25),
             ],
         }
     }
@@ -662,15 +834,17 @@ pub struct OpenQasmGenerator {
 
 impl OpenQasmGenerator {
     pub fn new(topology: QuantumTopology) -> Self {
-        Self { topology, gates: Vec::new() }
+        Self {
+            topology,
+            gates: Vec::new(),
+        }
     }
 
     /// Add a gate to the circuit.
     pub fn add_gate(&mut self, gate: QuantumGate) -> Result<(), String> {
         // Validate against topology
         match &gate {
-            QuantumGate::Cx { control, target } |
-            QuantumGate::Cz { control, target } => {
+            QuantumGate::Cx { control, target } | QuantumGate::Cz { control, target } => {
                 if !self.topology.allows_coupling(*control, *target) {
                     return Err(format!(
                         "Coupling ({}, {}) not allowed by topology",
@@ -682,16 +856,22 @@ impl OpenQasmGenerator {
         }
         // Check qubit bounds
         match &gate {
-            QuantumGate::H { qubit } | QuantumGate::X { qubit } |
-            QuantumGate::Y { qubit } | QuantumGate::Z { qubit } |
-            QuantumGate::S { qubit } | QuantumGate::T { qubit } |
-            QuantumGate::Rz { qubit, .. } => {
+            QuantumGate::H { qubit }
+            | QuantumGate::X { qubit }
+            | QuantumGate::Y { qubit }
+            | QuantumGate::Z { qubit }
+            | QuantumGate::S { qubit }
+            | QuantumGate::T { qubit }
+            | QuantumGate::Rz { qubit, .. } => {
                 if *qubit >= self.topology.num_qubits {
-                    return Err(format!("Qubit {} out of range (max {})", qubit, self.topology.num_qubits - 1));
+                    return Err(format!(
+                        "Qubit {} out of range (max {})",
+                        qubit,
+                        self.topology.num_qubits - 1
+                    ));
                 }
             }
-            QuantumGate::Cx { control, target } |
-            QuantumGate::Cz { control, target } => {
+            QuantumGate::Cx { control, target } | QuantumGate::Cz { control, target } => {
                 if *control >= self.topology.num_qubits || *target >= self.topology.num_qubits {
                     return Err("Qubit out of range".into());
                 }
@@ -833,8 +1013,20 @@ mod tests {
     fn test_fold_validator_no_clash() {
         let v = FoldValidator::new();
         let atoms = vec![
-            Atom3D { x: 0.0, y: 0.0, z: 0.0, element: "C", van_der_waals_radius: 1.7 },
-            Atom3D { x: 10.0, y: 0.0, z: 0.0, element: "C", van_der_waals_radius: 1.7 },
+            Atom3D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                element: "C",
+                van_der_waals_radius: 1.7,
+            },
+            Atom3D {
+                x: 10.0,
+                y: 0.0,
+                z: 0.0,
+                element: "C",
+                van_der_waals_radius: 1.7,
+            },
         ];
         assert!(v.is_valid(&atoms));
     }
@@ -843,10 +1035,28 @@ mod tests {
     fn test_fold_validator_clash() {
         let v = FoldValidator::new();
         let atoms = vec![
-            Atom3D { x: 0.0, y: 0.0, z: 0.0, element: "C", van_der_waals_radius: 1.7 },
-            Atom3D { x: 1.0, y: 0.0, z: 0.0, element: "C", van_der_waals_radius: 1.7 },
+            Atom3D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                element: "C",
+                van_der_waals_radius: 1.7,
+            },
+            Atom3D {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+                element: "C",
+                van_der_waals_radius: 1.7,
+            },
             // skip index 2 (bonded)
-            Atom3D { x: 1.5, y: 0.0, z: 0.0, element: "C", van_der_waals_radius: 1.7 },
+            Atom3D {
+                x: 1.5,
+                y: 0.0,
+                z: 0.0,
+                element: "C",
+                van_der_waals_radius: 1.7,
+            },
         ];
         assert!(!v.is_valid(&atoms));
     }
@@ -863,8 +1073,8 @@ mod tests {
         packet[13] = 0x00;
         // IP header starts at byte 14
         packet[14] = 0x45; // version 4, IHL 5 (20 bytes)
-        packet[14 + 9] = 6;   // TCP protocol
-        // Source IP at offset 14+12
+        packet[14 + 9] = 6; // TCP protocol
+                            // Source IP at offset 14+12
         packet[14 + 12] = 192;
         packet[14 + 13] = 168;
         packet[14 + 14] = 1;
@@ -897,7 +1107,10 @@ mod tests {
 
     #[test]
     fn test_format_ip() {
-        assert_eq!(PcapStreamEncoder::format_ip(&[192, 168, 1, 1]), "192.168.1.1");
+        assert_eq!(
+            PcapStreamEncoder::format_ip(&[192, 168, 1, 1]),
+            "192.168.1.1"
+        );
     }
 
     #[test]
@@ -950,13 +1163,14 @@ mod tests {
     #[test]
     fn test_geojson_point() {
         let head = VectorMapHead::new(32, 5);
-        let features = vec![
-            GeoFeature {
-                label: "deforestation".into(),
-                confidence: 0.92,
-                geometry: GeoJsonGeometry::Point { lat: -3.4653, lon: -62.2159 },
+        let features = vec![GeoFeature {
+            label: "deforestation".into(),
+            confidence: 0.92,
+            geometry: GeoJsonGeometry::Point {
+                lat: -3.4653,
+                lon: -62.2159,
             },
-        ];
+        }];
         let json = head.to_geojson(&features);
         assert!(json.contains("\"type\": \"FeatureCollection\""));
         assert!(json.contains("deforestation"));
@@ -966,15 +1180,16 @@ mod tests {
     #[test]
     fn test_geojson_bbox() {
         let head = VectorMapHead::new(32, 5);
-        let features = vec![
-            GeoFeature {
-                label: "crop_wheat".into(),
-                confidence: 0.85,
-                geometry: GeoJsonGeometry::BoundingBox {
-                    min_lat: 48.0, min_lon: 2.0, max_lat: 48.5, max_lon: 2.5,
-                },
+        let features = vec![GeoFeature {
+            label: "crop_wheat".into(),
+            confidence: 0.85,
+            geometry: GeoJsonGeometry::BoundingBox {
+                min_lat: 48.0,
+                min_lon: 2.0,
+                max_lat: 48.5,
+                max_lon: 2.5,
             },
-        ];
+        }];
         let json = head.to_geojson(&features);
         assert!(json.contains("Polygon"));
         assert!(json.contains("crop_wheat"));
@@ -984,11 +1199,19 @@ mod tests {
 
     #[test]
     fn test_quantum_gate_basic() {
-        let topo = QuantumTopology { num_qubits: 5, coupling_map: vec![(0, 1), (1, 2), (2, 3), (3, 4)] };
+        let topo = QuantumTopology {
+            num_qubits: 5,
+            coupling_map: vec![(0, 1), (1, 2), (2, 3), (3, 4)],
+        };
         let mut gen = OpenQasmGenerator::new(topo);
         gen.add_gate(QuantumGate::H { qubit: 0 }).unwrap();
-        gen.add_gate(QuantumGate::Cx { control: 0, target: 1 }).unwrap();
-        gen.add_gate(QuantumGate::Measure { qubit: 0, bit: 0 }).unwrap();
+        gen.add_gate(QuantumGate::Cx {
+            control: 0,
+            target: 1,
+        })
+        .unwrap();
+        gen.add_gate(QuantumGate::Measure { qubit: 0, bit: 0 })
+            .unwrap();
         let qasm = gen.generate();
         assert!(qasm.starts_with("OPENQASM 3.0;"));
         assert!(qasm.contains("h q[0];"));
@@ -998,15 +1221,31 @@ mod tests {
 
     #[test]
     fn test_quantum_coupling_violation() {
-        let topo = QuantumTopology { num_qubits: 5, coupling_map: vec![(0, 1)] };
+        let topo = QuantumTopology {
+            num_qubits: 5,
+            coupling_map: vec![(0, 1)],
+        };
         let mut gen = OpenQasmGenerator::new(topo);
-        assert!(gen.add_gate(QuantumGate::Cx { control: 0, target: 1 }).is_ok());
-        assert!(gen.add_gate(QuantumGate::Cx { control: 0, target: 4 }).is_err());
+        assert!(gen
+            .add_gate(QuantumGate::Cx {
+                control: 0,
+                target: 1
+            })
+            .is_ok());
+        assert!(gen
+            .add_gate(QuantumGate::Cx {
+                control: 0,
+                target: 4
+            })
+            .is_err());
     }
 
     #[test]
     fn test_quantum_qubit_out_of_range() {
-        let topo = QuantumTopology { num_qubits: 3, coupling_map: vec![] };
+        let topo = QuantumTopology {
+            num_qubits: 3,
+            coupling_map: vec![],
+        };
         let mut gen = OpenQasmGenerator::new(topo);
         assert!(gen.add_gate(QuantumGate::H { qubit: 5 }).is_err());
         assert!(gen.add_gate(QuantumGate::H { qubit: 2 }).is_ok());
@@ -1031,9 +1270,16 @@ mod tests {
 
     #[test]
     fn test_quantum_rotation_gate() {
-        let topo = QuantumTopology { num_qubits: 2, coupling_map: vec![] };
+        let topo = QuantumTopology {
+            num_qubits: 2,
+            coupling_map: vec![],
+        };
         let mut gen = OpenQasmGenerator::new(topo);
-        gen.add_gate(QuantumGate::Rz { qubit: 0, angle: 1.5708 }).unwrap();
+        gen.add_gate(QuantumGate::Rz {
+            qubit: 0,
+            angle: 1.5708,
+        })
+        .unwrap();
         let qasm = gen.generate();
         assert!(qasm.contains("rz(1.5708)"));
     }

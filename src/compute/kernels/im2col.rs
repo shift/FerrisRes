@@ -1,7 +1,10 @@
-use std::sync::Arc;
-use wgpu::{Device, Queue, BufferDescriptor, BufferUsages, BindGroupLayoutEntry, ShaderStages, BindingType, BufferBindingType};
 use crate::compute::GpuBuffer;
 use crate::error::Result;
+use std::sync::Arc;
+use wgpu::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    Queue, ShaderStages,
+};
 
 const IM2COL_WGSL: &str = r#"
 struct Params {
@@ -48,7 +51,10 @@ pub struct Im2ColOp {
 
 impl Im2ColOp {
     pub fn new(device: &Arc<Device>, queue: &Arc<Queue>) -> Self {
-        tracing::debug!(event = "creating_im2colop_compute_pipeline", "Creating Im2ColOp compute pipeline");
+        tracing::debug!(
+            event = "creating_im2colop_compute_pipeline",
+            "Creating Im2ColOp compute pipeline"
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Im2Col Shader"),
@@ -108,7 +114,10 @@ impl Im2ColOp {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         });
 
-        tracing::debug!(event = "im2colop_pipeline_created_successfully", "Im2ColOp pipeline created successfully");
+        tracing::debug!(
+            event = "im2colop_pipeline_created_successfully",
+            "Im2ColOp pipeline created successfully"
+        );
 
         Self {
             pipeline,
@@ -135,7 +144,13 @@ impl Im2ColOp {
 
         tracing::debug!(
             "Im2ColOp::dispatch_im2col h={} w={} c={} ps={} patches={} total={} wg={}",
-            height, width, channels, patch_size, num_patches, total_elems, workgroup_count
+            height,
+            width,
+            channels,
+            patch_size,
+            num_patches,
+            total_elems,
+            workgroup_count
         );
 
         let params_data: [u8; 16] = [
@@ -143,7 +158,10 @@ impl Im2ColOp {
             width.to_le_bytes(),
             channels.to_le_bytes(),
             patch_size.to_le_bytes(),
-        ].concat().try_into().unwrap();
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
 
         let params_buffer = self.device.create_buffer(&BufferDescriptor {
             label: Some("Im2Col Params"),

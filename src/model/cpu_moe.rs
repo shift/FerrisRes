@@ -1,5 +1,5 @@
 use crate::model::gemma_mapper::matmul;
-use crate::model::ternary::{quantize_ternary, pack_ternary, ternary_matmul};
+use crate::model::ternary::{pack_ternary, quantize_ternary, ternary_matmul};
 
 /// Routing data collected during MoE forward pass.
 /// Used for load balance loss computation and router gradient.
@@ -33,7 +33,13 @@ impl TernaryExpert {
     pub fn from_fp32(weights: &[f32], rows: usize, cols: usize) -> Self {
         let (values, scale) = quantize_ternary(weights);
         let packed = pack_ternary(&values);
-        Self { values, packed, scale, rows, cols }
+        Self {
+            values,
+            packed,
+            scale,
+            rows,
+            cols,
+        }
     }
 
     /// Ternary matmul: output = scale * ternary @ input
@@ -44,14 +50,26 @@ impl TernaryExpert {
 
     /// Parallel forward using rayon — ~4-8x faster on multi-core for large matrices.
     pub fn forward_parallel(&self, input: &[f32], seq: usize) -> Vec<f32> {
-        crate::model::ternary::ternary_matmul_parallel(&self.values, self.scale, input, self.rows, self.cols, seq)
+        crate::model::ternary::ternary_matmul_parallel(
+            &self.values,
+            self.scale,
+            input,
+            self.rows,
+            self.cols,
+            seq,
+        )
     }
 
     /// Packed parallel forward — uses 2-bit packed weights for 4× less memory bandwidth.
     /// This is the fastest path for decode (seq=1).
     pub fn forward_packed_parallel(&self, input: &[f32], seq: usize) -> Vec<f32> {
         crate::model::ternary::ternary_matmul_packed_parallel(
-            &self.packed, self.scale, input, self.rows, self.cols, seq,
+            &self.packed,
+            self.scale,
+            input,
+            self.rows,
+            self.cols,
+            seq,
         )
     }
 
@@ -110,30 +128,44 @@ pub struct CpuMoELayer {
     pub intermediate_dim: usize,
     pub num_experts: usize,
     pub top_k: usize,
+    /// Divide the selected weights by the top-k sum. The reference trainer
+    /// scales a top-1 expert by its raw softmax probability, so exports of a
+    /// trainer checkpoint set this to false; existing models default to true.
+    pub renormalize_topk: bool,
     pub use_gelu: bool,
 }
 
 impl CpuMoELayer {
-    pub fn new(hidden_dim: usize, intermediate_dim: usize, num_experts: usize, top_k: usize) -> Self {
+    pub fn new(
+        hidden_dim: usize,
+        intermediate_dim: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) -> Self {
         // Initialize with zero ternary weights
-        let make_zero_expert = |rows: usize, cols: usize| {
-            TernaryExpert {
-                values: vec![0i8; rows * cols],
-                packed: pack_ternary(&vec![0i8; rows * cols]),
-                scale: 1.0,
-                rows,
-                cols,
-            }
+        let make_zero_expert = |rows: usize, cols: usize| TernaryExpert {
+            values: vec![0i8; rows * cols],
+            packed: pack_ternary(&vec![0i8; rows * cols]),
+            scale: 1.0,
+            rows,
+            cols,
         };
         Self {
             gate_weights: vec![0.0; num_experts * hidden_dim],
-            expert_gate: (0..num_experts).map(|_| make_zero_expert(intermediate_dim, hidden_dim)).collect(),
-            expert_up: (0..num_experts).map(|_| make_zero_expert(intermediate_dim, hidden_dim)).collect(),
-            expert_down: (0..num_experts).map(|_| make_zero_expert(hidden_dim, intermediate_dim)).collect(),
+            expert_gate: (0..num_experts)
+                .map(|_| make_zero_expert(intermediate_dim, hidden_dim))
+                .collect(),
+            expert_up: (0..num_experts)
+                .map(|_| make_zero_expert(intermediate_dim, hidden_dim))
+                .collect(),
+            expert_down: (0..num_experts)
+                .map(|_| make_zero_expert(hidden_dim, intermediate_dim))
+                .collect(),
             hidden_dim,
             intermediate_dim,
             num_experts,
             top_k,
+            renormalize_topk: true,
             use_gelu: false,
         }
     }
@@ -230,7 +262,10 @@ impl CpuMoELayer {
 
         let gated = self.expert_gate[expert_idx].forward_batch(input, rows);
         let gated: Vec<f32> = if self.use_gelu {
-            gated.iter().map(|&x| crate::model::gemma_mapper::gelu_tanh(x)).collect()
+            gated
+                .iter()
+                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
@@ -259,7 +294,8 @@ impl CpuMoELayer {
         let tk = self.top_k;
 
         let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
-        let (selected_experts, expert_weights, gate_probs) = self.top_k_select_with_probs(&gate_logits, seq);
+        let (selected_experts, expert_weights, gate_probs) =
+            self.top_k_select_with_probs(&gate_logits, seq);
 
         let mut output = vec![0.0f32; seq * h];
         let mut expert_outputs = if routing_collector.is_some() {
@@ -272,10 +308,13 @@ impl CpuMoELayer {
             for k_idx in 0..tk {
                 let expert_idx = selected_experts[t * tk + k_idx];
                 let weight = expert_weights[t * tk + k_idx];
-                if weight.abs() < 1e-8 { continue; }
+                if weight.abs() < 1e-8 {
+                    continue;
+                }
 
                 let token = &input[t * h..(t + 1) * h];
-                let expert_out = self.expert_forward_with_lora(expert_idx, token, lora_manager, layer_idx);
+                let expert_out =
+                    self.expert_forward_with_lora(expert_idx, token, lora_manager, layer_idx);
 
                 if !expert_outputs.is_empty() {
                     let dst = t * tk * h + k_idx * h;
@@ -317,7 +356,8 @@ impl CpuMoELayer {
         let tk = self.top_k;
 
         let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
-        let (selected_experts, expert_weights, _gate_probs) = self.top_k_select_with_probs(&gate_logits, seq);
+        let (selected_experts, expert_weights, _gate_probs) =
+            self.top_k_select_with_probs(&gate_logits, seq);
 
         let mut output = vec![0.0f32; seq * h];
 
@@ -325,10 +365,17 @@ impl CpuMoELayer {
             for k_idx in 0..tk {
                 let expert_idx = selected_experts[t * tk + k_idx];
                 let weight = expert_weights[t * tk + k_idx];
-                if weight.abs() < 1e-8 { continue; }
+                if weight.abs() < 1e-8 {
+                    continue;
+                }
 
                 let token = &input[t * h..(t + 1) * h];
-                let expert_out = self.expert_forward_parallel_with_lora(expert_idx, token, lora_manager, layer_idx);
+                let expert_out = self.expert_forward_parallel_with_lora(
+                    expert_idx,
+                    token,
+                    lora_manager,
+                    layer_idx,
+                );
 
                 for (i, &v) in expert_out.iter().enumerate() {
                     output[t * h + i] += weight * v;
@@ -353,7 +400,8 @@ impl CpuMoELayer {
         let tk = self.top_k;
 
         let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
-        let (selected_experts, expert_weights, _gate_probs) = self.top_k_select_with_probs(&gate_logits, seq);
+        let (selected_experts, expert_weights, _gate_probs) =
+            self.top_k_select_with_probs(&gate_logits, seq);
 
         let mut output = vec![0.0f32; seq * h];
 
@@ -361,10 +409,17 @@ impl CpuMoELayer {
             for k_idx in 0..tk {
                 let expert_idx = selected_experts[t * tk + k_idx];
                 let weight = expert_weights[t * tk + k_idx];
-                if weight.abs() < 1e-8 { continue; }
+                if weight.abs() < 1e-8 {
+                    continue;
+                }
 
                 let token = &input[t * h..(t + 1) * h];
-                let expert_out = self.expert_forward_packed_parallel_with_lora(expert_idx, token, lora_manager, layer_idx);
+                let expert_out = self.expert_forward_packed_parallel_with_lora(
+                    expert_idx,
+                    token,
+                    lora_manager,
+                    layer_idx,
+                );
 
                 for (i, &v) in expert_out.iter().enumerate() {
                     output[t * h + i] += weight * v;
@@ -389,11 +444,16 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.gate", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { gated[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    gated[i] += v;
+                }
             }
         }
         let gated: Vec<f32> = if self.use_gelu {
-            gated.iter().map(|&x| crate::model::gemma_mapper::gelu_tanh(x)).collect()
+            gated
+                .iter()
+                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
@@ -402,18 +462,24 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { upped[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    upped[i] += v;
+                }
             }
         }
 
         let mut combined = vec![0.0; id];
-        for i in 0..id { combined[i] = gated[i] * upped[i]; }
+        for i in 0..id {
+            combined[i] = gated[i] * upped[i];
+        }
 
         let mut down_out = self.expert_down[expert_idx].forward_parallel(&combined, 1);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
-                for (i, v) in lo.iter().enumerate() { down_out[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    down_out[i] += v;
+                }
             }
         }
 
@@ -434,11 +500,16 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.gate", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { gated[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    gated[i] += v;
+                }
             }
         }
         let gated: Vec<f32> = if self.use_gelu {
-            gated.iter().map(|&x| crate::model::gemma_mapper::gelu_tanh(x)).collect()
+            gated
+                .iter()
+                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
@@ -447,25 +518,35 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { upped[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    upped[i] += v;
+                }
             }
         }
 
         let mut combined = vec![0.0; id];
-        for i in 0..id { combined[i] = gated[i] * upped[i]; }
+        for i in 0..id {
+            combined[i] = gated[i] * upped[i];
+        }
 
         let mut down_out = self.expert_down[expert_idx].forward_packed_parallel(&combined, 1);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
-                for (i, v) in lo.iter().enumerate() { down_out[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    down_out[i] += v;
+                }
             }
         }
 
         down_out
     }
 
-    pub fn top_k_select_with_probs(&self, gate_logits: &[f32], seq: usize) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
+    pub fn top_k_select_with_probs(
+        &self,
+        gate_logits: &[f32],
+        seq: usize,
+    ) -> (Vec<usize>, Vec<f32>, Vec<f32>) {
         let ne = self.num_experts;
         let tk = self.top_k;
         let mut selected = vec![0usize; seq * tk];
@@ -481,7 +562,9 @@ impl CpuMoELayer {
                 sum_exp += all_probs[t * ne + e];
             }
             if sum_exp > 0.0 {
-                for e in 0..ne { all_probs[t * ne + e] /= sum_exp; }
+                for e in 0..ne {
+                    all_probs[t * ne + e] /= sum_exp;
+                }
             }
 
             let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
@@ -494,8 +577,10 @@ impl CpuMoELayer {
                 selected[t * tk + k] = indexed[k].0;
                 weights[t * tk + k] = exp_val;
             }
-            if top_sum > 0.0 {
-                for k in 0..tk.min(ne) { weights[t * tk + k] /= top_sum; }
+            if self.renormalize_topk && top_sum > 0.0 {
+                for k in 0..tk.min(ne) {
+                    weights[t * tk + k] /= top_sum;
+                }
             }
         }
 
@@ -517,11 +602,16 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.gate", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { gated[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    gated[i] += v;
+                }
             }
         }
         let gated: Vec<f32> = if self.use_gelu {
-            gated.iter().map(|&x| crate::model::gemma_mapper::gelu_tanh(x)).collect()
+            gated
+                .iter()
+                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
@@ -531,20 +621,26 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { upped[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    upped[i] += v;
+                }
             }
         }
 
         // combined = gated * upped
         let mut combined = vec![0.0; id];
-        for i in 0..id { combined[i] = gated[i] * upped[i]; }
+        for i in 0..id {
+            combined[i] = gated[i] * upped[i];
+        }
 
         // down: ternary matmul + LoRA
         let mut down_out = self.expert_down[expert_idx].forward_single(&combined);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
-                for (i, v) in lo.iter().enumerate() { down_out[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    down_out[i] += v;
+                }
             }
         }
 
@@ -565,11 +661,16 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.gate", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { gated[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    gated[i] += v;
+                }
             }
         }
         let gated: Vec<f32> = if self.use_gelu {
-            gated.iter().map(|&x| crate::model::gemma_mapper::gelu_tanh(x)).collect()
+            gated
+                .iter()
+                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
@@ -578,18 +679,24 @@ impl CpuMoELayer {
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
-                for (i, v) in lo.iter().enumerate() { upped[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    upped[i] += v;
+                }
             }
         }
 
         let mut combined = vec![0.0; id];
-        for i in 0..id { combined[i] = gated[i] * upped[i]; }
+        for i in 0..id {
+            combined[i] = gated[i] * upped[i];
+        }
 
         let mut down_out = self.expert_down[expert_idx].forward_single(&combined);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
-                for (i, v) in lo.iter().enumerate() { down_out[i] += v; }
+                for (i, v) in lo.iter().enumerate() {
+                    down_out[i] += v;
+                }
             }
         }
 
@@ -598,9 +705,20 @@ impl CpuMoELayer {
 
     /// Total memory for expert weights (ternary).
     pub fn expert_memory_bytes(&self) -> usize {
-        self.expert_gate.iter().map(|e| e.memory_bytes()).sum::<usize>()
-        + self.expert_up.iter().map(|e| e.memory_bytes()).sum::<usize>()
-        + self.expert_down.iter().map(|e| e.memory_bytes()).sum::<usize>()
+        self.expert_gate
+            .iter()
+            .map(|e| e.memory_bytes())
+            .sum::<usize>()
+            + self
+                .expert_up
+                .iter()
+                .map(|e| e.memory_bytes())
+                .sum::<usize>()
+            + self
+                .expert_down
+                .iter()
+                .map(|e| e.memory_bytes())
+                .sum::<usize>()
     }
 }
 
@@ -632,7 +750,13 @@ mod tests {
 
     fn random_expert(rng: &mut Rng, rows: usize, cols: usize) -> TernaryExpert {
         let values: Vec<i8> = (0..rows * cols).map(|_| rng.ternary()).collect();
-        TernaryExpert { packed: pack_ternary(&values), values, scale: 0.02, rows, cols }
+        TernaryExpert {
+            packed: pack_ternary(&values),
+            values,
+            scale: 0.02,
+            rows,
+            cols,
+        }
     }
 
     /// Random router and distinct random experts, so both the top-k selection
@@ -670,11 +794,15 @@ mod tests {
         // otherwise the grouping would be a no-op.
         let logits = matmul(&input, &moe.gate_weights, seq, hd, ne);
         let (selected, weights, _) = moe.top_k_select_with_probs(&logits, seq);
-        let mut pairs: Vec<Vec<usize>> =
-            (0..seq).map(|t| selected[t * tk..(t + 1) * tk].to_vec()).collect();
+        let mut pairs: Vec<Vec<usize>> = (0..seq)
+            .map(|t| selected[t * tk..(t + 1) * tk].to_vec())
+            .collect();
         pairs.sort();
         pairs.dedup();
-        assert!(pairs.len() > 1, "router picked one expert pair for every token: {pairs:?}");
+        assert!(
+            pairs.len() > 1,
+            "router picked one expert pair for every token: {pairs:?}"
+        );
         assert!(
             weights.iter().skip(1).step_by(tk).any(|&w| w > 0.05),
             "top-k weights are degenerate, the second slot would not matter"
@@ -687,7 +815,10 @@ mod tests {
         for (&a, &b) in serial.iter().zip(&batched) {
             worst = worst.max((a - b).abs());
         }
-        assert!(serial.iter().any(|x| x.abs() > 1e-6), "test produced zero output");
+        assert!(
+            serial.iter().any(|x| x.abs() > 1e-6),
+            "test produced zero output"
+        );
         assert!(worst < 1e-5, "batched MoE differs from serial by {worst}");
     }
 
@@ -727,8 +858,11 @@ mod tests {
         let input = vec![1.0, 2.0, 3.0, 4.0];
         let output = moe.forward(&input, 1);
         assert_eq!(output.len(), 4);
-        assert!(output.iter().any(|&x| x.abs() > 0.01),
-            "output should be non-zero, got: {:?}", output);
+        assert!(
+            output.iter().any(|&x| x.abs() > 0.01),
+            "output should be non-zero, got: {:?}",
+            output
+        );
     }
 
     #[test]
@@ -737,6 +871,11 @@ mod tests {
         let te = TernaryExpert::from_fp32(&w, 6144, 1536);
         let fp32_bytes = w.len() * 4;
         let ternary_bytes = te.memory_bytes();
-        assert!(ternary_bytes < fp32_bytes / 3, "ternary {} should be << fp32 {}", ternary_bytes, fp32_bytes);
+        assert!(
+            ternary_bytes < fp32_bytes / 3,
+            "ternary {} should be << fp32 {}",
+            ternary_bytes,
+            fp32_bytes
+        );
     }
 }

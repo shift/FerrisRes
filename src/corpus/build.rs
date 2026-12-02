@@ -290,7 +290,10 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
         let existing: Manifest = serde_json::from_slice(&existing_bytes)
             .with_context(|| format!("{} is not a valid manifest", manifest_path.display()))?;
         if existing.builder.plan_sha256 != plan_sha256 {
-            bail!("cannot resume: plan {} changed since the corpus was built", plan_path.display());
+            bail!(
+                "cannot resume: plan {} changed since the corpus was built",
+                plan_path.display()
+            );
         }
         if existing.tokenizer.id != tokenizer_record.id {
             bail!(
@@ -300,9 +303,17 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
             );
         }
         let verified = crate::corpus::inspect::verify(out).with_context(|| {
-            format!("cannot resume: existing corpus at {} failed verification", out.display())
+            format!(
+                "cannot resume: existing corpus at {} failed verification",
+                out.display()
+            )
         })?;
-        return Ok(BuildSummary::from_manifest(out, &existing, verified.manifest_sha256, true));
+        return Ok(BuildSummary::from_manifest(
+            out,
+            &existing,
+            verified.manifest_sha256,
+            true,
+        ));
     }
 
     if out.exists() && !resume && dir_has_entries(out)? {
@@ -416,7 +427,11 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
         }
 
         let split = classify_split(&dedupe_hash, plan.split.val, plan.split.heldout);
-        let tokens: Vec<u16> = tokenizer.encode(&text).into_iter().map(|id| id as u16).collect();
+        let tokens: Vec<u16> = tokenizer
+            .encode(&text)
+            .into_iter()
+            .map(|id| id as u16)
+            .collect();
 
         docs.push(Doc {
             source_id: raw.source_id,
@@ -497,12 +512,19 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
             tokens: token_count,
             documents: shard_documents,
         });
-        index_shards.push(IndexShard { split, file, tokens: token_count, documents: index_docs });
+        index_shards.push(IndexShard {
+            split,
+            file,
+            tokens: token_count,
+            documents: index_docs,
+        });
     }
 
     let mut files_kept_by_source: BTreeMap<String, u64> = BTreeMap::new();
     for doc in &docs {
-        *files_kept_by_source.entry(doc.source_id.clone()).or_insert(0) += 1;
+        *files_kept_by_source
+            .entry(doc.source_id.clone())
+            .or_insert(0) += 1;
     }
 
     let source_records: Vec<SourceRecord> = sources
@@ -546,7 +568,10 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
         sources: source_records,
         files: file_records,
         filters: FiltersRecord {
-            extensions: SUPPORTED_EXTENSIONS.iter().map(|ext| ext.to_string()).collect(),
+            extensions: SUPPORTED_EXTENSIONS
+                .iter()
+                .map(|ext| ext.to_string())
+                .collect(),
             boundary_policy: BOUNDARY_POLICY.to_string(),
             remainder_policy: REMAINDER_POLICY.to_string(),
         },
@@ -601,7 +626,12 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
     std::fs::write(out.join("SHA256SUMS"), sums)
         .with_context(|| format!("cannot write {}", out.join("SHA256SUMS").display()))?;
 
-    Ok(BuildSummary::from_manifest(out, &manifest, sha256_hex(&manifest_bytes), false))
+    Ok(BuildSummary::from_manifest(
+        out,
+        &manifest,
+        sha256_hex(&manifest_bytes),
+        false,
+    ))
 }
 
 fn dir_has_entries(dir: &Path) -> Result<bool> {
@@ -681,8 +711,10 @@ fn jsonl_text(bytes: &[u8]) -> std::result::Result<String, &'static str> {
             continue;
         }
         let value: serde_json::Value = serde_json::from_str(line).map_err(|_| "jsonl_invalid")?;
-        let field =
-            value.get("text").and_then(|field| field.as_str()).ok_or("jsonl_missing_text")?;
+        let field = value
+            .get("text")
+            .and_then(|field| field.as_str())
+            .ok_or("jsonl_missing_text")?;
         if !out.is_empty() {
             out.push('\n');
         }
@@ -708,8 +740,10 @@ mod tests {
     }
 
     fn temp_root(name: &str) -> PathBuf {
-        let path = std::env::temp_dir()
-            .join(format!("ferrisres-corpus-bpe-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "ferrisres-corpus-bpe-{name}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp root");
         path
@@ -736,8 +770,11 @@ mod tests {
             "split": {"val": 0.0, "heldout": 0.0}
         });
         let plan_path = root.join("plan.json");
-        fs::write(&plan_path, serde_json::to_vec_pretty(&plan).expect("plan json"))
-            .expect("write plan");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
         (plan_path, source_text)
     }
 
@@ -768,10 +805,16 @@ mod tests {
         let manifest = read_manifest(&out_one);
         assert_eq!(manifest.tokenizer.kind, "bpe");
         assert_eq!(manifest.tokenizer.vocab_size, 32768, "manifest vocab_size");
-        assert_eq!(manifest.tokenizer.sha256, expected_sha256, "manifest tokenizer sha256");
+        assert_eq!(
+            manifest.tokenizer.sha256, expected_sha256,
+            "manifest tokenizer sha256"
+        );
 
-        let shard =
-            manifest.shards.iter().find(|shard| shard.tokens > 0).expect("a shard with tokens");
+        let shard = manifest
+            .shards
+            .iter()
+            .find(|shard| shard.tokens > 0)
+            .expect("a shard with tokens");
         let data = fs::read(out_one.join(&shard.file)).expect("read shard");
         let ids: Vec<u32> = data
             .chunks_exact(2)
@@ -789,13 +832,19 @@ mod tests {
             &source_text[..decoded.len().min(source_text.len())]
         );
 
-        assert_eq!(first.shards, second.shards, "two builds must produce identical shards");
+        assert_eq!(
+            first.shards, second.shards,
+            "two builds must produce identical shards"
+        );
 
         let (byte_plan, _) = write_plan(&root, 16, serde_json::json!({"kind": "byte"}));
         let byte_out = root.join("out-byte");
         build(&byte_plan, &byte_out, false).expect("byte build");
         let byte_manifest = read_manifest(&byte_out);
-        assert_eq!(byte_manifest.tokenizer.vocab_size, 259, "byte tokenizer keeps 259 ids");
+        assert_eq!(
+            byte_manifest.tokenizer.vocab_size, 259,
+            "byte tokenizer keeps 259 ids"
+        );
         assert_eq!(byte_manifest.tokenizer.kind, "byte");
 
         let _ = fs::remove_dir_all(&root);

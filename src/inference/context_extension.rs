@@ -154,7 +154,10 @@ impl YarnParams {
     /// Returns (frequency, interpolation_mix) where mix=0 means use original,
     /// mix=1 means use interpolated.
     pub fn effective_frequency(&self, dim_idx: usize, head_dim: usize) -> (f32, f32) {
-        let freq = 1.0 / self.original_base.powf(2.0 * dim_idx as f32 / head_dim as f32);
+        let freq = 1.0
+            / self
+                .original_base
+                .powf(2.0 * dim_idx as f32 / head_dim as f32);
         let ntk_freq = 1.0 / self.base.powf(2.0 * dim_idx as f32 / head_dim as f32);
 
         if freq < self.low_freq_dim {
@@ -165,8 +168,7 @@ impl YarnParams {
             (freq, 0.0)
         } else {
             // Middle frequency: smooth blend
-            let mix = (self.high_freq_dim - freq)
-                / (self.high_freq_dim - self.low_freq_dim);
+            let mix = (self.high_freq_dim - freq) / (self.high_freq_dim - self.low_freq_dim);
             let blended = freq * (1.0 - mix) + (ntk_freq / self.scale) * mix;
             (blended, mix)
         }
@@ -319,11 +321,11 @@ impl ContextExtensionEngine {
                 // not position scaling. Return global position unchanged.
                 global_pos
             }
-            ExtensionMethod::StreamingLLM => {
-                self.sink_manager.as_mut()
-                    .map(|m| m.add_position(global_pos))
-                    .unwrap_or(global_pos)
-            }
+            ExtensionMethod::StreamingLLM => self
+                .sink_manager
+                .as_mut()
+                .map(|m| m.add_position(global_pos))
+                .unwrap_or(global_pos),
         }
     }
 
@@ -469,7 +471,10 @@ mod tests {
         // Overflow: positions still return true global position (not compacted)
         for i in 8..20 {
             let pos = manager.add_position(i);
-            assert_eq!(pos, i, "post-overflow position must still be global, not compacted");
+            assert_eq!(
+                pos, i,
+                "post-overflow position must still be global, not compacted"
+            );
         }
         assert!(manager.is_active());
         assert_eq!(manager.len(), 20);
@@ -558,8 +563,10 @@ mod tests {
         let (cos_b, sin_b) = engine.yarn_rope(901, 0, 64);
 
         // Different positions must produce different angles
-        assert!((cos_a - cos_b).abs() > 1e-6 || (sin_a - sin_b).abs() > 1e-6,
-            "positions 900 and 901 should produce different RoPE angles");
+        assert!(
+            (cos_a - cos_b).abs() > 1e-6 || (sin_a - sin_b).abs() > 1e-6,
+            "positions 900 and 901 should produce different RoPE angles"
+        );
 
         // Verify angles are valid (not NaN, bounded)
         assert!(cos_a.is_finite() && sin_a.is_finite());
@@ -590,7 +597,11 @@ mod tests {
 
         // After overflow: should have sinks (0..4) + recent (indices for last 8)
         let indices = engine.kv_cache_window(20);
-        assert!(indices.len() <= 12, "indices should fit in window, got {}", indices.len());
+        assert!(
+            indices.len() <= 12,
+            "indices should fit in window, got {}",
+            indices.len()
+        );
 
         // First 4 should be sinks (positions 0..4)
         for i in 0..4.min(indices.len()) {
@@ -602,7 +613,11 @@ mod tests {
             let recent = &indices[4..];
             // Recent positions should be monotonically increasing
             for w in recent.windows(2) {
-                assert!(w[0] < w[1], "recent indices should be increasing: {:?}", recent);
+                assert!(
+                    w[0] < w[1],
+                    "recent indices should be increasing: {:?}",
+                    recent
+                );
             }
         }
     }
@@ -690,9 +705,11 @@ mod tests {
         let sink_avg = (scores[0] + scores[1]) / 2.0;
         // Just verify they're different — the exact ordering depends on freq/vec
         assert_ne!(
-            recent_avg, sink_avg,
+            recent_avg,
+            sink_avg,
             "Recent vs sink attention should differ: recent={:?} sink={:?}",
-            &scores[2..=3], &scores[0..=1]
+            &scores[2..=3],
+            &scores[0..=1]
         );
     }
 }
