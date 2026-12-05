@@ -75,3 +75,6 @@ No change before the first student. After it exists:
 2. borrow the **assertion discipline** of tensor surgery for export;
 3. treat **repetition-loop repair** as a diagnostic;
 4. never treat weight editing as a licence-cleanup step.
+
+Related: `sthiti-fact-neurons.md` assesses learning single facts into two new
+neurons after release.
