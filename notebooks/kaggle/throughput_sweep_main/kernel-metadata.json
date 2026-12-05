@@ -1,0 +1,13 @@
+{
+  "id": "sectionme/ferrisres-throughput-sweep-main",
+  "title": "FerrisRes throughput sweep (main)",
+  "code_file": "throughput_sweep.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "sectionme/ferrisres-pile-60k"
+  ]
+}
