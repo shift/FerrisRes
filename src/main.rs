@@ -131,6 +131,12 @@ enum Commands {
         /// Tie the LM head to the embedding table (one parameter tensor).
         #[arg(long)]
         tie_embeddings: bool,
+        /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
+        /// auxiliary-loss weight. The head trains alongside the target model
+        /// and must be present from the first step; it cannot be added to a
+        /// finished checkpoint. F32 precision only, fresh runs only.
+        #[arg(long)]
+        mtp_loss_weight: Option<f32>,
         /// Use the 3:1 hybrid arrangement: three constant-state linear
         /// attention layers, then one full-attention layer, repeating.
         /// All-full attention is the default and is unchanged.
@@ -561,6 +567,7 @@ async fn main() -> anyhow::Result<()> {
             local_window,
             experts,
             tie_embeddings,
+            mtp_loss_weight,
             hybrid_linear_attention,
             target_params,
             target_tolerance,
@@ -602,6 +609,7 @@ async fn main() -> anyhow::Result<()> {
                 local_window,
                 experts,
                 tie_embeddings,
+                mtp_loss_weight,
                 hybrid_linear_attention,
                 target_params,
                 target_tolerance,
@@ -953,6 +961,7 @@ async fn cmd_train(
     local_window: usize,
     experts: usize,
     tie_embeddings: bool,
+    mtp_loss_weight: Option<f32>,
     hybrid_linear_attention: bool,
     target_params: Option<usize>,
     target_tolerance: f64,
@@ -1299,6 +1308,7 @@ async fn cmd_train(
         ternary_group_size,
         ternary_refresh_every,
         ternary_quantise_device,
+        mtp_loss_weight,
     };
 
     let report = match device.as_str() {

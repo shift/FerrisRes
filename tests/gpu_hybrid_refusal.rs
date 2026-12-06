@@ -57,6 +57,7 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
+        mtp_loss_weight: None,
     }
 }
 

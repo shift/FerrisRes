@@ -64,6 +64,7 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
+        mtp_loss_weight: None,
     }
 }
 
@@ -316,4 +317,61 @@ fn validation_pass_produces_a_finite_held_out_loss() {
     );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// The CLI training path must support the DMTP auxiliary head end to end:
+/// `--mtp-loss-weight` equivalent trains, reduces loss, and writes a
+/// checkpoint whose parameter count includes the MTP tensors.
+#[test]
+fn train_loop_with_mtp_reduces_loss() {
+    let output = temp_checkpoint("mtp");
+    let mut opts = options(300, output.clone());
+    opts.mtp_loss_weight = Some(0.5);
+    let report = run(&opts, &fixed_tokens()).expect("MTP training failed");
+
+    println!(
+        "initial_loss={:.6} final_loss={:.6} params={}",
+        report.initial_loss, report.final_loss, report.parameter_count
+    );
+    assert!(
+        report.final_loss < report.initial_loss,
+        "loss did not decrease with MTP: {} -> {}",
+        report.initial_loss,
+        report.final_loss
+    );
+    assert!(report.params_changed, "parameters did not change");
+    // The MTP module adds 2h + 2h*h parameters (norm + projection).
+    let h = tiny_config().hidden;
+    assert!(
+        report.parameter_count >= 2 * h + 2 * h * h,
+        "parameter count {} too small for an MTP module",
+        report.parameter_count
+    );
+    assert!(output.exists(), "checkpoint was not written");
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// Resuming a checkpoint with `--mtp-loss-weight` must be refused: the MTP
+/// module has to exist from the first step, so it cannot be bolted onto a
+/// finished run.
+#[test]
+fn train_loop_refuses_mtp_on_resume() {
+    let output = temp_checkpoint("mtp-resume");
+    let report = run(&options(5, output.clone()), &fixed_tokens()).expect("training failed");
+    assert!(report.total_step > 0);
+
+    let mut opts = options(5, temp_checkpoint("mtp-resume-2"));
+    opts.mtp_loss_weight = Some(0.5);
+    opts.resume = Some(output.clone());
+    let err = run(&opts, &fixed_tokens()).expect_err("resume with MTP must be refused");
+    assert!(
+        format!("{err:?}").contains("mtp"),
+        "unexpected error: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+    let _ = std::fs::remove_dir_all(
+        opts.output.parent().expect("checkpoint has a parent"),
+    );
 }

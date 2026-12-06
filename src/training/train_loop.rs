@@ -82,6 +82,12 @@ pub struct TrainOptions {
     /// Ternary refresh path: quantise on the device (true, default) or read
     /// the master back and quantise on the host (false, the fallback).
     pub ternary_quantise_device: bool,
+    /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
+    /// auxiliary-loss weight. `None` (default) keeps the single-token head.
+    /// Must be set before training starts: the module trains alongside the
+    /// target model and cannot be added to a finished checkpoint. Only
+    /// supported at `Precision::F32` and on fresh runs (no resume).
+    pub mtp_loss_weight: Option<f32>,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -160,11 +166,28 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             (model, adam, step, checkpoint_seed.unwrap_or(options.seed))
         }
         None => {
-            let model = F32Model::new_random(cfg, options.seed);
+            let mut model = F32Model::new_random(cfg, options.seed);
+            // DMTP: the auxiliary head must exist before the first step so it
+            // trains alongside the target model (arXiv 2611.37561).
+            if let Some(weight) = options.mtp_loss_weight {
+                model.set_mtp(weight, options.seed ^ 0x4D5450_5F48_4541);
+            }
             let adam = Adam::new(&model);
             (model, adam, 0, options.seed)
         }
     };
+    if options.mtp_loss_weight.is_some() && options.resume.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight cannot be combined with --resume: the MTP module\n\
+             must be present from the first training step; add it to a fresh run\n\
+             or continue the checkpoint as-is".to_string(),
+        ));
+    }
+    if options.mtp_loss_weight.is_some() && options.precision != Precision::F32 {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight currently requires --precision f32".to_string(),
+        ));
+    }
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
     if let Some(val) = &options.val_data {
@@ -201,6 +224,9 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let mut ms_checkpoint = 0.0f64;
         let windows = sampler.windows_for_step(step);
         let mut grads = Gradients::zeros(&cfg);
+        if model.mtp.is_some() {
+            grads.init_mtp(cfg.hidden);
+        }
         let mut step_loss = 0.0f32;
         // The master weights stay full precision; the forward/backward pass
         // runs on the shipping-precision copy. Gradients computed there are
@@ -233,7 +259,13 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             ensure_finite_loss(step, loss)?;
             step_loss += loss;
             let t = std::time::Instant::now();
-            let gradients = compute_model.backward(&cache, &d_logits);
+            let gradients = if compute_model.mtp.is_some() {
+                let (_aux_loss, d_mtp) =
+                    compute_model.mtp_loss_and_dlogits(&cache, input, cfg.vocab);
+                compute_model.backward_with_mtp(&cache, &d_logits, &d_mtp)
+            } else {
+                compute_model.backward(&cache, &d_logits)
+            };
             ms_backward += t.elapsed().as_secs_f64() * 1e3;
             grads.accumulate(&gradients, 1.0 / options.batch_size as f32);
         }
@@ -1062,6 +1094,7 @@ mod schedule_tests {
             ternary_group_size: 64,
             ternary_refresh_every: 10,
             ternary_quantise_device: true,
+        mtp_loss_weight: None,
         }
     }
 
