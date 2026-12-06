@@ -29,9 +29,9 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
-    if options.rorope_block_size.is_some() {
+    if options.rirope_block_size.is_some() {
         return Err(FerrisResError::Unsupported(
-            "--rorope-block-size is not implemented on the GPU training path\n\
+            "--rirope-block-size is not implemented on the GPU training path\n\
              yet; use --device cpu until the reindexing kernels land"
                 .to_string(),
         ));

@@ -136,11 +136,11 @@ enum Commands {
         /// reindexed phase geometry it will use at inference; must be set
         /// before training starts. Fresh runs only.
         #[arg(long)]
-        rorope_block_size: Option<usize>,
+        rirope_block_size: Option<usize>,
         /// Anchor stride for RiRoPE block-local reindexing; tiles blocks
         /// contiguously when unset.
         #[arg(long)]
-        rorope_anchor_stride: Option<usize>,
+        rirope_anchor_stride: Option<usize>,
         /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
         /// auxiliary-loss weight. The head trains alongside the target model
         /// and must be present from the first step; it cannot be added to a
@@ -585,8 +585,8 @@ async fn main() -> anyhow::Result<()> {
             local_window,
             experts,
             tie_embeddings,
-            rorope_block_size,
-            rorope_anchor_stride,
+            rirope_block_size,
+            rirope_anchor_stride,
             mtp_loss_weight,
             hybrid_linear_attention,
             target_params,
@@ -629,8 +629,8 @@ async fn main() -> anyhow::Result<()> {
                 local_window,
                 experts,
                 tie_embeddings,
-                rorope_block_size,
-                rorope_anchor_stride,
+                rirope_block_size,
+                rirope_anchor_stride,
                 mtp_loss_weight,
                 hybrid_linear_attention,
                 target_params,
@@ -987,8 +987,8 @@ async fn cmd_train(
     local_window: usize,
     experts: usize,
     tie_embeddings: bool,
-    rorope_block_size: Option<usize>,
-    rorope_anchor_stride: Option<usize>,
+    rirope_block_size: Option<usize>,
+    rirope_anchor_stride: Option<usize>,
     mtp_loss_weight: Option<f32>,
     hybrid_linear_attention: bool,
     target_params: Option<usize>,
@@ -1336,8 +1336,8 @@ async fn cmd_train(
         ternary_group_size,
         ternary_refresh_every,
         ternary_quantise_device,
-        rorope_block_size,
-        rorope_anchor_stride,
+        rirope_block_size,
+        rirope_anchor_stride,
         mtp_loss_weight,
     };
 

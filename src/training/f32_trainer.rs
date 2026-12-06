@@ -326,7 +326,7 @@ pub struct F32Model {
     pub attn_res_norm: Vec<f32>, // [hidden]
     /// RiRoPE position reindexing (arXiv 2611.37952). `None` keeps the
     /// historical absolute-position RoPE, bit-identical to before.
-    pub rope_reindex: Option<crate::training::rorope::RopeReindexSpec>,
+    pub rope_reindex: Option<crate::training::rirope::RopeReindexSpec>,
     /// Native multi-token-prediction module (DMTP, arXiv 2611.37561).
     /// `None` keeps the historical single-token head, bit-identical to
     /// before. Must be enabled *before* training starts: the MTP module is
@@ -361,7 +361,7 @@ impl F32Model {
     /// the model learns the phase geometry it will use at inference.
     /// Inference-only reindexing of an absolutely-trained model costs up to
     /// 21.2 RULER points at 256K context (the paper's finding).
-    pub fn set_rope_reindex(&mut self, spec: Option<crate::training::rorope::RopeReindexSpec>) {
+    pub fn set_rope_reindex(&mut self, spec: Option<crate::training::rirope::RopeReindexSpec>) {
         self.rope_reindex = spec;
     }
 
@@ -772,7 +772,7 @@ impl F32Model {
                     .max(1);
                 let positions: Vec<usize> = (0..max_pos).collect();
                 let (rc, rs) =
-                    crate::training::rorope::rope_tables_at(cfg.rope_theta as f64, head_dim, &positions);
+                    crate::training::rirope::rope_tables_at(cfg.rope_theta as f64, head_dim, &positions);
                 (Some(plan), rc, rs)
             }
             None => (None, Vec::new(), Vec::new()),
@@ -821,7 +821,7 @@ impl F32Model {
                             .as_ref()
                             .expect("rope plan computed before layer loop");
                         attn_probs = vec![0.0; heads * seq * seq];
-                        crate::training::rorope::attention_fwd_reindexed(
+                        crate::training::rirope::attention_fwd_reindexed(
                             &q,
                             &k,
                             &v,
@@ -1649,7 +1649,7 @@ impl F32Model {
                     if let Some(plan) = &cache.rope_plan {
                         // RiRoPE backward: the rotations are transposed
                         // inside the kernel, so no separate undo step.
-                        crate::training::rorope::attention_bwd_reindexed(
+                        crate::training::rirope::attention_bwd_reindexed(
                             &d_attn_concat,
                             &lc.attn_probs,
                             &lc.q,
@@ -1900,7 +1900,7 @@ pub struct ForwardCache {
     pub tokens: Vec<u32>,
     /// RiRoPE reindexing plan, when [`F32Model::set_rope_reindex`] is active.
     /// Backward reuses it so forward and backward see the same plan.
-    pub rope_plan: Option<crate::training::rorope::ReindexPlan>,
+    pub rope_plan: Option<crate::training::rirope::ReindexPlan>,
     /// Position-value-indexed rotation tables for the reindexed path:
     /// `reindex_cos[pos * half + i]`. Empty when reindexing is off.
     pub reindex_cos: Vec<f32>,
@@ -3017,7 +3017,7 @@ mod tests {
         block_config: F32BlockConfig,
         seed: u64,
         eps: f32,
-        reindex: Option<crate::training::rorope::RopeReindexSpec>,
+        reindex: Option<crate::training::rirope::RopeReindexSpec>,
     ) {
         let mut model = F32Model::new_random_with_blocks(cfg, block_config.clone(), seed);
         model.set_rope_reindex(reindex);
@@ -3626,14 +3626,14 @@ mod tests {
     /// RiRoPE block-local reindexing: finite differences must match the
     /// analytic gradients of every parameter tensor.
     #[test]
-    fn gradient_check_rorope_block_local() {
+    fn gradient_check_rirope_block_local() {
         run_gradient_check_with_reindex(
             tiny_config(2, 2),
             F32BlockConfig::plain(),
             0x5EED_00D1,
             1e-2,
-            Some(crate::training::rorope::RopeReindexSpec {
-                kind: crate::training::rorope::ReindexKind::BlockLocal,
+            Some(crate::training::rirope::RopeReindexSpec {
+                kind: crate::training::rirope::ReindexKind::BlockLocal,
                 block_size: 8,
                 anchor_stride: None,
             }),
@@ -3642,14 +3642,14 @@ mod tests {
 
     /// RiRoPE sliding-window reindexing: same guarantee, different plan.
     #[test]
-    fn gradient_check_rorope_sliding_window() {
+    fn gradient_check_rirope_sliding_window() {
         run_gradient_check_with_reindex(
             tiny_config(2, 2),
             F32BlockConfig::plain(),
             0x5EED_00D2,
             1e-2,
-            Some(crate::training::rorope::RopeReindexSpec {
-                kind: crate::training::rorope::ReindexKind::SlidingWindow,
+            Some(crate::training::rirope::RopeReindexSpec {
+                kind: crate::training::rirope::ReindexKind::SlidingWindow,
                 block_size: 6,
                 anchor_stride: None,
             }),
@@ -3659,11 +3659,11 @@ mod tests {
     /// The reindexed path must actually train: loss decreases over a few
     /// steps on a fixed token sequence.
     #[test]
-    fn rorope_training_reduces_loss() {
+    fn rirope_training_reduces_loss() {
         let mut cfg = tiny_config(2, 2);
         let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00D3);
-        model.set_rope_reindex(Some(crate::training::rorope::RopeReindexSpec {
-            kind: crate::training::rorope::ReindexKind::BlockLocal,
+        model.set_rope_reindex(Some(crate::training::rirope::RopeReindexSpec {
+            kind: crate::training::rirope::ReindexKind::BlockLocal,
             block_size: 8,
             anchor_stride: None,
         }));

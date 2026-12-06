@@ -57,8 +57,8 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
-        rorope_block_size: None,
-        rorope_anchor_stride: None,
+        rirope_block_size: None,
+        rirope_anchor_stride: None,
         mtp_loss_weight: None,
     }
 }
@@ -127,16 +127,16 @@ fn a_refused_hybrid_gpu_run_writes_no_checkpoint() {
 /// that asks for it must refuse by name before touching a device or writing
 /// a checkpoint.
 #[test]
-fn gpu_training_refuses_rorope_by_name() {
-    let dir = temp_dir("rorope-refusal");
-    let output = dir.join("rorope.bin");
+fn gpu_training_refuses_rirope_by_name() {
+    let dir = temp_dir("rirope-refusal");
+    let output = dir.join("rirope.bin");
     let mut options = options(output.clone(), AttentionPattern::Full);
-    options.rorope_block_size = Some(8);
+    options.rirope_block_size = Some(8);
 
     let error = pollster::block_on(gpu_train_loop::run(&options, &tokens()))
         .expect_err("a RiRoPE GPU run must refuse before doing anything");
     assert!(
-        error.to_string().contains("--rorope-block-size"),
+        error.to_string().contains("--rirope-block-size"),
         "the run error must name the flag, got: {error}"
     );
     assert!(

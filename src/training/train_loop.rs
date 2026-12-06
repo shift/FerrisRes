@@ -86,10 +86,10 @@ pub struct TrainOptions {
     /// reindexing during training. `None` (default) keeps absolute RoPE,
     /// bit-identical to before. Must be set before training starts: the
     /// model learns the reindexed phase geometry it will use at inference.
-    pub rorope_block_size: Option<usize>,
+    pub rirope_block_size: Option<usize>,
     /// Anchor stride for block-local reindexing; `None` tiles blocks
     /// contiguously.
-    pub rorope_anchor_stride: Option<usize>,
+    pub rirope_anchor_stride: Option<usize>,
     /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
     /// auxiliary-loss weight. `None` (default) keeps the single-token head.
     /// Must be set before training starts: the module trains alongside the
@@ -146,9 +146,9 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 
-    if options.rorope_block_size.is_some() && options.resume.is_some() {
+    if options.rirope_block_size.is_some() && options.resume.is_some() {
         return Err(FerrisResError::Unsupported(
-            "--rorope-block-size cannot be combined with --resume: position\n\
+            "--rirope-block-size cannot be combined with --resume: position\n\
              reindexing must be native from the first training step; start a\n\
              fresh run or continue the checkpoint as-is"
                 .to_string(),
@@ -188,11 +188,11 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             // compressed phase geometry it will use at inference
             // (arXiv 2611.37952). Inference-only reindexing of an
             // absolutely-trained model costs up to 21.2 RULER points at 256K.
-            if let Some(block_size) = options.rorope_block_size {
-                model.set_rope_reindex(Some(crate::training::rorope::RopeReindexSpec {
-                    kind: crate::training::rorope::ReindexKind::BlockLocal,
+            if let Some(block_size) = options.rirope_block_size {
+                model.set_rope_reindex(Some(crate::training::rirope::RopeReindexSpec {
+                    kind: crate::training::rirope::ReindexKind::BlockLocal,
                     block_size,
-                    anchor_stride: options.rorope_anchor_stride,
+                    anchor_stride: options.rirope_anchor_stride,
                 }));
             }
             // DMTP: the auxiliary head must exist before the first step so it
@@ -1122,8 +1122,8 @@ mod schedule_tests {
             ternary_group_size: 64,
             ternary_refresh_every: 10,
             ternary_quantise_device: true,
-        rorope_block_size: None,
-        rorope_anchor_stride: None,
+        rirope_block_size: None,
+        rirope_anchor_stride: None,
         mtp_loss_weight: None,
         }
     }

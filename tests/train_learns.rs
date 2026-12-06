@@ -64,8 +64,8 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
-        rorope_block_size: None,
-        rorope_anchor_stride: None,
+        rirope_block_size: None,
+        rirope_anchor_stride: None,
         mtp_loss_weight: None,
     }
 }
@@ -322,12 +322,12 @@ fn validation_pass_produces_a_finite_held_out_loss() {
 }
 
 /// RiRoPE (arXiv 2611.37952) must work end to end through the CLI training
-/// path: `--rorope-block-size` trains, reduces loss, and refuses resume.
+/// path: `--rirope-block-size` trains, reduces loss, and refuses resume.
 #[test]
-fn train_loop_with_rorope_reduces_loss() {
-    let output = temp_checkpoint("rorope");
+fn train_loop_with_rirope_reduces_loss() {
+    let output = temp_checkpoint("rirope");
     let mut opts = options(300, output.clone());
-    opts.rorope_block_size = Some(8);
+    opts.rirope_block_size = Some(8);
     let report = run(&opts, &fixed_tokens()).expect("RiRoPE training failed");
 
     println!(
@@ -379,20 +379,20 @@ fn train_loop_with_mtp_reduces_loss() {
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }
 
-/// Resuming a checkpoint with `--rorope-block-size` must be refused: the
+/// Resuming a checkpoint with `--rirope-block-size` must be refused: the
 /// reindexing is native, so it cannot change the phase geometry mid-run.
 #[test]
-fn train_loop_refuses_rorope_on_resume() {
-    let output = temp_checkpoint("rorope-resume");
+fn train_loop_refuses_rirope_on_resume() {
+    let output = temp_checkpoint("rirope-resume");
     let report = run(&options(5, output.clone()), &fixed_tokens()).expect("training failed");
     assert!(report.total_step > 0);
 
-    let mut opts = options(5, temp_checkpoint("rorope-resume-2"));
-    opts.rorope_block_size = Some(8);
+    let mut opts = options(5, temp_checkpoint("rirope-resume-2"));
+    opts.rirope_block_size = Some(8);
     opts.resume = Some(output.clone());
     let err = run(&opts, &fixed_tokens()).expect_err("resume with RiRoPE must be refused");
     assert!(
-        format!("{err:?}").contains("rorope"),
+        format!("{err:?}").contains("rirope"),
         "unexpected error: {err:?}"
     );
 
