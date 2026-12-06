@@ -104,7 +104,7 @@ def fail(stage, message, log_text=""):
 
 LOSS_RE = re.compile(r"step (\d+)/(\d+) loss=([0-9.eE+-]+)")
 TIMING_RE = re.compile(
-    r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) readback=([0-9.]+) ce=([0-9.]+) "
+    r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) (?:readback=([0-9.]+) ce=([0-9.]+) )?"
     r"bwd=([0-9.]+) acc=([0-9.]+) adam=([0-9.]+) reset=([0-9.]+) refresh=([0-9.]+)"
     r"(?: \([^)]*\))? ckpt=([0-9.]+)"
 )
@@ -128,7 +128,8 @@ def parse_timing(line):
     match = TIMING_RE.search(line)
     if not match:
         return None
-    return {name: float(value) for name, value in zip(TIMING_FIELDS, match.groups())}
+    return {name: (float(value) if value is not None else 0.0)
+            for name, value in zip(TIMING_FIELDS, match.groups())}
 
 
 def summarise(losses, timings, batch_size, seq_len, start_step, resumed_from=None):
@@ -247,6 +248,15 @@ def self_test():
     summary = summarise(losses, timings, 4, 1024, start_step=0)
     assert summary["s_per_step"] == 4.0, summary
     assert summary["tokens_per_s"] == 1024.0, summary
+    # The trainer no longer spends time on the logits readback or a host
+    # softmax, so its step line drops both fields. Parse that as 0, not a miss.
+    new_format = parse_timing(
+        "step timing: total=3500.0ms fwd=1400.0 bwd=1500.0 acc=100.0 adam=150.0 "
+        "reset=20.0 refresh=180.0 (read=0.0 quant=0.0 upload=0.0, 0 tensors, 0/0 B, "
+        "device=true 0 B) ckpt=0.1"
+    )
+    assert new_format and new_format["fwd"] == 1400.0, new_format
+    assert new_format["readback"] == 0.0 and new_format["ce"] == 0.0, new_format
     assert summary["loss_first"]["loss"] == 10.123456, summary
     assert summary["loss_decreased"] is True, summary
     assert summary["tokens_trained_this_session"] == 30 * 4096, summary
