@@ -965,9 +965,7 @@ fn evaluate_check(check: &Check, text: &str) -> CheckResult {
             Ok((object, unwrapped)) => {
                 let note = unwrapped_note(unwrapped);
                 match object.get("arguments") {
-                    Some(Value::Object(_)) => {
-                        (true, format!("`arguments` is an object{note}"))
-                    }
+                    Some(Value::Object(_)) => (true, format!("`arguments` is an object{note}")),
                     Some(other) => (
                         false,
                         format!(
@@ -2019,8 +2017,7 @@ mod tests {
             // The wire shape is `completion_tokens_details.reasoning_tokens`,
             // as a subset of `completion_tokens`; a top-level field is ignored
             // by the pinned client and would make this test prove nothing.
-            usage["completion_tokens_details"] =
-                serde_json::json!({"reasoning_tokens": tokens});
+            usage["completion_tokens_details"] = serde_json::json!({"reasoning_tokens": tokens});
         }
         let mut body = serde_json::json!({
             "id": "chatcmpl-eval",

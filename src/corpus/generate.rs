@@ -296,7 +296,8 @@ impl<'de> Deserialize<'de> for Expects {
             type Value = Expects;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object with the optional keys bare, must_contain and forbid")
+                formatter
+                    .write_str("an object with the optional keys bare, must_contain and forbid")
             }
 
             fn visit_map<A>(self, mut map: A) -> std::result::Result<Expects, A::Error>
@@ -336,7 +337,6 @@ impl<'de> Deserialize<'de> for Expects {
         deserializer.deserialize_map(ExpectsVisitor)
     }
 }
-
 
 fn default_record() -> Value {
     serde_json::json!({
@@ -1066,7 +1066,6 @@ async fn attempt_task(
     (rows, cache_hits, false)
 }
 
-
 /// Generate attempts per task, cache first, then append the new rows.
 pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
     let spec = Spec::load(&options.spec)?;
@@ -1117,10 +1116,7 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         .shapes
         .iter()
         .map(|shape| {
-            let count = tasks
-                .iter()
-                .filter(|task| task.shape == shape.name)
-                .count();
+            let count = tasks.iter().filter(|task| task.shape == shape.name).count();
             (shape.name.clone(), count)
         })
         .collect();
@@ -1245,11 +1241,7 @@ pub async fn generate(options: &GenerateOptions) -> Result<GenerateSummary> {
         .count();
     // A task's outcome is its final attempt: a task accepted on retry is
     // accepted, not one accepted row and one rejection.
-    let accepted = results
-        .iter()
-        .flatten()
-        .filter(|result| result.1)
-        .count();
+    let accepted = results.iter().flatten().filter(|result| result.1).count();
     let rejected = results
         .iter()
         .flatten()
@@ -1800,9 +1792,10 @@ mod tests {
 
     #[test]
     fn fenced_answer_is_rejected_when_bare_is_expected() {
-        let expects: Expects = serde_json::from_value(serde_json::json!({"bare": true}))
-            .expect("expects parses");
-        let fenced = "```json\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n```";
+        let expects: Expects =
+            serde_json::from_value(serde_json::json!({"bare": true})).expect("expects parses");
+        let fenced =
+            "```json\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n```";
         let rejection = check_expects(&expects, fenced).expect("a fenced answer is rejected");
         assert_eq!(rejection.class, "not_bare");
         assert!(
@@ -2279,7 +2272,13 @@ mod tests {
         let server = MockServer::start_with(vec![response_body(&fenced), response_body(bare)]);
         let dir = unique_dir("retry-derived-seed");
         let seed = 20261202;
-        let spec_path = write_expects_spec(&dir, "retry-derived-seed", seed, serde_json::json!({"bare": true}), 3);
+        let spec_path = write_expects_spec(
+            &dir,
+            "retry-derived-seed",
+            seed,
+            serde_json::json!({"bare": true}),
+            3,
+        );
         let spec = Spec::load(&spec_path).expect("load");
         let log = attempts_path(&spec);
         let task = build_tasks(&spec, None).expect("tasks").remove(0);
@@ -2323,11 +2322,10 @@ mod tests {
         };
         assert_ne!(key_of(seed), key_of(seed + 1));
         assert!(cache.get(&key_of(seed)).expect("cache readable").is_some());
-        assert!(
-            cache.get(&key_of(seed + 1))
-                .expect("cache readable")
-                .is_some()
-        );
+        assert!(cache
+            .get(&key_of(seed + 1))
+            .expect("cache readable")
+            .is_some());
 
         drop(server);
         let _ = fs::remove_dir_all(&dir);

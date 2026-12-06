@@ -1207,14 +1207,7 @@ impl TrainOps {
                 &[true, true, false, false],
                 true,
             ),
-            loss_mean: kernel(
-                d,
-                "loss_mean",
-                LOSS_MEAN,
-                "main",
-                &[true, false],
-                true,
-            ),
+            loss_mean: kernel(d, "loss_mean", LOSS_MEAN, "main", &[true, false], true),
             sgemm: crate::compute::kernels::sgemm4::Sgemm4Op::new(&device, &queue)
                 .expect("train ops sgemm"),
             device,

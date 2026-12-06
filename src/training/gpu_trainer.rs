@@ -1405,7 +1405,8 @@ impl GpuModel {
         // gradients already in the parameter nodes.
         let zero_grads = self.windows_accumulated == 0;
         if !self.checkpoint_visits {
-            self.backward.run(&mut self.graph, &mut enc, loss, zero_grads)?;
+            self.backward
+                .run(&mut self.graph, &mut enc, loss, zero_grads)?;
             crate::compute::profile::resolve(&mut enc);
             self.queue.submit(std::iter::once(enc.finish()));
             self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
@@ -1428,7 +1429,8 @@ impl GpuModel {
 
         // Head graph: zero every gradient (parameters included) exactly once,
         // then propagate the loss to `dL/dx_final`.
-        self.backward.run(&mut self.graph, &mut enc, loss, zero_grads)?;
+        self.backward
+            .run(&mut self.graph, &mut enc, loss, zero_grads)?;
         let mut dx = self.alloc(seq * h, "dx_visit")?;
         {
             let grad = self
