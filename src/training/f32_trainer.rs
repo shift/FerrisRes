@@ -327,6 +327,31 @@ pub struct F32Model {
     /// RiRoPE position reindexing (arXiv 2611.37952). `None` keeps the
     /// historical absolute-position RoPE, bit-identical to before.
     pub rope_reindex: Option<crate::training::rorope::RopeReindexSpec>,
+    /// Native multi-token-prediction module (DMTP, arXiv 2611.37561).
+    /// `None` keeps the historical single-token head, bit-identical to
+    /// before. Must be enabled *before* training starts: the MTP module is
+    /// trained alongside the target model, and inference-time speculation
+    /// over an untrained head degrades acceptance.
+    pub mtp: Option<MtpParams>,
+}
+
+/// Parameters of the native MTP module.
+///
+/// DeepSeek-V3-style single-module MTP: at position `t` the module takes
+/// `concat(h_t, emb(t+1))`, RMSNorms it, projects `[2h] -> [h]`, and the
+/// (tied or detached) head turns that into logits predicting token `t+2`.
+/// Trained with an auxiliary cross-entropy of weight `loss_weight` added to
+/// the main LM loss; at inference the same module proposes the first token
+/// of a speculative block ([`F32Model::propose_mtp_token`]).
+#[derive(Debug, Clone)]
+pub struct MtpParams {
+    /// RMSNorm weight over the concatenated `[2h]` input.
+    pub norm_w: Vec<f32>,
+    /// Projection `[2h, h]`, row-major `[in, out]` (same convention as the
+    /// layer matrices).
+    pub proj: Vec<f32>,
+    /// Weight of the auxiliary MTP loss relative to the main LM loss.
+    pub loss_weight: f32,
 }
 
 impl F32Model {
@@ -338,6 +363,25 @@ impl F32Model {
     /// 21.2 RULER points at 256K context (the paper's finding).
     pub fn set_rope_reindex(&mut self, spec: Option<crate::training::rorope::RopeReindexSpec>) {
         self.rope_reindex = spec;
+    }
+
+    /// Enable the native MTP module (DMTP). Call before training starts.
+    ///
+    /// The module is initialised deterministically: norm weight 1, projection
+    /// drawn from `SplitMix64(seed)` at `1/sqrt(fan_in)` scale. Training must
+    /// use [`F32Model::backward_with_mtp`] with the auxiliary gradient from
+    /// [`F32Model::mtp_loss_and_dlogits`], or the module receives no signal.
+    pub fn set_mtp(&mut self, loss_weight: f32, seed: u64) {
+        let h = self.config.hidden;
+        let mut rng = SplitMix64::new(seed);
+        let scale = 1.0 / ((2 * h) as f32).sqrt();
+        let mut proj = vec![0.0; 2 * h * h];
+        fill_uniform(&mut proj, scale, &mut rng);
+        self.mtp = Some(MtpParams {
+            norm_w: vec![1.0; 2 * h],
+            proj,
+            loss_weight,
+        });
     }
 }
 
@@ -507,6 +551,7 @@ impl F32Model {
             lm_head,
             attn_res_norm: vec![1.0; h],
             rope_reindex: None,
+            mtp: None,
         }
     }
 
@@ -557,6 +602,10 @@ impl F32Model {
             out.push(("lm_head".to_string(), self.lm_head.as_slice()));
         }
         out.push(("attn_res_norm".to_string(), self.attn_res_norm.as_slice()));
+        if let Some(mtp) = &self.mtp {
+            out.push(("mtp.norm".to_string(), mtp.norm_w.as_slice()));
+            out.push(("mtp.proj".to_string(), mtp.proj.as_slice()));
+        }
         out
     }
 
@@ -605,6 +654,10 @@ impl F32Model {
             "attn_res_norm".to_string(),
             self.attn_res_norm.as_mut_slice(),
         ));
+        if let Some(mtp) = &mut self.mtp {
+            out.push(("mtp.norm".to_string(), mtp.norm_w.as_mut_slice()));
+            out.push(("mtp.proj".to_string(), mtp.proj.as_mut_slice()));
+        }
         out
     }
 
@@ -1006,6 +1059,37 @@ impl F32Model {
         let mut h_final = vec![0.0; seq * h];
         rmsnorm_fwd(&x, &self.final_norm_w, eps, seq, h, &mut h_final);
 
+        // --- native MTP module (DMTP) -----------------------------------------
+        // Row t consumes (h_t, emb(t+1)) and predicts token t+2, so rows run
+        // 0..seq-2; every row has both an input embedding and a target.
+        let mut mtp_concat = Vec::new();
+        let mut mtp_hidden = Vec::new();
+        let mut mtp_logits = Vec::new();
+        if let Some(mtp) = &self.mtp {
+            let rows = seq.saturating_sub(2);
+            if rows > 0 {
+                let two_h = 2 * h;
+                mtp_concat = vec![0.0; rows * two_h];
+                for t in 0..rows {
+                    mtp_concat[t * two_h..t * two_h + h]
+                        .copy_from_slice(&h_final[t * h..(t + 1) * h]);
+                    let tok = tokens[t + 1] as usize;
+                    mtp_concat[t * two_h + h..(t + 1) * two_h]
+                        .copy_from_slice(&self.embed[tok * h..(tok + 1) * h]);
+                }
+                let mut normed = vec![0.0; rows * two_h];
+                rmsnorm_fwd(&mtp_concat, &mtp.norm_w, eps, rows, two_h, &mut normed);
+                mtp_hidden = vec![0.0; rows * h];
+                matmul(&normed, &mtp.proj, rows, two_h, h, &mut mtp_hidden);
+                mtp_logits = vec![0.0; rows * cfg.vocab];
+                if cfg.tie_embeddings {
+                    matmul_tied_head(&mtp_hidden, &self.embed, rows, h, cfg.vocab, &mut mtp_logits);
+                } else {
+                    matmul(&mtp_hidden, &self.lm_head, rows, h, cfg.vocab, &mut mtp_logits);
+                }
+            }
+        }
+
         let mut logits = vec![0.0; seq * cfg.vocab];
         if cfg.tie_embeddings {
             // Tied head: logits = h_final @ embed^T. The embedding is stored
@@ -1029,8 +1113,71 @@ impl F32Model {
             rope_plan: rope_plan.clone(),
             reindex_cos,
             reindex_sin,
+            mtp_concat,
+            mtp_hidden,
+            mtp_logits,
         };
         (logits, cache)
+    }
+
+    /// Auxiliary MTP loss (DMTP) and its gradient w.r.t. the MTP logits.
+    ///
+    /// Returns `(loss_weight * mean_CE, d_mtp_logits)` where `d_mtp_logits`
+    /// is already scaled by `loss_weight`. Pass it to
+    /// [`F32Model::backward_with_mtp`] together with the main loss gradient.
+    /// Returns `(0.0, vec![])` when the module is absent or the sequence is
+    /// too short for any MTP row.
+    pub fn mtp_loss_and_dlogits(
+        &self,
+        cache: &ForwardCache,
+        tokens: &[u32],
+        vocab: usize,
+    ) -> (f32, Vec<f32>) {
+        let mtp = match &self.mtp {
+            Some(m) => m,
+            None => return (0.0, Vec::new()),
+        };
+        let rows = cache.mtp_logits.len() / vocab;
+        if rows == 0 {
+            return (0.0, Vec::new());
+        }
+        assert!(tokens.len() >= rows + 2, "tokens too short for MTP rows");
+        let targets: Vec<u32> = tokens[2..2 + rows].to_vec();
+        let (loss, mut d) = Self::cross_entropy(&cache.mtp_logits, &targets, vocab);
+        let w = mtp.loss_weight;
+        for x in d.iter_mut() {
+            *x *= w;
+        }
+        (loss * w, d)
+    }
+
+    /// Propose the token *after* `next_token`, given the last hidden state.
+    ///
+    /// Inference-side use (DMTP): feed the proposal to the block drafter as
+    /// the first speculative token. `h_last` is `[hidden]` (the final hidden
+    /// state at the current position), `next_token` is the token just
+    /// produced. Returns `[vocab]` logits.
+    pub fn propose_mtp_token(&self, h_last: &[f32], next_token: u32) -> Vec<f32> {
+        let mtp = self.mtp.as_ref().expect("MTP module required for MTP proposal");
+        let h = self.config.hidden;
+        let vocab = self.config.vocab;
+        assert_eq!(h_last.len(), h, "h_last must be [hidden]");
+        let tok = next_token as usize;
+        assert!(tok < vocab, "token {} outside vocab {}", tok, vocab);
+        let mut concat = vec![0.0; 2 * h];
+        concat[..h].copy_from_slice(h_last);
+        concat[h..].copy_from_slice(&self.embed[tok * h..(tok + 1) * h]);
+        let mut normed = vec![0.0; 2 * h];
+        rmsnorm_fwd(&concat, &mtp.norm_w, self.config.eps, 1, 2 * h, &mut normed);
+        let mut hidden = vec![0.0; h];
+        matmul(&normed, &mtp.proj, 1, 2 * h, h, &mut hidden);
+        let mut logits = vec![0.0; vocab];
+        if self.config.tie_embeddings {
+            matmul_tied_head(&hidden, &self.embed, 1, h, vocab, &mut logits);
+        } else {
+            matmul(&hidden, &self.lm_head, 1, h, vocab, &mut logits);
+        }
+        logits
     }
 
     // -----------------------------------------------------------------------
@@ -1094,6 +1241,31 @@ impl F32Model {
     /// (the gradient of the loss with respect to the logits), returns the
     /// gradient of every parameter.
     pub fn backward(&self, cache: &ForwardCache, d_logits: &[f32]) -> Gradients {
+        self.backward_inner(cache, d_logits, None)
+    }
+
+    /// Backward pass with the DMTP auxiliary head active.
+    ///
+    /// `d_mtp` is the gradient of the auxiliary MTP loss w.r.t. the MTP
+    /// logits, as returned by [`F32Model::mtp_loss_and_dlogits`] (already
+    /// scaled by `loss_weight`). The MTP gradient flows into the hidden
+    /// states, the head, and the embedding lookup.
+    pub fn backward_with_mtp(
+        &self,
+        cache: &ForwardCache,
+        d_logits: &[f32],
+        d_mtp: &[f32],
+    ) -> Gradients {
+        assert!(self.mtp.is_some(), "backward_with_mtp requires an MTP module");
+        self.backward_inner(cache, d_logits, Some(d_mtp))
+    }
+
+    fn backward_inner(
+        &self,
+        cache: &ForwardCache,
+        d_logits: &[f32],
+        d_mtp: Option<&[f32]>,
+    ) -> Gradients {
         let cfg = &self.config;
         let seq = cache.seq;
         let h = cfg.hidden;
@@ -1126,6 +1298,59 @@ impl F32Model {
         } else {
             matmul_bwd_w(&cache.h_final, d_logits, &mut grads.lm_head, seq, h, vocab);
             matmul_bwd_x(d_logits, &self.lm_head, &mut dh_final, seq, h, vocab);
+        }
+
+        // --- DMTP auxiliary head ----------------------------------------------
+        // The MTP logits consume (h_t, emb(t+1)); their gradient flows into
+        // dh_final (before the final-norm backward consumes it), the head, and
+        // the embedding lookup of token t+1.
+        if let (Some(d_mtp), Some(mtp)) = (d_mtp, &self.mtp) {
+            let rows = cache.mtp_hidden.len() / h;
+            assert_eq!(d_mtp.len(), rows * vocab, "d_mtp shape mismatch");
+            let two_h = 2 * h;
+            grads.mtp_norm_w = vec![0.0; two_h];
+            grads.mtp_proj = vec![0.0; two_h * h];
+            let mut d_m_h = vec![0.0; rows * h];
+            if cfg.tie_embeddings {
+                tied_head_bwd_w(&cache.mtp_hidden, d_mtp, &mut d_embed_head, rows, h, vocab);
+                tied_head_bwd_x(d_mtp, &self.embed, &mut d_m_h, rows, h, vocab);
+            } else {
+                matmul_bwd_w(&cache.mtp_hidden, d_mtp, &mut grads.lm_head, rows, h, vocab);
+                matmul_bwd_x(d_mtp, &self.lm_head, &mut d_m_h, rows, h, vocab);
+            }
+            // Chain: logits ← head(h), h = normed @ proj, normed = rmsnorm(concat).
+            // Pull the hidden gradient back through proj first, then through
+            // the norm.
+            let mut d_normed = vec![0.0; rows * two_h];
+            matmul_bwd_x(&d_m_h, &mtp.proj, &mut d_normed, rows, two_h, h);
+            let mut d_concat = vec![0.0; rows * two_h];
+            rmsnorm_bwd(
+                &cache.mtp_concat,
+                &mtp.norm_w,
+                &d_normed,
+                &mut grads.mtp_norm_w,
+                &mut d_concat,
+                rows,
+                two_h,
+                eps,
+            );
+            // `matmul_bwd_w` wants the matmul's *input* activation; recompute
+            // the normed concat from the cached input (cheap, avoids caching
+            // another [rows, 2h] tensor).
+            let mut normed = vec![0.0; rows * two_h];
+            rmsnorm_fwd(&cache.mtp_concat, &mtp.norm_w, eps, rows, two_h, &mut normed);
+            matmul_bwd_w(&normed, &d_m_h, &mut grads.mtp_proj, rows, two_h, h);
+            // `d_concat` is already the gradient w.r.t. the concat input
+            // `[h_t, emb(t+1)]`. The concat embedding is *not* sqrt_h-scaled
+            // (the MTP module uses the raw lookup), so its gradient carries
+            // no scale.
+            for t in 0..rows {
+                for i in 0..h {
+                    dh_final[t * h + i] += d_concat[t * two_h + i];
+                    let tok = cache.tokens[t + 1] as usize;
+                    grads.embed[tok * h + i] += d_concat[t * two_h + h + i];
+                }
+            }
         }
 
         let mut dx = vec![0.0; seq * h];
@@ -1680,6 +1905,12 @@ pub struct ForwardCache {
     /// `reindex_cos[pos * half + i]`. Empty when reindexing is off.
     pub reindex_cos: Vec<f32>,
     pub reindex_sin: Vec<f32>,
+    /// MTP module activations (DMTP). Empty when the module is absent:
+    /// `mtp_concat` `[rows, 2h]`, `mtp_hidden` `[rows, h]`, `mtp_logits`
+    /// `[rows, vocab]`, where `rows = seq - 2`.
+    pub mtp_concat: Vec<f32>,
+    pub mtp_hidden: Vec<f32>,
+    pub mtp_logits: Vec<f32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,6 +2035,10 @@ pub struct Gradients {
     pub final_norm_w: Vec<f32>,
     pub lm_head: Vec<f32>,
     pub attn_res_norm: Vec<f32>,
+    /// DMTP auxiliary head gradients. Empty when the module is absent;
+    /// otherwise `mtp_norm_w` is `[2h]` and `mtp_proj` is `[2h, h]`.
+    pub mtp_norm_w: Vec<f32>,
+    pub mtp_proj: Vec<f32>,
 }
 
 impl Gradients {
@@ -1861,6 +2096,8 @@ impl Gradients {
                 vec![0.0; h * cfg.vocab]
             },
             attn_res_norm: vec![0.0; h],
+            mtp_norm_w: Vec::new(),
+            mtp_proj: Vec::new(),
         }
     }
 
@@ -1870,6 +2107,17 @@ impl Gradients {
     /// batch axis), so a batch is expressed as an average of per-window
     /// gradients. The scale is applied here so the caller can divide once per
     /// window instead of copying the gradient struct.
+    /// Allocate the MTP gradient buffers. The training loop calls this after
+    /// `Gradients::zeros` when the model carries an MTP module, so the
+    /// accumulator can receive MTP gradients (an empty buffer would silently
+    /// drop them in `accumulate`).
+    pub fn init_mtp(&mut self, hidden: usize) {
+        if self.mtp_norm_w.is_empty() {
+            self.mtp_norm_w = vec![0.0; 2 * hidden];
+            self.mtp_proj = vec![0.0; 2 * hidden * hidden];
+        }
+    }
+
     pub fn accumulate(&mut self, other: &Gradients, scale: f32) {
         fn add(dst: &mut [f32], src: &[f32], scale: f32) {
             assert_eq!(dst.len(), src.len(), "gradient length mismatch");
@@ -1915,6 +2163,14 @@ impl Gradients {
         add(&mut self.final_norm_w, &other.final_norm_w, scale);
         add(&mut self.lm_head, &other.lm_head, scale);
         add(&mut self.attn_res_norm, &other.attn_res_norm, scale);
+        if !self.mtp_norm_w.is_empty() {
+            assert!(
+                !other.mtp_norm_w.is_empty(),
+                "MTP gradient presence mismatch between accumulates"
+            );
+            add(&mut self.mtp_norm_w, &other.mtp_norm_w, scale);
+            add(&mut self.mtp_proj, &other.mtp_proj, scale);
+        }
     }
 
     /// Same order as [`F32Model::tensors`].
@@ -1955,6 +2211,10 @@ impl Gradients {
             out.push(("lm_head".to_string(), self.lm_head.as_slice()));
         }
         out.push(("attn_res_norm".to_string(), self.attn_res_norm.as_slice()));
+        if !self.mtp_norm_w.is_empty() {
+            out.push(("mtp.norm".to_string(), self.mtp_norm_w.as_slice()));
+            out.push(("mtp.proj".to_string(), self.mtp_proj.as_slice()));
+        }
         out
     }
 }
@@ -4141,5 +4401,128 @@ mod tests {
             .find_map(|c| c.linear_cache.as_ref())
             .expect("a linear layer must leave a cache");
         assert_eq!(linear.running_state_bytes(), state_bytes);
+    }
+
+    // -----------------------------------------------------------------------
+    // DMTP: native multi-token prediction (arXiv 2611.37561)
+    // -----------------------------------------------------------------------
+
+    /// Total training objective with the MTP module active: main CE plus the
+    /// weighted auxiliary CE. Used by the finite-difference check below.
+    fn total_loss_with_mtp(model: &F32Model, tokens: &[u32]) -> f64 {
+        let vocab = model.config.vocab;
+        let (logits, cache) = model.forward(tokens);
+        let (main, _) = F32Model::cross_entropy(&logits, tokens, vocab);
+        let (aux, _) = model.mtp_loss_and_dlogits(&cache, tokens, vocab);
+        (main as f64) + (aux as f64)
+    }
+
+    /// The MTP module's parameters must receive correct gradients: finite
+    /// differences of the total loss match the analytic gradients of
+    /// `mtp.norm` and `mtp.proj`.
+    #[test]
+    fn gradient_check_mtp() {
+        let cfg = tiny_config(2, 1);
+        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E1);
+        model.set_mtp(0.5, 0xD471);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+
+        let (logits, cache) = model.forward(&tokens);
+        let (main, d_main) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        let (_aux, d_mtp) = model.mtp_loss_and_dlogits(&cache, &tokens, cfg.vocab);
+        assert!(main.is_finite(), "main loss not finite");
+        let grads = model.backward_with_mtp(&cache, &d_main, &d_mtp);
+
+        let eps = 1e-3f64;
+        // Check a spread of indices across both MTP tensors.
+        for (tensor_idx, name) in [(model.tensors().len() - 2, "mtp.norm"), (model.tensors().len() - 1, "mtp.proj")] {
+            let params = model.tensors()[tensor_idx].1.to_vec();
+            let g = match name {
+                "mtp.norm" => grads.mtp_norm_w.clone(),
+                _ => grads.mtp_proj.clone(),
+            };
+            assert_eq!(params.len(), g.len(), "{name} shape mismatch");
+            let indices = pick_indices(params.len(), 6, 0x5EED ^ (tensor_idx as u64));
+            for &i in &indices {
+                let orig = params[i];
+                model.set_tensor_elem(tensor_idx, i, ((orig as f64) + eps) as f32);
+                let plus = total_loss_with_mtp(&model, &tokens);
+                model.set_tensor_elem(tensor_idx, i, ((orig as f64) - eps) as f32);
+                let minus = total_loss_with_mtp(&model, &tokens);
+                model.set_tensor_elem(tensor_idx, i, orig);
+                let numeric = (plus - minus) / (2.0 * eps);
+                let analytic = g[i] as f64;
+                let limit = 1e-2 + 1e-2 * numeric.abs();
+                assert!(
+                    (analytic - numeric).abs() <= limit,
+                    "{name}[{i}]: analytic {analytic} vs numeric {numeric}"
+                );
+            }
+        }
+    }
+
+    /// `propose_mtp_token` must reproduce the MTP logits row that forward
+    /// computed for the same (hidden state, next token) pair.
+    #[test]
+    fn mtp_proposal_matches_forward() {
+        let cfg = tiny_config(2, 1);
+        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E2);
+        model.set_mtp(1.0, 0xD471);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 5 + 2) % cfg.vocab) as u32)
+            .collect();
+        let vocab = cfg.vocab;
+
+        let (logits, cache) = model.forward(&tokens);
+        let rows = cache.mtp_logits.len() / vocab;
+        assert!(rows > 0, "test sequence must produce MTP rows");
+        // Row t of the cached MTP logits comes from (h_final[t], emb(t+1));
+        // the proposal API must agree with it.
+        let t = rows / 2;
+        let proposal = model.propose_mtp_token(&cache.h_final[t * cfg.hidden..(t + 1) * cfg.hidden], tokens[t + 1]);
+        let cached = &cache.mtp_logits[t * vocab..(t + 1) * vocab];
+        assert_eq!(proposal.len(), vocab);
+        for (p, c) in proposal.iter().zip(cached.iter()) {
+            assert!((p - c).abs() < 1e-5, "proposal {p} != forward {c}");
+        }
+        // And the logits themselves must be finite.
+        assert!(logits.iter().all(|z| z.is_finite()));
+    }
+
+    /// The MTP path must train: loss decreases over steps on a fixed
+    /// sequence, and the module's parameters move.
+    #[test]
+    fn mtp_training_reduces_loss() {
+        let cfg = tiny_config(2, 2);
+        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E3);
+        model.set_mtp(0.5, 0xD471);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t % 4) + 1) as u32)
+            .collect();
+
+        let mut adam = Adam::new(&model);
+        let proj_before = model.mtp.as_ref().unwrap().proj.clone();
+        let mut first = f32::NAN;
+        let mut last = f32::NAN;
+        for step in 0..30 {
+            let (logits, cache) = model.forward(&tokens);
+            let (main, d_main) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+            let (_aux, d_mtp) = model.mtp_loss_and_dlogits(&cache, &tokens, cfg.vocab);
+            if step == 0 {
+                first = main + _aux;
+            }
+            last = main + _aux;
+            let grads = model.backward_with_mtp(&cache, &d_main, &d_mtp);
+            adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+        }
+        assert!(first.is_finite() && last.is_finite(), "loss not finite: {first} -> {last}");
+        assert!(last < first, "loss did not decrease: {first} -> {last}");
+        let proj_after = model.mtp.as_ref().unwrap().proj.clone();
+        assert!(
+            proj_before != proj_after,
+            "MTP projection did not move during training"
+        );
     }
 }
