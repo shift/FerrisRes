@@ -26,6 +26,8 @@ pub struct GenerateConfig {
     pub presence_penalty: f32,
     /// Number of recent tokens for repetition window (0 = full history).
     pub repetition_window: usize,
+    /// Sampling RNG seed. `Some` makes generation reproducible.
+    pub seed: Option<u64>,
     /// Optional chat template format. When set, the prompt is wrapped in the
     /// template before tokenization.
     pub template_format: Option<TemplateFormat>,
@@ -54,6 +56,7 @@ impl Default for GenerateConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            seed: None,
             template_format: None,
             context_extension: None,
             rag_config: None,
@@ -74,6 +77,7 @@ impl GenerateConfig {
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
             repetition_window: self.repetition_window,
+            seed: self.seed,
         }
     }
 

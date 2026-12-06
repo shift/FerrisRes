@@ -301,6 +301,35 @@ enum Commands {
         max_tokens: usize,
         #[arg(long, default_value_t = 0.7)]
         temperature: f64,
+        /// Nucleus sampling: keep the smallest token set whose probability
+        /// reaches this mass (1.0 = disabled).
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        /// Keep only the N most likely tokens (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
+        /// Multiplicative repetition penalty over the recent window (1.0 = disabled).
+        #[arg(long, default_value_t = 1.0)]
+        repetition_penalty: f32,
+        /// Additive frequency penalty: subtracted per occurrence in the window.
+        #[arg(long, default_value_t = 0.0)]
+        frequency_penalty: f32,
+        /// Additive presence penalty: subtracted once per token seen in the window.
+        #[arg(long, default_value_t = 0.0)]
+        presence_penalty: f32,
+        /// Recent-token window for the penalties (0 = full history).
+        #[arg(long, default_value_t = 0)]
+        repetition_window: usize,
+        /// Named sampler preset, applied first: `greedy`, `creative` or
+        /// `precise`. Individual flags above override it.
+        #[arg(long)]
+        sampling_preset: Option<String>,
+        /// Seed for the sampling RNG. A fixed seed reproduces a run exactly.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Documented but not yet available: stop sequences, seeded sampling,
+        /// min-p, logit bias, grammar-constrained decoding. See
+        /// docs/inference-sampling.md.
         #[arg(long)]
         template: Option<String>,
         #[arg(long)]
@@ -675,6 +704,14 @@ async fn main() -> anyhow::Result<()> {
             prompt,
             max_tokens,
             temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            repetition_window,
+            sampling_preset,
+            seed,
             template,
             yarn_scale,
             image,
@@ -704,6 +741,16 @@ async fn main() -> anyhow::Result<()> {
                 prompt,
                 max_tokens,
                 temperature,
+                SamplingArgs {
+                    top_p,
+                    top_k,
+                    repetition_penalty,
+                    frequency_penalty,
+                    presence_penalty,
+                    repetition_window,
+                    preset: sampling_preset,
+                    seed,
+                },
                 template,
                 yarn_scale,
                 image,
@@ -1389,6 +1436,65 @@ fn native_checkpoint_prefix(path: &std::path::Path) -> Option<std::path::PathBuf
     Some(std::path::PathBuf::from(prefix))
 }
 
+/// Sampling knobs shared by the inference paths.
+///
+/// The order the logit processor applies them in is fixed: penalties, then
+/// temperature, then top-k, then top-p, then sample. A preset only fills the
+/// defaults; an explicit flag always wins.
+#[derive(Debug, Clone, Default)]
+struct SamplingArgs {
+    top_p: f32,
+    top_k: usize,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    repetition_window: usize,
+    preset: Option<String>,
+    seed: Option<u64>,
+}
+
+impl SamplingArgs {
+    /// Build the logit-processor config: the preset first, then every flag
+    /// whose value differs from the neutral default.
+    fn to_logit_config(
+        &self,
+        temperature: f32,
+    ) -> anyhow::Result<ferrisres::inference::LogitProcessorConfig> {
+        use ferrisres::inference::LogitProcessorConfig;
+        let mut cfg = match self.preset.as_deref() {
+            None => LogitProcessorConfig::default(),
+            Some("greedy") => LogitProcessorConfig::greedy(),
+            Some("creative") => LogitProcessorConfig::creative(),
+            Some("precise") => LogitProcessorConfig::precise(),
+            Some(other) => anyhow::bail!(
+                "unknown --sampling-preset {:?}; expected greedy, creative or precise",
+                other
+            ),
+        };
+        cfg.temperature = temperature;
+        if self.top_p != 1.0 {
+            cfg.top_p = self.top_p;
+        }
+        if self.top_k != 0 {
+            cfg.top_k = self.top_k;
+        }
+        if self.repetition_penalty != 1.0 {
+            cfg.repetition_penalty = self.repetition_penalty;
+        }
+        if self.frequency_penalty != 0.0 {
+            cfg.frequency_penalty = self.frequency_penalty;
+        }
+        if self.presence_penalty != 0.0 {
+            cfg.presence_penalty = self.presence_penalty;
+        }
+        if self.repetition_window != 0 {
+            cfg.repetition_window = self.repetition_window;
+        }
+        cfg.seed = self.seed;
+        Ok(cfg)
+    }
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -1401,6 +1507,7 @@ async fn cmd_infer(
     prompt: String,
     max_tokens: usize,
     temperature: f64,
+    sampling: SamplingArgs,
     template: Option<String>,
     yarn_scale: Option<f32>,
     image: Option<String>,
@@ -1706,6 +1813,7 @@ async fn cmd_infer(
                 model,
                 &tokens,
                 max_tokens,
+                &sampling,
                 temperature as f32,
                 effective_visits,
             )?;
@@ -1933,6 +2041,7 @@ async fn cmd_infer(
                     student_model,
                     &tokens,
                     max_tokens,
+                    &sampling,
                     temperature as f32,
                     effective_visits,
                 )?
@@ -1992,7 +2101,16 @@ async fn cmd_infer(
         }
 
         // Autoregressive generation on CPU
-        let gen_tokens = generate_cpu(&teacher, &tokens, max_tokens, temperature as f32, None);
+        let gen_tokens = generate_cpu(
+            &teacher,
+            &tokens,
+            max_tokens,
+            &ferrisres::inference::LogitProcessorConfig {
+                temperature: temperature as f32,
+                ..Default::default()
+            },
+            None,
+        );
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
         let output_text = decoder(&gen_tokens);
@@ -2265,8 +2383,16 @@ async fn cmd_infer(
         None
     };
 
+    let logit_config = sampling.to_logit_config(temperature as f32)?;
     let gen_config = ferrisres::inference::generator::GenerateConfig {
-        temperature: temperature as f32,
+        temperature: logit_config.temperature,
+        top_k: logit_config.top_k,
+        top_p: logit_config.top_p,
+        repetition_penalty: logit_config.repetition_penalty,
+        frequency_penalty: logit_config.frequency_penalty,
+        presence_penalty: logit_config.presence_penalty,
+        repetition_window: logit_config.repetition_window,
+        seed: logit_config.seed,
         max_tokens,
         context_extension: yarn_scale.map(|scale| {
             ferrisres::inference::context_extension::ContextExtensionConfig::yarn(
@@ -2286,7 +2412,13 @@ async fn cmd_infer(
             match generator.generate(
                 &aug_tokens,
                 &ferrisres::inference::generator::GenerateConfig {
-                    temperature: temperature as f32,
+                    temperature: gen_config.temperature,
+                    top_k: gen_config.top_k,
+                    top_p: gen_config.top_p,
+                    repetition_penalty: gen_config.repetition_penalty,
+                    frequency_penalty: gen_config.frequency_penalty,
+                    presence_penalty: gen_config.presence_penalty,
+                    repetition_window: gen_config.repetition_window,
                     max_tokens,
                     ..Default::default()
                 },
@@ -4257,8 +4389,32 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         let tokens = (self.tokenizer)(&prompt);
 
         if let Some(ref model) = self.loaded_model {
-            // Real CPU inference
-            let gen_tokens = generate_cpu(model, &tokens, 256, 0.7, None);
+            // Real CPU inference, with the request's sampling settings.
+            let sampling = SamplingArgs {
+                top_p: req.top_p,
+                top_k: req.top_k,
+                repetition_penalty: req.repetition_penalty,
+                frequency_penalty: req.frequency_penalty,
+                presence_penalty: req.presence_penalty,
+                repetition_window: 0,
+                preset: None,
+                seed: req.seed,
+            };
+            let logit = sampling
+                .to_logit_config(req.temperature)
+                .unwrap_or_else(|_| ferrisres::inference::LogitProcessorConfig::default());
+            // The gemma teacher path only takes a temperature today; the
+            // penalties and top-k are part of the logit config and are logged
+            // so a dropped knob is visible rather than silent.
+            info!(
+                event = "chat_sampling",
+                temperature = logit.temperature,
+                top_k = logit.top_k,
+                top_p = logit.top_p,
+                repetition_penalty = logit.repetition_penalty,
+                "sampling settings for this request"
+            );
+            let gen_tokens = generate_cpu(model, &tokens, req.max_tokens.max(1), &logit, None);
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -4318,7 +4474,16 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference
-            let gen_tokens = generate_cpu(model, &tokens, req.max_tokens, 0.7, None);
+            let gen_tokens = generate_cpu(
+                model,
+                &tokens,
+                req.max_tokens,
+                &ferrisres::inference::LogitProcessorConfig {
+                    temperature: 0.7,
+                    ..Default::default()
+                },
+                None,
+            );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -4384,9 +4549,11 @@ fn generate_cpu(
     model: &Gemma4Teacher,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
-    temperature: f32,
+    logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
 ) -> Vec<u32> {
+    let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
+    processor.record_prompt(prompt_tokens);
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
     let prompt_len = prompt_tokens.len();
     let vs = model.model().config.vocab_size;
@@ -4426,37 +4593,11 @@ fn generate_cpu(
             );
         }
 
-        // Temperature scaling + sampling
-        let next_token = if temperature < 1e-6 {
-            // Greedy: argmax
-            last_logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0)
-        } else {
-            // Temperature-scaled sampling
-            let scaled: Vec<f32> = last_logits.iter().map(|&l| l / temperature).collect();
-            // Softmax
-            let max_val = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = scaled.iter().map(|&s| (s - max_val).exp()).collect();
-            let sum: f32 = exps.iter().sum();
-            let probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
-
-            // Weighted random sample
-            let r: f32 = rand_in_range(0.0, 1.0);
-            let mut cumsum = 0.0f32;
-            let mut chosen = 0u32;
-            for (i, &p) in probs.iter().enumerate() {
-                cumsum += p;
-                if cumsum >= r {
-                    chosen = i as u32;
-                    break;
-                }
-            }
-            chosen
-        };
+        // The same processor the generator paths use: penalties, temperature,
+        // top-k, top-p, then sample.
+        let mut logits = last_logits.to_vec();
+        let next_token = processor.process_and_sample(&mut logits) as u32;
+        processor.record_token(next_token);
 
         // Check EOS
         if let Some(eos) = eos_token_id {
@@ -4536,15 +4677,24 @@ fn generate_cpu_generator(
     model: ferrisres::model::cpu_block_attn_res::CpuBlockAttnResModel,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
+    sampling: &SamplingArgs,
     temperature: f32,
     visits: usize,
 ) -> anyhow::Result<Vec<u32>> {
     use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
 
+    let logit = sampling.to_logit_config(temperature)?;
     let max_kv_len = prompt_tokens.len() + max_new_tokens + 8;
     let mut generator = CpuTokenGenerator::new(model, max_kv_len);
     let config = CpuGenerateConfig {
-        temperature,
+        temperature: logit.temperature,
+        top_k: logit.top_k,
+        top_p: logit.top_p,
+        repetition_penalty: logit.repetition_penalty,
+        frequency_penalty: logit.frequency_penalty,
+        presence_penalty: logit.presence_penalty,
+        repetition_window: logit.repetition_window,
+        seed: logit.seed,
         max_tokens: max_new_tokens,
         max_kv_len,
         visits,

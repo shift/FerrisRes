@@ -8,6 +8,9 @@
 
 use std::collections::HashMap;
 
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 /// Configuration for the full logit processor pipeline.
 #[derive(Debug, Clone)]
 pub struct LogitProcessorConfig {
@@ -20,6 +23,10 @@ pub struct LogitProcessorConfig {
     /// Number of recent tokens to consider for repetition penalty.
     /// 0 means use the full history.
     pub repetition_window: usize,
+    /// Seed for the sampling RNG. `Some(seed)` makes a run reproducible: the
+    /// same seed, the same logits and the same history give the same tokens.
+    /// `None` seeds from the operating system.
+    pub seed: Option<u64>,
 }
 
 impl Default for LogitProcessorConfig {
@@ -32,6 +39,7 @@ impl Default for LogitProcessorConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            seed: None,
         }
     }
 }
@@ -55,6 +63,7 @@ impl LogitProcessorConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 64,
+            seed: None,
         }
     }
 
@@ -68,6 +77,7 @@ impl LogitProcessorConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            seed: None,
         }
     }
 }
@@ -155,13 +165,21 @@ impl TokenHistory {
 pub struct LogitProcessor {
     config: LogitProcessorConfig,
     history: TokenHistory,
+    /// Sampling RNG. A seeded `StdRng` makes a run reproducible; without a
+    /// seed it is seeded from the operating system.
+    rng: StdRng,
 }
 
 impl LogitProcessor {
     pub fn new(config: LogitProcessorConfig) -> Self {
+        let rng = match config.seed {
+            Some(seed) => StdRng::seed_from_u64(seed),
+            None => StdRng::from_entropy(),
+        };
         Self {
             config,
             history: TokenHistory::new(),
+            rng,
         }
     }
 
@@ -300,7 +318,7 @@ impl LogitProcessor {
     }
 
     /// Sample from processed logits.
-    fn sample(&self, logits: &[f32]) -> usize {
+    fn sample(&mut self, logits: &[f32]) -> usize {
         // Temperature=0 → greedy (argmax)
         if self.config.temperature == 0.0 {
             return argmax(logits);
@@ -314,8 +332,7 @@ impl LogitProcessor {
             return argmax(logits);
         }
 
-        let mut rng = rand::thread_rng();
-        let mut r: f32 = rand::Rng::gen_range(&mut rng, 0.0..1.0);
+        let mut r: f32 = self.rng.gen_range(0.0..1.0);
         for (i, &e) in exps.iter().enumerate() {
             let prob = e / sum;
             r -= prob;
@@ -343,6 +360,11 @@ impl LogitProcessor {
     /// Reset history.
     pub fn reset(&mut self) {
         self.history.reset();
+        // A seeded run replays from the same stream; an unseeded one keeps
+        // drawing entropy, since there is nothing to replay.
+        if let Some(seed) = self.config.seed {
+            self.rng = StdRng::seed_from_u64(seed);
+        }
     }
 
     /// Get the current config.
@@ -371,6 +393,61 @@ fn argmax(values: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One seeded stream of 32 draws from a fixed, non-degenerate distribution.
+    fn seeded_draws(seed: u64) -> Vec<usize> {
+        let base: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut processor = LogitProcessor::new(LogitProcessorConfig {
+            temperature: 1.0,
+            seed: Some(seed),
+            ..Default::default()
+        });
+        (0..32)
+            .map(|_| {
+                let mut logits = base.clone();
+                processor.process_and_sample(&mut logits)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_seeded_processor_replays_its_stream() {
+        assert_eq!(
+            seeded_draws(7),
+            seeded_draws(7),
+            "the same seed must reproduce the same tokens, which is what a \
+             reproducible eval depends on"
+        );
+        assert_ne!(
+            seeded_draws(7),
+            seeded_draws(8),
+            "different seeds should not produce the same stream"
+        );
+    }
+
+    #[test]
+    fn reset_rewinds_a_seeded_stream() {
+        let base: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut processor = LogitProcessor::new(LogitProcessorConfig {
+            temperature: 1.0,
+            seed: Some(11),
+            ..Default::default()
+        });
+        let first: Vec<usize> = (0..8)
+            .map(|_| {
+                let mut logits = base.clone();
+                processor.process_and_sample(&mut logits)
+            })
+            .collect();
+        processor.reset();
+        let second: Vec<usize> = (0..8)
+            .map(|_| {
+                let mut logits = base.clone();
+                processor.process_and_sample(&mut logits)
+            })
+            .collect();
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn test_temperature_scaling() {
