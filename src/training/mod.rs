@@ -15,6 +15,7 @@ pub mod optimizer;
 pub mod optimizer_adamem;
 pub mod optimizer_scale;
 pub mod partial_backprop;
+pub mod rorope;
 pub mod qlora;
 pub mod sampler;
 pub mod shadow_weights;

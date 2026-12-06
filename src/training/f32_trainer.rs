@@ -324,6 +324,21 @@ pub struct F32Model {
     /// Inter-block attention norm, trainable even in the plain config (where
     /// it is unused and receives zero gradient).
     pub attn_res_norm: Vec<f32>, // [hidden]
+    /// RiRoPE position reindexing (arXiv 2611.37952). `None` keeps the
+    /// historical absolute-position RoPE, bit-identical to before.
+    pub rope_reindex: Option<crate::training::rorope::RopeReindexSpec>,
+}
+
+impl F32Model {
+    /// Enable or disable RiRoPE-style native position reindexing.
+    ///
+    /// Must be set before training starts: the reindexing is *native*, so
+    /// the model learns the phase geometry it will use at inference.
+    /// Inference-only reindexing of an absolutely-trained model costs up to
+    /// 21.2 RULER points at 256K context (the paper's finding).
+    pub fn set_rope_reindex(&mut self, spec: Option<crate::training::rorope::RopeReindexSpec>) {
+        self.rope_reindex = spec;
+    }
 }
 
 impl F32Model {
@@ -491,6 +506,7 @@ impl F32Model {
             final_norm_w: vec![1.0; h],
             lm_head,
             attn_res_norm: vec![1.0; h],
+            rope_reindex: None,
         }
     }
 
@@ -688,6 +704,26 @@ impl F32Model {
         let mut boundaries: Vec<BoundaryCache> = Vec::new();
 
         let (cos, sin) = self.rope_tables(seq);
+        // RiRoPE: build the reindexing plan and position-indexed rotation
+        // tables once per forward; backward reuses them from the cache.
+        let (rope_plan, reindex_cos, reindex_sin) = match &self.rope_reindex {
+            Some(spec) => {
+                let plan = spec.plan(seq);
+                let max_pos = plan
+                    .query_positions()
+                    .iter()
+                    .map(|&p| p + 1)
+                    .max()
+                    .unwrap_or(seq)
+                    .max(plan.max_key_rank() + 1)
+                    .max(1);
+                let positions: Vec<usize> = (0..max_pos).collect();
+                let (rc, rs) =
+                    crate::training::rorope::rope_tables_at(cfg.rope_theta as f64, head_dim, &positions);
+                (Some(plan), rc, rs)
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
         let mut layer_caches = Vec::with_capacity(cfg.visits * cfg.num_layers);
         let experts = cfg.experts;
 
@@ -724,21 +760,45 @@ impl F32Model {
             let mut linear_cache: Option<LinearAttentionCache> = None;
             match lp.attention_kind {
                 AttentionKind::Full => {
-                    apply_rope(&mut q, seq, heads, head_dim, &cos, &sin);
-                    apply_rope(&mut k, seq, kv_heads, head_dim, &cos, &sin);
+                    if self.rope_reindex.is_some() {
+                        // RiRoPE: per-query reindexed positions. The rotation
+                        // happens inside the attention kernel, so q/k stay
+                        // unrotated here.
+                        let plan = rope_plan
+                            .as_ref()
+                            .expect("rope plan computed before layer loop");
+                        attn_probs = vec![0.0; heads * seq * seq];
+                        crate::training::rorope::attention_fwd_reindexed(
+                            &q,
+                            &k,
+                            &v,
+                            seq,
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            plan,
+                            &reindex_cos,
+                            &reindex_sin,
+                            &mut attn_probs,
+                            &mut attn_concat,
+                        );
+                    } else {
+                        apply_rope(&mut q, seq, heads, head_dim, &cos, &sin);
+                        apply_rope(&mut k, seq, kv_heads, head_dim, &cos, &sin);
 
-                    attn_probs = vec![0.0; heads * seq * seq];
-                    attention_fwd(
-                        &q,
-                        &k,
-                        &v,
-                        seq,
-                        heads,
-                        kv_heads,
-                        head_dim,
-                        &mut attn_probs,
-                        &mut attn_concat,
-                    );
+                        attn_probs = vec![0.0; heads * seq * seq];
+                        attention_fwd(
+                            &q,
+                            &k,
+                            &v,
+                            seq,
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            &mut attn_probs,
+                            &mut attn_concat,
+                        );
+                    }
                 }
                 AttentionKind::Linear => {
                     // No RoPE: the constant state carries position through the
@@ -966,6 +1026,9 @@ impl F32Model {
             cos,
             sin,
             tokens: tokens.to_vec(),
+            rope_plan: rope_plan.clone(),
+            reindex_cos,
+            reindex_sin,
         };
         (logits, cache)
     }
@@ -1358,24 +1421,46 @@ impl F32Model {
             let mut d_h_attn_gate: Option<Vec<f32>> = None;
             match lc.attention_kind {
                 AttentionKind::Full => {
-                    attention_bwd(
-                        &d_attn_concat,
-                        &lc.attn_probs,
-                        &lc.q,
-                        &lc.k,
-                        &lc.v,
-                        seq,
-                        heads,
-                        kv_heads,
-                        head_dim,
-                        &mut dq,
-                        &mut dk,
-                        &mut dv,
-                    );
+                    if let Some(plan) = &cache.rope_plan {
+                        // RiRoPE backward: the rotations are transposed
+                        // inside the kernel, so no separate undo step.
+                        crate::training::rorope::attention_bwd_reindexed(
+                            &d_attn_concat,
+                            &lc.attn_probs,
+                            &lc.q,
+                            &lc.k,
+                            &lc.v,
+                            seq,
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            plan,
+                            &cache.reindex_cos,
+                            &cache.reindex_sin,
+                            &mut dq,
+                            &mut dk,
+                            &mut dv,
+                        );
+                    } else {
+                        attention_bwd(
+                            &d_attn_concat,
+                            &lc.attn_probs,
+                            &lc.q,
+                            &lc.k,
+                            &lc.v,
+                            seq,
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            &mut dq,
+                            &mut dk,
+                            &mut dv,
+                        );
 
-                    // undo RoPE
-                    apply_rope_backward(&mut dq, seq, heads, head_dim, &cache.cos, &cache.sin);
-                    apply_rope_backward(&mut dk, seq, kv_heads, head_dim, &cache.cos, &cache.sin);
+                        // undo RoPE
+                        apply_rope_backward(&mut dq, seq, heads, head_dim, &cache.cos, &cache.sin);
+                        apply_rope_backward(&mut dk, seq, kv_heads, head_dim, &cache.cos, &cache.sin);
+                    }
                 }
                 AttentionKind::Linear => {
                     let linear_cache = lc
@@ -1588,6 +1673,13 @@ pub struct ForwardCache {
     pub sin: Vec<f32>,        // [seq, head_dim/2]
     /// Token ids of the batch, kept so backward can scatter into `embed`.
     pub tokens: Vec<u32>,
+    /// RiRoPE reindexing plan, when [`F32Model::set_rope_reindex`] is active.
+    /// Backward reuses it so forward and backward see the same plan.
+    pub rope_plan: Option<crate::training::rorope::ReindexPlan>,
+    /// Position-value-indexed rotation tables for the reindexed path:
+    /// `reindex_cos[pos * half + i]`. Empty when reindexing is off.
+    pub reindex_cos: Vec<f32>,
+    pub reindex_sin: Vec<f32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2421,6 +2513,20 @@ fn apply_rope_backward(
 /// `probs` is written as `[heads, seq, seq]` with zeros above the diagonal;
 /// `out` is `[seq, q_dim]`.
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_fwd_pub(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    attention_fwd(q, k, v, seq, heads, kv_heads, head_dim, probs, out)
+}
+
 fn attention_fwd(
     q: &[f32],
     k: &[f32],
@@ -2643,7 +2749,18 @@ mod tests {
         seed: u64,
         eps: f32,
     ) {
+        run_gradient_check_with_reindex(cfg, block_config, seed, eps, None);
+    }
+
+    fn run_gradient_check_with_reindex(
+        cfg: F32Config,
+        block_config: F32BlockConfig,
+        seed: u64,
+        eps: f32,
+        reindex: Option<crate::training::rorope::RopeReindexSpec>,
+    ) {
         let mut model = F32Model::new_random_with_blocks(cfg, block_config.clone(), seed);
+        model.set_rope_reindex(reindex);
         // Non-unit scalars make the once-per-layer placement observable to the
         // finite-difference check.
         for (i, lp) in model.layers.iter_mut().enumerate() {
@@ -3244,6 +3361,71 @@ mod tests {
     #[test]
     fn gradient_check_gqa_one_layer() {
         run_gradient_check(tiny_config(1, 1), F32BlockConfig::plain(), 0x5EED_0001);
+    }
+
+    /// RiRoPE block-local reindexing: finite differences must match the
+    /// analytic gradients of every parameter tensor.
+    #[test]
+    fn gradient_check_rorope_block_local() {
+        run_gradient_check_with_reindex(
+            tiny_config(2, 2),
+            F32BlockConfig::plain(),
+            0x5EED_00D1,
+            1e-2,
+            Some(crate::training::rorope::RopeReindexSpec {
+                kind: crate::training::rorope::ReindexKind::BlockLocal,
+                block_size: 8,
+                anchor_stride: None,
+            }),
+        );
+    }
+
+    /// RiRoPE sliding-window reindexing: same guarantee, different plan.
+    #[test]
+    fn gradient_check_rorope_sliding_window() {
+        run_gradient_check_with_reindex(
+            tiny_config(2, 2),
+            F32BlockConfig::plain(),
+            0x5EED_00D2,
+            1e-2,
+            Some(crate::training::rorope::RopeReindexSpec {
+                kind: crate::training::rorope::ReindexKind::SlidingWindow,
+                block_size: 6,
+                anchor_stride: None,
+            }),
+        );
+    }
+
+    /// The reindexed path must actually train: loss decreases over a few
+    /// steps on a fixed token sequence.
+    #[test]
+    fn rorope_training_reduces_loss() {
+        let mut cfg = tiny_config(2, 2);
+        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00D3);
+        model.set_rope_reindex(Some(crate::training::rorope::RopeReindexSpec {
+            kind: crate::training::rorope::ReindexKind::BlockLocal,
+            block_size: 8,
+            anchor_stride: None,
+        }));
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+
+        let mut adam = Adam::new(&model);
+        let mut first = f32::NAN;
+        let mut last = f32::NAN;
+        for step in 0..20 {
+            let (logits, cache) = model.forward(&tokens);
+            let (loss, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+            if step == 0 {
+                first = loss;
+            }
+            last = loss;
+            let grads = model.backward(&cache, &d_logits);
+            adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+        }
+        assert!(first.is_finite() && last.is_finite(), "loss not finite: {first} -> {last}");
+        assert!(last < first, "loss did not decrease: {first} -> {last}");
     }
 
     #[test]
