@@ -42,9 +42,11 @@ CONFIG_BUDGET_SEC = float(os.environ.get("CONFIG_BUDGET_SEC", "240"))
 
 # (label, ref). `main` is the baseline the 490 tok/s figure came from.
 REFS = [
-    ("main", "b14d74e"),      # main before the readback change
-    ("shipped", "a7b5ffa"),    # feat/night-2026-12-02 as pushed: reads a node nothing writes
-    ("fixed", "f97ac21"),      # the same commit graph with the loss value computed on the device
+    # Full commit ids: `git fetch origin <ref>` only accepts a complete SHA, a
+    # branch or a tag. A short SHA fails with "couldn't find remote ref".
+    ("main", "b14d74e5359fb5e696fb853831877df3fdd997b4"),      # main before the readback change
+    ("shipped", "a7b5ffa0ffbe1524aa9c47ecba7215f684ad60eb"),    # as pushed: reads a node nothing writes
+    ("fixed", "f97ac21bb40b353f0682f737373907bc97bd49ac"),      # the same graph with the loss computed on device
 ]
 CONFIGS = [("ternary", 4), ("f32", 4)]
 
