@@ -163,6 +163,7 @@ security configuration.
 | `sec-fixes` | OSS fixes from permissive repos, with commit and CVE id | per-repo MIT/Apache | 2M | no exploit code; patch only | planned |
 | `sec-tools` | code → scanner output → triage → reproduction | ours | 1M | scanner version recorded; no secrets | planned |
 | `sec-incidents` | redacted incidents: failure → cause → fix → verification | internal | 1M | derived, never raw logs | planned |
+| `sec-ultracyber` | UltraCyber (`harness-hub/UltraCyber`): defensive repo patches, vulnerability triage and ARVO reproduction tasks with oracle-verified bundles | MIT | 4M | pin revision `d2027870df521d1ae8c20ed64a968a5438ab985a`; keep rows with `training_admissible`; drop docker images and exploit payloads; dedupe by `task_id`; secrets scan; jsonl converted to text outside the engine | planned |
 
 Excluded: exploit payloads, malware, live targets, advisory text as memory,
 share-alike or NC security curricula.
