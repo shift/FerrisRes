@@ -644,11 +644,19 @@ impl BackwardPass {
         }
     }
 
+    /// Run the backward pass.
+    ///
+    /// `zero_grads` clears every parameter gradient before propagating, which is
+    /// right for the first window of a step. Later windows pass `false` so their
+    /// gradients add to the ones already accumulated, the same way the CPU
+    /// trainer sums a batch. Clearing on every window silently reduces a batch
+    /// to its last window.
     pub fn run(
         &self,
         graph: &mut ComputationGraph,
         encoder: &mut wgpu::CommandEncoder,
         loss_id: NodeId,
+        zero_grads: bool,
     ) -> Result<()> {
         tracing::info!(
             event = "backwardpass_run_starting_from_loss_node",
@@ -656,7 +664,9 @@ impl BackwardPass {
             loss_id
         );
 
-        graph.zero_all_grads(encoder)?;
+        if zero_grads {
+            graph.zero_all_grads(encoder)?;
+        }
 
         let loss_node = graph.get_node(loss_id).ok_or_else(|| {
             FerrisResError::Device(format!("loss node {:?} not found in graph", loss_id))
@@ -1233,47 +1243,64 @@ impl BackwardPass {
                 let logits_ref = GpuBuffer::from_existing(logits_buf, logits_size);
                 let targets_ref = GpuBuffer::from_existing(targets_buf, targets_size);
                 let logits_grad_ref = GpuBuffer::from_existing(logits_grad, logits_grad_size);
-                let stats = GpuBuffer::new(
-                    &self.device,
-                    (*batch_size as usize) * 2 * std::mem::size_of::<f32>(),
-                    Some("loss_softmax_stats"),
-                )?;
+                // The forward pass already reduced this row's logits for the loss
+                // it logs. Reuse those numbers when they are still attached to
+                // this node: recomputing them costs a second full read of the
+                // `[batch, vocab]` block, which is the largest single read in a
+                // step. A graph recorded without them (the parity tests build
+                // their own) falls back to computing them here.
+                let stats = match graph.loss_stats(output_id).cloned() {
+                    Some(cached)
+                        if cached.size()
+                            == (*batch_size as usize) * 2 * std::mem::size_of::<f32>() =>
+                    {
+                        cached
+                    }
+                    _ => {
+                        let stats = GpuBuffer::new(
+                            &self.device,
+                            (*batch_size as usize) * 2 * std::mem::size_of::<f32>(),
+                            Some("loss_softmax_stats"),
+                        )?;
 
-                // Pass 1: one workgroup per row computes max and 1/sum(exp).
-                let stats_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Loss Stats Bind Group"),
-                    layout: &self.loss_stats_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: logits_ref.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: stats.buffer().as_entire_binding(),
-                        },
-                    ],
-                });
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Loss Stats"),
-                    timestamp_writes: crate::compute::profile::writes(
-                        crate::compute::profile::begin("bwd_loss_stats", (0, 0, 0), false),
-                    ),
-                });
-                pass.set_pipeline(&self.loss_stats_pipeline);
-                pass.set_bind_group(0, &stats_bg, &[]);
-                pass.set_immediates(
-                    0,
-                    &[
-                        vocab_size.to_le_bytes(),
-                        0u32.to_le_bytes(),
-                        0u32.to_le_bytes(),
-                        0u32.to_le_bytes(),
-                    ]
-                    .concat(),
-                );
-                pass.dispatch_workgroups(*batch_size, 1, 1);
-                drop(pass);
+                        // Pass 1: one workgroup per row computes max and 1/sum(exp).
+                        let stats_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("Loss Stats Bind Group"),
+                            layout: &self.loss_stats_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: logits_ref.buffer().as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: stats.buffer().as_entire_binding(),
+                                },
+                            ],
+                        });
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("Loss Stats"),
+                            timestamp_writes: crate::compute::profile::writes(
+                                crate::compute::profile::begin("bwd_loss_stats", (0, 0, 0), false),
+                            ),
+                        });
+                        pass.set_pipeline(&self.loss_stats_pipeline);
+                        pass.set_bind_group(0, &stats_bg, &[]);
+                        pass.set_immediates(
+                            0,
+                            &[
+                                vocab_size.to_le_bytes(),
+                                0u32.to_le_bytes(),
+                                0u32.to_le_bytes(),
+                                0u32.to_le_bytes(),
+                            ]
+                            .concat(),
+                        );
+                        pass.dispatch_workgroups(*batch_size, 1, 1);
+                        drop(pass);
+                        stats
+                    }
+                };
 
                 let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Loss Grad Bind Group"),

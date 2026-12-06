@@ -217,6 +217,10 @@ pub struct ComputationGraph {
     /// Lazily sized device zero buffer reused by `zero_all_grads`, so clearing
     /// gradients does not upload a host zero buffer per node.
     zero_source: Option<GpuBuffer>,
+    /// Per-row loss statistics for one recorded loss node. The forward pass
+    /// computes `[row_max, 1/sum(exp)]` while it has the logits in hand; the
+    /// backward pass reads them here instead of scanning the logit block again.
+    loss_stats: Option<(NodeId, GpuBuffer)>,
 }
 
 /// A parameter's packed ternary weights and scales, for the backward dA path.
@@ -244,6 +248,7 @@ impl ComputationGraph {
             queue,
             packed_weights: HashMap::new(),
             zero_source: None,
+            loss_stats: None,
         }
     }
 
@@ -718,6 +723,22 @@ impl ComputationGraph {
         Ok(id)
     }
 
+    /// Attach the per-row loss statistics the forward pass computed to the loss
+    /// node it belongs to. The backward pass reads them instead of recomputing
+    /// `max` and `sum(exp)` over the whole `[batch, vocab]` block.
+    pub fn record_loss_stats(&mut self, loss_id: NodeId, stats: GpuBuffer) {
+        self.loss_stats = Some((loss_id, stats));
+    }
+
+    /// Statistics recorded for this loss node, if the forward pass produced
+    /// them and the activations have not been dropped since.
+    pub fn loss_stats(&self, loss_id: NodeId) -> Option<&GpuBuffer> {
+        self.loss_stats
+            .as_ref()
+            .filter(|(id, _)| *id == loss_id)
+            .map(|(_, buf)| buf)
+    }
+
     /// Record a Block Summary cross-attention operation.
     ///
     /// Takes block tokens and summary queries as input, produces
@@ -1061,6 +1082,7 @@ impl ComputationGraph {
     /// new forward pass, so weights (and Adam state keyed by node id) survive.
     pub fn clear_activations(&mut self) {
         self.tape.clear();
+        self.loss_stats = None;
         self.nodes
             .retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
     }

@@ -266,7 +266,7 @@ STATE["tokenizer"] = str(TOK)
 # --- the run ---------------------------------------------------------------
 
 TIMING_RE = re.compile(
-    r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) readback=([0-9.]+) ce=([0-9.]+) "
+    r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) (?:readback=([0-9.]+) ce=([0-9.]+) )?"
     r"bwd=([0-9.]+) acc=([0-9.]+) opt=([0-9.]+) ckpt=([0-9.]+)"
 )
 LOSS_RE = re.compile(r"step (\d+)/(\d+) loss=([0-9.eE+-]+)")
@@ -331,7 +331,7 @@ with train_log.open("w") as lf:
             losses.append({"step": int(lm.group(1)), "total": int(lm.group(2)), "loss": float(lm.group(3))})
         tm = TIMING_RE.search(line)
         if tm:
-            series.append({k: float(v) for k, v in zip(FIELDS, tm.groups())})
+            series.append({k: (float(v) if v is not None else 0.0) for k, v in zip(FIELDS, tm.groups())})
         ym = LAYER_RE.search(line)
         if ym:
             layers[int(ym.group(2))] = {

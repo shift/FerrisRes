@@ -1309,15 +1309,20 @@ impl GpuModel {
         if seq > 1 {
             let rows = (seq - 1) as u32;
             let row_loss = self.alloc(seq - 1, "loss_rows")?;
+            // `[row_max, 1/sum(exp)]` per row, handed to the backward pass so it
+            // does not read the logit block a second time.
+            let row_stats = self.alloc((seq - 1) * 2, "loss_row_stats")?;
             self.ops.loss_value(
                 &mut enc,
                 &self.node_buf(logits),
                 &self.node_buf(targets_id),
                 &row_loss,
+                &row_stats,
                 &self.node_buf(loss),
                 rows,
                 cfg.vocab as u32,
             )?;
+            self.graph.record_loss_stats(loss, row_stats);
         }
 
         crate::compute::profile::resolve(&mut enc);
@@ -1396,8 +1401,12 @@ impl GpuModel {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gpu_train_backward"),
             });
+        // The first window of a step starts from zero; later windows add to the
+        // gradients already in the parameter nodes.
+        let zero_grads = self.windows_accumulated == 0;
         if !self.checkpoint_visits {
-            self.backward.run(&mut self.graph, &mut enc, loss)?;
+            self.backward
+                .run(&mut self.graph, &mut enc, loss, zero_grads)?;
             crate::compute::profile::resolve(&mut enc);
             self.queue.submit(std::iter::once(enc.finish()));
             self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
@@ -1420,7 +1429,8 @@ impl GpuModel {
 
         // Head graph: zero every gradient (parameters included) exactly once,
         // then propagate the loss to `dL/dx_final`.
-        self.backward.run(&mut self.graph, &mut enc, loss)?;
+        self.backward
+            .run(&mut self.graph, &mut enc, loss, zero_grads)?;
         let mut dx = self.alloc(seq * h, "dx_visit")?;
         {
             let grad = self
@@ -1485,45 +1495,31 @@ impl GpuModel {
         Ok(())
     }
 
-    /// Add this step's parameter gradients into the accumulation buffers.
+    /// Point the accumulators at this step's parameter gradients.
+    ///
+    /// The backward pass writes each window's gradient into the parameter node's
+    /// own gradient buffer and adds to whatever is already there (`matmul_grad_b`
+    /// is `grad = grad + acc`). It is the *trainer* that decides when those
+    /// buffers start from zero: the first window of a step zeroes them, later
+    /// windows do not. So a step needs no accumulation pass at all — only a
+    /// first-window alias, and the optimizer then reads the parameter nodes.
+    ///
+    /// Before this, every step copied every gradient (~1 GB at the Small shape)
+    /// into a second set of buffers and then summed the remaining windows into
+    /// that copy, for a buffer the optimizer reads exactly once.
     pub fn accumulate_grads(&mut self) -> Result<()> {
-        self.ensure_accumulators()?;
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu_train_accumulate"),
-            });
-        let first = self.windows_accumulated == 0;
-        for name in &self.param_order {
-            let grad = self
-                .graph
-                .get_node(self.param_nodes[name])
-                .unwrap()
-                .grad()
-                .clone();
-            let numel = self.param_numel(name);
-            if first {
-                self.elementwise.dispatch_copy(
-                    &mut enc,
-                    &grad,
-                    &self.grad_acc[name],
-                    numel as u32,
-                )?;
-            } else {
-                self.elementwise.dispatch_add(
-                    &mut enc,
-                    &self.grad_acc[name],
-                    &grad,
-                    &self.grad_acc[name],
-                    numel as u32,
-                )?;
+        if self.windows_accumulated == 0 {
+            for name in &self.param_order {
+                let grad = self
+                    .graph
+                    .get_node(self.param_nodes[name])
+                    .expect("parameter node")
+                    .grad()
+                    .clone();
+                self.grad_acc.insert(name.clone(), grad);
             }
         }
         self.windows_accumulated += 1;
-        crate::compute::profile::resolve(&mut enc);
-        self.queue.submit(std::iter::once(enc.finish()));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-        crate::compute::profile::drain(&self.device, &self.queue);
         Ok(())
     }
 
@@ -1547,17 +1543,9 @@ impl GpuModel {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gpu_train_step"),
             });
-        let scale = 1.0 / windows.max(1) as f32;
-        for name in &self.param_order {
-            let numel = self.param_numel(name);
-            self.elementwise.dispatch_scale(
-                &mut enc,
-                &self.grad_acc[name],
-                &self.grad_acc[name],
-                scale,
-                numel as u32,
-            )?;
-        }
+        // A batch's mean is applied by the optimizer kernel, so no pass reads
+        // and rewrites every gradient (~1 GB at the Small shape) to divide it.
+        let grad_scale = 1.0 / windows.max(1) as f32;
         // Split the fields so the Adam borrow and the parameter/gradient
         // borrows do not overlap through `self`.
         let GpuModel {
@@ -1579,7 +1567,7 @@ impl GpuModel {
                 (name.as_str(), &weights[name], &grad_acc[name], numel)
             })
             .collect();
-        adam.step_all(&mut enc, &items)?;
+        adam.step_all_scaled(&mut enc, &items, grad_scale)?;
         crate::compute::profile::resolve(&mut enc);
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
