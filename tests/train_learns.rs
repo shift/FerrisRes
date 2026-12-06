@@ -64,6 +64,8 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
+        rorope_block_size: None,
+        rorope_anchor_stride: None,
     }
 }
 
@@ -316,4 +318,52 @@ fn validation_pass_produces_a_finite_held_out_loss() {
     );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// RiRoPE (arXiv 2611.37952) must work end to end through the CLI training
+/// path: `--rorope-block-size` trains, reduces loss, and refuses resume.
+#[test]
+fn train_loop_with_rorope_reduces_loss() {
+    let output = temp_checkpoint("rorope");
+    let mut opts = options(300, output.clone());
+    opts.rorope_block_size = Some(8);
+    let report = run(&opts, &fixed_tokens()).expect("RiRoPE training failed");
+
+    println!(
+        "initial_loss={:.6} final_loss={:.6}",
+        report.initial_loss, report.final_loss
+    );
+    assert!(
+        report.final_loss < report.initial_loss,
+        "loss did not decrease with RiRoPE: {} -> {}",
+        report.initial_loss,
+        report.final_loss
+    );
+    assert!(report.params_changed, "parameters did not change");
+    assert!(output.exists(), "checkpoint was not written");
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// Resuming a checkpoint with `--rorope-block-size` must be refused: the
+/// reindexing is native, so it cannot change the phase geometry mid-run.
+#[test]
+fn train_loop_refuses_rorope_on_resume() {
+    let output = temp_checkpoint("rorope-resume");
+    let report = run(&options(5, output.clone()), &fixed_tokens()).expect("training failed");
+    assert!(report.total_step > 0);
+
+    let mut opts = options(5, temp_checkpoint("rorope-resume-2"));
+    opts.rorope_block_size = Some(8);
+    opts.resume = Some(output.clone());
+    let err = run(&opts, &fixed_tokens()).expect_err("resume with RiRoPE must be refused");
+    assert!(
+        format!("{err:?}").contains("rorope"),
+        "unexpected error: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+    let _ = std::fs::remove_dir_all(
+        opts.output.parent().expect("checkpoint has a parent"),
+    );
 }

@@ -82,6 +82,14 @@ pub struct TrainOptions {
     /// Ternary refresh path: quantise on the device (true, default) or read
     /// the master back and quantise on the host (false, the fallback).
     pub ternary_quantise_device: bool,
+    /// RiRoPE (arXiv 2611.37952): block size for native block-local position
+    /// reindexing during training. `None` (default) keeps absolute RoPE,
+    /// bit-identical to before. Must be set before training starts: the
+    /// model learns the reindexed phase geometry it will use at inference.
+    pub rorope_block_size: Option<usize>,
+    /// Anchor stride for block-local reindexing; `None` tiles blocks
+    /// contiguously.
+    pub rorope_anchor_stride: Option<usize>,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -132,6 +140,15 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 
+    if options.rorope_block_size.is_some() && options.resume.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--rorope-block-size cannot be combined with --resume: position\n\
+             reindexing must be native from the first training step; start a\n\
+             fresh run or continue the checkpoint as-is"
+                .to_string(),
+        ));
+    }
+
     let (mut model, mut adam, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
             let (model, adam, step, checkpoint_precision, checkpoint_seed) = load_checkpoint(path)?;
@@ -160,7 +177,18 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             (model, adam, step, checkpoint_seed.unwrap_or(options.seed))
         }
         None => {
-            let model = F32Model::new_random(cfg, options.seed);
+            let mut model = F32Model::new_random(cfg, options.seed);
+            // RiRoPE: reindexing must be native, so the model learns the
+            // compressed phase geometry it will use at inference
+            // (arXiv 2611.37952). Inference-only reindexing of an
+            // absolutely-trained model costs up to 21.2 RULER points at 256K.
+            if let Some(block_size) = options.rorope_block_size {
+                model.set_rope_reindex(Some(crate::training::rorope::RopeReindexSpec {
+                    kind: crate::training::rorope::ReindexKind::BlockLocal,
+                    block_size,
+                    anchor_stride: options.rorope_anchor_stride,
+                }));
+            }
             let adam = Adam::new(&model);
             (model, adam, 0, options.seed)
         }
@@ -1062,6 +1090,8 @@ mod schedule_tests {
             ternary_group_size: 64,
             ternary_refresh_every: 10,
             ternary_quantise_device: true,
+        rorope_block_size: None,
+        rorope_anchor_stride: None,
         }
     }
 
