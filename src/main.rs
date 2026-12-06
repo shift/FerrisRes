@@ -131,6 +131,22 @@ enum Commands {
         /// Tie the LM head to the embedding table (one parameter tensor).
         #[arg(long)]
         tie_embeddings: bool,
+        /// RiRoPE (arXiv 2611.37952): block size for native block-local
+        /// position reindexing during training. The model learns the
+        /// reindexed phase geometry it will use at inference; must be set
+        /// before training starts. Fresh runs only.
+        #[arg(long)]
+        rorope_block_size: Option<usize>,
+        /// Anchor stride for RiRoPE block-local reindexing; tiles blocks
+        /// contiguously when unset.
+        #[arg(long)]
+        rorope_anchor_stride: Option<usize>,
+        /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
+        /// auxiliary-loss weight. The head trains alongside the target model
+        /// and must be present from the first step; it cannot be added to a
+        /// finished checkpoint. F32 precision only, fresh runs only.
+        #[arg(long)]
+        mtp_loss_weight: Option<f32>,
         /// Use the 3:1 hybrid arrangement: three constant-state linear
         /// attention layers, then one full-attention layer, repeating.
         /// All-full attention is the default and is unchanged.
@@ -569,6 +585,9 @@ async fn main() -> anyhow::Result<()> {
             local_window,
             experts,
             tie_embeddings,
+            rorope_block_size,
+            rorope_anchor_stride,
+            mtp_loss_weight,
             hybrid_linear_attention,
             target_params,
             target_tolerance,
@@ -610,6 +629,9 @@ async fn main() -> anyhow::Result<()> {
                 local_window,
                 experts,
                 tie_embeddings,
+                rorope_block_size,
+                rorope_anchor_stride,
+                mtp_loss_weight,
                 hybrid_linear_attention,
                 target_params,
                 target_tolerance,
@@ -965,6 +987,9 @@ async fn cmd_train(
     local_window: usize,
     experts: usize,
     tie_embeddings: bool,
+    rorope_block_size: Option<usize>,
+    rorope_anchor_stride: Option<usize>,
+    mtp_loss_weight: Option<f32>,
     hybrid_linear_attention: bool,
     target_params: Option<usize>,
     target_tolerance: f64,
@@ -1311,6 +1336,9 @@ async fn cmd_train(
         ternary_group_size,
         ternary_refresh_every,
         ternary_quantise_device,
+        rorope_block_size,
+        rorope_anchor_stride,
+        mtp_loss_weight,
     };
 
     let report = match device.as_str() {

@@ -57,6 +57,9 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
+        rorope_block_size: None,
+        rorope_anchor_stride: None,
+        mtp_loss_weight: None,
     }
 }
 
@@ -116,6 +119,54 @@ fn a_refused_hybrid_gpu_run_writes_no_checkpoint() {
     assert!(
         leftovers.is_empty(),
         "a refused run left files behind: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The GPU training path does not implement RiRoPE reindexing yet; a run
+/// that asks for it must refuse by name before touching a device or writing
+/// a checkpoint.
+#[test]
+fn gpu_training_refuses_rorope_by_name() {
+    let dir = temp_dir("rorope-refusal");
+    let output = dir.join("rorope.bin");
+    let mut options = options(output.clone(), AttentionPattern::Full);
+    options.rorope_block_size = Some(8);
+
+    let error = pollster::block_on(gpu_train_loop::run(&options, &tokens()))
+        .expect_err("a RiRoPE GPU run must refuse before doing anything");
+    assert!(
+        error.to_string().contains("--rorope-block-size"),
+        "the run error must name the flag, got: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "a refused RiRoPE run must not write a checkpoint at {}",
+        output.display()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The GPU training path does not implement the MTP module yet; a run that
+/// asks for it must refuse by name before touching a device or writing a
+/// checkpoint.
+#[test]
+fn gpu_training_refuses_mtp_by_name() {
+    let dir = temp_dir("mtp-refusal");
+    let output = dir.join("mtp.bin");
+    let mut options = options(output.clone(), AttentionPattern::Full);
+    options.mtp_loss_weight = Some(0.5);
+
+    let error = pollster::block_on(gpu_train_loop::run(&options, &tokens()))
+        .expect_err("an MTP GPU run must refuse before doing anything");
+    assert!(
+        error.to_string().contains("--mtp-loss-weight"),
+        "the run error must name the flag, got: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "a refused MTP run must not write a checkpoint at {}",
+        output.display()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
