@@ -1156,6 +1156,35 @@ impl Gemma4Config {
         }
     }
 
+    /// MiniCPM5-1B config (from GGUF metadata).
+    ///
+    /// General: llama architecture, 24 layers, 1536 hidden, 16 heads, 2 kv heads (8:1 GQA),
+    /// 4608 intermediate, vocab 130560, context 131072, rope theta 5M, RMS eps 1e-6.
+    pub fn minicpm5_1b() -> Self {
+        Self {
+            hidden_dim: 1536,
+            num_layers: 24,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 128,
+            intermediate_dim: 4608,
+            num_experts: 1,
+            top_k: 1,
+            vocab_size: 130560,
+            max_position_embeddings: 131072,
+            sliding_window: 0,
+            moe_layers: vec![],
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            layer_types: vec!["full_attention".to_string(); 24],
+            global_head_dim: 128,
+            rope_theta_sliding: 5000000.0,
+            rope_theta_full: 5000000.0,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        }
+    }
+
     /// Convert to BlockAttnResConfig.
     pub fn to_block_attnres_config(&self) -> BlockAttnResConfig {
         // Map sliding window → block_size

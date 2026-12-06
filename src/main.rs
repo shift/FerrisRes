@@ -275,7 +275,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen4-35b-a3b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b, qwen4-35b-a3b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -413,7 +413,7 @@ enum Commands {
         /// Path to Gemma 4 safetensors file.
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen4-35b-a3b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b, qwen4-35b-a3b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -503,7 +503,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen4-35b-a3b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b, qwen4-35b-a3b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -2682,11 +2682,15 @@ fn resolve_model_config(config_name: &str) -> anyhow::Result<gemma_mapper::Gemma
             info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config");
             Ok(Gemma4Config::qwen2_7b())
         }
+        "minicpm5-1b" => {
+            info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config");
+            Ok(Gemma4Config::minicpm5_1b())
+        }
         "qwen4-35b-a3b" => {
             info!(event = "model_config_selected", config = "qwen4-35b-a3b", "Using Qwen 4.0 35B A3B config");
             Ok(Gemma4Config::qwen4_35b_a3b())
         }
-        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen4-35b-a3b", other),
+        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b, qwen4-35b-a3b", other),
     }
 }
 
@@ -2744,9 +2748,11 @@ async fn cmd_distill(
 
         "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config"); Gemma4Config::qwen2_7b() }
 
+        "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); Gemma4Config::minicpm5_1b() }
+
         "qwen4-35b-a3b" => { info!(event = "model_config_selected", config = "qwen4-35b-a3b", "Using Qwen 4.0 35B A3B config"); Gemma4Config::qwen4_35b_a3b() }
 
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen4-35b-a3b", other),
+        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b, qwen4-35b-a3b", other),
     };
 
     info!(
