@@ -713,7 +713,9 @@ impl ComputationGraph {
         batch_size: u32,
         vocab_size: u32,
     ) -> Result<NodeId> {
-        self.record_loss_weighted(logits_id, targets_id, output_buf, batch_size, vocab_size, 1.0)
+        self.record_loss_weighted(
+            logits_id, targets_id, output_buf, batch_size, vocab_size, 1.0,
+        )
     }
 
     /// Like [`Self::record_loss`], but scales the gradient the loss backward
@@ -911,7 +913,11 @@ impl ComputationGraph {
         rows: u32,
         half: u32,
     ) -> Result<NodeId> {
-        self.record_op(NodeKind::Concat { rows, half }, vec![a_id, b_id], output_buf)
+        self.record_op(
+            NodeKind::Concat { rows, half },
+            vec![a_id, b_id],
+            output_buf,
+        )
     }
 
     pub fn record_silu_mul(
@@ -1012,9 +1018,7 @@ impl ComputationGraph {
         head_dim: u32,
         scale: f32,
     ) -> Result<NodeId> {
-        self.record_attention_block(
-            q_id, k_id, v_id, output_buf, seq, heads, head_dim, scale, 0,
-        )
+        self.record_attention_block(q_id, k_id, v_id, output_buf, seq, heads, head_dim, scale, 0)
     }
 
     /// Record attention with an optional block-local mask (`block_size > 0`,

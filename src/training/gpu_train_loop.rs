@@ -109,7 +109,8 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             (model, step, checkpoint_seed.unwrap_or(options.seed))
         }
         None => {
-            let mut cpu_model = crate::training::f32_trainer::F32Model::new_random(cfg, options.seed);
+            let mut cpu_model =
+                crate::training::f32_trainer::F32Model::new_random(cfg, options.seed);
             if let Some(weight) = options.mtp_loss_weight {
                 // Same seed derivation as the CPU training loop, so a GPU run
                 // initializes the MTP projection identically to a CPU run.
@@ -119,13 +120,11 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 // RiRoPE reindexing is part of the model: set it before the
                 // parameter upload so the GPU path starts from the same spec
                 // the CPU trainer would use.
-                cpu_model.set_rope_reindex(Some(
-                    crate::training::rirope::RopeReindexSpec {
-                        kind: crate::training::rirope::ReindexKind::BlockLocal,
-                        block_size,
-                        anchor_stride: options.rirope_anchor_stride,
-                    },
-                ));
+                cpu_model.set_rope_reindex(Some(crate::training::rirope::RopeReindexSpec {
+                    kind: crate::training::rirope::ReindexKind::BlockLocal,
+                    block_size,
+                    anchor_stride: options.rirope_anchor_stride,
+                }));
             }
             let model = GpuModel::from_f32_model_with_precision(
                 std::sync::Arc::clone(&device),

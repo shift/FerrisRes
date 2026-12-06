@@ -1183,8 +1183,22 @@ impl TrainOps {
                 &[true, true, false],
                 true,
             ),
-            concat_fwd: kernel(d, "concat_fwd", CONCAT_FWD, "main", &[true, true, false], true),
-            concat_bwd: kernel(d, "concat_bwd", CONCAT_BWD, "main", &[true, false, false], true),
+            concat_fwd: kernel(
+                d,
+                "concat_fwd",
+                CONCAT_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            concat_bwd: kernel(
+                d,
+                "concat_bwd",
+                CONCAT_BWD,
+                "main",
+                &[true, false, false],
+                true,
+            ),
             silu_mul_fwd: kernel(
                 d,
                 "silu_mul_fwd",
@@ -1573,7 +1587,14 @@ impl TrainOps {
         let g = groups(total, 256);
         let (gx, gy) = grid(g);
         let p = params_concat(rows, half, gx);
-        self.dispatch(&self.concat_bwd, enc, &[dout, da, db], &p, total, (gx, gy, 1))
+        self.dispatch(
+            &self.concat_bwd,
+            enc,
+            &[dout, da, db],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
     }
 
     pub fn silu_mul_forward(

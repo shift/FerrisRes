@@ -302,8 +302,14 @@ fn mtp_training_learns_on_gpu() {
 
     let proj_after = model.read_param("mtp.proj").expect("mtp.proj");
     let norm_after = model.read_param("mtp.norm").expect("mtp.norm");
-    let proj_changed = proj_before.iter().zip(proj_after.iter()).any(|(a, b)| a != b);
-    let norm_changed = norm_before.iter().zip(norm_after.iter()).any(|(a, b)| a != b);
+    let proj_changed = proj_before
+        .iter()
+        .zip(proj_after.iter())
+        .any(|(a, b)| a != b);
+    let norm_changed = norm_before
+        .iter()
+        .zip(norm_after.iter())
+        .any(|(a, b)| a != b);
 
     eprintln!(
         "MTP-LEARN initial={initial:.6} final={final_loss:.6} ratio={:.3} \
@@ -315,8 +321,14 @@ fn mtp_training_learns_on_gpu() {
         final_loss < 0.5 * initial,
         "loss {final_loss} not < 0.5 * {initial}"
     );
-    assert!(proj_changed, "mtp.proj did not move — the MTP head is not training");
-    assert!(norm_changed, "mtp.norm did not move — the MTP head is not training");
+    assert!(
+        proj_changed,
+        "mtp.proj did not move — the MTP head is not training"
+    );
+    assert!(
+        norm_changed,
+        "mtp.norm did not move — the MTP head is not training"
+    );
 }
 
 /// End-to-end gate for RiRoPE on the GPU path: with block-local position
