@@ -29,6 +29,13 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
+    if options.mtp_loss_weight.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight is not implemented on the GPU training path yet;\n\
+             use --device cpu until the MTP kernels land"
+                .to_string(),
+        ));
+    }
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 
