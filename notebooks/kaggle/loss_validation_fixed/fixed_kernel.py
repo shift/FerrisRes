@@ -41,7 +41,11 @@ STEPS = int(os.environ.get("STEPS", "4"))
 CONFIG_BUDGET_SEC = float(os.environ.get("CONFIG_BUDGET_SEC", "240"))
 
 # (label, ref). `main` is the baseline the 490 tok/s figure came from.
-REFS = [("main", "b14d74e"), ("fixed", "validate/loss-scalar")]
+REFS = [
+    ("main", "b14d74e"),      # main before the readback change
+    ("shipped", "a7b5ffa"),    # feat/night-2026-12-02 as pushed: reads a node nothing writes
+    ("fixed", "f97ac21"),      # the same commit graph with the loss value computed on the device
+]
 CONFIGS = [("ternary", 4), ("f32", 4)]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -156,12 +160,21 @@ if not TOK.exists():
 
 def build(ref, label):
     repo = WORK / f"src-{label}"
+    # Pin the commit, not a branch: `main` moves, and a baseline that follows it
+    # would compare the fix against itself.
     if repo.exists():
         shutil.rmtree(repo)
-    r = run(["git", "clone", "--branch", ref, "--depth", "1", REPO_URL, str(repo)], timeout=900)
+    run(["git", "init", "-q", str(repo)])
+    run(["git", "-C", str(repo), "remote", "add", "origin", REPO_URL])
+    r = run(["git", "-C", str(repo), "fetch", "--depth", "1", "origin", ref], timeout=900)
     if r.returncode != 0:
-        fail(f"clone-{label}", f"git clone of {ref} failed", r.stdout + r.stderr)
+        fail(f"clone-{label}", f"git fetch of {ref} failed", r.stdout + r.stderr)
+    r = run(["git", "-C", str(repo), "checkout", "-q", "FETCH_HEAD"], timeout=300)
+    if r.returncode != 0:
+        fail(f"clone-{label}", f"git checkout of {ref} failed", r.stdout + r.stderr)
     head = run(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
+    if not head.startswith(ref):
+        fail(f"clone-{label}", f"checked out {head}, expected {ref}")
     subject = run(["git", "-C", str(repo), "log", "-1", "--format=%s"]).stdout.strip()
     log(f"{label}: {head} {subject}")
     build_env = ENV.copy()
@@ -306,17 +319,22 @@ for tree in trees:
 by_key = {(r["tree"], r["precision"], r["batch"]): r for r in STATE["runs"]}
 pairs = []
 for precision, batch in CONFIGS:
-    base, new = by_key.get(("main", precision, batch)), by_key.get(("night", precision, batch))
-    if base and new and base["tokens_per_s"] and new["tokens_per_s"]:
-        pairs.append({
-            "precision": precision,
-            "batch": batch,
-            "main_tokens_per_s": base["tokens_per_s"],
-            "night_tokens_per_s": new["tokens_per_s"],
-            "speedup": round(new["tokens_per_s"] / base["tokens_per_s"], 3),
-            "main_first_loss": base["first_loss"],
-            "night_first_loss": new["first_loss"],
-        })
+    base = by_key.get(("main", precision, batch))
+    if not base or not base["tokens_per_s"]:
+        continue
+    for tree_label in ("shipped", "fixed"):
+        new = by_key.get((tree_label, precision, batch))
+        if new and new["tokens_per_s"]:
+            pairs.append({
+                "precision": precision,
+                "batch": batch,
+                "tree": tree_label,
+                "main_tokens_per_s": base["tokens_per_s"],
+                "tokens_per_s": new["tokens_per_s"],
+                "speedup": round(new["tokens_per_s"] / base["tokens_per_s"], 3),
+                "main_first_loss": base["first_loss"],
+                "first_loss": new["first_loss"],
+            })
 STATE["pairs"] = pairs
 STATE["status"] = "ok"
 STATE["wall_seconds"] = round(time.time() - T0, 1)
@@ -324,6 +342,6 @@ write_state()
 
 print("\n=== loss-readback validation ===")
 for p in pairs:
-    print(f"{p['precision']} b{p['batch']:<2}  main {p['main_tokens_per_s']:>7} tok/s  "
-          f"night {p['night_tokens_per_s']:>7} tok/s  x{p['speedup']:<5} "
-          f"first loss main {p['main_first_loss']} night {p['night_first_loss']}")
+    print(f"{p['precision']} b{p['batch']:<2} {p['tree']:<8} "
+          f"main {p['main_tokens_per_s']:>7} tok/s  {p['tree']} {p['tokens_per_s']:>7} tok/s  "
+          f"x{p['speedup']:<5} first loss main {p['main_first_loss']} {p['tree']} {p['first_loss']}")
