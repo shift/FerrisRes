@@ -51,11 +51,7 @@ pub fn rotate_pair_bwd(x0: f32, x1: f32, cos: f32, sin: f32) -> (f32, f32) {
 /// `p` holds the rotation for position `positions[p]`. Frequencies follow
 /// the standard convention `1 / theta^(2i/head_dim)` (same as
 /// `F32Model::rope_tables`).
-pub fn rope_tables_at(
-    theta: f64,
-    head_dim: usize,
-    positions: &[usize],
-) -> (Vec<f32>, Vec<f32>) {
+pub fn rope_tables_at(theta: f64, head_dim: usize, positions: &[usize]) -> (Vec<f32>, Vec<f32>) {
     let half = head_dim / 2;
     let mut cos = vec![0.0f32; positions.len() * half];
     let mut sin = vec![0.0f32; positions.len() * half];
@@ -83,7 +79,7 @@ pub enum ReindexKind {
 
 /// Declarative description of a reindexing pattern, stored on the model so
 /// the plan can be rebuilt for any sequence length.
-#[derive(Debug,Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopeReindexSpec {
     pub kind: ReindexKind,
     /// Attention budget: block size for [`ReindexKind::BlockLocal`], window
@@ -181,12 +177,7 @@ impl ReindexPlan {
     pub fn from_selections(seq: usize, selections: Vec<Vec<usize>>) -> Self {
         assert_eq!(selections.len(), seq, "one selection per query");
         let query_pos = (0..seq)
-            .map(|t| {
-                selections[t]
-                    .iter()
-                    .position(|&j| j == t)
-                    .unwrap_or(t)
-            })
+            .map(|t| selections[t].iter().position(|&j| j == t).unwrap_or(t))
             .collect();
         Self {
             selections,
@@ -212,7 +203,11 @@ impl ReindexPlan {
     /// Largest key rank (position value) any query uses: ranks run
     /// `0..selection.len()`, so this is `max len - 1`.
     pub fn max_key_rank(&self) -> usize {
-        self.selections.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0)
+        self.selections
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Largest relative distance any query experiences:
@@ -447,10 +442,18 @@ mod tests {
         (8, 2, 1, 4)
     }
 
-    fn rand_qkv(seq: usize, heads: usize, kv_heads: usize, head_dim: usize, seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn rand_qkv(
+        seq: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        seed: u64,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut state = seed;
         let mut next = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 33) as f32 / 4294967296.0) * 2.0 - 1.0
         };
         let q = (0..seq * heads * head_dim).map(|_| next()).collect();
@@ -519,7 +522,20 @@ mod tests {
         let plan = ReindexPlan::causal(seq);
         let mut probs_a = vec![0.0f32; heads * seq * seq];
         let mut out_a = vec![0.0f32; seq * heads * head_dim];
-        attention_fwd_reindexed(&q, &k, &v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut probs_a, &mut out_a);
+        attention_fwd_reindexed(
+            &q,
+            &k,
+            &v,
+            seq,
+            heads,
+            kv_heads,
+            head_dim,
+            &plan,
+            &cos,
+            &sin,
+            &mut probs_a,
+            &mut out_a,
+        );
 
         // Reference: rotate q/k with absolute positions, then plain causal
         // attention (the trainer's own path).
@@ -529,7 +545,12 @@ mod tests {
             for hh in 0..heads {
                 let base = (t * heads + hh) * head_dim;
                 for i in 0..head_dim / 2 {
-                    let (a, b) = rotate_pair_fwd(q_ref[base + i], q_ref[base + head_dim / 2 + i], cos[t * (head_dim / 2) + i], sin[t * (head_dim / 2) + i]);
+                    let (a, b) = rotate_pair_fwd(
+                        q_ref[base + i],
+                        q_ref[base + head_dim / 2 + i],
+                        cos[t * (head_dim / 2) + i],
+                        sin[t * (head_dim / 2) + i],
+                    );
                     q_ref[base + i] = a;
                     q_ref[base + head_dim / 2 + i] = b;
                 }
@@ -537,7 +558,12 @@ mod tests {
             for kvh in 0..kv_heads {
                 let base = (t * kv_heads + kvh) * head_dim;
                 for i in 0..head_dim / 2 {
-                    let (a, b) = rotate_pair_fwd(k_ref[base + i], k_ref[base + head_dim / 2 + i], cos[t * (head_dim / 2) + i], sin[t * (head_dim / 2) + i]);
+                    let (a, b) = rotate_pair_fwd(
+                        k_ref[base + i],
+                        k_ref[base + head_dim / 2 + i],
+                        cos[t * (head_dim / 2) + i],
+                        sin[t * (head_dim / 2) + i],
+                    );
                     k_ref[base + i] = a;
                     k_ref[base + head_dim / 2 + i] = b;
                 }
@@ -546,11 +572,24 @@ mod tests {
         let mut probs_b = vec![0.0f32; heads * seq * seq];
         let mut out_b = vec![0.0f32; seq * heads * head_dim];
         crate::training::f32_trainer::attention_fwd_pub(
-            &q_ref, &k_ref, &v, seq, heads, kv_heads, head_dim, &mut probs_b, &mut out_b,
+            &q_ref,
+            &k_ref,
+            &v,
+            seq,
+            heads,
+            kv_heads,
+            head_dim,
+            &mut probs_b,
+            &mut out_b,
         );
 
         for i in 0..out_a.len() {
-            assert!((out_a[i] - out_b[i]).abs() < 1e-5, "out mismatch at {i}: {} vs {}", out_a[i], out_b[i]);
+            assert!(
+                (out_a[i] - out_b[i]).abs() < 1e-5,
+                "out mismatch at {i}: {} vs {}",
+                out_a[i],
+                out_b[i]
+            );
         }
     }
 
@@ -568,15 +607,26 @@ mod tests {
         let loss = |q: &[f32], k: &[f32], v: &[f32]| -> f32 {
             let mut probs = vec![0.0f32; heads * seq * seq];
             let mut out = vec![0.0f32; seq * heads * head_dim];
-            attention_fwd_reindexed(q, k, v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut probs, &mut out);
+            attention_fwd_reindexed(
+                q, k, v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut probs, &mut out,
+            );
             out.iter().sum()
         };
         let mut probs = vec![0.0f32; heads * seq * seq];
         let mut out = vec![0.0f32; seq * heads * head_dim];
-        attention_fwd_reindexed(&q, &k, &v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut probs, &mut out);
+        attention_fwd_reindexed(
+            &q, &k, &v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut probs, &mut out,
+        );
         let d_out = vec![1.0f32; seq * heads * head_dim];
-        let (mut dq, mut dk, mut dv) = (vec![0.0f32; q.len()], vec![0.0f32; k.len()], vec![0.0f32; v.len()]);
-        attention_bwd_reindexed(&d_out, &probs, &q, &k, &v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut dq, &mut dk, &mut dv);
+        let (mut dq, mut dk, mut dv) = (
+            vec![0.0f32; q.len()],
+            vec![0.0f32; k.len()],
+            vec![0.0f32; v.len()],
+        );
+        attention_bwd_reindexed(
+            &d_out, &probs, &q, &k, &v, seq, heads, kv_heads, head_dim, &plan, &cos, &sin, &mut dq,
+            &mut dk, &mut dv,
+        );
 
         let eps = 1e-3;
         let check = |analytic: &Vec<f32>, numeric_base: &Vec<f32>, name: &str| {
@@ -619,10 +669,43 @@ mod tests {
 
         let mut out_causal = vec![0.0f32; seq * heads * head_dim];
         let mut probs = vec![0.0f32; heads * seq * seq];
-        attention_fwd_reindexed(&q, &k, &v, seq, heads, kv_heads, head_dim, &ReindexPlan::causal(seq), &cos, &sin, &mut probs, &mut out_causal);
+        attention_fwd_reindexed(
+            &q,
+            &k,
+            &v,
+            seq,
+            heads,
+            kv_heads,
+            head_dim,
+            &ReindexPlan::causal(seq),
+            &cos,
+            &sin,
+            &mut probs,
+            &mut out_causal,
+        );
         let mut out_block = out_causal.clone();
-        attention_fwd_reindexed(&q, &k, &v, seq, heads, kv_heads, head_dim, &ReindexPlan::block_local(seq, 4, None), &cos, &sin, &mut probs, &mut out_block);
-        let diff: f32 = out_causal.iter().zip(out_block.iter()).map(|(a, b)| (a - b).abs()).sum();
-        assert!(diff > 1e-3, "block-local plan should change attention output");
+        attention_fwd_reindexed(
+            &q,
+            &k,
+            &v,
+            seq,
+            heads,
+            kv_heads,
+            head_dim,
+            &ReindexPlan::block_local(seq, 4, None),
+            &cos,
+            &sin,
+            &mut probs,
+            &mut out_block,
+        );
+        let diff: f32 = out_causal
+            .iter()
+            .zip(out_block.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            diff > 1e-3,
+            "block-local plan should change attention output"
+        );
     }
 }

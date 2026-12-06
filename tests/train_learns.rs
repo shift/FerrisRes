@@ -397,9 +397,7 @@ fn train_loop_refuses_rirope_on_resume() {
     );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
-    let _ = std::fs::remove_dir_all(
-        opts.output.parent().expect("checkpoint has a parent"),
-    );
+    let _ = std::fs::remove_dir_all(opts.output.parent().expect("checkpoint has a parent"));
 }
 
 /// Resuming a checkpoint with `--mtp-loss-weight` must be refused: the MTP
@@ -421,7 +419,5 @@ fn train_loop_refuses_mtp_on_resume() {
     );
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
-    let _ = std::fs::remove_dir_all(
-        opts.output.parent().expect("checkpoint has a parent"),
-    );
+    let _ = std::fs::remove_dir_all(opts.output.parent().expect("checkpoint has a parent"));
 }

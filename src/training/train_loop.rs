@@ -208,7 +208,8 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         return Err(FerrisResError::Unsupported(
             "--mtp-loss-weight cannot be combined with --resume: the MTP module\n\
              must be present from the first training step; add it to a fresh run\n\
-             or continue the checkpoint as-is".to_string(),
+             or continue the checkpoint as-is"
+                .to_string(),
         ));
     }
     if options.mtp_loss_weight.is_some() && options.precision != Precision::F32 {
@@ -1122,9 +1123,9 @@ mod schedule_tests {
             ternary_group_size: 64,
             ternary_refresh_every: 10,
             ternary_quantise_device: true,
-        rirope_block_size: None,
-        rirope_anchor_stride: None,
-        mtp_loss_weight: None,
+            rirope_block_size: None,
+            rirope_anchor_stride: None,
+            mtp_loss_weight: None,
         }
     }
 

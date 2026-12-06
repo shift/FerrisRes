@@ -771,8 +771,11 @@ impl F32Model {
                     .max(plan.max_key_rank() + 1)
                     .max(1);
                 let positions: Vec<usize> = (0..max_pos).collect();
-                let (rc, rs) =
-                    crate::training::rirope::rope_tables_at(cfg.rope_theta as f64, head_dim, &positions);
+                let (rc, rs) = crate::training::rirope::rope_tables_at(
+                    cfg.rope_theta as f64,
+                    head_dim,
+                    &positions,
+                );
                 (Some(plan), rc, rs)
             }
             None => (None, Vec::new(), Vec::new()),
@@ -1083,9 +1086,23 @@ impl F32Model {
                 matmul(&normed, &mtp.proj, rows, two_h, h, &mut mtp_hidden);
                 mtp_logits = vec![0.0; rows * cfg.vocab];
                 if cfg.tie_embeddings {
-                    matmul_tied_head(&mtp_hidden, &self.embed, rows, h, cfg.vocab, &mut mtp_logits);
+                    matmul_tied_head(
+                        &mtp_hidden,
+                        &self.embed,
+                        rows,
+                        h,
+                        cfg.vocab,
+                        &mut mtp_logits,
+                    );
                 } else {
-                    matmul(&mtp_hidden, &self.lm_head, rows, h, cfg.vocab, &mut mtp_logits);
+                    matmul(
+                        &mtp_hidden,
+                        &self.lm_head,
+                        rows,
+                        h,
+                        cfg.vocab,
+                        &mut mtp_logits,
+                    );
                 }
             }
         }
@@ -1158,7 +1175,10 @@ impl F32Model {
     /// state at the current position), `next_token` is the token just
     /// produced. Returns `[vocab]` logits.
     pub fn propose_mtp_token(&self, h_last: &[f32], next_token: u32) -> Vec<f32> {
-        let mtp = self.mtp.as_ref().expect("MTP module required for MTP proposal");
+        let mtp = self
+            .mtp
+            .as_ref()
+            .expect("MTP module required for MTP proposal");
         let h = self.config.hidden;
         let vocab = self.config.vocab;
         assert_eq!(h_last.len(), h, "h_last must be [hidden]");
@@ -1256,7 +1276,10 @@ impl F32Model {
         d_logits: &[f32],
         d_mtp: &[f32],
     ) -> Gradients {
-        assert!(self.mtp.is_some(), "backward_with_mtp requires an MTP module");
+        assert!(
+            self.mtp.is_some(),
+            "backward_with_mtp requires an MTP module"
+        );
         self.backward_inner(cache, d_logits, Some(d_mtp))
     }
 
@@ -1338,7 +1361,14 @@ impl F32Model {
             // the normed concat from the cached input (cheap, avoids caching
             // another [rows, 2h] tensor).
             let mut normed = vec![0.0; rows * two_h];
-            rmsnorm_fwd(&cache.mtp_concat, &mtp.norm_w, eps, rows, two_h, &mut normed);
+            rmsnorm_fwd(
+                &cache.mtp_concat,
+                &mtp.norm_w,
+                eps,
+                rows,
+                two_h,
+                &mut normed,
+            );
             matmul_bwd_w(&normed, &d_m_h, &mut grads.mtp_proj, rows, two_h, h);
             // `d_concat` is already the gradient w.r.t. the concat input
             // `[h_t, emb(t+1)]`. The concat embedding is *not* sqrt_h-scaled
@@ -1684,7 +1714,9 @@ impl F32Model {
 
                         // undo RoPE
                         apply_rope_backward(&mut dq, seq, heads, head_dim, &cache.cos, &cache.sin);
-                        apply_rope_backward(&mut dk, seq, kv_heads, head_dim, &cache.cos, &cache.sin);
+                        apply_rope_backward(
+                            &mut dk, seq, kv_heads, head_dim, &cache.cos, &cache.sin,
+                        );
                     }
                 }
                 AttentionKind::Linear => {
@@ -3661,7 +3693,8 @@ mod tests {
     #[test]
     fn rirope_training_reduces_loss() {
         let mut cfg = tiny_config(2, 2);
-        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00D3);
+        let mut model =
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00D3);
         model.set_rope_reindex(Some(crate::training::rirope::RopeReindexSpec {
             kind: crate::training::rirope::ReindexKind::BlockLocal,
             block_size: 8,
@@ -3684,7 +3717,10 @@ mod tests {
             let grads = model.backward(&cache, &d_logits);
             adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
         }
-        assert!(first.is_finite() && last.is_finite(), "loss not finite: {first} -> {last}");
+        assert!(
+            first.is_finite() && last.is_finite(),
+            "loss not finite: {first} -> {last}"
+        );
         assert!(last < first, "loss did not decrease: {first} -> {last}");
     }
 
@@ -4423,7 +4459,8 @@ mod tests {
     #[test]
     fn gradient_check_mtp() {
         let cfg = tiny_config(2, 1);
-        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E1);
+        let mut model =
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E1);
         model.set_mtp(0.5, 0xD471);
         let tokens: Vec<u32> = (0..cfg.max_seq)
             .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
@@ -4437,7 +4474,10 @@ mod tests {
 
         let eps = 1e-3f64;
         // Check a spread of indices across both MTP tensors.
-        for (tensor_idx, name) in [(model.tensors().len() - 2, "mtp.norm"), (model.tensors().len() - 1, "mtp.proj")] {
+        for (tensor_idx, name) in [
+            (model.tensors().len() - 2, "mtp.norm"),
+            (model.tensors().len() - 1, "mtp.proj"),
+        ] {
             let params = model.tensors()[tensor_idx].1.to_vec();
             let g = match name {
                 "mtp.norm" => grads.mtp_norm_w.clone(),
@@ -4468,7 +4508,8 @@ mod tests {
     #[test]
     fn mtp_proposal_matches_forward() {
         let cfg = tiny_config(2, 1);
-        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E2);
+        let mut model =
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E2);
         model.set_mtp(1.0, 0xD471);
         let tokens: Vec<u32> = (0..cfg.max_seq)
             .map(|t| ((t * 5 + 2) % cfg.vocab) as u32)
@@ -4481,7 +4522,10 @@ mod tests {
         // Row t of the cached MTP logits comes from (h_final[t], emb(t+1));
         // the proposal API must agree with it.
         let t = rows / 2;
-        let proposal = model.propose_mtp_token(&cache.h_final[t * cfg.hidden..(t + 1) * cfg.hidden], tokens[t + 1]);
+        let proposal = model.propose_mtp_token(
+            &cache.h_final[t * cfg.hidden..(t + 1) * cfg.hidden],
+            tokens[t + 1],
+        );
         let cached = &cache.mtp_logits[t * vocab..(t + 1) * vocab];
         assert_eq!(proposal.len(), vocab);
         for (p, c) in proposal.iter().zip(cached.iter()) {
@@ -4496,11 +4540,10 @@ mod tests {
     #[test]
     fn mtp_training_reduces_loss() {
         let cfg = tiny_config(2, 2);
-        let mut model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E3);
+        let mut model =
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00E3);
         model.set_mtp(0.5, 0xD471);
-        let tokens: Vec<u32> = (0..cfg.max_seq)
-            .map(|t| ((t % 4) + 1) as u32)
-            .collect();
+        let tokens: Vec<u32> = (0..cfg.max_seq).map(|t| ((t % 4) + 1) as u32).collect();
 
         let mut adam = Adam::new(&model);
         let proj_before = model.mtp.as_ref().unwrap().proj.clone();
@@ -4517,7 +4560,10 @@ mod tests {
             let grads = model.backward_with_mtp(&cache, &d_main, &d_mtp);
             adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
         }
-        assert!(first.is_finite() && last.is_finite(), "loss not finite: {first} -> {last}");
+        assert!(
+            first.is_finite() && last.is_finite(),
+            "loss not finite: {first} -> {last}"
+        );
         assert!(last < first, "loss did not decrease: {first} -> {last}");
         let proj_after = model.mtp.as_ref().unwrap().proj.clone();
         assert!(
