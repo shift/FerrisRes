@@ -188,41 +188,105 @@ struct P { m: u32, k: u32, n: u32, flags: u32 }
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;  // [K, N]
 @group(0) @binding(3) var<uniform>             p: P;
 
-var<workgroup> a_t: array<f32, 32 * 65>;  // [m][k]
-var<workgroup> b_t: array<f32, 32 * 65>;  // [m][n]
+// A workgroup computes a 128x128 output tile: 16x16 threads, each owning
+// eight rows and eight columns (64 accumulators). A 32-row reduction tile
+// is staged in shared memory, so one thread does 64 FMAs per 16 shared
+// loads instead of 16 per 8. The +1 pad keeps rows off the same bank.
+var<workgroup> a_t: array<f32, 32 * 129>;  // [m][k]
+var<workgroup> b_t: array<f32, 32 * 129>;  // [m][n]
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let k0 = wg.x * 64u;
-    let n0 = wg.y * 64u;
+    let k0 = wg.x * 128u;
+    let n0 = wg.y * 128u;
     let tid = lid.x + lid.y * 16u;
 
-    var acc00 = 0.0; var acc01 = 0.0; var acc02 = 0.0; var acc03 = 0.0;
-    var acc10 = 0.0; var acc11 = 0.0; var acc12 = 0.0; var acc13 = 0.0;
-    var acc20 = 0.0; var acc21 = 0.0; var acc22 = 0.0; var acc23 = 0.0;
-    var acc30 = 0.0; var acc31 = 0.0; var acc32 = 0.0; var acc33 = 0.0;
+    var acc00 = 0.0;
+    var acc01 = 0.0;
+    var acc02 = 0.0;
+    var acc03 = 0.0;
+    var acc04 = 0.0;
+    var acc05 = 0.0;
+    var acc06 = 0.0;
+    var acc07 = 0.0;
+    var acc10 = 0.0;
+    var acc11 = 0.0;
+    var acc12 = 0.0;
+    var acc13 = 0.0;
+    var acc14 = 0.0;
+    var acc15 = 0.0;
+    var acc16 = 0.0;
+    var acc17 = 0.0;
+    var acc20 = 0.0;
+    var acc21 = 0.0;
+    var acc22 = 0.0;
+    var acc23 = 0.0;
+    var acc24 = 0.0;
+    var acc25 = 0.0;
+    var acc26 = 0.0;
+    var acc27 = 0.0;
+    var acc30 = 0.0;
+    var acc31 = 0.0;
+    var acc32 = 0.0;
+    var acc33 = 0.0;
+    var acc34 = 0.0;
+    var acc35 = 0.0;
+    var acc36 = 0.0;
+    var acc37 = 0.0;
+    var acc40 = 0.0;
+    var acc41 = 0.0;
+    var acc42 = 0.0;
+    var acc43 = 0.0;
+    var acc44 = 0.0;
+    var acc45 = 0.0;
+    var acc46 = 0.0;
+    var acc47 = 0.0;
+    var acc50 = 0.0;
+    var acc51 = 0.0;
+    var acc52 = 0.0;
+    var acc53 = 0.0;
+    var acc54 = 0.0;
+    var acc55 = 0.0;
+    var acc56 = 0.0;
+    var acc57 = 0.0;
+    var acc60 = 0.0;
+    var acc61 = 0.0;
+    var acc62 = 0.0;
+    var acc63 = 0.0;
+    var acc64 = 0.0;
+    var acc65 = 0.0;
+    var acc66 = 0.0;
+    var acc67 = 0.0;
+    var acc70 = 0.0;
+    var acc71 = 0.0;
+    var acc72 = 0.0;
+    var acc73 = 0.0;
+    var acc74 = 0.0;
+    var acc75 = 0.0;
+    var acc76 = 0.0;
+    var acc77 = 0.0;
 
     let tiles = (p.m + 31u) / 32u;
     for (var t = 0u; t < tiles; t = t + 1u) {
         let m0 = t * 32u;
-        for (var r = 0u; r < 2u; r = r + 1u) {
+        for (var r = 0u; r < 4u; r = r + 1u) {
             let e = tid + r * 256u;
-            let row = e / 16u;   // 0..31 (reduction row)
-            let c4 = e % 16u;    // vec4 index in a 64-wide output tile
+            let row = e / 32u;   // reduction row, 0..31
+            let c4 = e % 32u;    // vec4 index in the 128-wide output tile
 
             let am = m0 + row;
             let ak = k0 + c4 * 4u;
             if (am < p.m && ak + 3u < p.k) {
                 let v = vec4<f32>(a[am * p.k + ak], a[am * p.k + ak + 1u],
                                   a[am * p.k + ak + 2u], a[am * p.k + ak + 3u]);
-                a_t[row * 65u + c4 * 4u + 0u] = v.x;
-                a_t[row * 65u + c4 * 4u + 1u] = v.y;
-                a_t[row * 65u + c4 * 4u + 2u] = v.z;
-                a_t[row * 65u + c4 * 4u + 3u] = v.w;
+                a_t[row * 129u + c4 * 4u + 0u] = v.x;
+                a_t[row * 129u + c4 * 4u + 1u] = v.y;
+                a_t[row * 129u + c4 * 4u + 2u] = v.z;
+                a_t[row * 129u + c4 * 4u + 3u] = v.w;
             } else {
                 for (var j = 0u; j < 4u; j = j + 1u) {
                     let ok = am < p.m && ak + j < p.k;
-                    a_t[row * 65u + c4 * 4u + j] = select(0.0, a[am * p.k + ak + j], ok);
+                    a_t[row * 129u + c4 * 4u + j] = select(0.0, a[am * p.k + ak + j], ok);
                 }
             }
 
@@ -230,75 +294,171 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             if (am < p.m && bn + 3u < p.n) {
                 let v = vec4<f32>(b[am * p.n + bn], b[am * p.n + bn + 1u],
                                   b[am * p.n + bn + 2u], b[am * p.n + bn + 3u]);
-                b_t[row * 65u + c4 * 4u + 0u] = v.x;
-                b_t[row * 65u + c4 * 4u + 1u] = v.y;
-                b_t[row * 65u + c4 * 4u + 2u] = v.z;
-                b_t[row * 65u + c4 * 4u + 3u] = v.w;
+                b_t[row * 129u + c4 * 4u + 0u] = v.x;
+                b_t[row * 129u + c4 * 4u + 1u] = v.y;
+                b_t[row * 129u + c4 * 4u + 2u] = v.z;
+                b_t[row * 129u + c4 * 4u + 3u] = v.w;
             } else {
                 for (var j = 0u; j < 4u; j = j + 1u) {
                     let ok = am < p.m && bn + j < p.n;
-                    b_t[row * 65u + c4 * 4u + j] = select(0.0, b[am * p.n + bn + j], ok);
+                    b_t[row * 129u + c4 * 4u + j] = select(0.0, b[am * p.n + bn + j], ok);
                 }
             }
         }
         workgroupBarrier();
 
-        // Strided 4x4 ownership, as in the NN kernel: a warp reads distinct
-        // banks for the four k values and a broadcast for the four n values.
-        let kk0 = lid.x;
-        let nn0 = lid.y;
-        let kk1 = lid.x + 16u;
-        let kk2 = lid.x + 32u;
-        let kk3 = lid.x + 48u;
-        let nn1 = lid.y + 16u;
-        let nn2 = lid.y + 32u;
-        let nn3 = lid.y + 48u;
-        for (var mm = 0u; mm < 32u; mm = mm + 1u) {
-            let a0 = a_t[mm * 65u + kk0];
-            let a1 = a_t[mm * 65u + kk1];
-            let a2 = a_t[mm * 65u + kk2];
-            let a3 = a_t[mm * 65u + kk3];
-            let b0 = b_t[mm * 65u + nn0];
-            let b1 = b_t[mm * 65u + nn1];
-            let b2 = b_t[mm * 65u + nn2];
-            let b3 = b_t[mm * 65u + nn3];
-            acc00 = acc00 + a0 * b0; acc01 = acc01 + a0 * b1;
-            acc02 = acc02 + a0 * b2; acc03 = acc03 + a0 * b3;
-            acc10 = acc10 + a1 * b0; acc11 = acc11 + a1 * b1;
-            acc12 = acc12 + a1 * b2; acc13 = acc13 + a1 * b3;
-            acc20 = acc20 + a2 * b0; acc21 = acc21 + a2 * b1;
-            acc22 = acc22 + a2 * b2; acc23 = acc23 + a2 * b3;
-            acc30 = acc30 + a3 * b0; acc31 = acc31 + a3 * b1;
-            acc32 = acc32 + a3 * b2; acc33 = acc33 + a3 * b3;
+        // Strided ownership, as in the 4x4 kernel: a warp reads distinct banks
+        // for the eight reduction values and a broadcast for the columns.
+        for (var kk = 0u; kk < 32u; kk = kk + 1u) {
+            let a0 = a_t[kk * 129u + lid.x];
+            let a1 = a_t[kk * 129u + lid.x + 16u];
+            let a2 = a_t[kk * 129u + lid.x + 32u];
+            let a3 = a_t[kk * 129u + lid.x + 48u];
+            let a4 = a_t[kk * 129u + lid.x + 64u];
+            let a5 = a_t[kk * 129u + lid.x + 80u];
+            let a6 = a_t[kk * 129u + lid.x + 96u];
+            let a7 = a_t[kk * 129u + lid.x + 112u];
+            let b0 = b_t[kk * 129u + lid.y];
+            let b1 = b_t[kk * 129u + lid.y + 16u];
+            let b2 = b_t[kk * 129u + lid.y + 32u];
+            let b3 = b_t[kk * 129u + lid.y + 48u];
+            let b4 = b_t[kk * 129u + lid.y + 64u];
+            let b5 = b_t[kk * 129u + lid.y + 80u];
+            let b6 = b_t[kk * 129u + lid.y + 96u];
+            let b7 = b_t[kk * 129u + lid.y + 112u];
+            acc00 = acc00 + a0 * b0;
+            acc01 = acc01 + a0 * b1;
+            acc02 = acc02 + a0 * b2;
+            acc03 = acc03 + a0 * b3;
+            acc04 = acc04 + a0 * b4;
+            acc05 = acc05 + a0 * b5;
+            acc06 = acc06 + a0 * b6;
+            acc07 = acc07 + a0 * b7;
+            acc10 = acc10 + a1 * b0;
+            acc11 = acc11 + a1 * b1;
+            acc12 = acc12 + a1 * b2;
+            acc13 = acc13 + a1 * b3;
+            acc14 = acc14 + a1 * b4;
+            acc15 = acc15 + a1 * b5;
+            acc16 = acc16 + a1 * b6;
+            acc17 = acc17 + a1 * b7;
+            acc20 = acc20 + a2 * b0;
+            acc21 = acc21 + a2 * b1;
+            acc22 = acc22 + a2 * b2;
+            acc23 = acc23 + a2 * b3;
+            acc24 = acc24 + a2 * b4;
+            acc25 = acc25 + a2 * b5;
+            acc26 = acc26 + a2 * b6;
+            acc27 = acc27 + a2 * b7;
+            acc30 = acc30 + a3 * b0;
+            acc31 = acc31 + a3 * b1;
+            acc32 = acc32 + a3 * b2;
+            acc33 = acc33 + a3 * b3;
+            acc34 = acc34 + a3 * b4;
+            acc35 = acc35 + a3 * b5;
+            acc36 = acc36 + a3 * b6;
+            acc37 = acc37 + a3 * b7;
+            acc40 = acc40 + a4 * b0;
+            acc41 = acc41 + a4 * b1;
+            acc42 = acc42 + a4 * b2;
+            acc43 = acc43 + a4 * b3;
+            acc44 = acc44 + a4 * b4;
+            acc45 = acc45 + a4 * b5;
+            acc46 = acc46 + a4 * b6;
+            acc47 = acc47 + a4 * b7;
+            acc50 = acc50 + a5 * b0;
+            acc51 = acc51 + a5 * b1;
+            acc52 = acc52 + a5 * b2;
+            acc53 = acc53 + a5 * b3;
+            acc54 = acc54 + a5 * b4;
+            acc55 = acc55 + a5 * b5;
+            acc56 = acc56 + a5 * b6;
+            acc57 = acc57 + a5 * b7;
+            acc60 = acc60 + a6 * b0;
+            acc61 = acc61 + a6 * b1;
+            acc62 = acc62 + a6 * b2;
+            acc63 = acc63 + a6 * b3;
+            acc64 = acc64 + a6 * b4;
+            acc65 = acc65 + a6 * b5;
+            acc66 = acc66 + a6 * b6;
+            acc67 = acc67 + a6 * b7;
+            acc70 = acc70 + a7 * b0;
+            acc71 = acc71 + a7 * b1;
+            acc72 = acc72 + a7 * b2;
+            acc73 = acc73 + a7 * b3;
+            acc74 = acc74 + a7 * b4;
+            acc75 = acc75 + a7 * b5;
+            acc76 = acc76 + a7 * b6;
+            acc77 = acc77 + a7 * b7;
         }
         workgroupBarrier();
     }
 
     let accumulate = (p.flags & 2u) != 0u;
-    let kk0 = lid.x;
-    let nn0 = lid.y;
-    let kk1 = lid.x + 16u;
-    let kk2 = lid.x + 32u;
-    let kk3 = lid.x + 48u;
-    let nn1 = lid.y + 16u;
-    let nn2 = lid.y + 32u;
-    let nn3 = lid.y + 48u;
-    store(k0 + kk0, n0 + nn0, acc00, accumulate);
-    store(k0 + kk0, n0 + nn1, acc01, accumulate);
-    store(k0 + kk0, n0 + nn2, acc02, accumulate);
-    store(k0 + kk0, n0 + nn3, acc03, accumulate);
-    store(k0 + kk1, n0 + nn0, acc10, accumulate);
-    store(k0 + kk1, n0 + nn1, acc11, accumulate);
-    store(k0 + kk1, n0 + nn2, acc12, accumulate);
-    store(k0 + kk1, n0 + nn3, acc13, accumulate);
-    store(k0 + kk2, n0 + nn0, acc20, accumulate);
-    store(k0 + kk2, n0 + nn1, acc21, accumulate);
-    store(k0 + kk2, n0 + nn2, acc22, accumulate);
-    store(k0 + kk2, n0 + nn3, acc23, accumulate);
-    store(k0 + kk3, n0 + nn0, acc30, accumulate);
-    store(k0 + kk3, n0 + nn1, acc31, accumulate);
-    store(k0 + kk3, n0 + nn2, acc32, accumulate);
-    store(k0 + kk3, n0 + nn3, acc33, accumulate);
+    store(k0 + lid.x, n0 + lid.y, acc00, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 16u, acc01, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 32u, acc02, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 48u, acc03, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 64u, acc04, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 80u, acc05, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 96u, acc06, accumulate);
+    store(k0 + lid.x, n0 + lid.y + 112u, acc07, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y, acc10, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 16u, acc11, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 32u, acc12, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 48u, acc13, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 64u, acc14, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 80u, acc15, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 96u, acc16, accumulate);
+    store(k0 + lid.x + 16u, n0 + lid.y + 112u, acc17, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y, acc20, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 16u, acc21, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 32u, acc22, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 48u, acc23, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 64u, acc24, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 80u, acc25, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 96u, acc26, accumulate);
+    store(k0 + lid.x + 32u, n0 + lid.y + 112u, acc27, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y, acc30, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 16u, acc31, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 32u, acc32, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 48u, acc33, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 64u, acc34, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 80u, acc35, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 96u, acc36, accumulate);
+    store(k0 + lid.x + 48u, n0 + lid.y + 112u, acc37, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y, acc40, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 16u, acc41, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 32u, acc42, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 48u, acc43, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 64u, acc44, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 80u, acc45, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 96u, acc46, accumulate);
+    store(k0 + lid.x + 64u, n0 + lid.y + 112u, acc47, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y, acc50, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 16u, acc51, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 32u, acc52, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 48u, acc53, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 64u, acc54, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 80u, acc55, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 96u, acc56, accumulate);
+    store(k0 + lid.x + 80u, n0 + lid.y + 112u, acc57, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y, acc60, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 16u, acc61, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 32u, acc62, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 48u, acc63, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 64u, acc64, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 80u, acc65, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 96u, acc66, accumulate);
+    store(k0 + lid.x + 96u, n0 + lid.y + 112u, acc67, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y, acc70, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 16u, acc71, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 32u, acc72, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 48u, acc73, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 64u, acc74, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 80u, acc75, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 96u, acc76, accumulate);
+    store(k0 + lid.x + 112u, n0 + lid.y + 112u, acc77, accumulate);
 }
 
 fn store(row: u32, col: u32, value: f32, accumulate: bool) {
@@ -403,6 +563,7 @@ impl Sgemm4Op {
             0,
             m,
             n,
+            64,
             "sgemm4_nn",
         )
     }
@@ -429,6 +590,7 @@ impl Sgemm4Op {
             1 | 2,
             m,
             n,
+            64,
             "sgemm4_nt_da",
         )
     }
@@ -457,6 +619,7 @@ impl Sgemm4Op {
             1,
             m,
             n,
+            64,
             "sgemm4_nt_head",
         )
     }
@@ -483,6 +646,7 @@ impl Sgemm4Op {
             2,
             k,
             n,
+            128,
             "sgemm4_tn_dw",
         )
     }
@@ -501,6 +665,7 @@ impl Sgemm4Op {
         flags: u32,
         rows: u32,
         cols: u32,
+        tile: u32,
         label: &'static str,
     ) -> Result<()> {
         let params: [u32; 4] = [m, k, n, flags];
@@ -527,8 +692,8 @@ impl Sgemm4Op {
                 },
             ],
         });
-        let gx = rows.div_ceil(64);
-        let gy = cols.div_ceil(64);
+        let gx = rows.div_ceil(tile);
+        let gy = cols.div_ceil(tile);
         let token = crate::compute::profile::begin(label, (m, k, n), true);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sgemm4"),
