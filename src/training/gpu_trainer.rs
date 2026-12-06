@@ -1333,6 +1333,13 @@ impl GpuModel {
         read_f32(&self.device, &self.queue, &buf, len)
     }
 
+    /// Read a single f32 value from a node (e.g., the loss node).
+    pub fn read_scalar(&self, node: NodeId) -> Result<f32> {
+        let buf = self.node_buf(node);
+        let vals = read_f32(&self.device, &self.queue, &buf, 1)?;
+        Ok(vals[0])
+    }
+
     /// Run the recorded backward pass. Parameter gradients land in each
     /// parameter node's `grad` buffer, zeroed first by the pass.
     pub fn backward(&mut self, loss: NodeId) -> Result<()> {
