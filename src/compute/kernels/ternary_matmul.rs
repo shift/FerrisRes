@@ -121,8 +121,10 @@ struct P {
 @group(0) @binding(3) var<storage, read_write> c: array<f32>;
 @group(0) @binding(4) var<uniform>             p: P;
 
-var<workgroup> a_t: array<f32, 32 * 65>;
-var<workgroup> b_t: array<f32, 32 * 65>;
+// 128x128 output tile: 16x16 threads, each owning eight rows and eight
+// columns. The reduction tile is 32 rows, staged with a +1 pad.
+var<workgroup> a_t: array<f32, 32 * 129>;
+var<workgroup> b_t: array<f32, 32 * 129>;
 
 // W[r, c] = code * flat-group-scale, the dequantised weight the dense path
 // would have written to its f32 forward buffer.
@@ -159,22 +161,82 @@ fn weight_vec4(r: u32, col0: u32) -> vec4<f32> {
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let m0 = wg.x * 64u;
-    let n0 = wg.y * 64u;
+    let m0 = wg.x * 128u;
+    let n0 = wg.y * 128u;
     let tid = lid.x + lid.y * 16u;
     let transposed = (p.flags & 1u) != 0u;
 
-    var acc00 = 0.0; var acc01 = 0.0; var acc02 = 0.0; var acc03 = 0.0;
-    var acc10 = 0.0; var acc11 = 0.0; var acc12 = 0.0; var acc13 = 0.0;
-    var acc20 = 0.0; var acc21 = 0.0; var acc22 = 0.0; var acc23 = 0.0;
-    var acc30 = 0.0; var acc31 = 0.0; var acc32 = 0.0; var acc33 = 0.0;
+    var acc00 = 0.0;
+    var acc01 = 0.0;
+    var acc02 = 0.0;
+    var acc03 = 0.0;
+    var acc04 = 0.0;
+    var acc05 = 0.0;
+    var acc06 = 0.0;
+    var acc07 = 0.0;
+    var acc10 = 0.0;
+    var acc11 = 0.0;
+    var acc12 = 0.0;
+    var acc13 = 0.0;
+    var acc14 = 0.0;
+    var acc15 = 0.0;
+    var acc16 = 0.0;
+    var acc17 = 0.0;
+    var acc20 = 0.0;
+    var acc21 = 0.0;
+    var acc22 = 0.0;
+    var acc23 = 0.0;
+    var acc24 = 0.0;
+    var acc25 = 0.0;
+    var acc26 = 0.0;
+    var acc27 = 0.0;
+    var acc30 = 0.0;
+    var acc31 = 0.0;
+    var acc32 = 0.0;
+    var acc33 = 0.0;
+    var acc34 = 0.0;
+    var acc35 = 0.0;
+    var acc36 = 0.0;
+    var acc37 = 0.0;
+    var acc40 = 0.0;
+    var acc41 = 0.0;
+    var acc42 = 0.0;
+    var acc43 = 0.0;
+    var acc44 = 0.0;
+    var acc45 = 0.0;
+    var acc46 = 0.0;
+    var acc47 = 0.0;
+    var acc50 = 0.0;
+    var acc51 = 0.0;
+    var acc52 = 0.0;
+    var acc53 = 0.0;
+    var acc54 = 0.0;
+    var acc55 = 0.0;
+    var acc56 = 0.0;
+    var acc57 = 0.0;
+    var acc60 = 0.0;
+    var acc61 = 0.0;
+    var acc62 = 0.0;
+    var acc63 = 0.0;
+    var acc64 = 0.0;
+    var acc65 = 0.0;
+    var acc66 = 0.0;
+    var acc67 = 0.0;
+    var acc70 = 0.0;
+    var acc71 = 0.0;
+    var acc72 = 0.0;
+    var acc73 = 0.0;
+    var acc74 = 0.0;
+    var acc75 = 0.0;
+    var acc76 = 0.0;
+    var acc77 = 0.0;
 
     let tiles = (p.k + 31u) / 32u;
     for (var t = 0u; t < tiles; t = t + 1u) {
         let k0 = t * 32u;
-        for (var r = 0u; r < 2u; r = r + 1u) {
+        for (var r = 0u; r < 4u; r = r + 1u) {
             let e = tid + r * 256u;
-            let row = e / 8u;       // 0..63
+            let row = e / 8u;       // 0..127 output rows
             let c4 = e % 8u;        // vec4 index in the 32-wide reduction tile
 
             let am = m0 + row;
@@ -182,14 +244,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             if (am < p.m && ak + 3u < p.k) {
                 let v = vec4<f32>(input[am * p.k + ak], input[am * p.k + ak + 1u],
                                   input[am * p.k + ak + 2u], input[am * p.k + ak + 3u]);
-                a_t[(c4 * 4u + 0u) * 65u + row] = v.x;
-                a_t[(c4 * 4u + 1u) * 65u + row] = v.y;
-                a_t[(c4 * 4u + 2u) * 65u + row] = v.z;
-                a_t[(c4 * 4u + 3u) * 65u + row] = v.w;
+                a_t[(c4 * 4u + 0u) * 129u + row] = v.x;
+                a_t[(c4 * 4u + 1u) * 129u + row] = v.y;
+                a_t[(c4 * 4u + 2u) * 129u + row] = v.z;
+                a_t[(c4 * 4u + 3u) * 129u + row] = v.w;
             } else {
                 for (var j = 0u; j < 4u; j = j + 1u) {
                     let ok = am < p.m && ak + j < p.k;
-                    a_t[(c4 * 4u + j) * 65u + row] =
+                    a_t[(c4 * 4u + j) * 129u + row] =
                         select(0.0, input[am * p.k + ak + j], ok);
                 }
             }
@@ -201,34 +263,34 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 let bk = k0 + c4 * 4u;
                 if (bn < p.n && bk + 3u < p.k) {
                     let v = weight_vec4(bn, bk);
-                    b_t[(c4 * 4u + 0u) * 65u + row] = v.x;
-                    b_t[(c4 * 4u + 1u) * 65u + row] = v.y;
-                    b_t[(c4 * 4u + 2u) * 65u + row] = v.z;
-                    b_t[(c4 * 4u + 3u) * 65u + row] = v.w;
+                    b_t[(c4 * 4u + 0u) * 129u + row] = v.x;
+                    b_t[(c4 * 4u + 1u) * 129u + row] = v.y;
+                    b_t[(c4 * 4u + 2u) * 129u + row] = v.z;
+                    b_t[(c4 * 4u + 3u) * 129u + row] = v.w;
                 } else {
                     for (var j = 0u; j < 4u; j = j + 1u) {
                         let ok = bn < p.n && bk + j < p.k;
-                        b_t[(c4 * 4u + j) * 65u + row] =
+                        b_t[(c4 * 4u + j) * 129u + row] =
                             select(0.0, weight_value(bn, bk + j), ok);
                     }
                 }
             } else {
                 // W is [reduction, output] in the stored tensor; the B tile is
                 // [reduction][output].
-                let brow = e / 16u;
-                let bc4 = e % 16u;
+                let brow = e / 32u;
+                let bc4 = e % 32u;
                 let bk = k0 + brow;
                 let bn = n0 + bc4 * 4u;
                 if (bk < p.k && bn + 3u < p.n) {
                     let v = weight_vec4(bk, bn);
-                    b_t[brow * 65u + bc4 * 4u + 0u] = v.x;
-                    b_t[brow * 65u + bc4 * 4u + 1u] = v.y;
-                    b_t[brow * 65u + bc4 * 4u + 2u] = v.z;
-                    b_t[brow * 65u + bc4 * 4u + 3u] = v.w;
+                    b_t[brow * 129u + bc4 * 4u + 0u] = v.x;
+                    b_t[brow * 129u + bc4 * 4u + 1u] = v.y;
+                    b_t[brow * 129u + bc4 * 4u + 2u] = v.z;
+                    b_t[brow * 129u + bc4 * 4u + 3u] = v.w;
                 } else {
                     for (var j = 0u; j < 4u; j = j + 1u) {
                         let ok = bk < p.k && bn + j < p.n;
-                        b_t[brow * 65u + bc4 * 4u + j] =
+                        b_t[brow * 129u + bc4 * 4u + j] =
                             select(0.0, weight_value(bk, bn + j), ok);
                     }
                 }
@@ -236,60 +298,156 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
         }
         workgroupBarrier();
 
-        let r0 = lid.x;
-        let c0 = lid.y;
-        let r1 = lid.x + 16u;
-        let r2 = lid.x + 32u;
-        let r3 = lid.x + 48u;
-        let c1 = lid.y + 16u;
-        let c2 = lid.y + 32u;
-        let c3 = lid.y + 48u;
         for (var kk = 0u; kk < 32u; kk = kk + 1u) {
-            let a0 = a_t[kk * 65u + r0];
-            let a1 = a_t[kk * 65u + r1];
-            let a2 = a_t[kk * 65u + r2];
-            let a3 = a_t[kk * 65u + r3];
-            let b0 = b_t[kk * 65u + c0];
-            let b1 = b_t[kk * 65u + c1];
-            let b2 = b_t[kk * 65u + c2];
-            let b3 = b_t[kk * 65u + c3];
-            acc00 = acc00 + a0 * b0; acc01 = acc01 + a0 * b1;
-            acc02 = acc02 + a0 * b2; acc03 = acc03 + a0 * b3;
-            acc10 = acc10 + a1 * b0; acc11 = acc11 + a1 * b1;
-            acc12 = acc12 + a1 * b2; acc13 = acc13 + a1 * b3;
-            acc20 = acc20 + a2 * b0; acc21 = acc21 + a2 * b1;
-            acc22 = acc22 + a2 * b2; acc23 = acc23 + a2 * b3;
-            acc30 = acc30 + a3 * b0; acc31 = acc31 + a3 * b1;
-            acc32 = acc32 + a3 * b2; acc33 = acc33 + a3 * b3;
+            let a0 = a_t[kk * 129u + lid.x];
+            let a1 = a_t[kk * 129u + lid.x + 16u];
+            let a2 = a_t[kk * 129u + lid.x + 32u];
+            let a3 = a_t[kk * 129u + lid.x + 48u];
+            let a4 = a_t[kk * 129u + lid.x + 64u];
+            let a5 = a_t[kk * 129u + lid.x + 80u];
+            let a6 = a_t[kk * 129u + lid.x + 96u];
+            let a7 = a_t[kk * 129u + lid.x + 112u];
+            let b0 = b_t[kk * 129u + lid.y];
+            let b1 = b_t[kk * 129u + lid.y + 16u];
+            let b2 = b_t[kk * 129u + lid.y + 32u];
+            let b3 = b_t[kk * 129u + lid.y + 48u];
+            let b4 = b_t[kk * 129u + lid.y + 64u];
+            let b5 = b_t[kk * 129u + lid.y + 80u];
+            let b6 = b_t[kk * 129u + lid.y + 96u];
+            let b7 = b_t[kk * 129u + lid.y + 112u];
+            acc00 = acc00 + a0 * b0;
+            acc01 = acc01 + a0 * b1;
+            acc02 = acc02 + a0 * b2;
+            acc03 = acc03 + a0 * b3;
+            acc04 = acc04 + a0 * b4;
+            acc05 = acc05 + a0 * b5;
+            acc06 = acc06 + a0 * b6;
+            acc07 = acc07 + a0 * b7;
+            acc10 = acc10 + a1 * b0;
+            acc11 = acc11 + a1 * b1;
+            acc12 = acc12 + a1 * b2;
+            acc13 = acc13 + a1 * b3;
+            acc14 = acc14 + a1 * b4;
+            acc15 = acc15 + a1 * b5;
+            acc16 = acc16 + a1 * b6;
+            acc17 = acc17 + a1 * b7;
+            acc20 = acc20 + a2 * b0;
+            acc21 = acc21 + a2 * b1;
+            acc22 = acc22 + a2 * b2;
+            acc23 = acc23 + a2 * b3;
+            acc24 = acc24 + a2 * b4;
+            acc25 = acc25 + a2 * b5;
+            acc26 = acc26 + a2 * b6;
+            acc27 = acc27 + a2 * b7;
+            acc30 = acc30 + a3 * b0;
+            acc31 = acc31 + a3 * b1;
+            acc32 = acc32 + a3 * b2;
+            acc33 = acc33 + a3 * b3;
+            acc34 = acc34 + a3 * b4;
+            acc35 = acc35 + a3 * b5;
+            acc36 = acc36 + a3 * b6;
+            acc37 = acc37 + a3 * b7;
+            acc40 = acc40 + a4 * b0;
+            acc41 = acc41 + a4 * b1;
+            acc42 = acc42 + a4 * b2;
+            acc43 = acc43 + a4 * b3;
+            acc44 = acc44 + a4 * b4;
+            acc45 = acc45 + a4 * b5;
+            acc46 = acc46 + a4 * b6;
+            acc47 = acc47 + a4 * b7;
+            acc50 = acc50 + a5 * b0;
+            acc51 = acc51 + a5 * b1;
+            acc52 = acc52 + a5 * b2;
+            acc53 = acc53 + a5 * b3;
+            acc54 = acc54 + a5 * b4;
+            acc55 = acc55 + a5 * b5;
+            acc56 = acc56 + a5 * b6;
+            acc57 = acc57 + a5 * b7;
+            acc60 = acc60 + a6 * b0;
+            acc61 = acc61 + a6 * b1;
+            acc62 = acc62 + a6 * b2;
+            acc63 = acc63 + a6 * b3;
+            acc64 = acc64 + a6 * b4;
+            acc65 = acc65 + a6 * b5;
+            acc66 = acc66 + a6 * b6;
+            acc67 = acc67 + a6 * b7;
+            acc70 = acc70 + a7 * b0;
+            acc71 = acc71 + a7 * b1;
+            acc72 = acc72 + a7 * b2;
+            acc73 = acc73 + a7 * b3;
+            acc74 = acc74 + a7 * b4;
+            acc75 = acc75 + a7 * b5;
+            acc76 = acc76 + a7 * b6;
+            acc77 = acc77 + a7 * b7;
         }
         workgroupBarrier();
     }
 
     let accumulate = (p.flags & 2u) != 0u;
-    let r0 = lid.x;
-    let c0 = lid.y;
-    let r1 = lid.x + 16u;
-    let r2 = lid.x + 32u;
-    let r3 = lid.x + 48u;
-    let c1 = lid.y + 16u;
-    let c2 = lid.y + 32u;
-    let c3 = lid.y + 48u;
-    store(m0 + r0, n0 + c0, acc00, accumulate);
-    store(m0 + r0, n0 + c1, acc01, accumulate);
-    store(m0 + r0, n0 + c2, acc02, accumulate);
-    store(m0 + r0, n0 + c3, acc03, accumulate);
-    store(m0 + r1, n0 + c0, acc10, accumulate);
-    store(m0 + r1, n0 + c1, acc11, accumulate);
-    store(m0 + r1, n0 + c2, acc12, accumulate);
-    store(m0 + r1, n0 + c3, acc13, accumulate);
-    store(m0 + r2, n0 + c0, acc20, accumulate);
-    store(m0 + r2, n0 + c1, acc21, accumulate);
-    store(m0 + r2, n0 + c2, acc22, accumulate);
-    store(m0 + r2, n0 + c3, acc23, accumulate);
-    store(m0 + r3, n0 + c0, acc30, accumulate);
-    store(m0 + r3, n0 + c1, acc31, accumulate);
-    store(m0 + r3, n0 + c2, acc32, accumulate);
-    store(m0 + r3, n0 + c3, acc33, accumulate);
+    store(m0 + lid.x, n0 + lid.y, acc00, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 16u, acc01, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 32u, acc02, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 48u, acc03, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 64u, acc04, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 80u, acc05, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 96u, acc06, accumulate);
+    store(m0 + lid.x, n0 + lid.y + 112u, acc07, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y, acc10, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 16u, acc11, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 32u, acc12, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 48u, acc13, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 64u, acc14, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 80u, acc15, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 96u, acc16, accumulate);
+    store(m0 + lid.x + 16u, n0 + lid.y + 112u, acc17, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y, acc20, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 16u, acc21, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 32u, acc22, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 48u, acc23, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 64u, acc24, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 80u, acc25, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 96u, acc26, accumulate);
+    store(m0 + lid.x + 32u, n0 + lid.y + 112u, acc27, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y, acc30, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 16u, acc31, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 32u, acc32, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 48u, acc33, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 64u, acc34, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 80u, acc35, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 96u, acc36, accumulate);
+    store(m0 + lid.x + 48u, n0 + lid.y + 112u, acc37, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y, acc40, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 16u, acc41, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 32u, acc42, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 48u, acc43, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 64u, acc44, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 80u, acc45, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 96u, acc46, accumulate);
+    store(m0 + lid.x + 64u, n0 + lid.y + 112u, acc47, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y, acc50, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 16u, acc51, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 32u, acc52, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 48u, acc53, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 64u, acc54, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 80u, acc55, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 96u, acc56, accumulate);
+    store(m0 + lid.x + 80u, n0 + lid.y + 112u, acc57, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y, acc60, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 16u, acc61, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 32u, acc62, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 48u, acc63, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 64u, acc64, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 80u, acc65, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 96u, acc66, accumulate);
+    store(m0 + lid.x + 96u, n0 + lid.y + 112u, acc67, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y, acc70, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 16u, acc71, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 32u, acc72, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 48u, acc73, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 64u, acc74, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 80u, acc75, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 96u, acc76, accumulate);
+    store(m0 + lid.x + 112u, n0 + lid.y + 112u, acc77, accumulate);
 }
 
 fn store(row: u32, col: u32, value: f32, accumulate: bool) {
@@ -611,8 +769,9 @@ impl TernaryMatMulOp {
             ],
         });
 
-        let gx = m.div_ceil(64);
-        let gy = n.div_ceil(64);
+        // The packed kernel computes a 128x128 tile per workgroup.
+        let gx = m.div_ceil(128);
+        let gy = n.div_ceil(128);
         let token = crate::compute::profile::begin(label, (m, k, n), true);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("packed_ternary_matmul"),
