@@ -36,11 +36,17 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 .to_string(),
         ));
     }
-    if options.mtp_loss_weight.is_some() {
+    if options.mtp_loss_weight.is_some() && options.resume.is_some() {
         return Err(FerrisResError::Unsupported(
-            "--mtp-loss-weight is not implemented on the GPU training path yet;\n\
-             use --device cpu until the MTP kernels land"
+            "--mtp-loss-weight cannot be combined with --resume: the MTP module\n\
+             must be present from the first training step; add it to a fresh run\n\
+             or continue the checkpoint as-is"
                 .to_string(),
+        ));
+    }
+    if options.mtp_loss_weight.is_some() && options.precision != Precision::F32 {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight currently requires --precision f32".to_string(),
         ));
     }
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
@@ -101,18 +107,22 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             );
             (model, step, checkpoint_seed.unwrap_or(options.seed))
         }
-        None => (
-            GpuModel::new_with_precision(
+        None => {
+            let mut cpu_model = crate::training::f32_trainer::F32Model::new_random(cfg, options.seed);
+            if let Some(weight) = options.mtp_loss_weight {
+                // Same seed derivation as the CPU training loop, so a GPU run
+                // initializes the MTP projection identically to a CPU run.
+                cpu_model.set_mtp(weight, options.seed ^ 0x4D5450_5F48_4541);
+            }
+            let model = GpuModel::from_f32_model_with_precision(
                 std::sync::Arc::clone(&device),
                 std::sync::Arc::clone(&queue),
-                cfg,
-                options.seed,
+                &cpu_model,
                 options.precision,
                 ternary_config,
-            )?,
-            0,
-            options.seed,
-        ),
+            )?;
+            (model, 0, options.seed)
+        }
     };
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;

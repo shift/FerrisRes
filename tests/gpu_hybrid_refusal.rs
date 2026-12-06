@@ -147,26 +147,7 @@ fn gpu_training_refuses_rirope_by_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The GPU training path does not implement the MTP module yet; a run that
-/// asks for it must refuse by name before touching a device or writing a
-/// checkpoint.
-#[test]
-fn gpu_training_refuses_mtp_by_name() {
-    let dir = temp_dir("mtp-refusal");
-    let output = dir.join("mtp.bin");
-    let mut options = options(output.clone(), AttentionPattern::Full);
-    options.mtp_loss_weight = Some(0.5);
-
-    let error = pollster::block_on(gpu_train_loop::run(&options, &tokens()))
-        .expect_err("an MTP GPU run must refuse before doing anything");
-    assert!(
-        error.to_string().contains("--mtp-loss-weight"),
-        "the run error must name the flag, got: {error}"
-    );
-    assert!(
-        !output.exists(),
-        "a refused MTP run must not write a checkpoint at {}",
-        output.display()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
+// The MTP module is implemented on the GPU training path (parity gate:
+// `mtp_model_matches_cpu_forward_backward_and_step` in gpu_train_parity.rs).
+// The from-scratch GPU run builds the CPU model with `set_mtp` first so the
+// MTP parameters upload identically to a CPU run.

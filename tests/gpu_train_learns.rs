@@ -235,3 +235,86 @@ fn looped_moe_tied_trains_and_round_trips() {
         .any(|(n, _)| n == "layer1.expert1.down"));
     assert!(cpu.tensors().iter().all(|(n, _)| n != "lm_head"));
 }
+
+/// End-to-end gate for the MTP module on the GPU path: with `--mtp-loss-weight`
+/// enabled, the auxiliary head must train (its parameters move) and the main
+/// loss must still fall. The from-scratch GPU model is built by uploading a
+/// CPU `F32Model` that had `set_mtp` applied, exactly like `gpu_train_loop`
+/// does, so this exercises the same parameter path a real run uses.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn mtp_training_learns_on_gpu() {
+    let compute = pollster::block_on(WgpuCompute::new()).expect("GPU device");
+    let device = Arc::new(compute.device().clone());
+    let queue = Arc::new(compute.queue().clone());
+
+    let cfg = F32Config {
+        hidden: 16,
+        num_layers: 2,
+        num_heads: 2,
+        num_kv_heads: 1,
+        head_dim: 8,
+        intermediate: 32,
+        vocab: 32,
+        max_seq: 16,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+    };
+    let tokens: Vec<u32> = (0..cfg.max_seq)
+        .map(|i| (i * 7 + 3) as u32 % cfg.vocab as u32)
+        .collect();
+
+    let mut cpu = F32Model::new_random(cfg, 42);
+    cpu.set_mtp(0.5, 42 ^ 0x4D5450_5F48_4541);
+    let mut model =
+        GpuModel::from_f32_model(Arc::clone(&device), Arc::clone(&queue), &cpu).expect("model");
+    let proj_before = model.read_param("mtp.proj").expect("mtp.proj");
+    let norm_before = model.read_param("mtp.norm").expect("mtp.norm");
+
+    let mut initial = f32::NAN;
+    let mut final_loss = f32::NAN;
+    for step in 0..STEPS {
+        let (logits, loss_node) = model.forward(&tokens).expect("forward");
+        let logits = model
+            .read_logits(logits, cfg.max_seq * cfg.vocab)
+            .expect("read logits");
+        let loss = F32Model::cross_entropy(&logits, &tokens, cfg.vocab).0;
+        // The auxiliary loss value lives on its own traced node.
+        let mtp_id = model.node_id("mtp_loss").expect("mtp_loss trace node");
+        let aux = model.read_logits(mtp_id, 1).expect("read mtp loss")[0];
+        assert!(aux.is_finite(), "aux loss is not finite at step {step}");
+        if step == 0 {
+            initial = loss;
+        }
+        final_loss = loss;
+        if step % 20 == 0 || step + 1 == STEPS {
+            eprintln!("MTP-LEARN step {step}/{STEPS} loss={loss:.6} aux={aux:.6}");
+        }
+        model.backward(loss_node).expect("backward");
+        model.accumulate_grads().expect("accumulate");
+        model.step_accumulated(LR, 1).expect("step");
+        model.reset_accumulators().expect("reset");
+    }
+
+    let proj_after = model.read_param("mtp.proj").expect("mtp.proj");
+    let norm_after = model.read_param("mtp.norm").expect("mtp.norm");
+    let proj_changed = proj_before.iter().zip(proj_after.iter()).any(|(a, b)| a != b);
+    let norm_changed = norm_before.iter().zip(norm_after.iter()).any(|(a, b)| a != b);
+
+    eprintln!(
+        "MTP-LEARN initial={initial:.6} final={final_loss:.6} ratio={:.3} \
+         proj_changed={proj_changed} norm_changed={norm_changed}",
+        final_loss / initial
+    );
+    assert!(initial.is_finite() && final_loss.is_finite());
+    assert!(
+        final_loss < 0.5 * initial,
+        "loss {final_loss} not < 0.5 * {initial}"
+    );
+    assert!(proj_changed, "mtp.proj did not move — the MTP head is not training");
+    assert!(norm_changed, "mtp.norm did not move — the MTP head is not training");
+}

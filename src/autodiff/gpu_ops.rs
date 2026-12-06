@@ -253,6 +253,48 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+const CONCAT_FWD: &str = r#"
+struct P { rows: u32, half: u32, _pad: u32, _pad2: u32, grid_x: u32, _pad3: u32, _pad4: u32, _pad5: u32 }
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    let total = p.rows * p.half * 2u;
+    if (i >= total) { return; }
+    let row = i / (p.half * 2u);
+    let col = i % (p.half * 2u);
+    if (col < p.half) {
+        out[i] = a[row * p.half + col];
+    } else {
+        out[i] = b[row * p.half + (col - p.half)];
+    }
+}
+"#;
+
+const CONCAT_BWD: &str = r#"
+struct P { rows: u32, half: u32, _pad: u32, _pad2: u32, grid_x: u32, _pad3: u32, _pad4: u32, _pad5: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read_write> da: array<f32>;
+@group(0) @binding(2) var<storage, read_write> db: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    let total = p.rows * p.half * 2u;
+    if (i >= total) { return; }
+    let row = i / (p.half * 2u);
+    let col = i % (p.half * 2u);
+    if (col < p.half) {
+        da[row * p.half + col] = da[row * p.half + col] + dout[i];
+    } else {
+        db[row * p.half + (col - p.half)] = db[row * p.half + (col - p.half)] + dout[i];
+    }
+}
+"#;
+
 const SILU_MUL_FWD: &str = r#"
 struct P { numel: u32, _a: u32, _b: u32, _c: u32, grid_x: u32, _d: u32, _e: u32, _f: u32 }
 @group(0) @binding(0) var<storage, read> gate: array<f32>;
@@ -979,6 +1021,8 @@ pub struct TrainOps {
     mul_bcast_fwd: Kernel,
     mul_bcast_grad_a: Kernel,
     mul_bcast_grad_w: Kernel,
+    concat_fwd: Kernel,
+    concat_bwd: Kernel,
     silu_mul_fwd: Kernel,
     silu_mul_bwd: Kernel,
     rope_fwd: Kernel,
@@ -1053,6 +1097,8 @@ impl TrainOps {
                 &[true, true, false],
                 true,
             ),
+            concat_fwd: kernel(d, "concat_fwd", CONCAT_FWD, "main", &[true, true, false], true),
+            concat_bwd: kernel(d, "concat_bwd", CONCAT_BWD, "main", &[true, false, false], true),
             silu_mul_fwd: kernel(
                 d,
                 "silu_mul_fwd",
@@ -1403,6 +1449,43 @@ impl TrainOps {
             cols,
             (gx_w, gy_w, 1),
         )
+    }
+
+    /// `out = [a; b]` row-wise: each output row is `a`'s row followed by `b`'s
+    /// row, laid out `[rows, 2 * half]`. The MTP head uses it to feed
+    /// `[h_t, emb(t+1)]` into the projection.
+    pub fn concat_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        a: &GpuBuffer,
+        b: &GpuBuffer,
+        out: &GpuBuffer,
+        rows: u32,
+        half: u32,
+    ) -> Result<()> {
+        let total = rows * half * 2;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_concat(rows, half, gx);
+        self.dispatch(&self.concat_fwd, enc, &[a, b, out], &p, total, (gx, gy, 1))
+    }
+
+    /// Transpose of [`Self::concat_forward`]: accumulate `dout`'s first half
+    /// into `da` and its second half into `db`.
+    pub fn concat_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        da: &GpuBuffer,
+        db: &GpuBuffer,
+        rows: u32,
+        half: u32,
+    ) -> Result<()> {
+        let total = rows * half * 2;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_concat(rows, half, gx);
+        self.dispatch(&self.concat_bwd, enc, &[dout, da, db], &p, total, (gx, gy, 1))
     }
 
     pub fn silu_mul_forward(
@@ -1929,6 +2012,19 @@ fn params_mul(numel: u32, cols: u32, rows: u32, grid_x: u32) -> Vec<u8> {
         numel.to_le_bytes(),
         cols.to_le_bytes(),
         rows.to_le_bytes(),
+        0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+fn params_concat(rows: u32, half: u32, grid_x: u32) -> Vec<u8> {
+    [
+        rows.to_le_bytes(),
+        half.to_le_bytes(),
+        0u32.to_le_bytes(),
         0u32.to_le_bytes(),
         grid_x.to_le_bytes(),
         0u32.to_le_bytes(),

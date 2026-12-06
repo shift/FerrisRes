@@ -232,7 +232,7 @@ const LOSS_GRAD_WGSL: &str = r#"
 struct Params {
     batch_size: u32,
     vocab_size: u32,
-    _pad0: u32,
+    scale: f32,
     _pad1: u32,
 }
 
@@ -261,7 +261,8 @@ fn loss_grad(
     let prob = exp(logits[row_offset + col] - mx) * inv_sum;
     let target_idx = targets[row];
     let is_target = select(0.0, 1.0, col == target_idx);
-    grad_input[row_offset + col] = (prob - is_target) / f32(params.batch_size);
+    grad_input[row_offset + col] =
+        (prob - is_target) / f32(params.batch_size) * params.scale;
 }
 "#;
 
@@ -1226,9 +1227,21 @@ impl BackwardPass {
                 );
             }
 
+            NodeKind::Concat { rows, half } => {
+                let (dout_buf, dout_size) = Self::node_grad_info(graph, output_id)?;
+                let (da_buf, da_size) = Self::node_grad_info(graph, inputs[0])?;
+                let (db_buf, db_size) = Self::node_grad_info(graph, inputs[1])?;
+                let dout_ref = GpuBuffer::from_existing(dout_buf, dout_size);
+                let da_ref = GpuBuffer::from_existing(da_buf, da_size);
+                let db_ref = GpuBuffer::from_existing(db_buf, db_size);
+                self.ops
+                    .concat_backward(encoder, &dout_ref, &da_ref, &db_ref, *rows, *half)?;
+            }
+
             NodeKind::Loss {
                 batch_size,
                 vocab_size,
+                scale,
             } => {
                 let logits_id = inputs[0];
                 let targets_id = inputs[1];
@@ -1338,7 +1351,7 @@ impl BackwardPass {
                     &[
                         batch_size.to_le_bytes(),
                         vocab_size.to_le_bytes(),
-                        0u32.to_le_bytes(),
+                        scale.to_bits().to_le_bytes(),
                         0u32.to_le_bytes(),
                     ]
                     .concat(),
