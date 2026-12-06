@@ -894,7 +894,11 @@ struct P { vocab: u32, batch: u32, _pad0: u32, _pad1: u32, _pad2: u32, _pad3: u3
 @group(0) @binding(0) var<storage, read> logits: array<f32>;
 @group(0) @binding(1) var<storage, read> targets: array<u32>;
 @group(0) @binding(2) var<storage, read_write> row_loss: array<f32>;
-@group(0) @binding(3) var<uniform> p: P;
+// [row_max, 1/sum(exp(x - row_max))] per row. The backward pass needs the same
+// two numbers to build the softmax gradient; writing them here means it does not
+// have to read the whole logit block a second time.
+@group(0) @binding(3) var<storage, read_write> row_stats: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
 var<workgroup> sh: array<f32, 256>;
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
@@ -929,6 +933,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg:
     if (c == 0u) {
         // log-sum-exp minus the target logit: the per-row cross-entropy.
         row_loss[row] = log(sh[0]) + row_max - logits[base + targets[row]];
+        row_stats[row * 2u] = row_max;
+        row_stats[row * 2u + 1u] = 1.0 / sh[0];
     }
 }
 "#;
@@ -1198,7 +1204,7 @@ impl TrainOps {
                 "loss_rows",
                 LOSS_ROWS,
                 "main",
-                &[true, true, false],
+                &[true, true, false, false],
                 true,
             ),
             loss_mean: kernel(
@@ -1223,15 +1229,18 @@ impl TrainOps {
 
     /// Mean cross-entropy of a `[batch, vocab]` logit block into `loss[0]`.
     ///
-    /// `row_loss` is scratch of `batch` floats. The training loop reads `loss`
-    /// with `GpuModel::read_scalar`, so a step no longer copies every logit back
-    /// to the host to compute the number it logs.
+    /// `row_loss` is scratch of `batch` floats and `row_stats` is scratch of
+    /// `batch * 2` floats holding `[row_max, 1/sum(exp)]` for the backward pass,
+    /// which reuses them instead of reading the logits again. The training loop
+    /// reads `loss` with `GpuModel::read_scalar`, so a step no longer copies
+    /// every logit back to the host to compute the number it logs.
     pub fn loss_value(
         &self,
         enc: &mut wgpu::CommandEncoder,
         logits: &GpuBuffer,
         targets: &GpuBuffer,
         row_loss: &GpuBuffer,
+        row_stats: &GpuBuffer,
         loss: &GpuBuffer,
         batch: u32,
         vocab: u32,
@@ -1239,7 +1248,7 @@ impl TrainOps {
         self.dispatch(
             &self.loss_rows,
             enc,
-            &[logits, targets, row_loss],
+            &[logits, targets, row_loss, row_stats],
             &params_loss_rows(vocab, batch),
             batch * vocab,
             (batch, 1, 1),
