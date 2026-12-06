@@ -1096,33 +1096,62 @@ impl Gemma4Config {
         }
     }
 
-    /// Qwen 4.0 35B A3B MoE config.
+    /// Qwen 4.0 35B A3B ("qwen4exp") config.
     ///
-    /// Qwen4-35B-A3B is a mixture-of-experts model with 256 experts,
-    /// 8 active experts per token plus a shared expert. 35B total params
-    /// with ~3B active per token. Requires ~44 GB of disk for the IQ2_XS
-    /// quant plus ngram table on CPU.
+    /// Dimensions are taken from the real GGUF metadata
+    /// (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS.gguf`):
+    ///   qwen4exp.embedding_length          = 2048
+    ///   qwen4exp.block_count               = 41
+    ///   qwen4exp.attention.head_count      = 16
+    ///   qwen4exp.attention.head_count_kv   = 2
+    ///   qwen4exp.expert_count              = 256
+    ///   qwen4exp.expert_feed_forward_length = 512
+    ///   qwen4exp.expert_used_count         = 8
+    ///   qwen4exp.embedding_length_per_layer_input = 128 (PLE)
+    ///   qwen4exp.context_length            = 1048576
+    ///   qwen4exp.ssm.*                     = Gated DeltaNet (inner=4096, state=128)
+    ///   qwen4exp.nextn_predict_layers      = 1 (MTP)
+    ///
+    /// The block layout is a Qwen3-Next-style hybrid: three linear-attention
+    /// (SSM / Gated DeltaNet) layers followed by one full-attention layer,
+    /// repeating.  Full-attention layers are 3,7,11,...,39,40.
+    ///
+    /// NOTE: the standard transformer path in this crate does not yet model
+    /// the SSM (Gated DeltaNet) linear-attention layers, the per-layer-
+    /// embedding (PLE) hash tables, hyper-connections, or the MTP head.  This
+    /// preset captures the dense/attention/MoE dimensions so that loading and
+    /// shape inference are correct; a faithful forward pass needs the work in
+    /// `docs/qwen4-integration-plan.md` phase 2.
     pub fn qwen4_35b_a3b() -> Self {
+        // 41 blocks: linear layers everywhere except the full-attention
+        // layers at indices 3,7,11,...,39 and the final block 40.
+        let num_layers = 41usize;
+        let mut layer_types = vec!["linear_attention".to_string(); num_layers];
+        for i in (3..num_layers - 1).step_by(4) {
+            layer_types[i] = "full_attention".to_string();
+        }
+        layer_types[num_layers - 1] = "full_attention".to_string();
+
         Self {
-            hidden_dim: 5120,
-            num_layers: 60,
-            num_heads: 40,
-            num_kv_heads: 40,
+            hidden_dim: 2048,
+            num_layers,
+            num_heads: 16,
+            num_kv_heads: 2,
             head_dim: 128,
-            intermediate_dim: 20480,
+            intermediate_dim: 512,
             num_experts: 256,
             top_k: 8,
-            vocab_size: 151654,
-            max_position_embeddings: 131072,
-            sliding_window: 4096,
-            moe_layers: vec![],
-            hidden_size_per_layer_input: None,
+            vocab_size: 248320,
+            max_position_embeddings: 1048576,
+            sliding_window: 0,
+            moe_layers: (0..num_layers).collect(),
+            hidden_size_per_layer_input: Some(128),
             final_logit_softcapping: None,
-            layer_types: vec![],
-            global_head_dim: 256,
-            rope_theta_sliding: 10000.0,
-            rope_theta_full: 1000000.0,
-            partial_rotary_factor_full: 0.25,
+            layer_types,
+            global_head_dim: 128,
+            rope_theta_sliding: 10000000.0,
+            rope_theta_full: 10000000.0,
+            partial_rotary_factor_full: 0.5,
             num_kv_shared_layers: 0,
         }
     }

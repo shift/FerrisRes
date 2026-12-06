@@ -1,92 +1,109 @@
 # Qwen4-35B-A3B Integration Plan for FerrisRes
 
-Status: **In Progress** (config preset + architecture detection landed on `feat/qwen4-ferrisres`)
+Status: **Scaffolding landed** on `feat/qwen4-ferrisres` (config preset, architecture
+detection, GGUF name map, loader wiring). **Faithful inference not yet implemented.**
 
 ## Goal
 
 Load Qwen4-35B-A3B GGUF (llama.cpp-converted, e.g. `Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS.gguf`)
 in FerrisRes and generate text via the `infer --model-path <gguf> --config qwen4-35b-a3b` CLI path.
 
-The model is a hybrid (Qwen4) architecture:
-- Mixture of Experts (MoE): 256 experts, 8 active + 1 shared per token
-- Fused QKV+gate projection: `blk.N.attn_qkv_gate.weight`
-- Expert FFN weights: `blk.N.ffn_*_exps` (per-expert) and `blk.N.ffn_*_shexp` (shared)
-- Router gate: `blk.N.ffn_gate_inp.weight`, `blk.N.ffn_gate_inp_shexp.weight`
-- Hyper-connections: `blk.N.hc_*`
-- State Space Model (SSM): `blk.N.ssm_*`
-- Per-Layer Embeddings (PLE): `blk.N.ple_*`
-- Embedding: `token_embd.weight`, `per_layer_token_embd.weight`
-- Output head: `output.weight`, `output_hc_up/down`
+## Real architecture (from GGUF metadata)
 
-## Architecture detection (done)
+Inspected with `gguf_ls.py` against the actual file (`general.architecture = "qwen4exp"`):
 
-GGUF metadata `general.architecture = "qwen4exp"` is now recognized in
-`src/model/dispatcher.rs` (mapped to the Standard architecture path, so the
-existing `AnyModel`/`StandardTransformerModel` pipeline can drive the load).
+| Key | Value |
+|---|---|
+| embedding_length (hidden_dim) | 2048 |
+| block_count (layers) | 41 |
+| attention.head_count | 16 |
+| attention.head_count_kv | 2 (8:1 GQA) |
+| expert_count | 256 |
+| expert_feed_forward_length | 512 |
+| expert_shared_feed_forward_length | 512 |
+| expert_used_count (top_k) | 8 |
+| embedding_length_per_layer_input (PLE) | 128 |
+| context_length | 1048576 |
+| ssm.inner_size / state_size / conv_kernel / group_count / time_step_rank | 4096 / 128 / 4 / 16 / 32 |
+| nextn_predict_layers (MTP) | 1 |
+| rope.dimension_count / freq_base | 64 / 10000000.0 |
+| vocab (token_embd shape) | ~248320 |
 
-## Current state in the worktree
+This is a **Qwen3-Next-style hybrid**, not a plain transformer:
 
-- `Gemma4Config::qwen4_35b_a3b()` added (hidden_dim=5120, 60 layers, 40 heads,
-  num_experts=256, top_k=8, vocab=151654, ctx=131072)
-- CLI accepts `--config qwen4-35b-a3b`
-- Test added for Qwen4 tensor name pattern detection
+- **41 blocks** arranged as *three linear-attention (SSM / Gated DeltaNet) layers
+  followed by one full-attention layer*, repeating.  Full-attention blocks are
+  3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40 (11 total); the other 30 are linear.
+- **MoE**: 256 experts of FFN width 512, top-8 + 1 shared expert per layer.
+- **PLE**: 128-dim per-layer embeddings with hashed vocab tables
+  (`ple.head_vocab_sizes`).
+- **Hyper-connections** (`hc_attn_*`, `hc_ffn_*`, `output_hc_*`).
+- **MTP** (`nextn`) head with 1 predicted layer for speculative decoding.
+- **Partial multi-section RoPE** (64 of 128 dims rotated; sections 11/11/10/0).
 
-## Remaining work (phases)
+### Tensor names (observed)
 
-### Phase 1: Qwen4 GGUF name mapping
-
-Add `qwen4_name_map()` to `src/model/gguf.rs` (parallel to
-`standard_name_map()`), mapping Qwen4 GGUF names to canonical
-HuggingFace-style names expected by `MappedGemma4Model::from_raw_weights`.
-
-Key mappings:
-
-| GGUF tensor | Target | Notes |
+| Tensor | Shape (GGUF, ne order) | Meaning |
 |---|---|---|
-| `token_embd.weight` | `embedding.weight` | |
-| `per_layer_token_embd.weight` | PLE embed per layer | |
-| `output.weight` | `lm_head.weight` | |
-| `output_hc_norm.weight` | `final_norm.weight` | |
-| `blk.N.attn_qkv_gate.weight` | split → `q_proj`/`k_proj`/`v_proj`/`gate` | fused QKV+gate; must split along output dims |
-| `blk.N.ffn_gate_inp.weight` | `ff_gate` | router input gate |
-| `blk.N.ffn_up_exps.weight` | expert up weights | MoE |
-| `blk.N.ffn_down_exps.weight` | expert down weights | MoE |
-| `blk.N.hc_attn_norm.weight` | `input_layernorm` / `post_attention_layernorm` | |
-| `blk.N.ssm_*`, `blk.N.ple_*` | custom | not representable in current layer struct |
+| `token_embd.weight` | [2048, ~248320] | token embedding |
+| `per_layer_token_embd.weight` | [128, 160003584] | PLE hashed table |
+| `output.weight` | [2048, ~248320] | LM head (tied?) |
+| `output_hc_norm.weight` | [8192] | final hyper-connection norm |
+| `output_hc_up/down.weight` | [256, 8192] / [8192, 256] | LM hyper-connection up/down |
+| `blk.N.attn_qkv_gate.weight` | [2048, 12288] | linear layer fused QKV gate |
+| `blk.N.attn_q.weight` | [2048, 8192] | full-attention Q (heads*dim = 8192) |
+| `blk.N.attn_k.weight` | [2048, 512] | full-attention K (2 kv heads) |
+| `blk.N.attn_output.weight` | [4096, 2048] | full-attention output |
+| `blk.N.ssm_out.weight` | [4096, 2048] | SSM output projection |
+| `blk.N.ssm_conv1d.weight` | [4, 8192] | SSM depthwise conv |
+| `blk.N.ssm_beta_alpha.weight` | [2048, 64] | SSM beta/alpha |
+| `blk.N.ssm_norm.weight` | [128] | SSM state norm |
+| `blk.N.ssm_a` | [32] | SSM time-step rank params |
+| `blk.N.indexer.{q,k}_proj.weight` | [2048, 128]/[2048, 128] | indexer attention (full layers) |
+| `blk.N.ffn_gate_exps.weight` | [2048, 512, 256] | expert gate (per expert) |
+| `blk.N.ffn_up_exps.weight` | [2048, 512, 256] | expert up |
+| `blk.N.ffn_down_exps.weight` | [512, 2048, 256] | expert down |
+| `blk.N.ffn_gate_shexp.weight` | [2048, 512] | shared expert gate |
+| `blk.N.ffn_up_shexp.weight` | [512, 2048] | shared expert up |
+| `blk.N.ffn_down_shexp.weight` | [512, 2048] | shared expert down |
+| `blk.N.ffn_gate_inp.weight` | [2048, 256] | MoE router |
+| `blk.N.ffn_gate_inp_shexp.weight` | [2048] | shared-expert router bias |
+| `blk.N.hc_*` | various | hyper-connection weights |
+| `blk.N.ple_*` | various | per-layer-embedding conv/key/value/norm |
 
-The fused QKV split cannot be done with a pure string map; the loader must
-split the tensor data per layer.
+## What is landed
 
-### Phase 2: Qwen4 model layer
+- `Gemma4Config::qwen4_35b_a3b()` updated with real dims (2048/41/16/2/256/8/128),
+  41-entry `layer_types` (linear vs full), PLE dim 128, 1M context.
+- `qwen4_name_map()` maps the dense/attention/MoE/PLE/SSM/HC names.
+- `ArchitectureDetector` recognizes `qwen4exp` (→ Standard path).
+- CLI `--config qwen4-35b-a3b` wired in infer/distill/serve.
+- `load_gemma4_model_gguf` selects `qwen4_name_map()` when `architecture == "qwen4exp"`.
 
-Implement `Qwen4Layer` (or extend `Gemma4Layer`) that consumes the mapped
-weights and supports:
-1. **Fused QKV gate** → three separate Q/K/V projections (with GQA: k/v heads = num_kv_heads)
-2. **MoE** → 256 experts, top-8 routing + shared expert (see `CpuMoELayer`
-   in `gemma_mapper.rs` as reference; also `src/model/cpu_moe.rs`)
-3. **SSM state space model** per layer
-4. **PLE per-layer embeddings**
-5. **Hyper-connections** (`hc_*`: attn/ffn up/down/norm)
+## Remaining work (big)
 
-### Phase 3: Weight loading
+A faithful forward pass is a multi-phase project because of the hybrid design:
 
-Modify `load_gemma4_model_gguf` (in `src/model/gemma_mapper.rs`) to:
-1. Detect Qwen4 (architecture == "qwen4exp")
-2. Use `qwen4_name_map()` + Qwen4-specific tensor assembly (fused split,
-   expert selection, SSM, PLE, hc)
-3. Build the model with `qwen4_35b_a3b()` config
+1. **Fused QKV split** — linear layers store `attn_qkv_gate` [2048, 12288];
+   full layers store separate `attn_q` (2048, 8192), `attn_k` (2048, 512),
+   `attn_output` (4096, 2048).  The loader must branch per `layer_types`.
+2. **Gated DeltaNet SSM** — implement `ssm_out/conv1d/beta_alpha/a/norm` linear
+   attention (the 30 linear layers).  This is the biggest missing piece.
+3. **MoE routing** — 256 experts, top-8 + shared expert; expert weights are
+   3-D tensors [hidden, inter, 256] that must be sliced per selected expert.
+4. **PLE** — `per_layer_token_embd` hashed table + `ple_*` per-layer conv/key/value.
+5. **Hyper-connections** — `hc_attn_up/down_inject/norm`, `hc_ffn_*`, `output_hc_*`.
+6. **MTP / nextn** — speculative head (can be deferred; llama.cpp MTP is slower on CPU anyway).
+7. **Multi-section partial RoPE** — 64 dims, sections 11/11/10/0.
 
-### Phase 4: Verification
+## Verification
 
-- `cargo check -p ferrisres` (or `cargo check --bin ferrisres`)
-- Unit tests for each mapping rule
-- Load a real GGUF from `/home/shift/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS.gguf`
-  (available on gw) and run `infer --prompt "Hello" --model-path <gguf> --config qwen4-35b-a3b --model-format gguf`
+- `cargo check` on the worktree (background job in progress).
+- Later: load the real GGUF via
+  `infer --model-path <gguf> --config qwen4-35b-a3b --model-format gguf`.
 
 ## Notes
 
-- Qwen4 also has vision (mmproj-Qwen4-...-F16.gguf) and MTP; those are
-  separate features (see `src/model/vision.rs`, speculative spec flags).
-- For now the Standard path will load only the dense parts (embedding,
-  output, norms) if the rest is unsupported; the plan above defines the
-  full path.
+- Vision (`mmproj-Qwen4-35B-A3B-F16.gguf`) and MTP (`mtp-Qwen4-35B-A3B-...`) are
+  separate features.
+- On the i5-8400T CPU host the IQ2_XS/IQ2_XXS quant runs ~13.35 pp128 / 3.98 tg16 t/s.
