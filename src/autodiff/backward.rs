@@ -774,7 +774,7 @@ impl BackwardPass {
                         NodeKind::RmsNormNoScale { .. } => "rmsnorm",
                         NodeKind::MulBroadcast { .. } => "mul_broadcast",
                         NodeKind::Add { .. } => "add",
-                        NodeKind::Rope { .. } => "rope",
+                        NodeKind::Rope { .. } | NodeKind::RopeReindexed { .. } => "rope",
                         NodeKind::GqaExpand { .. } => "gqa",
                         NodeKind::SiluMul { .. } => "silu",
                         NodeKind::LayerScale { .. } => "layer_scale",
@@ -1721,6 +1721,32 @@ impl BackwardPass {
                 )?;
             }
 
+            NodeKind::RopeReindexed {
+                seq,
+                heads,
+                head_dim,
+                theta,
+                block_size,
+                anchor_stride,
+                pos_mode,
+            } => {
+                let input_id = inputs[0];
+                let (dx, dx_size) = Self::node_grad_info(graph, output_id)?;
+                let (dout, dout_size) = Self::node_grad_info(graph, input_id)?;
+                self.ops.rirope_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dx, dx_size),
+                    &GpuBuffer::from_existing(dout, dout_size),
+                    *seq,
+                    *heads,
+                    *head_dim,
+                    *block_size,
+                    *anchor_stride,
+                    *theta,
+                    *pos_mode,
+                )?;
+            }
+
             NodeKind::GqaExpand {
                 seq,
                 heads,
@@ -1746,6 +1772,7 @@ impl BackwardPass {
                 heads,
                 head_dim,
                 scale,
+                block_size,
             } => {
                 let (q_id, k_id, v_id) = (inputs[0], inputs[1], inputs[2]);
                 let (dout, dout_size) = Self::node_grad_info(graph, output_id)?;
@@ -1768,7 +1795,7 @@ impl BackwardPass {
                 let ds =
                     GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_ds"))?;
 
-                self.ops.attention_backward(
+                self.ops.attention_backward_block(
                     encoder,
                     &GpuBuffer::from_existing(dout, dout_size),
                     &GpuBuffer::from_existing(q, q_size),
@@ -1783,6 +1810,7 @@ impl BackwardPass {
                     *heads,
                     *head_dim,
                     *scale,
+                    *block_size,
                 )?;
             }
 

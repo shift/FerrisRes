@@ -29,10 +29,11 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
-    if options.rirope_block_size.is_some() {
+    if options.rirope_block_size.is_some() && options.resume.is_some() {
         return Err(FerrisResError::Unsupported(
-            "--rirope-block-size is not implemented on the GPU training path\n\
-             yet; use --device cpu until the reindexing kernels land"
+            "--rirope-block-size cannot be combined with --resume: position\n\
+             reindexing must be native from the first training step; start a\n\
+             fresh run or continue the checkpoint as-is"
                 .to_string(),
         ));
     }
@@ -113,6 +114,18 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 // Same seed derivation as the CPU training loop, so a GPU run
                 // initializes the MTP projection identically to a CPU run.
                 cpu_model.set_mtp(weight, options.seed ^ 0x4D5450_5F48_4541);
+            }
+            if let Some(block_size) = options.rirope_block_size {
+                // RiRoPE reindexing is part of the model: set it before the
+                // parameter upload so the GPU path starts from the same spec
+                // the CPU trainer would use.
+                cpu_model.set_rope_reindex(Some(
+                    crate::training::rirope::RopeReindexSpec {
+                        kind: crate::training::rirope::ReindexKind::BlockLocal,
+                        block_size,
+                        anchor_stride: options.rirope_anchor_stride,
+                    },
+                ));
             }
             let model = GpuModel::from_f32_model_with_precision(
                 std::sync::Arc::clone(&device),

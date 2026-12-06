@@ -91,6 +91,17 @@ pub enum NodeKind {
         theta: f32,
         offset: u32,
     },
+    /// RiRoPE rotation: per-token reindexed positions instead of the absolute
+    /// token index. `pos_mode` 0 = query `(t/B)*S + t%B`, 1 = key `t%B`.
+    RopeReindexed {
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        theta: f32,
+        block_size: u32,
+        anchor_stride: u32,
+        pos_mode: u32,
+    },
     /// Expand grouped-query KV (`num_kv_heads < num_heads`) by repeating each
     /// KV head for its query group. Backward sums over the group.
     GqaExpand {
@@ -110,6 +121,9 @@ pub enum NodeKind {
         heads: u32,
         head_dim: u32,
         scale: f32,
+        /// 0 = plain causal; >0 = block-local (RiRoPE): query `t` only sees
+        /// keys in its own block of `block_size` tokens.
+        block_size: u32,
     },
     /// Embedding lookup with the table as an input, so the scatter-add
     /// backward accumulates into the table's gradient.
@@ -937,6 +951,35 @@ impl ComputationGraph {
         )
     }
 
+    /// Record a RiRoPE rotation node (reindexed per-token positions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_rope_reindexed(
+        &mut self,
+        input_id: NodeId,
+        output_buf: GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        theta: f32,
+        block_size: u32,
+        anchor_stride: u32,
+        pos_mode: u32,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RopeReindexed {
+                seq,
+                heads,
+                head_dim,
+                theta,
+                block_size,
+                anchor_stride,
+                pos_mode,
+            },
+            vec![input_id],
+            output_buf,
+        )
+    }
+
     pub fn record_gqa_expand(
         &mut self,
         input_id: NodeId,
@@ -969,12 +1012,33 @@ impl ComputationGraph {
         head_dim: u32,
         scale: f32,
     ) -> Result<NodeId> {
+        self.record_attention_block(
+            q_id, k_id, v_id, output_buf, seq, heads, head_dim, scale, 0,
+        )
+    }
+
+    /// Record attention with an optional block-local mask (`block_size > 0`,
+    /// RiRoPE). `block_size == 0` is plain causal attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_attention_block(
+        &mut self,
+        q_id: NodeId,
+        k_id: NodeId,
+        v_id: NodeId,
+        output_buf: GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<NodeId> {
         self.record_op(
             NodeKind::Attention {
                 seq,
                 heads,
                 head_dim,
                 scale,
+                block_size,
             },
             vec![q_id, k_id, v_id],
             output_buf,

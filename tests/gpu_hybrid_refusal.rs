@@ -123,29 +123,11 @@ fn a_refused_hybrid_gpu_run_writes_no_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The GPU training path does not implement RiRoPE reindexing yet; a run
-/// that asks for it must refuse by name before touching a device or writing
-/// a checkpoint.
-#[test]
-fn gpu_training_refuses_rirope_by_name() {
-    let dir = temp_dir("rirope-refusal");
-    let output = dir.join("rirope.bin");
-    let mut options = options(output.clone(), AttentionPattern::Full);
-    options.rirope_block_size = Some(8);
-
-    let error = pollster::block_on(gpu_train_loop::run(&options, &tokens()))
-        .expect_err("a RiRoPE GPU run must refuse before doing anything");
-    assert!(
-        error.to_string().contains("--rirope-block-size"),
-        "the run error must name the flag, got: {error}"
-    );
-    assert!(
-        !output.exists(),
-        "a refused RiRoPE run must not write a checkpoint at {}",
-        output.display()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
+// RiRoPE reindexing is implemented on the GPU training path (parity gate:
+// `rirope_model_matches_cpu_forward_backward_and_step` in
+// gpu_train_parity.rs). The from-scratch GPU run sets the spec on the CPU
+// model before upload, so the GPU path starts from the same plan the CPU
+// trainer would build.
 
 // The MTP module is implemented on the GPU training path (parity gate:
 // `mtp_model_matches_cpu_forward_backward_and_step` in gpu_train_parity.rs).

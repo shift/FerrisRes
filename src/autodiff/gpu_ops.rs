@@ -385,6 +385,67 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+/// RiRoPE forward: rotate with per-token reindexed positions instead of the
+/// absolute token index. `pos_mode` 0 = query position
+/// `(t/block)*stride + t%block`, 1 = key position `t%block` (the key's rank
+/// within its own block's selection set).
+const RIROPE_FWD: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, block_size: u32, anchor_stride: u32, theta: f32, pos_mode: u32, grid_x: u32 }
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let half = p.head_dim / 2u;
+    let total = p.seq * p.heads * half;
+    let i = (wid.y * p.grid_x + wid.x) * 64u + lid.x;
+    if (i >= total) { return; }
+    let d = i % half;
+    let rest = i / half;
+    let h = rest % p.heads;
+    let t = rest / p.heads;
+    let base = (t * p.heads + h) * p.head_dim;
+    let pos = select(f32(t % p.block_size), f32((t / p.block_size) * p.anchor_stride + t % p.block_size), p.pos_mode == 0u);
+    let freq = pow(p.theta, -2.0 * f32(d) / f32(p.head_dim));
+    let angle = pos * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+    let a = x[base + d];
+    let b = x[base + d + half];
+    out[base + d] = a * c - b * s;
+    out[base + d + half] = b * c + a * s;
+}
+"#;
+
+/// RiRoPE backward: transpose rotation at the same reindexed positions.
+const RIROPE_BWD: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, block_size: u32, anchor_stride: u32, theta: f32, pos_mode: u32, grid_x: u32 }
+@group(0) @binding(0) var<storage, read> dx: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dout: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let half = p.head_dim / 2u;
+    let total = p.seq * p.heads * half;
+    let i = (wid.y * p.grid_x + wid.x) * 64u + lid.x;
+    if (i >= total) { return; }
+    let d = i % half;
+    let rest = i / half;
+    let h = rest % p.heads;
+    let t = rest / p.heads;
+    let base = (t * p.heads + h) * p.head_dim;
+    let pos = select(f32(t % p.block_size), f32((t / p.block_size) * p.anchor_stride + t % p.block_size), p.pos_mode == 0u);
+    let freq = pow(p.theta, -2.0 * f32(d) / f32(p.head_dim));
+    let angle = pos * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+    let da = dx[base + d];
+    let db = dx[base + d + half];
+    dout[base + d] = dout[base + d] + da * c + db * s;
+    dout[base + d + half] = dout[base + d + half] - da * s + db * c;
+}
+"#;
+
 const GQA_EXPAND_FWD: &str = r#"
 struct P { seq: u32, heads: u32, kv_heads: u32, head_dim: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<storage, read> kv: array<f32>;
@@ -430,7 +491,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#;
 
 const ATTENTION_FWD: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> k: array<f32>;
 @group(0) @binding(2) var<storage, read> v: array<f32>;
@@ -455,14 +516,17 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let base = (t * p.heads + h) * p.head_dim;
 
     // Pass 1: online max and normaliser, one tile of 64 keys at a time.
+    // block_size > 0 restricts query t to the keys of its own block (RiRoPE
+    // block-local attention); 0 keeps plain causal attention bit-identical.
+    var k0 = 0u;
+    if (p.block_size > 0u) { k0 = (t / p.block_size) * p.block_size; }
     var m_run = -1.0e30;
     var s_run = 0.0;
-    var k0 = 0u;
     loop {
         if (k0 > t) { break; }
         let s = k0 + lane;
         var score = -1.0e30;
-        if (s <= t) {
+        if (allowed(s, t)) {
             let kb = (s * p.heads + h) * p.head_dim;
             var acc = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
@@ -479,7 +543,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let mt = red[0];
         workgroupBarrier();
         var e = 0.0;
-        if (s <= t) { e = exp(score - mt); }
+        if (allowed(s, t)) { e = exp(score - mt); }
         red[lane] = e;
         workgroupBarrier();
         stride = 32u;
@@ -509,11 +573,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let d0 = di * 64u + lane;
         var acc = 0.0;
         var j0 = 0u;
+        if (p.block_size > 0u) { j0 = (t / p.block_size) * p.block_size; }
         loop {
             if (j0 > t) { break; }
             let s = j0 + lane;
             var pv = 0.0;
-            if (s <= t) {
+            if (allowed(s, t)) {
                 let kb = (s * p.heads + h) * p.head_dim;
                 var dot = 0.0;
                 for (var d = 0u; d < dim; d = d + 1u) { dot = dot + q[base + d] * k[kb + d]; }
@@ -525,7 +590,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
                 // `s` ascends, the CPU reference's accumulation order.
                 for (var j = 0u; j < 64u; j = j + 1u) {
                     let key = j0 + j;
-                    if (key <= t) {
+                    if (allowed(key, t)) {
                         acc = acc + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
                     }
                 }
@@ -537,13 +602,19 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         di = di + 1u;
     }
 }
+
+fn allowed(s: u32, t: u32) -> bool {
+    if (s > t) { return false; }
+    if (p.block_size > 0u) { return (s / p.block_size) == (t / p.block_size); }
+    return true;
+}
 "#;
 
 // The backward pass recomputes the row instead of reading a stored score
 // matrix: same tile structure as the forward kernel, and it still writes the
 // probabilities and d(score) the dk/dv kernel transposes over.
 const ATTENTION_BWD_A: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -565,14 +636,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let base = (t * p.heads + h) * p.head_dim;
     let row = (h * p.seq + t) * p.seq;
 
+    var k0 = 0u;
+    if (p.block_size > 0u) { k0 = (t / p.block_size) * p.block_size; }
     var m_run = -1.0e30;
     var s_run = 0.0;
-    var k0 = 0u;
     loop {
         if (k0 > t) { break; }
         let s = k0 + lane;
         var score = -1.0e30;
-        if (s <= t) {
+        if (allowed(s, t)) {
             let kb = (s * p.heads + h) * p.head_dim;
             var acc = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
@@ -589,7 +661,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let mt = red[0];
         workgroupBarrier();
         var e = 0.0;
-        if (s <= t) { e = exp(score - mt); }
+        if (allowed(s, t)) { e = exp(score - mt); }
         red[lane] = e;
         workgroupBarrier();
         stride = 32u;
@@ -611,10 +683,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     // pass. weighted = sum_s p[s] * dp[s] accumulates while the keys go by.
     var weighted_run = 0.0;
     var j0 = 0u;
+    if (p.block_size > 0u) { j0 = (t / p.block_size) * p.block_size; }
     loop {
         if (j0 > t) { break; }
         let s = j0 + lane;
-        if (s <= t) {
+        if (allowed(s, t)) {
             let kb = (s * p.heads + h) * p.head_dim;
             var dot = 0.0;
             var dp = 0.0;
@@ -642,10 +715,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 
     // ds[s] = p[s] * (dp[s] - weighted), then dq from the finished row.
     var s0 = 0u;
+    if (p.block_size > 0u) { s0 = (t / p.block_size) * p.block_size; }
     loop {
         if (s0 > t) { break; }
         let s = s0 + lane;
-        if (s <= t) {
+        if (allowed(s, t)) {
             ds[row + s] = probs[row + s] * (ds[row + s] - w);
         }
         s0 = s0 + 64u;
@@ -655,16 +729,24 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     for (var d0 = lane; d0 < dim; d0 = d0 + 64u) {
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
-            let kb = (s * p.heads + h) * p.head_dim;
-            acc = acc + ds[row + s] * p.scale * k[kb + d0];
+            if (allowed(s, t)) {
+                let kb = (s * p.heads + h) * p.head_dim;
+                acc = acc + ds[row + s] * p.scale * k[kb + d0];
+            }
         }
         dq[base + d0] = dq[base + d0] + acc;
     }
 }
+
+fn allowed(s: u32, t: u32) -> bool {
+    if (s > t) { return false; }
+    if (p.block_size > 0u) { return (s / p.block_size) == (t / p.block_size); }
+    return true;
+}
 "#;
 
 const ATTENTION_BWD_B: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
 @group(0) @binding(2) var<storage, read> probs: array<f32>;
@@ -682,10 +764,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     // dk[s,h,d] and dv[s,h,d] only sum over t, so every lane owns a distinct
     // d. Chunking by 64 covers head_dim 128/256; the t order is unchanged and
     // each lane still writes its own element, so no atomics are involved.
+    var t_end = p.seq;
+    if (p.block_size > 0u) { t_end = min(p.seq, (s / p.block_size + 1u) * p.block_size); }
     for (var d = lane; d < p.head_dim; d = d + 64u) {
         var dk_acc = 0.0;
         var dv_acc = 0.0;
-        for (var t = s; t < p.seq; t = t + 1u) {
+        for (var t = s; t < t_end; t = t + 1u) {
             let tb = (t * p.heads + h) * p.head_dim;
             let row = (h * p.seq + t) * p.seq;
             dk_acc = dk_acc + ds[row + s] * p.scale * q[tb + d];
@@ -1027,6 +1111,8 @@ pub struct TrainOps {
     silu_mul_bwd: Kernel,
     rope_fwd: Kernel,
     rope_bwd: Kernel,
+    rirope_fwd: Kernel,
+    rirope_bwd: Kernel,
     gqa_fwd: Kernel,
     gqa_bwd: Kernel,
     attention_fwd: Kernel,
@@ -1117,6 +1203,8 @@ impl TrainOps {
             ),
             rope_fwd: kernel(d, "rope_fwd", ROPE_FWD, "main", &[true, false], true),
             rope_bwd: kernel(d, "rope_bwd", ROPE_BWD, "main", &[true, false], true),
+            rirope_fwd: kernel(d, "rirope_fwd", RIROPE_FWD, "main", &[true, false], true),
+            rirope_bwd: kernel(d, "rirope_bwd", RIROPE_BWD, "main", &[true, false], true),
             gqa_fwd: kernel(
                 d,
                 "gqa_expand_fwd",
@@ -1568,6 +1656,69 @@ impl TrainOps {
         self.dispatch(&self.rope_bwd, enc, &[dx, dout], &p, total, (gx, gy, 1))
     }
 
+    /// RiRoPE forward: rotate with reindexed per-token positions.
+    /// `pos_mode` 0 = query `(t/B)*S + t%B`, 1 = key `t%B`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rirope_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        anchor_stride: u32,
+        theta: f32,
+        pos_mode: u32,
+    ) -> Result<()> {
+        let total = seq * heads * (head_dim / 2);
+        let g = groups(total, 64);
+        let (gx, gy) = grid(g);
+        let p = params_rirope(
+            seq,
+            heads,
+            head_dim,
+            block_size,
+            anchor_stride,
+            theta,
+            pos_mode,
+            gx,
+        );
+        self.dispatch(&self.rirope_fwd, enc, &[x, out], &p, total, (gx, gy, 1))
+    }
+
+    /// RiRoPE backward: transpose rotation at the same reindexed positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rirope_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dx: &GpuBuffer,
+        dout: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        anchor_stride: u32,
+        theta: f32,
+        pos_mode: u32,
+    ) -> Result<()> {
+        let total = seq * heads * (head_dim / 2);
+        let g = groups(total, 64);
+        let (gx, gy) = grid(g);
+        let p = params_rirope(
+            seq,
+            heads,
+            head_dim,
+            block_size,
+            anchor_stride,
+            theta,
+            pos_mode,
+            gx,
+        );
+        self.dispatch(&self.rirope_bwd, enc, &[dx, dout], &p, total, (gx, gy, 1))
+    }
+
     pub fn gqa_expand_forward(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -1614,12 +1765,32 @@ impl TrainOps {
         head_dim: u32,
         scale: f32,
     ) -> Result<()> {
+        self.attention_forward_block(enc, q, k, v, out, seq, heads, head_dim, scale, 0)
+    }
+
+    /// Attention forward with an optional block-local mask: `block_size > 0`
+    /// restricts query `t` to keys in its own block of `block_size` tokens
+    /// (RiRoPE). `block_size == 0` is plain causal attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_forward_block(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<()> {
         if head_dim > 256 {
             return Err(crate::error::FerrisResError::Device(format!(
                 "attention head_dim {head_dim} exceeds the 256 accumulator slots"
             )));
         }
-        let p = params_attn(seq, heads, head_dim, scale);
+        let p = params_attn(seq, heads, head_dim, scale, block_size);
         let elements = seq * heads * head_dim;
         self.dispatch(
             &self.attention_fwd,
@@ -1656,12 +1827,38 @@ impl TrainOps {
         head_dim: u32,
         scale: f32,
     ) -> Result<()> {
+        self.attention_backward_block(
+            enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale, 0,
+        )
+    }
+
+    /// Attention backward with the optional block-local mask (see
+    /// [`TrainOps::attention_forward_block`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_backward_block(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        dq: &GpuBuffer,
+        dk: &GpuBuffer,
+        dv: &GpuBuffer,
+        probs: &GpuBuffer,
+        ds: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<()> {
         if head_dim == 0 {
             return Err(crate::error::FerrisResError::Device(
                 "attention head_dim must be non-zero".into(),
             ));
         }
-        let p = params_attn(seq, heads, head_dim, scale);
+        let p = params_attn(seq, heads, head_dim, scale, block_size);
         let elements = seq * heads * head_dim;
         self.dispatch(
             &self.attention_bwd_a,
@@ -2083,12 +2280,39 @@ fn params_gqa(seq: u32, heads: u32, kv_heads: u32, head_dim: u32, grid_x: u32) -
     .concat()
 }
 
-fn params_attn(seq: u32, heads: u32, head_dim: u32, scale: f32) -> Vec<u8> {
+fn params_attn(seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32) -> Vec<u8> {
     [
         seq.to_le_bytes(),
         heads.to_le_bytes(),
         head_dim.to_le_bytes(),
-        scale.to_le_bytes(),
+        scale.to_bits().to_le_bytes(),
+        block_size.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_rirope(
+    seq: u32,
+    heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    anchor_stride: u32,
+    theta: f32,
+    pos_mode: u32,
+    grid_x: u32,
+) -> Vec<u8> {
+    [
+        seq.to_le_bytes(),
+        heads.to_le_bytes(),
+        head_dim.to_le_bytes(),
+        block_size.to_le_bytes(),
+        anchor_stride.to_le_bytes(),
+        theta.to_bits().to_le_bytes(),
+        pos_mode.to_le_bytes(),
+        grid_x.to_le_bytes(),
     ]
     .concat()
 }

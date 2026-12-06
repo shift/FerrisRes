@@ -632,3 +632,103 @@ fn mtp_model_matches_cpu_forward_backward_and_step() {
         "layer_scalar differs by {scalar_worst} (conditioned by Adam eps)"
     );
 }
+
+/// RiRoPE parity: with block-local position reindexing active, the GPU graph
+/// (reindexed rope + block-local attention mask) must reproduce the CPU
+/// oracle's forward, gradients and Adam step. This is the gate that lets
+/// `--rirope-block-size` run on a GPU (the Kaggle T4 target).
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn rirope_model_matches_cpu_forward_backward_and_step() {
+    let cfg = config();
+    let seed = 1234u64;
+    let toks = tokens(cfg.vocab, cfg.max_seq, 99);
+    let (dev, queue) = device();
+
+    let mut cpu = F32Model::new_random(cfg, seed);
+    cpu.set_rope_reindex(Some(ferrisres::training::rirope::RopeReindexSpec {
+        kind: ferrisres::training::rirope::ReindexKind::BlockLocal,
+        block_size: 4,
+        anchor_stride: None,
+    }));
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+
+    // ---- forward ----
+    let (cpu_logits, cpu_cache) = cpu.forward(&toks);
+    let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    let gpu_logits = gpu
+        .read_logits(logits_node, cfg.max_seq * cfg.vocab)
+        .expect("read logits");
+
+    let logit_err = max_abs(&gpu_logits, &cpu_logits);
+    eprintln!("PARITY rirope logits max_abs={logit_err:.3e}");
+    assert!(logit_err < 1e-3, "logits differ by {logit_err}");
+
+    // The reindexing must actually change the attention: compare against a
+    // same-seed model *without* the spec (plain causal RoPE).
+    let mut plain = F32Model::new_random(cfg, seed);
+    let (plain_logits, _) = plain.forward(&toks);
+    let shift = max_abs(&cpu_logits, &plain_logits);
+    eprintln!("PARITY rirope vs plain-causal logits max_abs={shift:.3e}");
+    assert!(
+        shift > 1e-3,
+        "block-local reindexing did not change the logits — the mask is inert"
+    );
+
+    // ---- backward ----
+    let (_cpu_ce, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+    let cpu_grads = cpu.backward(&cpu_cache, &d_logits);
+    gpu.backward(loss_node).expect("gpu backward");
+
+    let cases: [(&str, &[f32]); 6] = [
+        ("embed", &cpu_grads.embed),
+        ("lm_head", &cpu_grads.lm_head),
+        ("layer0.q", &cpu_grads.layers[0].q),
+        ("layer0.k", &cpu_grads.layers[0].k),
+        ("layer1.gate", &cpu_grads.layers[1].gate),
+        ("layer0.o", &cpu_grads.layers[0].o),
+    ];
+    for (name, want) in cases {
+        let got = gpu.read_grad(name).expect("read grad");
+        assert_eq!(got.len(), want.len(), "grad {name} length mismatch");
+        let err = rel_err(&got, want);
+        let abs = max_abs(&got, want);
+        eprintln!("PARITY rirope grad {name} rel={err:.3e} abs={abs:.3e}");
+        assert!(err < 1e-2, "gradient {name} relative L2 error {err}");
+        assert!(abs < 1e-3, "gradient {name} absolute error {abs}");
+    }
+
+    // ---- one Adam step with the same lr ----
+    let lr = 0.01f32;
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let mut cpu_model = cpu.clone();
+    let mut adam = Adam::new(&cpu_model);
+    adam.step(&mut cpu_model, &cpu_grads, lr, b1, b2, eps);
+
+    gpu.accumulate_grads().expect("accumulate");
+    gpu.step_accumulated(lr, 1).expect("adam step");
+
+    let mut worst = 0.0f32;
+    let mut worst_name = String::new();
+    let mut scalar_worst = 0.0f32;
+    for (name, want) in cpu_model.tensors() {
+        let got = gpu.read_param(&name).expect("read param");
+        let err = max_abs(&got, want);
+        if name.ends_with("layer_scalar") {
+            scalar_worst = scalar_worst.max(err);
+            continue;
+        }
+        if err > worst {
+            worst = err;
+            worst_name = name.clone();
+        }
+    }
+    eprintln!("PARITY rirope post-step max_abs={worst:.3e} at {worst_name}");
+    eprintln!("PARITY rirope post-step layer_scalar max_abs={scalar_worst:.3e}");
+    assert!(worst < 1e-3, "parameter {worst_name} differs by {worst}");
+    assert!(
+        scalar_worst < 2e-3,
+        "layer_scalar differs by {scalar_worst} (conditioned by Adam eps)"
+    );
+}

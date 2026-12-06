@@ -202,6 +202,10 @@ pub struct GpuModel {
     /// *and* the `mtp.norm`/`mtp.proj` parameters were uploaded. The main LM
     /// loss always uses scale `1.0`, so this never changes the existing path.
     mtp_loss_weight: f32,
+    /// RiRoPE reindexing spec. `None` keeps the standard absolute-position
+    /// RoPE path bit-identical; `Some` switches q/k rotation to reindexed
+    /// per-token positions and restricts attention to block-local keys.
+    rirope: Option<crate::training::rirope::RopeReindexSpec>,
     pub adam: AdamOptimizer,
 }
 
@@ -474,6 +478,7 @@ impl GpuModel {
             // visit count, not on measured free memory.
             checkpoint_visits: model.config.visits >= 4,
             mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight).unwrap_or(0.0),
+            rirope: model.rope_reindex,
             adam,
         })
     }
@@ -842,50 +847,113 @@ impl GpuModel {
                 "k_normed",
             )?;
 
+            // RiRoPE: rotate q with `(t/B)*S + t%B` and k with `t%B` (the key's
+            // rank within its own block), then run block-local attention.
+            // Without a spec the absolute-position path is unchanged.
+            let (rope_block, rope_stride) = match self.rirope {
+                Some(spec) => (
+                    spec.block_size as u32,
+                    spec.anchor_stride.unwrap_or(spec.block_size) as u32,
+                ),
+                None => (0, 0),
+            };
+
             let q_rope = self.alloc(seq * q_dim, "q_rope")?;
-            self.ops.rope_forward(
-                enc,
-                &self.node_buf(q_normed),
-                &q_rope,
-                seq as u32,
-                heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
-            let q = self.graph.record_rope(
-                q_normed,
-                q_rope,
-                seq as u32,
-                heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
+            let q = if self.rirope.is_some() {
+                self.ops.rirope_forward(
+                    enc,
+                    &self.node_buf(q_normed),
+                    &q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    rope_block,
+                    rope_stride,
+                    cfg.rope_theta,
+                    0,
+                )?;
+                self.graph.record_rope_reindexed(
+                    q_normed,
+                    q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    rope_block,
+                    rope_stride,
+                    0,
+                )?
+            } else {
+                self.ops.rope_forward(
+                    enc,
+                    &self.node_buf(q_normed),
+                    &q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?;
+                self.graph.record_rope(
+                    q_normed,
+                    q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?
+            };
             if trace {
                 self.trace.insert(tag("q_rope"), q);
             }
 
             let k_rope = self.alloc(seq * kv_dim, "k_rope")?;
-            self.ops.rope_forward(
-                enc,
-                &self.node_buf(k_normed),
-                &k_rope,
-                seq as u32,
-                kv_heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
-            let k = self.graph.record_rope(
-                k_normed,
-                k_rope,
-                seq as u32,
-                kv_heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
+            let k = if self.rirope.is_some() {
+                self.ops.rirope_forward(
+                    enc,
+                    &self.node_buf(k_normed),
+                    &k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    rope_block,
+                    rope_stride,
+                    cfg.rope_theta,
+                    1,
+                )?;
+                self.graph.record_rope_reindexed(
+                    k_normed,
+                    k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    rope_block,
+                    rope_stride,
+                    1,
+                )?
+            } else {
+                self.ops.rope_forward(
+                    enc,
+                    &self.node_buf(k_normed),
+                    &k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?;
+                self.graph.record_rope(
+                    k_normed,
+                    k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?
+            };
             if trace {
                 self.trace.insert(tag("k_rope"), k);
             }
@@ -931,7 +999,7 @@ impl GpuModel {
             )?;
 
             let attn = self.alloc(seq * q_dim, "attn")?;
-            self.ops.attention_forward(
+            self.ops.attention_forward_block(
                 enc,
                 &self.node_buf(q),
                 &self.node_buf(k_exp),
@@ -941,8 +1009,9 @@ impl GpuModel {
                 heads as u32,
                 head_dim as u32,
                 1.0,
+                rope_block,
             )?;
-            let attn = self.graph.record_attention(
+            let attn = self.graph.record_attention_block(
                 q,
                 k_exp,
                 v_exp,
@@ -951,6 +1020,7 @@ impl GpuModel {
                 heads as u32,
                 head_dim as u32,
                 1.0,
+                rope_block,
             )?;
 
             if trace {
