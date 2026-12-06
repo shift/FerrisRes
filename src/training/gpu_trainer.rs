@@ -1302,6 +1302,24 @@ impl GpuModel {
             cfg.vocab as u32,
         )?;
 
+        // Record the loss the loop logs. `record_loss` only adds the tape entry;
+        // without this dispatch the loss node's buffer is never written, so a
+        // reader sees the zero the allocation starts with. `seq == 1` has no
+        // prediction, and the CPU loss is 0 there too.
+        if seq > 1 {
+            let rows = (seq - 1) as u32;
+            let row_loss = self.alloc(seq - 1, "loss_rows")?;
+            self.ops.loss_value(
+                &mut enc,
+                &self.node_buf(logits),
+                &self.node_buf(targets_id),
+                &row_loss,
+                &self.node_buf(loss),
+                rows,
+                cfg.vocab as u32,
+            )?;
+        }
+
         crate::compute::profile::resolve(&mut enc);
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
