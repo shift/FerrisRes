@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-fixture-ok",
+  "object": "chat.completion",
+  "created": 1764547200,
+  "model": "fixture-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Der Dativ steht nach der Präposition 'mit'. Sie sagen also: mit dem Kind. Das Nomen bekommt im Dativ die Endung -dem oder -der."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 38,
+    "total_tokens": 158
+  }
+}

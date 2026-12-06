@@ -77,6 +77,7 @@ last release — so retrieval, not recall, is the target.
 | source | licence | target | notes |
 |---|---|---:|---|
 | Glaive FC, xLAM, BFCL train | per card | 60M | real tool calls |
+| UltraCyber (`harness-hub/UltraCyber`, MIT, `d2027870`) | MIT | 4M | defensive patch and triage tasks; `training_admissible` rows only; no docker images or exploit payloads |
 | agentic-loop traces (redacted, reviewed) | internal | 40M | derived, never raw; self-generated rows in `self-generated-data.md` |
 | **soul corpus** — 30 authored soul templates, 500+ synthetic souls across the eight dimensions, 5–10 tasks per soul, one violation pair per adhering answer | CC0 | **20M** | no real user soul; unseen-soul eval matrix held out |
 | **child-safe corpus** — authored, parent-reviewed, plus a red-team set | CC0 | **5M** | no real minor data |

@@ -24,6 +24,7 @@ struct Params {
     epsilon: f32,
     bias_correction_m: f32,
     bias_correction_v: f32,
+    grad_scale: f32,
 }
 
 @group(0) @binding(0) var<storage, read> grad: array<f32>;
@@ -41,7 +42,9 @@ fn adam_update(
 ) {
     let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
     if (idx >= arrayLength(&grad)) { return; }
-    let g = grad[idx];
+    // A batch's gradients are summed by backward; its mean is applied here
+    // rather than in a separate pass that reads and rewrites every gradient.
+    let g = grad[idx] * p.grad_scale;
 
     let old_m = m[idx];
     let old_v = v[idx];
@@ -320,7 +323,7 @@ impl AdamOptimizer {
         numel: u32,
     ) -> Result<()> {
         let t = self.timestep.fetch_add(1, Ordering::SeqCst) + 1;
-        self.dispatch_at(encoder, name, param, grad, numel, t)
+        self.dispatch_at(encoder, name, param, grad, numel, t, 1.0)
     }
 
     /// One optimizer step over every parameter.
@@ -334,9 +337,21 @@ impl AdamOptimizer {
         encoder: &mut wgpu::CommandEncoder,
         items: &[(&str, &GpuBuffer, &GpuBuffer, u32)],
     ) -> Result<()> {
+        self.step_all_scaled(encoder, items, 1.0)
+    }
+
+    /// One optimizer step whose gradient is multiplied by `grad_scale` first.
+    /// The GPU trainer passes `1 / windows` so a batch is a mean, without a
+    /// separate pass that reads and rewrites every gradient buffer.
+    pub fn step_all_scaled(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        items: &[(&str, &GpuBuffer, &GpuBuffer, u32)],
+        grad_scale: f32,
+    ) -> Result<()> {
         let t = self.timestep.fetch_add(1, Ordering::SeqCst) + 1;
         for (name, param, grad, numel) in items {
-            self.dispatch_at(encoder, name, param, grad, *numel, t)?;
+            self.dispatch_at(encoder, name, param, grad, *numel, t, grad_scale)?;
         }
         Ok(())
     }
@@ -349,6 +364,7 @@ impl AdamOptimizer {
         grad: &GpuBuffer,
         numel: u32,
         t: u32,
+        grad_scale: f32,
     ) -> Result<()> {
         let bias_correction_m = 1.0 - self.beta1.powi(t as i32);
         let bias_correction_v = 1.0 - self.beta2.powi(t as i32);
@@ -378,6 +394,7 @@ impl AdamOptimizer {
             epsilon: self.epsilon,
             bias_correction_m,
             bias_correction_v,
+            grad_scale,
         };
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -492,6 +509,7 @@ struct AdamParams {
     epsilon: f32,
     bias_correction_m: f32,
     bias_correction_v: f32,
+    grad_scale: f32,
 }
 
 pub struct CrossEntropyLoss {
@@ -777,5 +795,5 @@ mod tests {
 // The WGSL structs above are passed through `set_immediates`, so their byte
 // size is a contract with the host. If a field is added to either struct the
 // WGSL declaration must change too, and these assertions fail the build.
-const _: () = assert!(std::mem::size_of::<AdamParams>() == 32);
+const _: () = assert!(std::mem::size_of::<AdamParams>() == 36);
 const _: () = assert!(std::mem::size_of::<LossParams>() == 16);

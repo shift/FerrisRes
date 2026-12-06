@@ -170,12 +170,15 @@ pub struct SpeculativeConfig {
     pub temperature: f32,
     /// Maximum number of speculation rounds before falling back.
     pub max_rounds: usize,
+    /// Sampling RNG seed. `Some` makes verification sampling reproducible.
+    pub seed: Option<u64>,
 }
 
 impl Default for SpeculativeConfig {
     fn default() -> Self {
         Self {
             draft_length: 5,
+            seed: None,
             temperature: 1.0,
             max_rounds: 100,
         }
@@ -227,6 +230,7 @@ impl SpeculativeEngine {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            seed: config.seed,
         };
         Self {
             config,

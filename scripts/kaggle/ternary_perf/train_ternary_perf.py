@@ -230,7 +230,7 @@ STATE["tokenizer"] = str(TOK)
 # --- the measurement -------------------------------------------------------
 
 TIMING_RE = re.compile(
-    r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) readback=([0-9.]+) ce=([0-9.]+) "
+    r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) (?:readback=([0-9.]+) ce=([0-9.]+) )?"
     r"bwd=([0-9.]+) acc=([0-9.]+) adam=([0-9.]+) reset=([0-9.]+) refresh=([0-9.]+) "
     r"\(read=([0-9.]+) quant=([0-9.]+) upload=([0-9.]+), (\d+) tensors, "
     r"(\d+)/(\d+) B(?:, device=(true|false) (\d+) B)?\) ckpt=([0-9.]+)"

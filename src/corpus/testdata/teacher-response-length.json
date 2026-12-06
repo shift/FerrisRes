@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-fixture-length",
+  "object": "chat.completion",
+  "created": 1764547200,
+  "model": "fixture-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Nach der Präposition 'mit' steht der Dativ. Sie schreiben also 'mit dem Kind' und nicht 'mit das Kind'. Ein zweites Beispiel zeigt dieselbe Regel: 'mit der Lehrerin'. Wenn Sie sich unsicher sind, prüfen Sie den Fall mit der Frage 'wem'"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 64,
+    "total_tokens": 184
+  }
+}

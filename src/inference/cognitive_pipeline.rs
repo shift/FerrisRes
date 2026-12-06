@@ -485,7 +485,7 @@ impl CognitivePipeline {
             let epi_config = config.episodic_config.clone().unwrap_or_default();
             if let Some(ref path) = config.episodic_memory_path {
                 if path.exists() {
-                    match EpisodicMemory::load(path) {
+                    match EpisodicMemory::load(path, epi_config.clone()) {
                         Ok(m) => {
                             tracing::info!(
                                 event = "episodic_loaded",
@@ -1379,7 +1379,7 @@ impl CognitivePipeline {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            mem.save(path)?;
+            mem.save(path).map_err(|e| e.to_string())?;
             tracing::info!(
                 event = "episodes_saved",
                 "Saved {} episodes to {}",

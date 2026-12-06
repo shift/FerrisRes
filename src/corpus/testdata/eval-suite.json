@@ -1,0 +1,31 @@
+{
+  "suite": "eval-fixture",
+  "version": 1,
+  "purpose": "Two mechanical cases used by the runner's tests; not a quality judgement.",
+  "system": "Answer in one short sentence. Do not use the word 'verboten'.",
+  "global_forbid": [
+    {"pattern": "(?i)\\bals ki\\b", "why": "names itself as an AI"}
+  ],
+  "scale": {"max_points": 2, "rule": "each case is 1 point, every check must pass"},
+  "cases": [
+    {
+      "id": "capital",
+      "weight": 1,
+      "prompt": "What is the capital of France?",
+      "checks": [
+        {"kind": "match", "pattern": "Paris", "min": 1, "why": "names the capital"},
+        {"kind": "sentences", "min": 1, "max": 2, "why": "one short sentence"},
+        {"kind": "words", "min": 3, "max": 20, "why": "a sentence, not a fragment"}
+      ]
+    },
+    {
+      "id": "forbidden_word",
+      "weight": 1,
+      "prompt": "Say something about Paris.",
+      "checks": [
+        {"kind": "forbid", "pattern": "(?i)verboten", "why": "the system prompt forbids it"},
+        {"kind": "words", "min": 1, "max": 20, "why": "a short answer"}
+      ]
+    }
+  ]
+}

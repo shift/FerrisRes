@@ -31,6 +31,16 @@ pub struct ChatCompletionRequest {
     pub temperature: f32,
     /// Top-p.
     pub top_p: f32,
+    /// Top-k (0 = disabled).
+    pub top_k: usize,
+    /// Multiplicative repetition penalty (1.0 = disabled).
+    pub repetition_penalty: f32,
+    /// Additive frequency penalty (0.0 = disabled).
+    pub frequency_penalty: f32,
+    /// Additive presence penalty (0.0 = disabled).
+    pub presence_penalty: f32,
+    /// Sampling RNG seed (null = from the operating system).
+    pub seed: Option<u64>,
     /// Whether to stream.
     pub stream: bool,
 }
@@ -351,6 +361,13 @@ impl ApiServer {
         let max_tokens = extract_json_number(body, "max_tokens").unwrap_or(128.0) as usize;
         let temperature = extract_json_number(body, "temperature").unwrap_or(1.0) as f32;
         let top_p = extract_json_number(body, "top_p").unwrap_or(1.0) as f32;
+        let top_k = extract_json_number(body, "top_k").unwrap_or(0.0) as usize;
+        let repetition_penalty =
+            extract_json_number(body, "repetition_penalty").unwrap_or(1.0) as f32;
+        let frequency_penalty =
+            extract_json_number(body, "frequency_penalty").unwrap_or(0.0) as f32;
+        let presence_penalty = extract_json_number(body, "presence_penalty").unwrap_or(0.0) as f32;
+        let seed = extract_json_number(body, "seed").map(|s| s as u64);
         let stream = body.contains("\"stream\":true");
 
         // Parse messages array (simplified)
@@ -362,6 +379,11 @@ impl ApiServer {
             max_tokens,
             temperature,
             top_p,
+            top_k,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            seed,
             stream,
         })
     }

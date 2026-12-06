@@ -82,6 +82,20 @@ pub struct TrainOptions {
     /// Ternary refresh path: quantise on the device (true, default) or read
     /// the master back and quantise on the host (false, the fallback).
     pub ternary_quantise_device: bool,
+    /// RiRoPE (arXiv 2611.37952): block size for native block-local position
+    /// reindexing during training. `None` (default) keeps absolute RoPE,
+    /// bit-identical to before. Must be set before training starts: the
+    /// model learns the reindexed phase geometry it will use at inference.
+    pub rirope_block_size: Option<usize>,
+    /// Anchor stride for block-local reindexing; `None` tiles blocks
+    /// contiguously.
+    pub rirope_anchor_stride: Option<usize>,
+    /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
+    /// auxiliary-loss weight. `None` (default) keeps the single-token head.
+    /// Must be set before training starts: the module trains alongside the
+    /// target model and cannot be added to a finished checkpoint. Only
+    /// supported at `Precision::F32` and on fresh runs (no resume).
+    pub mtp_loss_weight: Option<f32>,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -132,6 +146,15 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 
+    if options.rirope_block_size.is_some() && options.resume.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--rirope-block-size cannot be combined with --resume: position\n\
+             reindexing must be native from the first training step; start a\n\
+             fresh run or continue the checkpoint as-is"
+                .to_string(),
+        ));
+    }
+
     let (mut model, mut adam, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
             let (model, adam, step, checkpoint_precision, checkpoint_seed) = load_checkpoint(path)?;
@@ -160,11 +183,40 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             (model, adam, step, checkpoint_seed.unwrap_or(options.seed))
         }
         None => {
-            let model = F32Model::new_random(cfg, options.seed);
+            let mut model = F32Model::new_random(cfg, options.seed);
+            // RiRoPE: reindexing must be native, so the model learns the
+            // compressed phase geometry it will use at inference
+            // (arXiv 2611.37952). Inference-only reindexing of an
+            // absolutely-trained model costs up to 21.2 RULER points at 256K.
+            if let Some(block_size) = options.rirope_block_size {
+                model.set_rope_reindex(Some(crate::training::rirope::RopeReindexSpec {
+                    kind: crate::training::rirope::ReindexKind::BlockLocal,
+                    block_size,
+                    anchor_stride: options.rirope_anchor_stride,
+                }));
+            }
+            // DMTP: the auxiliary head must exist before the first step so it
+            // trains alongside the target model (arXiv 2611.37561).
+            if let Some(weight) = options.mtp_loss_weight {
+                model.set_mtp(weight, options.seed ^ 0x4D5450_5F48_4541);
+            }
             let adam = Adam::new(&model);
             (model, adam, 0, options.seed)
         }
     };
+    if options.mtp_loss_weight.is_some() && options.resume.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight cannot be combined with --resume: the MTP module\n\
+             must be present from the first training step; add it to a fresh run\n\
+             or continue the checkpoint as-is"
+                .to_string(),
+        ));
+    }
+    if options.mtp_loss_weight.is_some() && options.precision != Precision::F32 {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight currently requires --precision f32".to_string(),
+        ));
+    }
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
     if let Some(val) = &options.val_data {
@@ -201,6 +253,9 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         let mut ms_checkpoint = 0.0f64;
         let windows = sampler.windows_for_step(step);
         let mut grads = Gradients::zeros(&cfg);
+        if model.mtp.is_some() {
+            grads.init_mtp(cfg.hidden);
+        }
         let mut step_loss = 0.0f32;
         // The master weights stay full precision; the forward/backward pass
         // runs on the shipping-precision copy. Gradients computed there are
@@ -233,7 +288,13 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             ensure_finite_loss(step, loss)?;
             step_loss += loss;
             let t = std::time::Instant::now();
-            let gradients = compute_model.backward(&cache, &d_logits);
+            let gradients = if compute_model.mtp.is_some() {
+                let (_aux_loss, d_mtp) =
+                    compute_model.mtp_loss_and_dlogits(&cache, input, cfg.vocab);
+                compute_model.backward_with_mtp(&cache, &d_logits, &d_mtp)
+            } else {
+                compute_model.backward(&cache, &d_logits)
+            };
             ms_backward += t.elapsed().as_secs_f64() * 1e3;
             grads.accumulate(&gradients, 1.0 / options.batch_size as f32);
         }
@@ -1062,6 +1123,9 @@ mod schedule_tests {
             ternary_group_size: 64,
             ternary_refresh_every: 10,
             ternary_quantise_device: true,
+            rirope_block_size: None,
+            rirope_anchor_stride: None,
+            mtp_loss_weight: None,
         }
     }
 

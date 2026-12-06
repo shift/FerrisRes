@@ -29,6 +29,8 @@ pub mod paged_attention;
 pub mod pdf_ingestion;
 pub mod plan_cache;
 pub mod plan_executor;
+pub mod prefix_cache_wiring;
+pub mod prefix_kv_cache;
 pub mod proactive_controller;
 pub mod prompt_templates;
 pub mod rag;

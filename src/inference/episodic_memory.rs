@@ -108,6 +108,48 @@ impl Episode {
     }
 }
 
+/// Why a write was not admitted to retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RejectionReason {
+    /// The episode's importance was below the configured threshold.
+    BelowImportanceThreshold,
+}
+
+impl RejectionReason {
+    /// Stable name for logs and inspection output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RejectionReason::BelowImportanceThreshold => "below_importance_threshold",
+        }
+    }
+}
+
+impl std::fmt::Display for RejectionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A write that `store` refused to admit to retrieval.
+///
+/// The episode is retained so the decision can be inspected later. It is not
+/// part of `retrieve`, `len` or `stats`; this is an audit record, not memory
+/// that the model can recall.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RejectedWrite {
+    /// The episode whose write was rejected. It never received an id.
+    pub episode: Episode,
+    /// Why the write was rejected.
+    pub reason: RejectionReason,
+    /// The importance that failed the threshold.
+    pub importance: f32,
+    /// The threshold it failed.
+    pub threshold: f32,
+}
+
+/// Upper bound on retained rejected writes. The oldest is evicted first.
+pub const MAX_DEFERRED: usize = 256;
+
 /// Result of retrieving episodes from memory.
 #[derive(Debug, Clone)]
 pub struct RetrievedEpisode {
@@ -167,6 +209,11 @@ pub struct EpisodicMemory {
     total_stored: u64,
     /// Number of episodes that were compressed away.
     total_compressed: u64,
+    /// Writes that were rejected, oldest first, bounded by `MAX_DEFERRED`.
+    /// Inspection only: `retrieve` never sees these.
+    deferred: VecDeque<RejectedWrite>,
+    /// Cumulative number of rejected writes, including evicted ones.
+    total_rejected: u64,
 }
 
 impl EpisodicMemory {
@@ -179,13 +226,18 @@ impl EpisodicMemory {
             next_id: 1,
             total_stored: 0,
             total_compressed: 0,
+            deferred: VecDeque::new(),
+            total_rejected: 0,
         }
     }
 
     /// Store a new episode.
     ///
     /// Returns the episode ID, or None if the episode was below the importance
-    /// threshold.
+    /// threshold. A rejected write is not discarded: the episode, the reason
+    /// and the importance that failed are kept in the bounded deferred buffer
+    /// (see [`deferred`](Self::deferred)) and counted in
+    /// [`total_rejected`](Self::total_rejected).
     pub fn store(&mut self, mut episode: Episode) -> Option<u64> {
         // Compute importance if not already set
         if episode.importance == 0.0 {
@@ -194,10 +246,31 @@ impl EpisodicMemory {
 
         // Filter by importance
         if episode.importance < self.config.importance_threshold {
-            tracing::debug!(
+            let reason = RejectionReason::BelowImportanceThreshold;
+            let importance = episode.importance;
+            let threshold = self.config.importance_threshold;
+
+            // Retain the rejected write so the refusal is inspectable. The
+            // buffer is bounded: the oldest record is evicted first.
+            if self.deferred.len() >= MAX_DEFERRED {
+                self.deferred.pop_front();
+            }
+            self.deferred.push_back(RejectedWrite {
+                episode,
+                reason,
+                importance,
+                threshold,
+            });
+            self.total_rejected += 1;
+
+            tracing::warn!(
                 event = "episode_rejected",
-                importance = episode.importance,
-                "Episode below importance threshold"
+                reason = reason.as_str(),
+                importance,
+                threshold,
+                deferred_len = self.deferred.len(),
+                total_rejected = self.total_rejected,
+                "Episode below importance threshold; rejected write retained for inspection"
             );
             return None;
         }
@@ -549,6 +622,25 @@ impl EpisodicMemory {
         self.recent.is_empty() && self.persistent.is_empty()
     }
 
+    /// Rejected writes, oldest first, bounded by [`MAX_DEFERRED`].
+    ///
+    /// This is an inspection view. These episodes are not returned by
+    /// `retrieve`, do not count toward `len`, and are never compressed.
+    pub fn deferred(&self) -> &VecDeque<RejectedWrite> {
+        &self.deferred
+    }
+
+    /// Number of rejected writes currently retained in the deferred buffer.
+    pub fn deferred_len(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// Cumulative number of writes rejected, including records evicted from
+    /// the bounded deferred buffer.
+    pub fn total_rejected(&self) -> u64 {
+        self.total_rejected
+    }
+
     /// Check if we're near capacity and should compress.
     pub fn should_compress(&self) -> bool {
         self.len() > (self.config.max_episodes as f64 * 0.8) as usize
@@ -564,42 +656,84 @@ impl EpisodicMemory {
         }
     }
 
-    /// Save episodic memory to a JSON file.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let data = EpisodicMemoryData {
-            config: self.config.clone(),
+    /// Save episodic memory to a JSON file, atomically.
+    ///
+    /// The episodes are written to a sibling temporary file in the same
+    /// directory, flushed to disk, then renamed over `path`. A reader therefore
+    /// sees either the previous file or the complete new one, never a partial
+    /// write.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let stored = Stored {
             recent: self.recent.iter().cloned().collect(),
             persistent: self.persistent.clone(),
             next_id: self.next_id,
             total_stored: self.total_stored,
             total_compressed: self.total_compressed,
+            deferred: self.deferred.iter().cloned().collect(),
+            total_rejected: self.total_rejected,
         };
 
+        let json = serde_json::to_vec(&stored)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
 
-        let tmp_path = format!("{}.tmp", path.display());
-        let json = serde_json::to_string(&data).map_err(|e| format!("Serialize: {}", e))?;
-        std::fs::write(&tmp_path, &json).map_err(|e| format!("Write: {}", e))?;
-        std::fs::rename(&tmp_path, path).map_err(|e| format!("Rename: {}", e))?;
+        let tmp_path = sibling_temp_path(path);
+        let write = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
         Ok(())
     }
 
     /// Load episodic memory from a JSON file.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let json = std::fs::read_to_string(path).map_err(|e| format!("Read: {}", e))?;
-        let data: EpisodicMemoryData =
-            serde_json::from_str(&json).map_err(|e| format!("Deserialize: {}", e))?;
+    ///
+    /// A missing file is not an error: it yields an empty memory with the given
+    /// configuration, so a first run and a run after eviction behave alike.
+    /// `next_id` is kept ahead of every stored id so that a later `store` cannot
+    /// reuse an id from the loaded file.
+    pub fn load(path: &Path, config: EpisodicMemoryConfig) -> std::io::Result<Self> {
+        let reader = match std::fs::File::open(path) {
+            Ok(file) => std::io::BufReader::new(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new(config)),
+            Err(err) => return Err(err),
+        };
+        let stored: Stored = serde_json::from_reader(reader)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        let highest_id = stored
+            .recent
+            .iter()
+            .chain(stored.persistent.iter())
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0);
 
         Ok(Self {
-            config: data.config,
-            recent: data.recent.into_iter().collect(),
-            persistent: data.persistent,
-            next_id: data.next_id,
-            total_stored: data.total_stored,
-            total_compressed: data.total_compressed,
+            config,
+            recent: stored.recent.into_iter().collect(),
+            persistent: stored.persistent,
+            next_id: stored.next_id.max(highest_id.saturating_add(1)).max(1),
+            total_stored: stored.total_stored,
+            total_compressed: stored.total_compressed,
+            deferred: stored.deferred.into_iter().collect(),
+            total_rejected: stored.total_rejected,
         })
     }
 
@@ -630,15 +764,33 @@ impl EpisodicMemory {
     }
 }
 
-/// Serialization helper.
+/// On-disk form of an `EpisodicMemory`. The configuration is supplied by the
+/// caller of `load`, so it is not stored here. Fields added after the first
+/// on-disk format default, so an older file still loads.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct EpisodicMemoryData {
-    config: EpisodicMemoryConfig,
+struct Stored {
     recent: Vec<Episode>,
     persistent: Vec<Episode>,
     next_id: u64,
     total_stored: u64,
     total_compressed: u64,
+    #[serde(default)]
+    deferred: Vec<RejectedWrite>,
+    #[serde(default)]
+    total_rejected: u64,
+}
+
+/// Temporary path beside `path`, in the same directory so `rename` is atomic.
+fn sibling_temp_path(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "episodic.json".to_string());
+    let tmp = format!("{}.{}.tmp", name, std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp),
+        _ => std::path::PathBuf::from(tmp),
+    }
 }
 
 /// Statistics about episodic memory.
@@ -807,6 +959,104 @@ mod tests {
     }
 
     #[test]
+    fn store_never_discards_silently() {
+        let mut mem = EpisodicMemory::new(EpisodicMemoryConfig {
+            importance_threshold: 0.5,
+            ..Default::default()
+        });
+
+        let mut low = make_episode(0, "forgotten fact", 1.0, EpisodeOutcome::Success);
+        low.importance = 0.1;
+        let query = low.context_embedding.clone();
+
+        assert_eq!(mem.store(low), None, "below threshold is not admitted");
+        assert_eq!(mem.deferred_len(), 1, "the rejection is retained");
+        assert_eq!(mem.total_rejected(), 1, "the rejection is counted");
+
+        let record = mem.deferred().back().expect("a rejection record exists");
+        assert_eq!(record.episode.prompt, "forgotten fact");
+        assert_eq!(record.reason, RejectionReason::BelowImportanceThreshold);
+        assert!(
+            (record.importance - 0.1).abs() < 1e-6,
+            "the record carries the importance that failed, got {}",
+            record.importance
+        );
+        assert!(
+            record.importance < record.threshold,
+            "the record names the threshold it failed"
+        );
+
+        assert!(
+            mem.retrieve(&query, 5).is_empty(),
+            "a rejected write must not reach retrieval"
+        );
+        assert_eq!(mem.len(), 0, "a rejected write does not count as stored");
+        assert!(!mem.deferred().is_empty());
+    }
+
+    #[test]
+    fn deferred_writes_survive_save_and_load() {
+        let path = unique_temp_path("deferred");
+        let config = EpisodicMemoryConfig {
+            importance_threshold: 0.5,
+            ..Default::default()
+        };
+
+        let mut mem = EpisodicMemory::new(config.clone());
+        let mut low = make_episode(0, "rejected across restart", 1.0, EpisodeOutcome::Success);
+        low.importance = 0.05;
+        assert!(mem.store(low).is_none());
+        mem.save(&path).unwrap();
+
+        let loaded = EpisodicMemory::load(&path, config).unwrap();
+        assert_eq!(
+            loaded.deferred_len(),
+            1,
+            "the rejection survives the restart"
+        );
+        assert_eq!(loaded.total_rejected(), 1);
+
+        let record = loaded.deferred().back().expect("a rejection record exists");
+        assert_eq!(record.episode.prompt, "rejected across restart");
+        assert_eq!(record.reason, RejectionReason::BelowImportanceThreshold);
+        assert!((record.importance - 0.05).abs() < 1e-6);
+        assert_eq!(loaded.len(), 0, "the rejection is not a stored episode");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deferred_buffer_is_bounded() {
+        let mut mem = EpisodicMemory::new(EpisodicMemoryConfig {
+            importance_threshold: 0.5,
+            ..Default::default()
+        });
+
+        for i in 0..(MAX_DEFERRED + 5) {
+            let mut low = make_episode(
+                0,
+                &format!("rejected {}", i),
+                i as f32,
+                EpisodeOutcome::Success,
+            );
+            low.importance = 0.01;
+            assert!(mem.store(low).is_none());
+        }
+
+        assert_eq!(mem.deferred_len(), MAX_DEFERRED, "the buffer is capped");
+        assert_eq!(mem.total_rejected(), (MAX_DEFERRED + 5) as u64);
+        assert_eq!(
+            mem.deferred().front().unwrap().episode.prompt,
+            "rejected 5",
+            "oldest records are evicted first"
+        );
+        assert_eq!(
+            mem.deferred().back().unwrap().episode.prompt,
+            format!("rejected {}", MAX_DEFERRED + 4)
+        );
+    }
+
+    #[test]
     fn test_importance_computation() {
         let mut ep = make_episode(0, "test", 1.0, EpisodeOutcome::Failure);
         ep.confidence = 0.2; // Low confidence = high surprise
@@ -942,12 +1192,156 @@ mod tests {
         }
 
         {
-            let mem = EpisodicMemory::load(&path).unwrap();
+            let mem = EpisodicMemory::load(&path, EpisodicMemoryConfig::default()).unwrap();
             assert_eq!(mem.len(), 3);
             assert_eq!(mem.total_stored, 3);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unique_temp_path(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ferrisres_episodic_{}_{}_{}.json",
+            label,
+            std::process::id(),
+            n
+        ))
+    }
+
+    fn assert_episode_eq(expected: &Episode, actual: &Episode) {
+        assert_eq!(actual.id, expected.id, "id");
+        assert_eq!(
+            actual.context_embedding, expected.context_embedding,
+            "context_embedding"
+        );
+        assert_eq!(actual.prompt, expected.prompt, "prompt");
+        assert_eq!(
+            actual.tools_used.len(),
+            expected.tools_used.len(),
+            "tools_used len"
+        );
+        for (a, e) in actual.tools_used.iter().zip(expected.tools_used.iter()) {
+            assert_eq!(a.tool_name, e.tool_name, "tool_name");
+            assert_eq!(a.args, e.args, "tool args");
+            assert_eq!(a.output, e.output, "tool output");
+            assert_eq!(a.success, e.success, "tool success");
+            assert_eq!(a.step, e.step, "tool step");
+        }
+        assert_eq!(
+            actual.plan_description, expected.plan_description,
+            "plan_description"
+        );
+        assert_eq!(actual.output, expected.output, "output");
+        assert_eq!(actual.outcome, expected.outcome, "outcome");
+        assert_eq!(
+            actual.quality_score, expected.quality_score,
+            "quality_score"
+        );
+        assert_eq!(
+            actual.logit_entropy, expected.logit_entropy,
+            "logit_entropy"
+        );
+        assert_eq!(actual.confidence, expected.confidence, "confidence");
+        assert_eq!(actual.importance, expected.importance, "importance");
+        assert_eq!(actual.timestamp, expected.timestamp, "timestamp");
+        assert_eq!(actual.tags, expected.tags, "tags");
+        assert_eq!(
+            actual.compressed_from, expected.compressed_from,
+            "compressed_from"
+        );
+        assert_eq!(actual.consolidated, expected.consolidated, "consolidated");
+    }
+
+    #[test]
+    fn save_then_load_round_trips_every_episode() {
+        let path = unique_temp_path("roundtrip");
+        let config = EpisodicMemoryConfig {
+            importance_threshold: 0.0,
+            ..Default::default()
+        };
+
+        let mut mem = EpisodicMemory::new(config.clone());
+
+        let first = make_episode(0, "first", 1.0, EpisodeOutcome::Success);
+        let first_id = mem.store(first).unwrap();
+
+        let mut second = make_episode(0, "second", 2.0, EpisodeOutcome::Failure);
+        second.tools_used.push(ToolTrace {
+            tool_name: "calm_execute".into(),
+            args: "add 3 5".into(),
+            output: "8".into(),
+            success: true,
+            step: 0,
+        });
+        second.plan_description = Some("add two numbers".into());
+        let second_id = mem.store(second).unwrap();
+
+        let third = make_episode(0, "third", 3.0, EpisodeOutcome::PartialSuccess);
+        let third_id = mem.store(third).unwrap();
+
+        let order_before: Vec<u64> = mem.recent.iter().map(|e| e.id).collect();
+        assert_eq!(order_before, vec![first_id, second_id, third_id]);
+
+        mem.save(&path).unwrap();
+        let loaded = EpisodicMemory::load(&path, config.clone()).unwrap();
+
+        assert_eq!(loaded.len(), 3, "every stored episode is present");
+        assert_eq!(loaded.persistent.len(), 0);
+        let order_after: Vec<u64> = loaded.recent.iter().map(|e| e.id).collect();
+        assert_eq!(
+            order_after, order_before,
+            "recent buffer keeps oldest-first order"
+        );
+
+        for id in [first_id, second_id, third_id] {
+            let expected = mem.get(id).unwrap();
+            let actual = loaded.get(id).expect("episode retrievable by id");
+            assert_episode_eq(expected, actual);
+        }
+
+        assert_eq!(loaded.get(second_id).unwrap().tools_used[0].output, "8");
+        assert_eq!(
+            loaded.get(second_id).unwrap().plan_description.as_deref(),
+            Some("add two numbers")
+        );
+
+        let mut loaded = loaded;
+        let next = loaded
+            .store(make_episode(0, "fourth", 4.0, EpisodeOutcome::Success))
+            .expect("store accepts an episode above the threshold");
+        assert!(next >= 4, "next id {} must not reuse a loaded id", next);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_missing_file_is_an_empty_memory() {
+        let path = unique_temp_path("missing");
+        let _ = std::fs::remove_file(&path);
+
+        let mut mem = EpisodicMemory::load(
+            &path,
+            EpisodicMemoryConfig {
+                importance_threshold: 0.0,
+                ..Default::default()
+            },
+        )
+        .expect("missing file is not an error");
+
+        assert!(mem.is_empty());
+        assert_eq!(mem.len(), 0);
+        assert!(mem.get(1).is_none());
+
+        assert_eq!(
+            mem.store(make_episode(0, "first", 1.0, EpisodeOutcome::Success)),
+            Some(1)
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -29,6 +29,20 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
+    if options.rirope_block_size.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--rirope-block-size is not implemented on the GPU training path\n\
+             yet; use --device cpu until the reindexing kernels land"
+                .to_string(),
+        ));
+    }
+    if options.mtp_loss_weight.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--mtp-loss-weight is not implemented on the GPU training path yet;\n\
+             use --device cpu until the MTP kernels land"
+                .to_string(),
+        ));
+    }
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
 
@@ -122,8 +136,6 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     for step in (start_step + 1)..=total_step {
         let step_started = std::time::Instant::now();
         let mut ms_forward = 0.0f64;
-        let mut ms_read_logits = 0.0f64;
-        let mut ms_cross_entropy = 0.0f64;
         let mut ms_backward = 0.0f64;
         let mut ms_accumulate = 0.0f64;
         let mut ms_adam = 0.0f64;
@@ -140,7 +152,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             let input = &tokens[begin..begin + options.seq_len];
 
             let t = std::time::Instant::now();
-            let (logits_node, loss_node) = model.forward(input)?;
+            let (_logits_node, loss_node) = model.forward(input)?;
             ms_forward += t.elapsed().as_secs_f64() * 1e3;
 
             // Read the ternary diagnostics now, while this forward pass's
@@ -151,18 +163,9 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 step_layer_stats = Some(model.ternary_layer_stats()?);
             }
 
-            // The logits readback is the phase that makes a GPU step cost like
-            // a CPU one: seq * vocab * 4 bytes per window, then a CPU softmax.
-            let t = std::time::Instant::now();
-            let logits = model.read_logits(logits_node, options.seq_len * cfg.vocab)?;
-            ms_read_logits += t.elapsed().as_secs_f64() * 1e3;
-
-            let t = std::time::Instant::now();
-            // `cross_entropy` shifts internally: logits[t] predicts tokens[t+1].
-            // Passing an already-shifted slice scored t+2 and made the logged
-            // loss measure an objective the model was not trained on.
-            let (loss, _) = F32Model::cross_entropy(&logits, input, cfg.vocab);
-            ms_cross_entropy += t.elapsed().as_secs_f64() * 1e3;
+            // The GPU already records the loss value; read it directly instead of
+            // copying all logits back to the CPU and recomputing softmax.
+            let loss = model.read_scalar(loss_node)?;
             if let Err(error) = ensure_finite_loss(step, loss) {
                 note_last_finite_checkpoint(&options.output);
                 return Err(error);
@@ -274,8 +277,6 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 step,
                 total_ms,
                 forward_ms = ms_forward,
-                read_logits_ms = ms_read_logits,
-                cross_entropy_ms = ms_cross_entropy,
                 backward_ms = ms_backward,
                 accumulate_ms = ms_accumulate,
                 adam_ms = ms_adam,
@@ -291,11 +292,9 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 refresh_device_bytes = refresh_stats.device_bytes,
                 checkpoint_ms = ms_checkpoint,
                 tokens_per_s = tokens as f64 / (total_ms / 1e3),
-                "step timing: total={:.1}ms fwd={:.1} readback={:.1} ce={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B, device={} {} B) ckpt={:.1}",
+                "step timing: total={:.1}ms fwd={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B, device={} {} B) ckpt={:.1}",
                 total_ms,
                 ms_forward,
-                ms_read_logits,
-                ms_cross_entropy,
                 ms_backward,
                 ms_accumulate,
                 ms_adam,
@@ -394,9 +393,8 @@ fn validation_loss(
     let mut total = 0.0f32;
     let mut count = 0u32;
     for window in data.windows(options.seq_len) {
-        let (logits_node, _loss_node) = model.forward(window)?;
-        let logits = model.read_logits(logits_node, options.seq_len * options.config.vocab)?;
-        let (loss, _) = F32Model::cross_entropy(&logits, window, options.config.vocab);
+        let (_logits_node, loss_node) = model.forward(window)?;
+        let loss = model.read_scalar(loss_node)?;
         ensure_finite_loss(step, loss)?;
         model.clear_activations();
         total += loss;

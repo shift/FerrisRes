@@ -33,6 +33,8 @@ pub struct UnifiedGenerateConfig {
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     pub repetition_window: usize,
+    /// Sampling RNG seed. `Some` makes generation reproducible.
+    pub seed: Option<u64>,
     pub template_format: Option<TemplateFormat>,
     pub context_extension: Option<crate::inference::context_extension::ContextExtensionConfig>,
     pub rag_config: Option<crate::inference::rag::RagConfig>,
@@ -55,6 +57,7 @@ impl Default for UnifiedGenerateConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            seed: None,
             template_format: None,
             context_extension: None,
             rag_config: None,
@@ -74,6 +77,7 @@ impl UnifiedGenerateConfig {
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
             repetition_window: self.repetition_window,
+            seed: self.seed,
         }
     }
 

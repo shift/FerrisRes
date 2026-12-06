@@ -885,6 +885,86 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+/// Mean cross-entropy of a row-major `[batch, vocab]` logit block, written as
+/// one `f32` so the training loop can log the loss without copying the logits
+/// back to the host. The backward pass uses the same log-sum-exp; this is the
+/// forward value the loop reports.
+const LOSS_ROWS: &str = r#"
+struct P { vocab: u32, batch: u32, _pad0: u32, _pad1: u32, _pad2: u32, _pad3: u32, _pad4: u32, _pad5: u32 }
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read> targets: array<u32>;
+@group(0) @binding(2) var<storage, read_write> row_loss: array<f32>;
+// [row_max, 1/sum(exp(x - row_max))] per row. The backward pass needs the same
+// two numbers to build the softmax gradient; writing them here means it does not
+// have to read the whole logit block a second time.
+@group(0) @binding(3) var<storage, read_write> row_stats: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+var<workgroup> sh: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let row = wg.x;
+    if (row >= p.batch) { return; }
+    let base = row * p.vocab;
+    let c = lid.x;
+    // Pass 1: row max, so exp() cannot overflow.
+    var m = -3.0e38;
+    for (var i = c; i < p.vocab; i = i + 256u) {
+        m = max(m, logits[base + i]);
+    }
+    sh[c] = m;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (c < s) { sh[c] = max(sh[c], sh[c + s]); }
+        workgroupBarrier();
+    }
+    let row_max = sh[0];
+    workgroupBarrier();
+    // Pass 2: sum of exp(x - max), reduced again.
+    var total = 0.0;
+    for (var i = c; i < p.vocab; i = i + 256u) {
+        total = total + exp(logits[base + i] - row_max);
+    }
+    sh[c] = total;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (c < s) { sh[c] = sh[c] + sh[c + s]; }
+        workgroupBarrier();
+    }
+    if (c == 0u) {
+        // log-sum-exp minus the target logit: the per-row cross-entropy.
+        row_loss[row] = log(sh[0]) + row_max - logits[base + targets[row]];
+        row_stats[row * 2u] = row_max;
+        row_stats[row * 2u + 1u] = 1.0 / sh[0];
+    }
+}
+"#;
+
+/// Mean over `batch` row losses. One workgroup, so `batch` can be any size.
+const LOSS_MEAN: &str = r#"
+struct P { batch: u32, _pad0: u32, _pad1: u32, _pad2: u32, _pad3: u32, _pad4: u32, _pad5: u32, _pad6: u32 }
+@group(0) @binding(0) var<storage, read> row_loss: array<f32>;
+@group(0) @binding(1) var<storage, read_write> loss: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+var<workgroup> sh: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let c = lid.x;
+    var total = 0.0;
+    for (var i = c; i < p.batch; i = i + 256u) {
+        total = total + row_loss[i];
+    }
+    sh[c] = total;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (c < s) { sh[c] = sh[c] + sh[c + s]; }
+        workgroupBarrier();
+    }
+    if (c == 0u) {
+        loss[0] = sh[0] / f32(p.batch);
+    }
+}
+"#;
+
 // ---------------------------------------------------------------------------
 // TrainOps
 // ---------------------------------------------------------------------------
@@ -919,6 +999,8 @@ pub struct TrainOps {
     row_scatter_scale_bwd_a: Kernel,
     row_scatter_scale_bwd_s: Kernel,
     router_top1_bwd: Kernel,
+    loss_rows: Kernel,
+    loss_mean: Kernel,
     /// Tiled products for the LM head and its gradients.
     sgemm: crate::compute::kernels::sgemm4::Sgemm4Op,
     params_pool: crate::compute::params_pool::ParamsPool,
@@ -1117,6 +1199,15 @@ impl TrainOps {
                 &[true, true, true, false],
                 true,
             ),
+            loss_rows: kernel(
+                d,
+                "loss_rows",
+                LOSS_ROWS,
+                "main",
+                &[true, true, false, false],
+                true,
+            ),
+            loss_mean: kernel(d, "loss_mean", LOSS_MEAN, "main", &[true, false], true),
             sgemm: crate::compute::kernels::sgemm4::Sgemm4Op::new(&device, &queue)
                 .expect("train ops sgemm"),
             device,
@@ -1127,6 +1218,42 @@ impl TrainOps {
 
     pub fn device(&self) -> &Arc<Device> {
         &self.device
+    }
+
+    /// Mean cross-entropy of a `[batch, vocab]` logit block into `loss[0]`.
+    ///
+    /// `row_loss` is scratch of `batch` floats and `row_stats` is scratch of
+    /// `batch * 2` floats holding `[row_max, 1/sum(exp)]` for the backward pass,
+    /// which reuses them instead of reading the logits again. The training loop
+    /// reads `loss` with `GpuModel::read_scalar`, so a step no longer copies
+    /// every logit back to the host to compute the number it logs.
+    pub fn loss_value(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        logits: &GpuBuffer,
+        targets: &GpuBuffer,
+        row_loss: &GpuBuffer,
+        row_stats: &GpuBuffer,
+        loss: &GpuBuffer,
+        batch: u32,
+        vocab: u32,
+    ) -> Result<()> {
+        self.dispatch(
+            &self.loss_rows,
+            enc,
+            &[logits, targets, row_loss, row_stats],
+            &params_loss_rows(vocab, batch),
+            batch * vocab,
+            (batch, 1, 1),
+        )?;
+        self.dispatch(
+            &self.loss_mean,
+            enc,
+            &[row_loss, loss],
+            &params_loss_mean(batch),
+            batch,
+            (1, 1, 1),
+        )
     }
 
     fn params(&self, bytes: &[u8]) -> GpuBuffer {
@@ -1748,6 +1875,34 @@ fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
         0u32.to_le_bytes(),
         0u32.to_le_bytes(),
         grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_loss_rows(vocab: u32, batch: u32) -> Vec<u8> {
+    [
+        vocab.to_le_bytes(),
+        batch.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_loss_mean(batch: u32) -> Vec<u8> {
+    [
+        batch.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
         0u32.to_le_bytes(),
         0u32.to_le_bytes(),
         0u32.to_le_bytes(),

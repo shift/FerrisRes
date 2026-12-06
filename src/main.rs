@@ -131,6 +131,22 @@ enum Commands {
         /// Tie the LM head to the embedding table (one parameter tensor).
         #[arg(long)]
         tie_embeddings: bool,
+        /// RiRoPE (arXiv 2611.37952): block size for native block-local
+        /// position reindexing during training. The model learns the
+        /// reindexed phase geometry it will use at inference; must be set
+        /// before training starts. Fresh runs only.
+        #[arg(long)]
+        rirope_block_size: Option<usize>,
+        /// Anchor stride for RiRoPE block-local reindexing; tiles blocks
+        /// contiguously when unset.
+        #[arg(long)]
+        rirope_anchor_stride: Option<usize>,
+        /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
+        /// auxiliary-loss weight. The head trains alongside the target model
+        /// and must be present from the first step; it cannot be added to a
+        /// finished checkpoint. F32 precision only, fresh runs only.
+        #[arg(long)]
+        mtp_loss_weight: Option<f32>,
         /// Use the 3:1 hybrid arrangement: three constant-state linear
         /// attention layers, then one full-attention layer, repeating.
         /// All-full attention is the default and is unchanged.
@@ -285,6 +301,35 @@ enum Commands {
         max_tokens: usize,
         #[arg(long, default_value_t = 0.7)]
         temperature: f64,
+        /// Nucleus sampling: keep the smallest token set whose probability
+        /// reaches this mass (1.0 = disabled).
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        /// Keep only the N most likely tokens (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
+        /// Multiplicative repetition penalty over the recent window (1.0 = disabled).
+        #[arg(long, default_value_t = 1.0)]
+        repetition_penalty: f32,
+        /// Additive frequency penalty: subtracted per occurrence in the window.
+        #[arg(long, default_value_t = 0.0)]
+        frequency_penalty: f32,
+        /// Additive presence penalty: subtracted once per token seen in the window.
+        #[arg(long, default_value_t = 0.0)]
+        presence_penalty: f32,
+        /// Recent-token window for the penalties (0 = full history).
+        #[arg(long, default_value_t = 0)]
+        repetition_window: usize,
+        /// Named sampler preset, applied first: `greedy`, `creative` or
+        /// `precise`. Individual flags above override it.
+        #[arg(long)]
+        sampling_preset: Option<String>,
+        /// Seed for the sampling RNG. A fixed seed reproduces a run exactly.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Documented but not yet available: stop sequences, seeded sampling,
+        /// min-p, logit bias, grammar-constrained decoding. See
+        /// docs/inference-sampling.md.
         #[arg(long)]
         template: Option<String>,
         #[arg(long)]
@@ -306,6 +351,14 @@ enum Commands {
         /// Path to persist KV cache.
         #[arg(long)]
         kv_path: Option<String>,
+        /// Reuse the attention K/V of an unchanged prompt prefix, persisted in this directory.
+        /// Entries are keyed by the model file, the tokenizer and the principal
+        /// ($FERRISRES_PRINCIPAL, else $USER), so no prefix is shared across principals.
+        #[arg(long)]
+        prefix_cache: Option<String>,
+        /// In-memory budget for the prefix KV cache, in bytes. Entries beyond it are evicted LRU.
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        cache_budget_bytes: usize,
         /// Load as FerrisRes student model (Block AttnRes + MoE with ternary weights).
         /// Converts Gemma 4 weights to student architecture on load.
         #[arg(long)]
@@ -561,6 +614,9 @@ async fn main() -> anyhow::Result<()> {
             local_window,
             experts,
             tie_embeddings,
+            rirope_block_size,
+            rirope_anchor_stride,
+            mtp_loss_weight,
             hybrid_linear_attention,
             target_params,
             target_tolerance,
@@ -602,6 +658,9 @@ async fn main() -> anyhow::Result<()> {
                 local_window,
                 experts,
                 tie_embeddings,
+                rirope_block_size,
+                rirope_anchor_stride,
+                mtp_loss_weight,
                 hybrid_linear_attention,
                 target_params,
                 target_tolerance,
@@ -645,6 +704,14 @@ async fn main() -> anyhow::Result<()> {
             prompt,
             max_tokens,
             temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            repetition_window,
+            sampling_preset,
+            seed,
             template,
             yarn_scale,
             image,
@@ -653,6 +720,8 @@ async fn main() -> anyhow::Result<()> {
             concepts_path,
             persist_kv,
             kv_path,
+            prefix_cache,
+            cache_budget_bytes,
             student,
             moe_experts,
             lora_path,
@@ -672,6 +741,16 @@ async fn main() -> anyhow::Result<()> {
                 prompt,
                 max_tokens,
                 temperature,
+                SamplingArgs {
+                    top_p,
+                    top_k,
+                    repetition_penalty,
+                    frequency_penalty,
+                    presence_penalty,
+                    repetition_window,
+                    preset: sampling_preset,
+                    seed,
+                },
                 template,
                 yarn_scale,
                 image,
@@ -680,6 +759,8 @@ async fn main() -> anyhow::Result<()> {
                 concepts_path,
                 persist_kv,
                 kv_path,
+                prefix_cache,
+                cache_budget_bytes,
                 student,
                 moe_experts,
                 lora_path,
@@ -770,7 +851,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
-        Commands::Corpus { command } => ferrisres::corpus::run(command),
+        Commands::Corpus { command } => ferrisres::corpus::run(command).await,
     }
 }
 
@@ -953,6 +1034,9 @@ async fn cmd_train(
     local_window: usize,
     experts: usize,
     tie_embeddings: bool,
+    rirope_block_size: Option<usize>,
+    rirope_anchor_stride: Option<usize>,
+    mtp_loss_weight: Option<f32>,
     hybrid_linear_attention: bool,
     target_params: Option<usize>,
     target_tolerance: f64,
@@ -1299,6 +1383,9 @@ async fn cmd_train(
         ternary_group_size,
         ternary_refresh_every,
         ternary_quantise_device,
+        rirope_block_size,
+        rirope_anchor_stride,
+        mtp_loss_weight,
     };
 
     let report = match device.as_str() {
@@ -1349,6 +1436,65 @@ fn native_checkpoint_prefix(path: &std::path::Path) -> Option<std::path::PathBuf
     Some(std::path::PathBuf::from(prefix))
 }
 
+/// Sampling knobs shared by the inference paths.
+///
+/// The order the logit processor applies them in is fixed: penalties, then
+/// temperature, then top-k, then top-p, then sample. A preset only fills the
+/// defaults; an explicit flag always wins.
+#[derive(Debug, Clone, Default)]
+struct SamplingArgs {
+    top_p: f32,
+    top_k: usize,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    repetition_window: usize,
+    preset: Option<String>,
+    seed: Option<u64>,
+}
+
+impl SamplingArgs {
+    /// Build the logit-processor config: the preset first, then every flag
+    /// whose value differs from the neutral default.
+    fn to_logit_config(
+        &self,
+        temperature: f32,
+    ) -> anyhow::Result<ferrisres::inference::LogitProcessorConfig> {
+        use ferrisres::inference::LogitProcessorConfig;
+        let mut cfg = match self.preset.as_deref() {
+            None => LogitProcessorConfig::default(),
+            Some("greedy") => LogitProcessorConfig::greedy(),
+            Some("creative") => LogitProcessorConfig::creative(),
+            Some("precise") => LogitProcessorConfig::precise(),
+            Some(other) => anyhow::bail!(
+                "unknown --sampling-preset {:?}; expected greedy, creative or precise",
+                other
+            ),
+        };
+        cfg.temperature = temperature;
+        if self.top_p != 1.0 {
+            cfg.top_p = self.top_p;
+        }
+        if self.top_k != 0 {
+            cfg.top_k = self.top_k;
+        }
+        if self.repetition_penalty != 1.0 {
+            cfg.repetition_penalty = self.repetition_penalty;
+        }
+        if self.frequency_penalty != 0.0 {
+            cfg.frequency_penalty = self.frequency_penalty;
+        }
+        if self.presence_penalty != 0.0 {
+            cfg.presence_penalty = self.presence_penalty;
+        }
+        if self.repetition_window != 0 {
+            cfg.repetition_window = self.repetition_window;
+        }
+        cfg.seed = self.seed;
+        Ok(cfg)
+    }
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -1361,6 +1507,7 @@ async fn cmd_infer(
     prompt: String,
     max_tokens: usize,
     temperature: f64,
+    sampling: SamplingArgs,
     template: Option<String>,
     yarn_scale: Option<f32>,
     image: Option<String>,
@@ -1369,6 +1516,8 @@ async fn cmd_infer(
     concepts_path: Option<String>,
     persist_kv: bool,
     kv_path: Option<String>,
+    prefix_cache: Option<String>,
+    cache_budget_bytes: usize,
     student: bool,
     moe_experts: usize,
     lora_path: Option<String>,
@@ -1481,6 +1630,40 @@ async fn cmd_infer(
                 (enc, dec)
             };
 
+        // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
+        // loads is identified by its bytes; the fallback simple tokenizer by a
+        // fixed name.
+        let tokenizer_version = match tokenizer_path.as_deref() {
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                Err(_) => "simple-tokenizer-v1".to_string(),
+            },
+            None => "simple-tokenizer-v1".to_string(),
+        };
+
+        // Build the opt-in prefix cache for one artefact. Off unless
+        // --prefix-cache was given; when off, the prefill is the full prefill
+        // and behaviour is exactly as before.
+        let open_prefix_cache = |artifacts: &[&std::path::Path]| -> anyhow::Result<
+            ferrisres::inference::prefix_cache_wiring::PrefixSession,
+        > {
+            use ferrisres::inference::prefix_cache_wiring as wiring;
+            let Some(ref dir) = prefix_cache else {
+                unreachable!("open_prefix_cache is only called when the flag is set");
+            };
+            let fingerprint = wiring::artifact_fingerprint(artifacts).map_err(|e| {
+                anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
+            })?;
+            wiring::PrefixSession::open(
+                std::path::Path::new(dir),
+                cache_budget_bytes,
+                fingerprint,
+                tokenizer_version.clone(),
+                wiring::principal_from_env(),
+            )
+            .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))
+        };
+
         // FerrisRes-native artefact exported from a training checkpoint.
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
         if let Some(prefix) = native_checkpoint_prefix(model_path) {
@@ -1500,8 +1683,28 @@ async fn cmd_infer(
             .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
             let checkpoint_visits = model.visits.max(1);
             let effective_visits = resolve_visits(visits, checkpoint_visits)?;
+
+            // The prefix cache is built from the CpuBlockAttnResModel cached
+            // decode path (forward_prefill/forward_decode). It is opened before
+            // the decoder is chosen because it decides which path runs.
+            let mut prefix_session = if prefix_cache.is_some() {
+                let artifacts = [
+                    std::path::PathBuf::from(format!("{}.json", prefix)),
+                    std::path::PathBuf::from(format!("{}.safetensors", prefix)),
+                ];
+                Some(open_prefix_cache(&[&artifacts[0], &artifacts[1]])?)
+            } else {
+                None
+            };
+
             if model.kv_sharing == ferrisres::model::cpu_block_attn_res::KvSharing::FirstVisitShared
             {
+                anyhow::ensure!(
+                    prefix_session.is_none(),
+                    "--prefix-cache is not supported with --kv-sharing first_visit_shared: the \
+                     snapshot stores one KV length per layer, which a shared-KV ring cache does \
+                     not have"
+                );
                 anyhow::ensure!(
                     effective_visits == checkpoint_visits,
                     "--visits cannot override a shared-KV checkpoint: the model's forward uses \
@@ -1530,6 +1733,56 @@ async fn cmd_infer(
                     None,
                     None,
                     None,
+                    None,
+                );
+                let output_text = decoder(&gen_tokens);
+                let display_output = if let Some(ref mut layer) = armor_layer {
+                    match layer.sanitize_output(&output_text) {
+                        ferrisres::SecurityVerdict::Redact(sanitized) => sanitized,
+                        _ => output_text.clone(),
+                    }
+                } else {
+                    output_text.clone()
+                };
+                info!(
+                    event = "native_checkpoint_inference_complete",
+                    prompt_tokens = tokens.len(),
+                    generated_tokens = gen_tokens.len(),
+                    "Native checkpoint inference complete"
+                );
+                println!("{}", display_output);
+                return Ok(());
+            }
+
+            // --prefix-cache selects the cached-decode path it supports, which
+            // carries the checkpoint's saved visits; it cannot carry the
+            // --visits override the CpuTokenGenerator path takes.
+            if let Some(session) = prefix_session.as_mut() {
+                anyhow::ensure!(
+                    effective_visits == checkpoint_visits,
+                    "--prefix-cache decodes with the checkpoint's saved visits ({}); \
+                     --visits {} cannot be applied on the prefix-cached path",
+                    checkpoint_visits,
+                    effective_visits
+                );
+                if let Some(err) = model.attention_refusal("--prefix-cache") {
+                    return Err(anyhow::anyhow!("{}", err));
+                }
+                info!(
+                    event = "prefix_cache_decode_selected",
+                    visits = checkpoint_visits,
+                    layers = model.layers.len(),
+                    "Decoding the trained checkpoint with the prefix KV cache"
+                );
+                let gen_tokens = generate_student(
+                    &model,
+                    &tokens,
+                    max_tokens,
+                    temperature as f32,
+                    None,
+                    None,
+                    None,
+                    Some(session),
                 );
                 let output_text = decoder(&gen_tokens);
                 let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1560,6 +1813,7 @@ async fn cmd_infer(
                 model,
                 &tokens,
                 max_tokens,
+                &sampling,
                 temperature as f32,
                 effective_visits,
             )?;
@@ -1764,8 +2018,19 @@ async fn cmd_infer(
             // Autoregressive generation on student model. The CPU generator is
             // the only decode path that applies the looped stack `visits` times
             // per token, so prefer it for a looped or tied model with no GPU.
+            // Our opt-in prefix cache lives on the generate_student path, so a
+            // requested session selects it even for a looped model.
+            let mut prefix_session = if prefix_cache.is_some() {
+                let artifacts: Vec<std::path::PathBuf> = std::iter::once(model_path.to_path_buf())
+                    .chain(config_path.as_ref().map(std::path::PathBuf::from))
+                    .collect();
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
+                Some(open_prefix_cache(&refs)?)
+            } else {
+                None
+            };
             let cpu_looped = student_model.visits > 1 || student_model.lm_head.is_empty();
-            let gen_tokens = if cpu_looped && gpu_accel.is_none() {
+            let gen_tokens = if cpu_looped && gpu_accel.is_none() && prefix_session.is_none() {
                 let effective_visits = resolve_visits(visits, student_model.visits.max(1))?;
                 info!(
                     event = "cpu_generator_selected",
@@ -1776,6 +2041,7 @@ async fn cmd_infer(
                     student_model,
                     &tokens,
                     max_tokens,
+                    &sampling,
                     temperature as f32,
                     effective_visits,
                 )?
@@ -1794,6 +2060,7 @@ async fn cmd_infer(
                     None,
                     gpu_accel.as_ref(),
                     gpu_dispatch.as_ref(),
+                    prefix_session.as_mut(),
                 )
             };
 
@@ -1826,8 +2093,24 @@ async fn cmd_infer(
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
 
+        if prefix_cache.is_some() {
+            warn!(
+                event = "prefix_cache_unsupported",
+                "Prefix cache is not used on this path: the teacher model runs a full forward per step. Add --student or a native checkpoint to get the KV-cached path."
+            );
+        }
+
         // Autoregressive generation on CPU
-        let gen_tokens = generate_cpu(&teacher, &tokens, max_tokens, temperature as f32, None);
+        let gen_tokens = generate_cpu(
+            &teacher,
+            &tokens,
+            max_tokens,
+            &ferrisres::inference::LogitProcessorConfig {
+                temperature: temperature as f32,
+                ..Default::default()
+            },
+            None,
+        );
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
         let output_text = decoder(&gen_tokens);
@@ -1856,6 +2139,12 @@ async fn cmd_infer(
     // GPU skeleton inference path (original)
     // Only reached when --model-path is NOT provided.
     // ========================================================================
+    if prefix_cache.is_some() {
+        warn!(
+            event = "prefix_cache_unsupported",
+            "Prefix cache is not used without --model-path: this path has no KV-cached model."
+        );
+    }
 
     let compute = WgpuCompute::new().await?;
     let _capability = compute.detect_capability();
@@ -2094,8 +2383,16 @@ async fn cmd_infer(
         None
     };
 
+    let logit_config = sampling.to_logit_config(temperature as f32)?;
     let gen_config = ferrisres::inference::generator::GenerateConfig {
-        temperature: temperature as f32,
+        temperature: logit_config.temperature,
+        top_k: logit_config.top_k,
+        top_p: logit_config.top_p,
+        repetition_penalty: logit_config.repetition_penalty,
+        frequency_penalty: logit_config.frequency_penalty,
+        presence_penalty: logit_config.presence_penalty,
+        repetition_window: logit_config.repetition_window,
+        seed: logit_config.seed,
         max_tokens,
         context_extension: yarn_scale.map(|scale| {
             ferrisres::inference::context_extension::ContextExtensionConfig::yarn(
@@ -2115,7 +2412,13 @@ async fn cmd_infer(
             match generator.generate(
                 &aug_tokens,
                 &ferrisres::inference::generator::GenerateConfig {
-                    temperature: temperature as f32,
+                    temperature: gen_config.temperature,
+                    top_k: gen_config.top_k,
+                    top_p: gen_config.top_p,
+                    repetition_penalty: gen_config.repetition_penalty,
+                    frequency_penalty: gen_config.frequency_penalty,
+                    presence_penalty: gen_config.presence_penalty,
+                    repetition_window: gen_config.repetition_window,
                     max_tokens,
                     ..Default::default()
                 },
@@ -4086,8 +4389,32 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         let tokens = (self.tokenizer)(&prompt);
 
         if let Some(ref model) = self.loaded_model {
-            // Real CPU inference
-            let gen_tokens = generate_cpu(model, &tokens, 256, 0.7, None);
+            // Real CPU inference, with the request's sampling settings.
+            let sampling = SamplingArgs {
+                top_p: req.top_p,
+                top_k: req.top_k,
+                repetition_penalty: req.repetition_penalty,
+                frequency_penalty: req.frequency_penalty,
+                presence_penalty: req.presence_penalty,
+                repetition_window: 0,
+                preset: None,
+                seed: req.seed,
+            };
+            let logit = sampling
+                .to_logit_config(req.temperature)
+                .unwrap_or_else(|_| ferrisres::inference::LogitProcessorConfig::default());
+            // The gemma teacher path only takes a temperature today; the
+            // penalties and top-k are part of the logit config and are logged
+            // so a dropped knob is visible rather than silent.
+            info!(
+                event = "chat_sampling",
+                temperature = logit.temperature,
+                top_k = logit.top_k,
+                top_p = logit.top_p,
+                repetition_penalty = logit.repetition_penalty,
+                "sampling settings for this request"
+            );
+            let gen_tokens = generate_cpu(model, &tokens, req.max_tokens.max(1), &logit, None);
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -4147,7 +4474,16 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference
-            let gen_tokens = generate_cpu(model, &tokens, req.max_tokens, 0.7, None);
+            let gen_tokens = generate_cpu(
+                model,
+                &tokens,
+                req.max_tokens,
+                &ferrisres::inference::LogitProcessorConfig {
+                    temperature: 0.7,
+                    ..Default::default()
+                },
+                None,
+            );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -4213,9 +4549,11 @@ fn generate_cpu(
     model: &Gemma4Teacher,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
-    temperature: f32,
+    logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
 ) -> Vec<u32> {
+    let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
+    processor.record_prompt(prompt_tokens);
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
     let prompt_len = prompt_tokens.len();
     let vs = model.model().config.vocab_size;
@@ -4255,37 +4593,11 @@ fn generate_cpu(
             );
         }
 
-        // Temperature scaling + sampling
-        let next_token = if temperature < 1e-6 {
-            // Greedy: argmax
-            last_logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0)
-        } else {
-            // Temperature-scaled sampling
-            let scaled: Vec<f32> = last_logits.iter().map(|&l| l / temperature).collect();
-            // Softmax
-            let max_val = scaled.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = scaled.iter().map(|&s| (s - max_val).exp()).collect();
-            let sum: f32 = exps.iter().sum();
-            let probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
-
-            // Weighted random sample
-            let r: f32 = rand_in_range(0.0, 1.0);
-            let mut cumsum = 0.0f32;
-            let mut chosen = 0u32;
-            for (i, &p) in probs.iter().enumerate() {
-                cumsum += p;
-                if cumsum >= r {
-                    chosen = i as u32;
-                    break;
-                }
-            }
-            chosen
-        };
+        // The same processor the generator paths use: penalties, temperature,
+        // top-k, top-p, then sample.
+        let mut logits = last_logits.to_vec();
+        let next_token = processor.process_and_sample(&mut logits) as u32;
+        processor.record_token(next_token);
 
         // Check EOS
         if let Some(eos) = eos_token_id {
@@ -4365,15 +4677,24 @@ fn generate_cpu_generator(
     model: ferrisres::model::cpu_block_attn_res::CpuBlockAttnResModel,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
+    sampling: &SamplingArgs,
     temperature: f32,
     visits: usize,
 ) -> anyhow::Result<Vec<u32>> {
     use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
 
+    let logit = sampling.to_logit_config(temperature)?;
     let max_kv_len = prompt_tokens.len() + max_new_tokens + 8;
     let mut generator = CpuTokenGenerator::new(model, max_kv_len);
     let config = CpuGenerateConfig {
-        temperature,
+        temperature: logit.temperature,
+        top_k: logit.top_k,
+        top_p: logit.top_p,
+        repetition_penalty: logit.repetition_penalty,
+        frequency_penalty: logit.frequency_penalty,
+        presence_penalty: logit.presence_penalty,
+        repetition_window: logit.repetition_window,
+        seed: logit.seed,
         max_tokens: max_new_tokens,
         max_kv_len,
         visits,
@@ -4412,6 +4733,7 @@ fn generate_student(
     eos_token_id: Option<u32>,
     gpu: Option<&ferrisres::model::gpu_forward::GpuMatmulAccelerator>,
     _dispatch: Option<&ferrisres::device::DispatchPlan>,
+    prefix_cache: Option<&mut ferrisres::inference::prefix_cache_wiring::PrefixSession>,
 ) -> Vec<u32> {
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
     let vs = model.vocab_size;
@@ -4425,15 +4747,6 @@ fn generate_student(
         .collect();
     let layers_per_block = model.block_config.layers_per_block;
     let ple_dim = model.hidden_size_per_layer_input;
-
-    // Create KV cache
-    let mut cache = ferrisres::inference::student_kv_cache::ModelKVCache::new(
-        model.layers.len(),
-        hd,
-        &kv_dims,
-        layers_per_block,
-        ple_dim,
-    );
 
     // The GPU decode kernels run one visit of the stored stack and read a
     // stored lm_head. A looped or tied export needs per-visit KV slots and a
@@ -4460,9 +4773,37 @@ fn generate_student(
         "Starting student model generation (KV-cached)"
     );
 
-    // === Prefill phase: process all prompt tokens at once (CPU, populates KV cache) ===
+    // === Prefill phase: process the prompt suffix (CPU, populates KV cache) ===
+    // With --prefix-cache a shared prefix comes from the cache and only the
+    // suffix runs through the model; without it this is the same full prefill
+    // as before.
     let t0 = std::time::Instant::now();
-    let logits = model.forward_prefill(prompt_tokens, &mut cache);
+    let (mut cache, logits) = if let Some(session) = prefix_cache {
+        let out = session.prefill(model, prompt_tokens);
+        info!(
+            event = "prefix_cache",
+            hit = out.covered_len > 0,
+            covered_tokens = out.covered_len,
+            prefilled_tokens = out.prefilled_tokens,
+            prompt_tokens = prompt_tokens.len(),
+            "Prefix KV cache {}: {} of {} prompt tokens prefilled",
+            if out.covered_len > 0 { "hit" } else { "miss" },
+            out.prefilled_tokens,
+            prompt_tokens.len(),
+        );
+        (out.cache, out.logits)
+    } else {
+        let mut cache = ferrisres::inference::student_kv_cache::ModelKVCache::new(
+            model.layers.len(),
+            hd,
+            &kv_dims,
+            layers_per_block,
+            ple_dim,
+        );
+        let logits = model.forward_prefill(prompt_tokens, &mut cache);
+        let last = logits[(prompt_tokens.len() - 1) * vs..prompt_tokens.len() * vs].to_vec();
+        (cache, last)
+    };
     let prefill_ms = t0.elapsed().as_millis();
     info!(
         event = "student_prefill",
@@ -4474,7 +4815,7 @@ fn generate_student(
     );
 
     // Take logits for last position
-    let last_logits = &logits[(prompt_tokens.len() - 1) * vs..prompt_tokens.len() * vs];
+    let last_logits = logits.as_slice();
 
     // Sample first token from prefill
     let first_token = sample_token(last_logits, temperature);

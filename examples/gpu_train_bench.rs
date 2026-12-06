@@ -24,7 +24,7 @@ use std::time::Instant;
 use ferrisres::compute::pipeline::WgpuCompute;
 use ferrisres::compute::profile;
 use ferrisres::model::linear_attention::AttentionPattern;
-use ferrisres::training::f32_trainer::{F32Config, F32Model};
+use ferrisres::training::f32_trainer::F32Config;
 use ferrisres::training::gpu_trainer::GpuModel;
 use ferrisres::training::ternary::{Precision, TernaryConfig};
 
@@ -172,24 +172,20 @@ fn main() {
         row.refresh_ms = t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        let (logits, loss) = model.forward(&input).expect("forward");
+        let (_logits, loss) = model.forward(&input).expect("forward");
         row.forward_ms = t.elapsed().as_secs_f64() * 1e3;
         if attribute {
             println!("{}", profile::report("forward kernels"));
             profile::reset_totals();
         }
 
-        // The real trainer reads logits back every window and computes the
-        // loss on the host; keep it in the measurement so the per-step total
-        // matches `ferrisres train --device gpu`.
+        // The trainer reads the loss scalar instead of the logits, so measure
+        // that same round-trip here; `ce` stays in the line for the parsers
+        // that read this format and is 0 because no host softmax runs.
         let t = Instant::now();
-        let host_logits = model.read_logits(logits, seq * cfg.vocab).expect("logits");
+        let loss_value = model.read_scalar(loss).expect("loss");
         row.readback_ms = t.elapsed().as_secs_f64() * 1e3;
-
-        let t = Instant::now();
-        let (loss_value, _) = F32Model::cross_entropy(&host_logits, &input, cfg.vocab);
-        row.cross_entropy_ms = t.elapsed().as_secs_f64() * 1e3;
-        drop(host_logits);
+        row.cross_entropy_ms = 0.0;
 
         let t = Instant::now();
         model.backward(loss).expect("backward");

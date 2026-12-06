@@ -1,0 +1,22 @@
+{
+  "id": "chatcmpl-fixture-reasoning-truncated",
+  "object": "chat.completion",
+  "created": 1764547200,
+  "model": "fixture-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Die Frage betrifft den Dativ nach 'mit'. Ich prüfe zuerst die Regel, dann ein Beispiel, dann die Formulierung für einen neunjährigen Leser. Ich brauche dafür mehr Platz als das Token-Budget erlaubt, also"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 700,
+    "total_tokens": 820
+  }
+}
