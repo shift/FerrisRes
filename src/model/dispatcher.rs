@@ -600,4 +600,25 @@ mod tests {
             "safetensors"
         );
     }
+
+    #[test]
+    fn test_detect_from_names_qwen4_fused_qkv() {
+        let names = vec![
+            "blk.0.attn_qkv_gate.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_inp_shexp.weight",
+            "blk.0.hc_attn_down_inject.weight",
+            "blk.0.ssm_a",
+            "blk.0.ple_conv1d.weight",
+            "token_embd.weight",
+            "output.weight",
+        ];
+        assert_eq!(
+            ArchitectureDetector::detect_from_names(&names),
+            DetectedArchitecture::Standard
+        );
+    }
 }

@@ -1096,6 +1096,37 @@ impl Gemma4Config {
         }
     }
 
+    /// Qwen 4.0 35B A3B MoE config.
+    ///
+    /// Qwen4-35B-A3B is a mixture-of-experts model with 256 experts,
+    /// 8 active experts per token plus a shared expert. 35B total params
+    /// with ~3B active per token. Requires ~44 GB of disk for the IQ2_XS
+    /// quant plus ngram table on CPU.
+    pub fn qwen4_35b_a3b() -> Self {
+        Self {
+            hidden_dim: 5120,
+            num_layers: 60,
+            num_heads: 40,
+            num_kv_heads: 40,
+            head_dim: 128,
+            intermediate_dim: 20480,
+            num_experts: 256,
+            top_k: 8,
+            vocab_size: 151654,
+            max_position_embeddings: 131072,
+            sliding_window: 4096,
+            moe_layers: vec![],
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            layer_types: vec![],
+            global_head_dim: 256,
+            rope_theta_sliding: 10000.0,
+            rope_theta_full: 1000000.0,
+            partial_rotary_factor_full: 0.25,
+            num_kv_shared_layers: 0,
+        }
+    }
+
     /// Convert to BlockAttnResConfig.
     pub fn to_block_attnres_config(&self) -> BlockAttnResConfig {
         // Map sliding window → block_size
