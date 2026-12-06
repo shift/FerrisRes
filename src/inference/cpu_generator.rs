@@ -158,6 +158,8 @@ pub struct CpuGenerateConfig {
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     pub repetition_window: usize,
+    /// Sampling RNG seed. `Some` makes generation reproducible.
+    pub seed: Option<u64>,
     /// Maximum KV cache length. Defaults to 4096 if not set.
     pub max_kv_len: usize,
     /// How many times the stored layer stack is applied per token (looped
@@ -179,6 +181,7 @@ impl Default for CpuGenerateConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            seed: None,
             max_kv_len: 4096,
             visits: 1,
         }
@@ -195,6 +198,7 @@ impl CpuGenerateConfig {
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
             repetition_window: self.repetition_window,
+            seed: self.seed,
         }
     }
 }
