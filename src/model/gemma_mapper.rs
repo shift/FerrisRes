@@ -6175,8 +6175,12 @@ pub fn load_gemma4_model_gguf(
     let gguf =
         crate::model::gguf::load_gguf(path).map_err(|e| format!("Failed to load GGUF: {:?}", e))?;
 
-    // Map GGUF tensor names to HuggingFace names
-    let name_map = gguf.standard_name_map();
+    // Map GGUF tensor names to HuggingFace-style names.
+    let name_map = if gguf.architecture() == "qwen4exp" {
+        gguf.qwen4_name_map()
+    } else {
+        gguf.standard_name_map()
+    };
 
     // Load all tensors and map names
     let raw_tensors: HashMap<String, Vec<f32>> = gguf
