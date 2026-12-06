@@ -56,12 +56,17 @@ ferrisres train --device cpu --precision f32 \
 | `--rirope-block-size` + `--resume` | Fresh runs only | `--rirope-block-size cannot be combined with --resume` |
 | `--mtp-loss-weight` + `--resume` | Fresh runs only | `--mtp-loss-weight cannot be combined with --resume` |
 | `--mtp-loss-weight` without `--precision f32` | F32 only | `--mtp-loss-weight currently requires --precision f32` |
-| `--rirope-block-size` on `--device gpu` | GPU kernels not landed | `--rirope-block-size is not implemented on the GPU training path` |
-| `--mtp-loss-weight` on `--device gpu` | GPU kernels not landed | `--mtp-loss-weight is not implemented on the GPU training path` |
 
 The refusals are deliberate: they fire **before** a device is touched or a
 checkpoint is written, so a mis-set flag can never silently drop the feature or
-leave a half-written checkpoint. Use `--device cpu` until the GPU kernels land.
+leave a half-written checkpoint.
+
+**Both features run on the GPU** (`--device gpu`, the Kaggle T4 target):
+RiRoPE landed with reindexed-position rope kernels and a block-local
+attention mask (parity gate `rirope_model_matches_cpu_forward_backward_and_step`),
+and MTP landed with `Concat`/scaled-`Loss` kernels in the wgpu graph
+(parity gate `mtp_model_matches_cpu_forward_backward_and_step`). The earlier
+"use `--device cpu` until the GPU kernels land" restriction is lifted.
 
 ---
 
