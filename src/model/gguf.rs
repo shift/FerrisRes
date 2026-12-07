@@ -1111,7 +1111,7 @@ fn dequantize_iq3_s(raw: &[u8], n_elements: usize) -> Vec<f32> {
 }
 
 /// Non-linear 4-bit lookup used by IQ4_XS.
-const KVALUES_IQ4NL: [i8; 16] = [
+pub(crate) const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 

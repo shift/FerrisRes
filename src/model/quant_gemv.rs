@@ -14,8 +14,9 @@ use std::sync::Arc;
 use memmap2::Mmap;
 use rayon::prelude::*;
 
-use crate::model::gguf::{f16_to_f32, GgmlType};
+use crate::model::gguf::{f16_to_f32, GgmlType, KVALUES_IQ4NL};
 use crate::model::iq2_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
+use crate::model::iq3s_tables::IQ3S_GRID;
 
 #[derive(Clone)]
 enum Storage {
@@ -229,6 +230,8 @@ impl QuantTensor {
             GgmlType::IQ2xs => dot_iq2_xs_dispatch(raw, x, self.cols),
             GgmlType::IQ2s => dot_iq2_s_dispatch(raw, x, self.cols),
             GgmlType::IQ3xxxs => dot_iq3_xxs_dispatch(raw, x, self.cols),
+            GgmlType::IQ3s => dot_iq3_s_dispatch(raw, x, self.cols),
+            GgmlType::IQ4xs => dot_iq4_xs_dispatch(raw, x, self.cols),
             GgmlType::F32 => {
                 let mut acc = 0.0f32;
                 for (c, &xv) in raw.chunks_exact(4).zip(x.iter()).take(self.cols) {
@@ -778,6 +781,91 @@ fn dot_iq3_xxs(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     sum
 }
 
+/// Fused IQ3_S row dot. Layout: d(2) + qs[64] + qh[8] + signs[32] + scales[4].
+///
+/// Mirrors [`crate::model::gguf`]'s `dequantize_iq3_s`: eight 32-value groups
+/// per super-block, each with its own sub-block scale and sign mask. The packed
+/// 9-bit grid indices are resolved on the fly and multiplied into the matching
+/// activation slice; no f32 row is materialised.
+fn dot_iq3_s(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    const BS: usize = 256;
+    if cols % BS != 0 {
+        return dot_via_dequant(raw, x, cols, GgmlType::IQ3s);
+    }
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 110;
+        let d = f16_at(raw, bs);
+        let qs = bs + 2;
+        let qh = qs + 64;
+        let signs = qh + 8;
+        let scales = signs + 32;
+        let xb = &x[b * BS..(b + 1) * BS];
+        for pair in 0..4 {
+            let sc = raw[scales + pair];
+            let db1 = d * (1.0 + 2.0 * (sc & 0x0F) as f32);
+            let db2 = d * (1.0 + 2.0 * (sc >> 4) as f32);
+            for half in 0..2 {
+                let db = if half == 0 { db1 } else { db2 };
+                let qhb = raw[qh + pair * 2 + half] as u32;
+                let qsb = qs + pair * 16 + half * 8;
+                let sgb = signs + pair * 8 + half * 4;
+                let yb = pair * 64 + half * 32;
+                let mut acc = 0.0f32;
+                for l in 0..4 {
+                    let idx1 =
+                        (raw[qsb + 2 * l] as usize) | (((qhb << (8 - 2 * l)) & 256) as usize);
+                    let idx2 =
+                        (raw[qsb + 2 * l + 1] as usize) | (((qhb << (7 - 2 * l)) & 256) as usize);
+                    let grid = IQ3S_GRID[idx1] as u64 | ((IQ3S_GRID[idx2] as u64) << 32);
+                    let sign = raw[sgb + l];
+                    iq2_group_scalar(grid, sign, &xb[yb + 8 * l..yb + 8 * l + 8], &mut acc);
+                }
+                sum += db * acc;
+            }
+        }
+    }
+    sum
+}
+
+/// Fused IQ4_XS row dot. Layout: d(2) + scales_h(2) + scales_l[4] + qs[128].
+///
+/// Mirrors [`crate::model::gguf`]'s `dequantize_iq4_xs`: eight 32-value
+/// sub-blocks, each with a 6-bit signed scale and 4-bit non-linear values.
+fn dot_iq4_xs(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    const BS: usize = 256;
+    if cols % BS != 0 {
+        return dot_via_dequant(raw, x, cols, GgmlType::IQ4xs);
+    }
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 136;
+        let d = f16_at(raw, bs);
+        let scales_h = u16::from_le_bytes([raw[bs + 2], raw[bs + 3]]);
+        let scales_l = bs + 4;
+        let qs = bs + 8;
+        let xb = &x[b * BS..(b + 1) * BS];
+        for ib in 0..8 {
+            let low = (raw[scales_l + ib / 2] >> (4 * (ib % 2))) & 0x0F;
+            let high = ((scales_h >> (2 * ib)) & 3) as u8;
+            let ls = (low | (high << 4)) as i32;
+            let dl = d * (ls - 32) as f32;
+            let qsb = qs + ib * 16;
+            let xg = &xb[ib * 32..ib * 32 + 32];
+            let mut acc = 0.0f32;
+            for j in 0..16 {
+                let byte = raw[qsb + j];
+                acc += KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32 * xg[j];
+                acc += KVALUES_IQ4NL[(byte >> 4) as usize] as f32 * xg[16 + j];
+            }
+            sum += dl * acc;
+        }
+    }
+    sum
+}
+
 // ---------------------------------------------------------------------------
 // Q8 activation quantisation (IQ / integer kernels)
 // ---------------------------------------------------------------------------
@@ -1197,6 +1285,108 @@ unsafe fn dot_iq3_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 /// four 8-byte grid entries, `signs` the matching sign masks; returns the
 /// integer partial sums of the first and second 16 values.
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq3_s_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let stable = sign_mask_table();
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 110;
+        let d = f16_at(raw, bs);
+        let qs = bs + 2;
+        let qh = qs + 64;
+        let signs = qh + 8;
+        let scales = signs + 32;
+        let xb = x.as_ptr().add(b * BS);
+        for pair in 0..4 {
+            let sc = raw[scales + pair];
+            let db1 = d * (1.0 + 2.0 * (sc & 0x0F) as f32);
+            let db2 = d * (1.0 + 2.0 * (sc >> 4) as f32);
+            for half in 0..2 {
+                let db = if half == 0 { db1 } else { db2 };
+                let qhb = raw[qh + pair * 2 + half] as u32;
+                let qsb = qs + pair * 16 + half * 8;
+                let sgb = signs + pair * 8 + half * 4;
+                let yb = pair * 64 + half * 32;
+                let mut acc = _mm256_setzero_ps();
+                for l in 0..4 {
+                    let idx1 =
+                        (raw[qsb + 2 * l] as usize) | (((qhb << (8 - 2 * l)) & 256) as usize);
+                    let idx2 =
+                        (raw[qsb + 2 * l + 1] as usize) | (((qhb << (7 - 2 * l)) & 256) as usize);
+                    let grid = IQ3S_GRID[idx1] as u64 | ((IQ3S_GRID[idx2] as u64) << 32);
+                    let sign = raw[sgb + l];
+                    acc = _mm256_add_ps(
+                        acc,
+                        iq_group_avx2(grid, stable[sign as usize].as_ptr(), xb.add(yb + 8 * l)),
+                    );
+                }
+                sum += db * hsum256(acc);
+            }
+        }
+    }
+    sum
+}
+
+/// IQ4_XS non-linear 4-bit lookup as 16 signed bytes, for `vpshufb`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn iq4_lut() -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq4_xs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let lut = iq4_lut();
+    let nib = _mm_set1_epi8(0x0F);
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 136;
+        let d = f16_at(raw, bs);
+        let scales_h = u16::from_le_bytes([raw[bs + 2], raw[bs + 3]]);
+        let scales_l = bs + 4;
+        let qs = raw.as_ptr().add(bs + 8);
+        let xb = x.as_ptr().add(b * BS);
+        for ib in 0..8 {
+            let low = (raw[scales_l + ib / 2] >> (4 * (ib % 2))) & 0x0F;
+            let high = ((scales_h >> (2 * ib)) & 3) as u8;
+            let ls = (low | (high << 4)) as i32;
+            let dl = d * (ls - 32) as f32;
+
+            let bytes = _mm_loadu_si128(qs.add(ib * 16) as *const __m128i);
+            let lo = _mm_and_si128(bytes, nib);
+            let hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), nib);
+            let vlo = _mm_shuffle_epi8(lut, lo);
+            let vhi = _mm_shuffle_epi8(lut, hi);
+
+            let xg = xb.add(ib * 32);
+            let mut acc = _mm256_setzero_ps();
+            let l0 = _mm256_cvtepi8_epi32(vlo);
+            let l1 = _mm256_cvtepi8_epi32(_mm_srli_si128(vlo, 8));
+            let h0 = _mm256_cvtepi8_epi32(vhi);
+            let h1 = _mm256_cvtepi8_epi32(_mm_srli_si128(vhi, 8));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(l0), _mm256_loadu_ps(xg), acc);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(l1), _mm256_loadu_ps(xg.add(8)), acc);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(h0), _mm256_loadu_ps(xg.add(16)), acc);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(h1), _mm256_loadu_ps(xg.add(24)), acc);
+            sum += dl * hsum256(acc);
+        }
+    }
+    sum
+}
+
+/// One 32-value IQ block against quantised activations. `grids` holds the
+/// four 8-byte grid entries, `signs` the matching sign masks; returns the
+/// integer partial sums of the first and second 16 values.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn iq32_q8(grids: [u64; 4], signs: [u8; 4], xq: &[i8]) -> (i32, i32) {
@@ -1505,6 +1695,8 @@ iq_dispatch!(dot_iq2_xxs_dispatch, dot_iq2_xxs_avx2, dot_iq2_xxs, IQ2xxxs);
 iq_dispatch!(dot_iq2_xs_dispatch, dot_iq2_xs_avx2, dot_iq2_xs, IQ2xs);
 iq_dispatch!(dot_iq2_s_dispatch, dot_iq2_s_avx2, dot_iq2_s, IQ2s);
 iq_dispatch!(dot_iq3_xxs_dispatch, dot_iq3_xxs_avx2, dot_iq3_xxs, IQ3xxxs);
+iq_dispatch!(dot_iq3_s_dispatch, dot_iq3_s_avx2, dot_iq3_s, IQ3s);
+iq_dispatch!(dot_iq4_xs_dispatch, dot_iq4_xs_avx2, dot_iq4_xs, IQ4xs);
 
 /// Scalar reference path: dequantise the row, then dot.
 fn dot_via_dequant(raw: &[u8], x: &[f32], cols: usize, ty: GgmlType) -> f32 {
@@ -1609,6 +1801,8 @@ mod tests {
                 GgmlType::IQ2xs => dot_iq2_xs(&raw, &x, 512),
                 GgmlType::IQ2s => dot_iq2_s(&raw, &x, 512),
                 GgmlType::IQ3xxxs => dot_iq3_xxs(&raw, &x, 512),
+                GgmlType::IQ3s => dot_iq3_s(&raw, &x, 512),
+                GgmlType::IQ4xs => dot_iq4_xs(&raw, &x, 512),
                 _ => unreachable!(),
             };
             assert!(
@@ -1628,6 +1822,8 @@ mod tests {
                         GgmlType::IQ2xs => dot_iq2_xs_avx2(&raw, &x, 512),
                         GgmlType::IQ2s => dot_iq2_s_avx2(&raw, &x, 512),
                         GgmlType::IQ3xxxs => dot_iq3_xxs_avx2(&raw, &x, 512),
+                        GgmlType::IQ3s => dot_iq3_s_avx2(&raw, &x, 512),
+                        GgmlType::IQ4xs => dot_iq4_xs_avx2(&raw, &x, 512),
                         _ => unreachable!(),
                     }
                 };
@@ -1640,34 +1836,40 @@ mod tests {
                     want
                 );
                 let act = Q8Activations::quantize(&x);
-                let q8 = unsafe {
-                    match ty {
-                        GgmlType::IQ2xxxs => dot_iq2_xxs_q8(&raw, &act, 512),
-                        GgmlType::IQ2xs => dot_iq2_xs_q8(&raw, &act, 512),
-                        GgmlType::IQ2s => dot_iq2_s_q8(&raw, &act, 512),
-                        GgmlType::IQ3xxxs => dot_iq3_xxs_q8(&raw, &act, 512),
-                        _ => unreachable!(),
-                    }
-                };
-                // Compare against the exact dot with the same quantised
-                // activations: this checks the integer kernel, not the
-                // (expected) Q8 approximation error.
-                let xq: Vec<f32> = act
-                    .q
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &q)| q as f32 * act.d[i / 32])
-                    .collect();
-                let vals = dequantize(&raw, ty, 512).unwrap();
-                let want_q8 = dot_f32(&vals, &xq, 512);
-                assert!(
-                    rel(q8, want_q8) <= 1e-3,
-                    "{:?} q8 block {}: {} vs exact-q8 {}",
+                let q8_supported = matches!(
                     ty,
-                    block,
-                    q8,
-                    want_q8
+                    GgmlType::IQ2xxxs | GgmlType::IQ2xs | GgmlType::IQ2s | GgmlType::IQ3xxxs
                 );
+                if q8_supported {
+                    let q8 = unsafe {
+                        match ty {
+                            GgmlType::IQ2xxxs => dot_iq2_xxs_q8(&raw, &act, 512),
+                            GgmlType::IQ2xs => dot_iq2_xs_q8(&raw, &act, 512),
+                            GgmlType::IQ2s => dot_iq2_s_q8(&raw, &act, 512),
+                            GgmlType::IQ3xxxs => dot_iq3_xxs_q8(&raw, &act, 512),
+                            _ => unreachable!(),
+                        }
+                    };
+                    // Compare against the exact dot with the same quantised
+                    // activations: this checks the integer kernel, not the
+                    // (expected) Q8 approximation error.
+                    let xq: Vec<f32> = act
+                        .q
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &q)| q as f32 * act.d[i / 32])
+                        .collect();
+                    let vals = dequantize(&raw, ty, 512).unwrap();
+                    let want_q8 = dot_f32(&vals, &xq, 512);
+                    assert!(
+                        rel(q8, want_q8) <= 1e-3,
+                        "{:?} q8 block {}: {} vs exact-q8 {}",
+                        ty,
+                        block,
+                        q8,
+                        want_q8
+                    );
+                }
             }
         }
     }
@@ -1690,6 +1892,160 @@ mod tests {
     #[test]
     fn fused_iq3_xxs_matches_dequantised_dot() {
         fused_iq_matches(GgmlType::IQ3xxxs, 98);
+    }
+
+    #[test]
+    fn fused_iq3_s_matches_dequantised_dot() {
+        fused_iq_matches(GgmlType::IQ3s, 110);
+    }
+
+    #[test]
+    fn fused_iq4_xs_matches_dequantised_dot() {
+        fused_iq_matches(GgmlType::IQ4xs, 136);
+    }
+
+    /// Deterministic block bytes with a finite `d` header for the new IQ types.
+    fn iq_block(rng: &mut Rng, ty: GgmlType, d_bits: [u8; 2]) -> Vec<u8> {
+        let n = ty.bytes_per_block();
+        let mut raw = vec![0u8; n];
+        rng.fill(&mut raw[2..]);
+        raw[0..2].copy_from_slice(&d_bits);
+        raw
+    }
+
+    /// Exercise the full `QuantTensor` route (gemv + matmul) for one IQ type:
+    /// multiple rows, 1/2/3 tokens, a row offset, and an activation vector
+    /// longer than `cols` (the trailing lanes must never be read).
+    fn fused_iq_tensor_route(ty: GgmlType) {
+        let mut rng = Rng(0x243f6a8885a308d3 ^ ty.bytes_per_block() as u64);
+        let rows = 5usize;
+        let cols = 512usize;
+        let blocks_per_row = cols / 256;
+        let mut data = Vec::new();
+        for _ in 0..rows * blocks_per_row {
+            data.extend(iq_block(&mut rng, ty, D_BITS));
+        }
+        let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+
+        // Reference from the audited dequantiser.
+        let deq = t.dequantize();
+        let mut x = vec![0.0f32; cols];
+        for v in x.iter_mut() {
+            *v = rng.f32();
+        }
+
+        // Full GEMV, with extra trailing activation lanes and extra output space.
+        let mut x_padded = x.clone();
+        x_padded.extend([123.0f32, -456.0, 789.0]);
+        let mut out = vec![0.0f32; rows + 2];
+        t.gemv_into(&x_padded, &mut out);
+        for r in 0..rows {
+            let want = dot_f32(&deq[r * cols..(r + 1) * cols], &x, cols);
+            assert!(
+                rel(out[r], want) <= 1e-4,
+                "{:?} gemv row {}: got {} want {}",
+                ty,
+                r,
+                out[r],
+                want
+            );
+        }
+
+        // Row offset view (expert slice): rows 1..4.
+        let view = t.slice_rows(1, 3).unwrap();
+        let mut sub = vec![0.0f32; 3];
+        view.gemv_into(&x, &mut sub);
+        for r in 0..3 {
+            let want = dot_f32(&deq[(r + 1) * cols..(r + 2) * cols], &x, cols);
+            assert!(
+                rel(sub[r], want) <= 1e-4,
+                "{:?} slice row {}: got {} want {}",
+                ty,
+                r,
+                sub[r],
+                want
+            );
+        }
+        let mut off = vec![0.0f32; 3];
+        t.gemv_rows_into(&x, &mut off, 1, 3);
+        assert_eq!(off, sub);
+
+        // Prefill matmul with 1, 2 and 3 tokens.
+        for m in 1..=3usize {
+            let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+            let got = t.matmul(&a, m);
+            for tok in 0..m {
+                let xt = &a[tok * cols..(tok + 1) * cols];
+                for r in 0..rows {
+                    let want = dot_f32(&deq[r * cols..(r + 1) * cols], xt, cols);
+                    assert!(
+                        rel(got[tok * rows + r], want) <= 1e-4,
+                        "{:?} matmul m={} row {} tok {}: got {} want {}",
+                        ty,
+                        m,
+                        r,
+                        tok,
+                        got[tok * rows + r],
+                        want
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iq3_s_tensor_gemv_matmul_matches_dequant() {
+        fused_iq_tensor_route(GgmlType::IQ3s);
+    }
+
+    #[test]
+    fn iq4_xs_tensor_gemv_matmul_matches_dequant() {
+        fused_iq_tensor_route(GgmlType::IQ4xs);
+    }
+
+    #[test]
+    fn iq3_s_multi_block_row_stride() {
+        assert_iq2_flat_multi_block(GgmlType::IQ3s);
+    }
+
+    /// IQ4_XS block decoding to a constant `v` in every lane. `d = v`, with
+    /// every sub-block scale at `ls = 33` (`dl = d`) and every 4-bit value at
+    /// index 8 (`kv = 1`).
+    fn golden_iq4_flat_block(v: f32) -> Vec<u8> {
+        let mut block = vec![0u8; 136];
+        block[0..2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+        block[2..4].copy_from_slice(&0xAAAAu16.to_le_bytes()); // high = 2 everywhere
+        block[4..8].fill(0x11); // low = 1 everywhere -> ls = 33
+        block[8..].fill(0x88); // both nibbles -> kv index 8 == 1.0
+        block
+    }
+
+    #[test]
+    fn iq4_xs_multi_block_row_stride() {
+        let factors = [1.0f32, 2.0, 3.0];
+        let mut data = Vec::new();
+        for f in factors {
+            data.extend(golden_iq4_flat_block(f));
+        }
+        let t = QuantTensor::from_owned(data, GgmlType::IQ4xs, factors.len(), 256).unwrap();
+        let mut row = vec![0.0f32; 256];
+        t.row_f32_into(0, &mut row);
+        for (i, v) in row.iter().enumerate() {
+            assert!((v - 1.0).abs() <= 1e-6, "golden dequant[{}] = {}", i, v);
+        }
+        let x = vec![1.0f32; 256];
+        let got = t.gemv(&x);
+        for (r, f) in factors.iter().enumerate() {
+            let want = 256.0 * f;
+            assert!(
+                (got[r] - want).abs() <= 1e-2,
+                "row {}: got {}, want {} (d={})",
+                r,
+                got[r],
+                want,
+                f
+            );
+        }
     }
 
     #[test]
