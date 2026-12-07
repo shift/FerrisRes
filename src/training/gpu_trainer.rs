@@ -197,6 +197,15 @@ pub struct GpuModel {
     /// Enable visit-level checkpointing. Set from `visits` at construction and
     /// overridable by tests.
     checkpoint_visits: bool,
+    /// Weight of the auxiliary MTP (DMTP) loss. `0.0` means the MTP module is
+    /// absent; the forward records the MTP subgraph only when this is non-zero
+    /// *and* the `mtp.norm`/`mtp.proj` parameters were uploaded. The main LM
+    /// loss always uses scale `1.0`, so this never changes the existing path.
+    mtp_loss_weight: f32,
+    /// RiRoPE reindexing spec. `None` keeps the standard absolute-position
+    /// RoPE path bit-identical; `Some` switches q/k rotation to reindexed
+    /// per-token positions and restricts attention to block-local keys.
+    rirope: Option<crate::training::rirope::RopeReindexSpec>,
     pub adam: AdamOptimizer,
 }
 
@@ -468,6 +477,8 @@ impl GpuModel {
             // single-graph budget; the threshold is deliberately based on the
             // visit count, not on measured free memory.
             checkpoint_visits: model.config.visits >= 4,
+            mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight).unwrap_or(0.0),
+            rirope: model.rope_reindex,
             adam,
         })
     }
@@ -836,50 +847,113 @@ impl GpuModel {
                 "k_normed",
             )?;
 
+            // RiRoPE: rotate q with `(t/B)*S + t%B` and k with `t%B` (the key's
+            // rank within its own block), then run block-local attention.
+            // Without a spec the absolute-position path is unchanged.
+            let (rope_block, rope_stride) = match self.rirope {
+                Some(spec) => (
+                    spec.block_size as u32,
+                    spec.anchor_stride.unwrap_or(spec.block_size) as u32,
+                ),
+                None => (0, 0),
+            };
+
             let q_rope = self.alloc(seq * q_dim, "q_rope")?;
-            self.ops.rope_forward(
-                enc,
-                &self.node_buf(q_normed),
-                &q_rope,
-                seq as u32,
-                heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
-            let q = self.graph.record_rope(
-                q_normed,
-                q_rope,
-                seq as u32,
-                heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
+            let q = if self.rirope.is_some() {
+                self.ops.rirope_forward(
+                    enc,
+                    &self.node_buf(q_normed),
+                    &q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    rope_block,
+                    rope_stride,
+                    cfg.rope_theta,
+                    0,
+                )?;
+                self.graph.record_rope_reindexed(
+                    q_normed,
+                    q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    rope_block,
+                    rope_stride,
+                    0,
+                )?
+            } else {
+                self.ops.rope_forward(
+                    enc,
+                    &self.node_buf(q_normed),
+                    &q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?;
+                self.graph.record_rope(
+                    q_normed,
+                    q_rope,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?
+            };
             if trace {
                 self.trace.insert(tag("q_rope"), q);
             }
 
             let k_rope = self.alloc(seq * kv_dim, "k_rope")?;
-            self.ops.rope_forward(
-                enc,
-                &self.node_buf(k_normed),
-                &k_rope,
-                seq as u32,
-                kv_heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
-            let k = self.graph.record_rope(
-                k_normed,
-                k_rope,
-                seq as u32,
-                kv_heads as u32,
-                head_dim as u32,
-                cfg.rope_theta,
-                0,
-            )?;
+            let k = if self.rirope.is_some() {
+                self.ops.rirope_forward(
+                    enc,
+                    &self.node_buf(k_normed),
+                    &k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    rope_block,
+                    rope_stride,
+                    cfg.rope_theta,
+                    1,
+                )?;
+                self.graph.record_rope_reindexed(
+                    k_normed,
+                    k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    rope_block,
+                    rope_stride,
+                    1,
+                )?
+            } else {
+                self.ops.rope_forward(
+                    enc,
+                    &self.node_buf(k_normed),
+                    &k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?;
+                self.graph.record_rope(
+                    k_normed,
+                    k_rope,
+                    seq as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    cfg.rope_theta,
+                    0,
+                )?
+            };
             if trace {
                 self.trace.insert(tag("k_rope"), k);
             }
@@ -925,7 +999,7 @@ impl GpuModel {
             )?;
 
             let attn = self.alloc(seq * q_dim, "attn")?;
-            self.ops.attention_forward(
+            self.ops.attention_forward_block(
                 enc,
                 &self.node_buf(q),
                 &self.node_buf(k_exp),
@@ -935,8 +1009,9 @@ impl GpuModel {
                 heads as u32,
                 head_dim as u32,
                 1.0,
+                rope_block,
             )?;
-            let attn = self.graph.record_attention(
+            let attn = self.graph.record_attention_block(
                 q,
                 k_exp,
                 v_exp,
@@ -945,6 +1020,7 @@ impl GpuModel {
                 heads as u32,
                 head_dim as u32,
                 1.0,
+                rope_block,
             )?;
 
             if trace {
@@ -1323,6 +1399,154 @@ impl GpuModel {
                 cfg.vocab as u32,
             )?;
             self.graph.record_loss_stats(loss, row_stats);
+        }
+
+        // MTP (DMTP) auxiliary subgraph. Row t of the module predicts token
+        // t+2 from the concatenation [h_final[t], embed[tokens[t+1]]]; its loss
+        // carries the module's own weight, so the main LM loss (scale 1.0) is
+        // untouched. Recorded only when the module is present, which keeps the
+        // default path bit-identical.
+        if self.mtp_loss_weight != 0.0 {
+            let mtp_rows = seq.saturating_sub(2);
+            if mtp_rows > 0 {
+                let two_h = 2 * h;
+                // Shifted embedding gather: row t reads tokens[t + 1]. The CPU
+                // concat copies the raw embedding row, so no sqrt(hidden) scale
+                // is applied here (unlike the main input embedding).
+                let mtp_tokens: Vec<u32> = tokens[1..1 + mtp_rows].to_vec();
+                let mtp_ids_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(&mtp_tokens),
+                    Some("mtp_token_ids"),
+                )?;
+                let mtp_ids = self.graph.add_input("mtp_token_ids", mtp_ids_buf)?;
+                let mtp_emb_buf = self.alloc(mtp_rows * h, "mtp_emb")?;
+                self.ops.embedding_forward(
+                    &mut enc,
+                    &self.node_buf(mtp_ids),
+                    &self.weights["embed"],
+                    &mtp_emb_buf,
+                    mtp_rows as u32,
+                    cfg.vocab as u32,
+                    h as u32,
+                )?;
+                let embed_w = self.param_id("embed");
+                let mtp_emb = self.graph.record_embedding_gather(
+                    mtp_ids,
+                    embed_w,
+                    mtp_emb_buf,
+                    cfg.vocab as u32,
+                    h as u32,
+                )?;
+                // concat([h_final[t], mtp_emb[t]]) -> [mtp_rows, 2h]. The first
+                // input is h_final itself; the kernel reads its first mtp_rows
+                // rows and the backward accumulates into both inputs.
+                let mtp_concat_buf = self.alloc(mtp_rows * two_h, "mtp_concat")?;
+                self.ops.concat_forward(
+                    &mut enc,
+                    &self.node_buf(h_final),
+                    &self.node_buf(mtp_emb),
+                    &mtp_concat_buf,
+                    mtp_rows as u32,
+                    h as u32,
+                )?;
+                let mtp_concat = self.graph.record_concat(
+                    h_final,
+                    mtp_emb,
+                    mtp_concat_buf,
+                    mtp_rows as u32,
+                    h as u32,
+                )?;
+                let mtp_normed = self.rmsnorm_weighted(
+                    &mut enc,
+                    mtp_concat,
+                    mtp_rows,
+                    two_h,
+                    "mtp.norm",
+                    "mtp_normed",
+                )?;
+                let mtp_hidden = self.matmul(
+                    &mut enc,
+                    mtp_normed,
+                    "mtp.proj",
+                    mtp_rows,
+                    two_h,
+                    h,
+                    "mtp_hidden",
+                )?;
+                let mtp_logits = if cfg.tie_embeddings {
+                    let out = self.alloc(mtp_rows * cfg.vocab, "mtp_logits")?;
+                    self.ops.tied_head_forward(
+                        &mut enc,
+                        &self.node_buf(mtp_hidden),
+                        &self.weight_buf("embed"),
+                        &out,
+                        mtp_rows as u32,
+                        h as u32,
+                        cfg.vocab as u32,
+                    )?;
+                    let embed_id = self.param_id("embed");
+                    self.graph.record_tied_head(
+                        mtp_hidden,
+                        embed_id,
+                        out,
+                        mtp_rows as u32,
+                        h as u32,
+                        cfg.vocab as u32,
+                    )?
+                } else {
+                    self.matmul(
+                        &mut enc,
+                        mtp_hidden,
+                        "lm_head",
+                        mtp_rows,
+                        h,
+                        cfg.vocab,
+                        "mtp_logits",
+                    )?
+                };
+                // Row t of the MTP head predicts tokens[t + 2].
+                let mtp_targets: Vec<u32> = tokens[2..].to_vec();
+                let mtp_target_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(&mtp_targets),
+                    Some("mtp_targets"),
+                )?;
+                let mtp_targets_id = self.graph.add_input("mtp_targets", mtp_target_buf)?;
+                let mtp_loss_buf = self.alloc(1, "mtp_loss")?;
+                let mtp_loss = self.graph.record_loss_weighted(
+                    mtp_logits,
+                    mtp_targets_id,
+                    mtp_loss_buf,
+                    mtp_rows as u32,
+                    cfg.vocab as u32,
+                    self.mtp_loss_weight,
+                )?;
+                // Compute the auxiliary loss value and cache its softmax stats
+                // so the backward pass does not re-read the logit block.
+                let row_loss = self.alloc(mtp_rows, "mtp_loss_rows")?;
+                let row_stats = self.alloc(mtp_rows * 2, "mtp_loss_row_stats")?;
+                self.ops.loss_value(
+                    &mut enc,
+                    &self.node_buf(mtp_logits),
+                    &self.node_buf(mtp_targets_id),
+                    &row_loss,
+                    &row_stats,
+                    &self.node_buf(mtp_loss),
+                    mtp_rows as u32,
+                    cfg.vocab as u32,
+                )?;
+                self.graph.record_loss_stats(mtp_loss, row_stats);
+                // Diagnostic traces so parity tests can localise the first
+                // diverging MTP activation without re-deriving node ids.
+                self.trace.insert("mtp_logits".to_string(), mtp_logits);
+                self.trace.insert("mtp_loss".to_string(), mtp_loss);
+                self.trace.insert("mtp_concat".to_string(), mtp_concat);
+                self.trace.insert("mtp_hidden".to_string(), mtp_hidden);
+                self.trace.insert("mtp_normed".to_string(), mtp_normed);
+            }
         }
 
         crate::compute::profile::resolve(&mut enc);

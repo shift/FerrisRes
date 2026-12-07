@@ -1159,13 +1159,49 @@ impl F32Model {
             return (0.0, Vec::new());
         }
         assert!(tokens.len() >= rows + 2, "tokens too short for MTP rows");
-        let targets: Vec<u32> = tokens[2..2 + rows].to_vec();
-        let (loss, mut d) = Self::cross_entropy(&cache.mtp_logits, &targets, vocab);
+        assert_eq!(
+            cache.mtp_logits.len(),
+            rows * vocab,
+            "mtp_logits must be [rows, vocab]"
+        );
+
+        let mut d_logits = vec![0.0f32; rows * vocab];
+        let mut loss = 0.0f32;
+        let n = rows as f32;
+        for t in 0..rows {
+            let row = &cache.mtp_logits[t * vocab..(t + 1) * vocab];
+            let target = tokens[t + 2] as usize;
+            assert!(
+                target < vocab,
+                "target token {} outside vocab {}",
+                target,
+                vocab
+            );
+            let mut max = f32::NEG_INFINITY;
+            for &z in row {
+                if z > max {
+                    max = z;
+                }
+            }
+            let mut sum = 0.0f32;
+            for &z in row {
+                sum += (z - max).exp();
+            }
+            let lse = max + sum.ln();
+            loss += lse - row[target];
+
+            let drow = &mut d_logits[t * vocab..(t + 1) * vocab];
+            for j in 0..vocab {
+                drow[j] = (row[j] - lse).exp() / n;
+            }
+            drow[target] -= 1.0 / n;
+        }
+
         let w = mtp.loss_weight;
-        for x in d.iter_mut() {
+        for x in d_logits.iter_mut() {
             *x *= w;
         }
-        (loss * w, d)
+        (loss / n * w, d_logits)
     }
 
     /// Propose the token *after* `next_token`, given the last hidden state.

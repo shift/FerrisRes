@@ -44,6 +44,17 @@ pub enum NodeKind {
     Loss {
         batch_size: u32,
         vocab_size: u32,
+        /// Multiplier applied to the gradient the loss backward produces. The
+        /// main loss uses 1.0 (bit-identical to a pre-scale path); the MTP
+        /// auxiliary loss passes its `loss_weight`.
+        scale: f32,
+    },
+    /// `out = [a; b]` row-wise, laid out `[rows, 2 * half]`. The MTP head
+    /// feeds `[h_t, emb(t+1)]` through this; the backward accumulates the
+    /// output gradient back into both inputs.
+    Concat {
+        rows: u32,
+        half: u32,
     },
     /// Block Summary cross-attention: compresses block of tokens into summary.
     /// Forward: Q=queries×W_q, K=tokens×W_k, V=tokens×W_v, attn=softmax(QK^T/√d)V, out=attn×W_o.
@@ -80,6 +91,17 @@ pub enum NodeKind {
         theta: f32,
         offset: u32,
     },
+    /// RiRoPE rotation: per-token reindexed positions instead of the absolute
+    /// token index. `pos_mode` 0 = query `(t/B)*S + t%B`, 1 = key `t%B`.
+    RopeReindexed {
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        theta: f32,
+        block_size: u32,
+        anchor_stride: u32,
+        pos_mode: u32,
+    },
     /// Expand grouped-query KV (`num_kv_heads < num_heads`) by repeating each
     /// KV head for its query group. Backward sums over the group.
     GqaExpand {
@@ -99,6 +121,9 @@ pub enum NodeKind {
         heads: u32,
         head_dim: u32,
         scale: f32,
+        /// 0 = plain causal; >0 = block-local (RiRoPE): query `t` only sees
+        /// keys in its own block of `block_size` tokens.
+        block_size: u32,
     },
     /// Embedding lookup with the table as an input, so the scatter-add
     /// backward accumulates into the table's gradient.
@@ -220,7 +245,8 @@ pub struct ComputationGraph {
     /// Per-row loss statistics for one recorded loss node. The forward pass
     /// computes `[row_max, 1/sum(exp)]` while it has the logits in hand; the
     /// backward pass reads them here instead of scanning the logit block again.
-    loss_stats: Option<(NodeId, GpuBuffer)>,
+    /// Keyed by loss node so the main and MTP losses can each cache their own.
+    loss_stats: HashMap<NodeId, GpuBuffer>,
 }
 
 /// A parameter's packed ternary weights and scales, for the backward dA path.
@@ -248,7 +274,7 @@ impl ComputationGraph {
             queue,
             packed_weights: HashMap::new(),
             zero_source: None,
-            loss_stats: None,
+            loss_stats: HashMap::new(),
         }
     }
 
@@ -687,12 +713,31 @@ impl ComputationGraph {
         batch_size: u32,
         vocab_size: u32,
     ) -> Result<NodeId> {
+        self.record_loss_weighted(
+            logits_id, targets_id, output_buf, batch_size, vocab_size, 1.0,
+        )
+    }
+
+    /// Like [`Self::record_loss`], but scales the gradient the loss backward
+    /// produces by `scale`. The MTP auxiliary loss passes its `loss_weight`
+    /// here; the main loss passes 1.0 and is bit-identical to before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_loss_weighted(
+        &mut self,
+        logits_id: NodeId,
+        targets_id: NodeId,
+        output_buf: GpuBuffer,
+        batch_size: u32,
+        vocab_size: u32,
+        scale: f32,
+    ) -> Result<NodeId> {
         let id = self.alloc_id();
         let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_uninit"))?;
 
         let op = NodeKind::Loss {
             batch_size,
             vocab_size,
+            scale,
         };
         tracing::debug!(
             event = "graph_record_loss_id_batch_vocab",
@@ -727,16 +772,13 @@ impl ComputationGraph {
     /// node it belongs to. The backward pass reads them instead of recomputing
     /// `max` and `sum(exp)` over the whole `[batch, vocab]` block.
     pub fn record_loss_stats(&mut self, loss_id: NodeId, stats: GpuBuffer) {
-        self.loss_stats = Some((loss_id, stats));
+        self.loss_stats.insert(loss_id, stats);
     }
 
     /// Statistics recorded for this loss node, if the forward pass produced
     /// them and the activations have not been dropped since.
     pub fn loss_stats(&self, loss_id: NodeId) -> Option<&GpuBuffer> {
-        self.loss_stats
-            .as_ref()
-            .filter(|(id, _)| *id == loss_id)
-            .map(|(_, buf)| buf)
+        self.loss_stats.get(&loss_id)
     }
 
     /// Record a Block Summary cross-attention operation.
@@ -861,6 +903,23 @@ impl ComputationGraph {
         )
     }
 
+    /// Record `out = [a; b]` row-wise (`[rows, 2 * half]`). The backward arm
+    /// splits the output gradient back into `a` and `b`.
+    pub fn record_concat(
+        &mut self,
+        a_id: NodeId,
+        b_id: NodeId,
+        output_buf: GpuBuffer,
+        rows: u32,
+        half: u32,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::Concat { rows, half },
+            vec![a_id, b_id],
+            output_buf,
+        )
+    }
+
     pub fn record_silu_mul(
         &mut self,
         gate_id: NodeId,
@@ -892,6 +951,35 @@ impl ComputationGraph {
                 head_dim,
                 theta,
                 offset,
+            },
+            vec![input_id],
+            output_buf,
+        )
+    }
+
+    /// Record a RiRoPE rotation node (reindexed per-token positions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_rope_reindexed(
+        &mut self,
+        input_id: NodeId,
+        output_buf: GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        theta: f32,
+        block_size: u32,
+        anchor_stride: u32,
+        pos_mode: u32,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RopeReindexed {
+                seq,
+                heads,
+                head_dim,
+                theta,
+                block_size,
+                anchor_stride,
+                pos_mode,
             },
             vec![input_id],
             output_buf,
@@ -930,12 +1018,31 @@ impl ComputationGraph {
         head_dim: u32,
         scale: f32,
     ) -> Result<NodeId> {
+        self.record_attention_block(q_id, k_id, v_id, output_buf, seq, heads, head_dim, scale, 0)
+    }
+
+    /// Record attention with an optional block-local mask (`block_size > 0`,
+    /// RiRoPE). `block_size == 0` is plain causal attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_attention_block(
+        &mut self,
+        q_id: NodeId,
+        k_id: NodeId,
+        v_id: NodeId,
+        output_buf: GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<NodeId> {
         self.record_op(
             NodeKind::Attention {
                 seq,
                 heads,
                 head_dim,
                 scale,
+                block_size,
             },
             vec![q_id, k_id, v_id],
             output_buf,
@@ -1082,7 +1189,7 @@ impl ComputationGraph {
     /// new forward pass, so weights (and Adam state keyed by node id) survive.
     pub fn clear_activations(&mut self) {
         self.tape.clear();
-        self.loss_stats = None;
+        self.loss_stats.clear();
         self.nodes
             .retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
     }

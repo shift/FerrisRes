@@ -493,3 +493,242 @@ fn tiny_model_matches_cpu_forward_backward_and_step() {
         "layer_scalar differs by {scalar_worst} (conditioned by Adam eps)"
     );
 }
+
+/// DMTP auxiliary-head parity: with the MTP module present, the GPU graph must
+/// reproduce the CPU oracle's gradients for *both* the main loss and the
+/// auxiliary MTP loss. This is the gate that lets `--mtp-loss-weight` run on a
+/// GPU (the Kaggle T4 target), so the MTP kernels cannot regress to a refusal.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn mtp_model_matches_cpu_forward_backward_and_step() {
+    let cfg = config();
+    let seed = 1234u64;
+    let toks = tokens(cfg.vocab, cfg.max_seq, 99);
+    let (dev, queue) = device();
+
+    let mut cpu = F32Model::new_random(cfg, seed);
+    // Same seed derivation as the training loop, so the MTP projection init is
+    // identical to a real run's.
+    cpu.set_mtp(0.5, seed ^ 0x4D5450_5F48_4541);
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+
+    // ---- forward ----
+    let (cpu_logits, cpu_cache) = cpu.forward(&toks);
+    let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    let gpu_logits = gpu
+        .read_logits(logits_node, cfg.max_seq * cfg.vocab)
+        .expect("read logits");
+
+    let logit_err = max_abs(&gpu_logits, &cpu_logits);
+    eprintln!("PARITY mtp logits max_abs={logit_err:.3e}");
+    assert!(logit_err < 1e-3, "logits differ by {logit_err}");
+
+    // ---- backward ----
+    let (_cpu_ce, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+    let (cpu_mtp_loss, d_mtp) = cpu.mtp_loss_and_dlogits(&cpu_cache, &toks, cfg.vocab);
+    let cpu_grads = cpu.backward_with_mtp(&cpu_cache, &d_logits, &d_mtp);
+    gpu.backward(loss_node).expect("gpu backward");
+    eprintln!("PARITY mtp aux loss cpu={cpu_mtp_loss:.6}");
+
+    if std::env::var("MTP_DEBUG").is_ok() {
+        for name in ["mtp.proj", "mtp.norm", "embed", "lm_head"] {
+            let got = gpu.read_grad(name).expect("read grad");
+            let want = match name {
+                "mtp.proj" => &cpu_grads.mtp_proj[..],
+                "mtp.norm" => &cpu_grads.mtp_norm_w[..],
+                "embed" => &cpu_grads.embed[..],
+                _ => &cpu_grads.lm_head[..],
+            };
+            let gmax = got.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let wmax = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "DEBUG {name} gpu_max={gmax:.3e} cpu_max={wmax:.3e} len_gpu={} len_cpu={}",
+                got.len(),
+                want.len()
+            );
+            eprintln!("DEBUG {name} gpu[0..6]={:?}", &got[..6.min(got.len())]);
+            eprintln!("DEBUG {name} cpu[0..6]={:?}", &want[..6.min(want.len())]);
+        }
+        // Localise the first diverging MTP *forward* activation. If mtp_logits
+        // already differs, the fault is upstream (param upload / forward), not
+        // in the backward kernels.
+        let fwd: [(&str, &[f32]); 3] = [
+            ("mtp_logits", &cpu_cache.mtp_logits),
+            ("mtp_concat", &cpu_cache.mtp_concat),
+            ("mtp_hidden", &cpu_cache.mtp_hidden),
+        ];
+        for (name, want) in fwd {
+            let id = gpu.node_id(name).expect("mtp trace node");
+            let got = gpu.read_logits(id, want.len()).expect("read mtp node");
+            let err = max_abs(&got, want);
+            eprintln!("FWD {name} max_abs={err:.3e} len={}", want.len());
+            eprintln!("FWD {name} gpu[0..6]={:?}", &got[..6.min(got.len())]);
+            eprintln!("FWD {name} cpu[0..6]={:?}", &want[..6.min(want.len())]);
+        }
+    }
+
+    // Gradients fed by *both* losses (embed, lm_head) plus the MTP-only ones
+    // (mtp.norm, mtp.proj) and a couple of shared transformer weights.
+    let cases: [(&str, &[f32]); 6] = [
+        ("mtp.proj", &cpu_grads.mtp_proj),
+        ("mtp.norm", &cpu_grads.mtp_norm_w),
+        ("embed", &cpu_grads.embed),
+        ("lm_head", &cpu_grads.lm_head),
+        ("layer0.q", &cpu_grads.layers[0].q),
+        ("layer1.gate", &cpu_grads.layers[1].gate),
+    ];
+    for (name, want) in cases {
+        let got = gpu.read_grad(name).expect("read grad");
+        assert_eq!(got.len(), want.len(), "grad {name} length mismatch");
+        let err = rel_err(&got, want);
+        let abs = max_abs(&got, want);
+        eprintln!("PARITY mtp grad {name} rel={err:.3e} abs={abs:.3e}");
+        assert!(err < 1e-2, "gradient {name} relative L2 error {err}");
+        assert!(abs < 1e-3, "gradient {name} absolute error {abs}");
+    }
+
+    // MTP must actually be contributing: a broken auxiliary head would leave
+    // the projection gradient at zero.
+    let mtp_proj_grad = gpu.read_grad("mtp.proj").expect("read grad");
+    let mtp_proj_max = mtp_proj_grad.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    eprintln!("PARITY mtp mtp.proj grad max_abs={mtp_proj_max:.3e}");
+    assert!(
+        mtp_proj_max > 1e-6,
+        "mtp.proj gradient is zero — MTP head is not contributing"
+    );
+
+    // ---- one Adam step with the same lr ----
+    let lr = 0.01f32;
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let mut cpu_model = cpu.clone();
+    let mut adam = Adam::new(&cpu_model);
+    adam.step(&mut cpu_model, &cpu_grads, lr, b1, b2, eps);
+
+    gpu.accumulate_grads().expect("accumulate");
+    gpu.step_accumulated(lr, 1).expect("adam step");
+
+    let mut worst = 0.0f32;
+    let mut worst_name = String::new();
+    let mut scalar_worst = 0.0f32;
+    for (name, want) in cpu_model.tensors() {
+        let got = gpu.read_param(&name).expect("read param");
+        let err = max_abs(&got, want);
+        if name.ends_with("layer_scalar") {
+            // Same Adam-eps conditioning as the non-MTP gate.
+            scalar_worst = scalar_worst.max(err);
+            continue;
+        }
+        if err > worst {
+            worst = err;
+            worst_name = name.clone();
+        }
+    }
+    eprintln!("PARITY mtp post-step max_abs={worst:.3e} at {worst_name}");
+    eprintln!("PARITY mtp post-step layer_scalar max_abs={scalar_worst:.3e}");
+    assert!(worst < 1e-3, "parameter {worst_name} differs by {worst}");
+    assert!(
+        scalar_worst < 2e-3,
+        "layer_scalar differs by {scalar_worst} (conditioned by Adam eps)"
+    );
+}
+
+/// RiRoPE parity: with block-local position reindexing active, the GPU graph
+/// (reindexed rope + block-local attention mask) must reproduce the CPU
+/// oracle's forward, gradients and Adam step. This is the gate that lets
+/// `--rirope-block-size` run on a GPU (the Kaggle T4 target).
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn rirope_model_matches_cpu_forward_backward_and_step() {
+    let cfg = config();
+    let seed = 1234u64;
+    let toks = tokens(cfg.vocab, cfg.max_seq, 99);
+    let (dev, queue) = device();
+
+    let mut cpu = F32Model::new_random(cfg, seed);
+    cpu.set_rope_reindex(Some(ferrisres::training::rirope::RopeReindexSpec {
+        kind: ferrisres::training::rirope::ReindexKind::BlockLocal,
+        block_size: 4,
+        anchor_stride: None,
+    }));
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+
+    // ---- forward ----
+    let (cpu_logits, cpu_cache) = cpu.forward(&toks);
+    let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    let gpu_logits = gpu
+        .read_logits(logits_node, cfg.max_seq * cfg.vocab)
+        .expect("read logits");
+
+    let logit_err = max_abs(&gpu_logits, &cpu_logits);
+    eprintln!("PARITY rirope logits max_abs={logit_err:.3e}");
+    assert!(logit_err < 1e-3, "logits differ by {logit_err}");
+
+    // The reindexing must actually change the attention: compare against a
+    // same-seed model *without* the spec (plain causal RoPE).
+    let mut plain = F32Model::new_random(cfg, seed);
+    let (plain_logits, _) = plain.forward(&toks);
+    let shift = max_abs(&cpu_logits, &plain_logits);
+    eprintln!("PARITY rirope vs plain-causal logits max_abs={shift:.3e}");
+    assert!(
+        shift > 1e-3,
+        "block-local reindexing did not change the logits — the mask is inert"
+    );
+
+    // ---- backward ----
+    let (_cpu_ce, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+    let cpu_grads = cpu.backward(&cpu_cache, &d_logits);
+    gpu.backward(loss_node).expect("gpu backward");
+
+    let cases: [(&str, &[f32]); 6] = [
+        ("embed", &cpu_grads.embed),
+        ("lm_head", &cpu_grads.lm_head),
+        ("layer0.q", &cpu_grads.layers[0].q),
+        ("layer0.k", &cpu_grads.layers[0].k),
+        ("layer1.gate", &cpu_grads.layers[1].gate),
+        ("layer0.o", &cpu_grads.layers[0].o),
+    ];
+    for (name, want) in cases {
+        let got = gpu.read_grad(name).expect("read grad");
+        assert_eq!(got.len(), want.len(), "grad {name} length mismatch");
+        let err = rel_err(&got, want);
+        let abs = max_abs(&got, want);
+        eprintln!("PARITY rirope grad {name} rel={err:.3e} abs={abs:.3e}");
+        assert!(err < 1e-2, "gradient {name} relative L2 error {err}");
+        assert!(abs < 1e-3, "gradient {name} absolute error {abs}");
+    }
+
+    // ---- one Adam step with the same lr ----
+    let lr = 0.01f32;
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let mut cpu_model = cpu.clone();
+    let mut adam = Adam::new(&cpu_model);
+    adam.step(&mut cpu_model, &cpu_grads, lr, b1, b2, eps);
+
+    gpu.accumulate_grads().expect("accumulate");
+    gpu.step_accumulated(lr, 1).expect("adam step");
+
+    let mut worst = 0.0f32;
+    let mut worst_name = String::new();
+    let mut scalar_worst = 0.0f32;
+    for (name, want) in cpu_model.tensors() {
+        let got = gpu.read_param(&name).expect("read param");
+        let err = max_abs(&got, want);
+        if name.ends_with("layer_scalar") {
+            scalar_worst = scalar_worst.max(err);
+            continue;
+        }
+        if err > worst {
+            worst = err;
+            worst_name = name.clone();
+        }
+    }
+    eprintln!("PARITY rirope post-step max_abs={worst:.3e} at {worst_name}");
+    eprintln!("PARITY rirope post-step layer_scalar max_abs={scalar_worst:.3e}");
+    assert!(worst < 1e-3, "parameter {worst_name} differs by {worst}");
+    assert!(
+        scalar_worst < 2e-3,
+        "layer_scalar differs by {scalar_worst} (conditioned by Adam eps)"
+    );
+}
