@@ -45,7 +45,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::inference::model_prefix_cache::ModelPrefixSession;
+use crate::inference::model_prefix_cache::{DenseForward, ModelPrefixSession};
 use crate::model::model_mapper::{DenseKvCache, ModelTeacher};
 
 /// On-disk file magic. Changes only with an incompatible format.
@@ -450,6 +450,26 @@ impl ToolPrefixSession {
         tools: Option<&Value>,
         encode: &dyn Fn(&str) -> Vec<u32>,
     ) -> ToolPromptPrefill {
+        let forward = |ids: &[u32], cache: &mut DenseKvCache| teacher.forward_cached(ids, cache);
+        self.prefill_with(
+            teacher, token_ids, capacity, system, tools, encode, &forward,
+        )
+    }
+
+    /// Like [`Self::prefill`], but runs every model step through `forward`.
+    /// The Vulkan GGUF path passes [`ModelTeacher::forward_cached_gpu`] so the
+    /// same canonical tool boundaries and `DenseKvCache` snapshots are used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_with(
+        &mut self,
+        teacher: &ModelTeacher,
+        token_ids: &[u32],
+        capacity: usize,
+        system: Option<&str>,
+        tools: Option<&Value>,
+        encode: &dyn Fn(&str) -> Vec<u32>,
+        forward: DenseForward<'_>,
+    ) -> ToolPromptPrefill {
         if token_ids.is_empty() {
             return ToolPromptPrefill {
                 logits: Vec::new(),
@@ -464,7 +484,7 @@ impl ToolPrefixSession {
         }
         if !teacher.supports_kv_cache() {
             let mut cache = teacher.new_kv_cache(capacity.max(token_ids.len()).max(1));
-            let logits = teacher.forward_cached(token_ids, &mut cache);
+            let logits = forward(token_ids, &mut cache);
             let metrics = ToolPrefixMetrics {
                 cached_tokens: 0,
                 prefill_tokens: token_ids.len(),
@@ -488,7 +508,9 @@ impl ToolPrefixSession {
 
         let canonical = tools.map(canonical_tools).unwrap_or_default();
         if canonical.is_empty() {
-            let out = self.inner.prefill(teacher, token_ids, capacity);
+            let out = self
+                .inner
+                .prefill_with(teacher, token_ids, capacity, forward);
             let metrics = ToolPrefixMetrics {
                 cached_tokens: out.covered_len,
                 prefill_tokens: out.prefilled_tokens,
@@ -519,7 +541,9 @@ impl ToolPrefixSession {
         // tail). Let the inner cache handle it.
         let inner_len = self.inner.matching_prefix_len(token_ids);
         if inner_len > deepest_len || inner_len == token_ids.len() {
-            let out = self.inner.prefill(teacher, token_ids, capacity);
+            let out = self
+                .inner
+                .prefill_with(teacher, token_ids, capacity, forward);
             let hit_len = deepest_len.min(out.covered_len);
             let metrics = ToolPrefixMetrics {
                 cached_tokens: out.covered_len,
@@ -611,13 +635,13 @@ impl ToolPrefixSession {
             if boundary.ids.len() <= covered || boundary.ids.len() > token_ids.len() {
                 continue;
             }
-            logits = teacher.forward_cached(&token_ids[covered..boundary.ids.len()], &mut cache);
+            logits = forward(&token_ids[covered..boundary.ids.len()], &mut cache);
             covered = boundary.ids.len();
             self.insert_snapshot(teacher, boundary.key, boundary.index, &boundary.ids, &cache);
         }
 
         if covered < token_ids.len() {
-            logits = teacher.forward_cached(&token_ids[covered..], &mut cache);
+            logits = forward(&token_ids[covered..], &mut cache);
             covered = token_ids.len();
         }
 

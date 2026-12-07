@@ -21,6 +21,11 @@ When `--tools` is present the prompt is rendered with the `agentic` template
 after canonicalisation. Without it, `infer` behaves exactly as before and the
 generic per-token prefix cache is used.
 
+The same tool-prefix trie runs on `--device gpu --model-format gguf`: the
+snapshot is restored into the CPU-visible f32 `DenseKvCache` and only the
+changed tail is projected on Vulkan. Capability reporting is
+`tool_prefix_cache=true` for both CPU and Vulkan GGUF.
+
 ## Canonical ordering contract (for agentic-loop)
 
 Agentic-loop may canonicalise requests itself, but FerrisRes canonicalises

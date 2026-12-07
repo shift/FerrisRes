@@ -767,8 +767,8 @@ pub fn capabilities() -> serde_json::Value {
             "quant_types": ["F32", "F16", "Q8_0", "Q4_K", "Q6_K"],
             "features": {
                 "kv_cache": true,
-                "prefix_cache": false,
-                "tool_prefix_cache": false,
+                "prefix_cache": true,
+                "tool_prefix_cache": true,
                 "moe": false,
                 "gpu_weight_residency": true,
                 "embedding_on_device": false,
@@ -824,9 +824,9 @@ mod tests {
         use crate::model::model_mapper::*;
 
         let mut rng = Rng(0x51a7c0de12345678);
-        let rows = 5usize;
+        let vocab = 5usize;
         let cols = 256usize;
-        let make = |ty: GgmlType, rng: &mut Rng| -> QuantTensor {
+        let make = |ty: GgmlType, rng: &mut Rng, rows: usize| -> QuantTensor {
             let bytes = match ty {
                 GgmlType::Q4K => 144,
                 GgmlType::Q6K => 210,
@@ -867,15 +867,18 @@ mod tests {
             QuantTensor::from_owned(data, ty, rows, cols).unwrap()
         };
 
-        let q = make(GgmlType::Q4K, &mut rng);
-        let k = make(GgmlType::Q4K, &mut rng);
-        let v = make(GgmlType::Q6K, &mut rng);
-        let o = make(GgmlType::Q4K, &mut rng);
-        let gate = make(GgmlType::Q4K, &mut rng);
-        let up = make(GgmlType::Q6K, &mut rng);
-        let down = make(GgmlType::Q8_0, &mut rng);
-        let embed = make(GgmlType::Q4K, &mut rng);
-        let head = make(GgmlType::Q6K, &mut rng);
+        // Projection matrices are hidden × hidden so the synthetic model can
+        // run the full forward, not just a single GEMM. Only the embedding and
+        // LM head use the tiny vocabulary row count.
+        let q = make(GgmlType::Q4K, &mut rng, cols);
+        let k = make(GgmlType::Q4K, &mut rng, cols);
+        let v = make(GgmlType::Q6K, &mut rng, cols);
+        let o = make(GgmlType::Q4K, &mut rng, cols);
+        let gate = make(GgmlType::Q4K, &mut rng, cols);
+        let up = make(GgmlType::Q6K, &mut rng, cols);
+        let down = make(GgmlType::Q8_0, &mut rng, cols);
+        let embed = make(GgmlType::Q4K, &mut rng, vocab);
+        let head = make(GgmlType::Q6K, &mut rng, vocab);
 
         let layer = QuantLayerWeights {
             q_proj: q,
@@ -897,7 +900,7 @@ mod tests {
         cfg.num_kv_heads = 1;
         cfg.head_dim = cols;
         cfg.intermediate_dim = cols;
-        cfg.vocab_size = rows;
+        cfg.vocab_size = vocab;
         cfg.layer_types = vec!["full_attention".into()];
         MappedModel {
             config: cfg,
@@ -950,7 +953,8 @@ mod tests {
 
     fn build_synthetic() -> Result<QuantGpuModel> {
         let model = make_model();
-        QuantGpuModel::from_model(&model, 4)
+        // Room for the prefix-cache tests' prefill batches.
+        QuantGpuModel::from_model(&model, 512)
     }
 
     fn rel(a: f32, b: f32) -> f32 {
@@ -1064,11 +1068,17 @@ mod tests {
         for ty in ["Q4_K", "Q6_K", "Q8_0", "F16", "F32"] {
             assert!(vulkan_types.contains(&ty), "missing {}", ty);
         }
-        // These are the parity gaps; the report must state them explicitly.
+        // Vulkan GGUF snapshots the same f32 DenseKvCache the CPU attention
+        // reads, so both prefix tiers are supported there.
         assert_eq!(
             caps["vulkan"]["features"]["prefix_cache"],
-            serde_json::json!(false)
+            serde_json::json!(true)
         );
+        assert_eq!(
+            caps["vulkan"]["features"]["tool_prefix_cache"],
+            serde_json::json!(true)
+        );
+        // Embedding lookup remains a CPU gather; the report states the gap.
         assert_eq!(
             caps["vulkan"]["features"]["embedding_on_device"],
             serde_json::json!(false)
@@ -1106,5 +1116,166 @@ mod tests {
             .err()
             .expect("non-quantised model must be refused");
         assert!(format!("{}", err).contains("no quantised GGUF weights"));
+    }
+
+    fn temp_prefix_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrisres-vulkan-prefix-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp prefix dir");
+        dir
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// The Vulkan path restores a snapshot into the same f32 `DenseKvCache`
+    /// the CPU attention reads, so a suffix-only GPU prefill must match a full
+    /// GPU prefill (and report the cached/prefilled split).
+    #[test]
+    fn cached_suffix_prefill_matches_full_gpu_prefill() {
+        let Some(gpu) = gpu_model_or_skip() else {
+            return;
+        };
+        let teacher = crate::model::model_mapper::ModelTeacher::new(make_model());
+        let dir = temp_prefix_dir("suffix");
+        let mut session = crate::inference::model_prefix_cache::ModelPrefixSession::open(
+            &dir,
+            16 * 1024 * 1024,
+            "synthetic-vulkan".into(),
+            "tok-v1".into(),
+            Some("alice".into()),
+        )
+        .expect("session");
+        let forward = |ids: &[u32], cache: &mut crate::model::model_mapper::DenseKvCache| {
+            teacher.forward_cached_gpu(ids, cache, &gpu)
+        };
+
+        let first_ids = vec![0u32, 1, 2, 3, 4, 0, 1];
+        let first = session.prefill_with(&teacher, &first_ids, 64, &forward);
+        assert_eq!(first.covered_len, 0);
+        assert_eq!(first.prefilled_tokens, first_ids.len());
+
+        // Shares the first five tokens, differs in the tail.
+        let shared = vec![0u32, 1, 2, 3, 4];
+        let mut second_ids = shared.clone();
+        second_ids.extend([3u32, 2, 1, 0, 4, 2]);
+        let second = session.prefill_with(&teacher, &second_ids, 64, &forward);
+        assert_eq!(second.covered_len, shared.len());
+        assert_eq!(
+            second.prefilled_tokens,
+            second_ids.len() - shared.len(),
+            "only the changed suffix should run through the GPU"
+        );
+
+        let mut fresh = teacher.new_kv_cache(64);
+        let reference = teacher.forward_cached_gpu(&second_ids, &mut fresh, &gpu);
+        let diff = max_abs_diff(&second.logits, &reference);
+        eprintln!("GPU cached vs full prefill: max |dlogit| = {diff:e}");
+        assert!(diff <= 1e-4, "cached GPU answer changed: {diff:e}");
+
+        // Exact repeat is a zero-prefill hit.
+        let third = session.prefill_with(&teacher, &second_ids, 64, &forward);
+        assert_eq!(third.covered_len, second_ids.len());
+        assert_eq!(third.prefilled_tokens, 0);
+        assert!(max_abs_diff(&third.logits, &reference) <= 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two agentic requests with a shared canonical leading tool set reuse the
+    /// tool boundary and only prefill the changed tail on the Vulkan path.
+    #[test]
+    fn cached_tool_prefix_reuses_boundary_on_gpu_path() {
+        use crate::inference::tool_prefix_cache::{
+            canonical_tools, render_tool_prefix, ToolPrefixSession,
+        };
+        let Some(gpu) = gpu_model_or_skip() else {
+            return;
+        };
+        let teacher = crate::model::model_mapper::ModelTeacher::new(make_model());
+        let dir = temp_prefix_dir("tools");
+        let mut session = ToolPrefixSession::open(
+            &dir,
+            16 * 1024 * 1024,
+            "synthetic-vulkan".into(),
+            "tok-v1".into(),
+            "agentic".into(),
+            Some("alice".into()),
+        )
+        .expect("session");
+        let forward = |ids: &[u32], cache: &mut crate::model::model_mapper::DenseKvCache| {
+            teacher.forward_cached_gpu(ids, cache, &gpu)
+        };
+        // Tiny 5-token vocabulary: a deterministic byte tokenizer preserves
+        // the canonical prefix property.
+        let encode = |text: &str| -> Vec<u32> { text.bytes().map(|b| (b as u32) % 5).collect() };
+        let system = Some("be brief");
+        let first_tools = serde_json::json!([{"name":"alpha"},{"name":"beta"},{"name":"gamma"}]);
+        let second_tools = serde_json::json!([{"name":"delta"},{"name":"beta"},{"name":"alpha"}]);
+        let first_text = format!(
+            "{}{}",
+            render_tool_prefix(system, &canonical_tools(&first_tools)),
+            "first question"
+        );
+        let second_text = format!(
+            "{}{}",
+            render_tool_prefix(system, &canonical_tools(&second_tools)),
+            "a different question"
+        );
+        let first_ids = encode(&first_text);
+        let second_ids = encode(&second_text);
+
+        let first = session.prefill_with(
+            &teacher,
+            &first_ids,
+            first_ids.len() + 32,
+            system,
+            Some(&first_tools),
+            &encode,
+            &forward,
+        );
+        assert_eq!(first.cached_tokens, 0);
+        assert_eq!(first.prefill_tokens, first_ids.len());
+
+        let second = session.prefill_with(
+            &teacher,
+            &second_ids,
+            second_ids.len() + 32,
+            system,
+            Some(&second_tools),
+            &encode,
+            &forward,
+        );
+        // Canonical order is [alpha, beta, gamma] vs [alpha, beta, delta]:
+        // the leading two tools form a reusable boundary.
+        assert_eq!(second.tool_prefix_hit_tools, 2);
+        assert!(second.tool_prefix_hit_len > 0);
+        assert_eq!(second.cached_tokens, second.tool_prefix_hit_len);
+        assert_eq!(
+            second.prefill_tokens,
+            second_ids.len() - second.cached_tokens
+        );
+        assert!(second.prefill_tokens < second_ids.len());
+
+        let mut fresh = teacher.new_kv_cache(second_ids.len() + 32);
+        let reference = teacher.forward_cached_gpu(&second_ids, &mut fresh, &gpu);
+        let diff = max_abs_diff(&second.logits, &reference);
+        eprintln!("GPU tool-prefix vs full prefill: max |dlogit| = {diff:e}");
+        assert!(diff <= 1e-4, "cached GPU tool answer changed: {diff:e}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

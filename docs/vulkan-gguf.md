@@ -1,8 +1,9 @@
 # Vulkan GGUF inference
 
-Status: **implemented, measured 2026-12-07.** Branch `feat/vulkan-gguf`
-(base `origin/main` f05765e). This is the first Vulkan path for quantised GGUF
-weights, the format MiniCPM5-1B ships in.
+Status: **implemented, measured 2026-12-07.** Branch
+`feat/vulkan-prefix-cache` (base `origin/main` 427a0e5). This is the first
+Vulkan path for quantised GGUF weights, the format MiniCPM5-1B ships in, and it
+now carries the same prefix/tool-prefix KV cache as the CPU path.
 
 The CPU path remains the reference and is unchanged. `--device cpu` still
 executes `src/model/quant_gemv.rs` byte-for-byte as before; `--device gpu` is a
@@ -18,7 +19,7 @@ separate branch that falls back to CPU (naming the reason) when it cannot run.
 | RMSNorm, RoPE, causal attention, SwiGLU, residuals | CPU | CPU (same code, same bytes) |
 | LM head | CPU fused GEMV | **GPU GEMV** (row-tiled at the binding limit) |
 | KV cache | `DenseKvCache` | `DenseKvCache` (same struct) |
-| Prefix / tool-prefix cache | supported | **not yet** (falls back to full prefill if requested) |
+| Prefix / tool-prefix cache | supported | **supported** (same f32 snapshots, suffix-only GPU prefill) |
 | MoE / Gemma sandwich / PLE | CPU full-recompute | not selected; Vulkan branch requires the dense-LLaMA KV stack |
 
 The Vulkan path is deliberately hybrid. Attention stays on the audited CPU
@@ -90,8 +91,51 @@ omitted, so cluster placement can filter on the data without loading a model.
 
 Current Vulkan states: `kv_cache=true`, `batched_prefill=true`,
 `gpu_weight_residency=true`, `lm_head_on_device=true`,
-`embedding_on_device=false`, `prefix_cache=false`, `tool_prefix_cache=false`,
+`embedding_on_device=false`, `prefix_cache=true`, `tool_prefix_cache=true`,
 `moe=false`.
+
+## Prefix and tool-prefix cache on Vulkan
+
+`--prefix-cache <dir>` works on `infer --device gpu --model-format gguf` with
+the same semantics as `--device cpu`:
+
+```text
+ferrisres infer \
+  --model-path /tmp/minicpm5_full.gguf --model-format gguf \
+  --config minicpm5-1b --tokenizer /tmp/tok_openbmb_MiniCPM5-1B.json \
+  --device gpu --prefix-cache /tmp/prefix-kv \
+  --prompt "The capital of France is" --max-tokens 8 --temperature 0
+```
+
+K/V on this hybrid path already lives on the CPU in the same f32
+`DenseKvCache` the attention code reads; only the projection GEMMs and LM head
+are on Vulkan. `ModelPrefixSession::prefill_with` and
+`ToolPrefixSession::prefill_with` take the forward function as an argument, so
+the Vulkan path restores the snapshot into that cache and runs only the suffix
+through `forward_cached_gpu`. Snapshots are therefore interchangeable with the
+CPU path: the key is still model fingerprint + tokenizer + template + principal
+(plus the canonical leading tool digest for the tool tier), and the format is
+unchanged. Without `--prefix-cache` the branch does a normal full GPU prefill.
+
+The cache reports through the usual `prefix_cache`,
+`prefix_cache_persisted` and `gpu_gguf_perf` events. The GPU perf event now
+includes the actual `prefill_tokens` that ran and `cached_tokens` supplied by
+the snapshot, next to `prefill_ms`.
+
+Measured on this host (Intel HD 530, **debug** test profile, 256-token prompt,
+exact repeat, other agents compiling on the same 4-core box so timings are
+noisy):
+
+| run | prefill | tokens run | speedup |
+|---|---:|---:|---:|
+| full GPU prefill (no cache) | 230,083 ms | 256 | 1.0× |
+| cold cache, first prefill | 232,741 ms | 256 | — |
+| exact repeat, warm cache | 1,653 ms | 0 | **139×** |
+
+The warm number includes reading the snapshot from disk and restoring it into
+`DenseKvCache`; the logits are bit-identical (`max-abs 0.0`) to the full GPU
+prefill because the exact-hit path returns the stored next-token logits. The
+release-profile end-to-end matrix below is unchanged.
 
 ## Conformance (measured on this host)
 
@@ -150,18 +194,19 @@ llvmpipe ~1.5 s.
 1. **Embedding** lookup is still CPU. It is a gather, not a matmul, and the
    GGUF embedding is Q4_K (185 MB); uploading it would add VRAM without helping
    the bandwidth-bound decode. Reported as `embedding_on_device=false`.
-2. **Prefix / tool-prefix cache** is CPU-only. The Vulkan branch accepts the
-   flags but does a full prefill and logs `prefix_cache=false` in capabilities.
-   Wiring it requires snapshotting `DenseKvCache` on the GPU path; the cache
-   struct is shared, so this is a serialisation gap, not a kernel gap.
-3. **CPU attention**. Only the projection GEMMs are on Vulkan. A fully GPU
+2. **CPU attention**. Only the projection GEMMs are on Vulkan. A fully GPU
    transformer (existing `gpu_transformer` kernels adapted to quant weights)
    is the next performance step; it is not required for conformance.
-4. **MoE** is not on the Vulkan GGUF path. MiniCPM5 is dense; Qwen4's
+3. **MoE** is not on the Vulkan GGUF path. MiniCPM5 is dense; Qwen4's
    `qwen4exp` MoE forward is not implemented here.
-5. **Qwen4** remains unsupported (architecture, IQ-quants, SSM/QSA/MoE
+4. **Qwen4** remains unsupported (architecture, IQ-quants, SSM/QSA/MoE
    primitives), so the two implementations do not yet cover it.
-6. **Quant types**: Q5_K, Q4_0, Q2_K and the IQ family run on CPU only; the
+5. **Quant types**: Q5_K, Q4_0, Q2_K and the IQ family run on CPU only; the
    Vulkan uploader refuses them rather than silently substituting zeros.
-7. **No calibration**: the tolerance is measured, not chosen from a paper; any
+6. **No calibration**: the tolerance is measured, not chosen from a paper; any
    future kernel change must re-run the conformance test.
+7. **Snapshot backend is not in the key**. A snapshot written by the Vulkan
+   path can be restored by the CPU path (and vice versa). Both use the same f32
+   `DenseKvCache`; the only difference is projection reduction order, already
+   bounded by the 3.9e-5 conformance figure. The key deliberately matches the
+   CPU identity so a warm cache survives a backend switch.
