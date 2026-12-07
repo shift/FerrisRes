@@ -234,8 +234,10 @@ The two plan files are the ones in `docs/research/111m-first-run-plan.md` §3.1,
 with `seq_len: 1`, `tokenizer.kind: "bpe"`, `tokenizer.path:
 "artifacts/frs-tokenizer-32k/0.2.0/tokenizer.json"`, `licence:
 "AGPL-3.0-or-later"`, `revision: "0.2.0"`, and:
-train plan `split: {val: 0.0, heldout: 0.0}`;
-val plan `split: {val: 0.999999, heldout: 0.0}`.
+train plan source `train-text.jsonl`, `split: {val: 0.0, heldout: 0.0}`;
+val plan source the `val-docs/` directory, `split: {val: 0.999999, heldout: 0.0}`.
+The per-record `.txt` val documents are deliberate: the builder splits by
+document hash, and a single val document at `0.999999` could still land in train.
 
 `mix_and_pack.py` refuses a tokenizer whose SHA-256 is not 0.2.0, refuses ids
 outside `--vocab`, refuses an empty agentic slice, and records input file hashes,
