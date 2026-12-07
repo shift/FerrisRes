@@ -104,9 +104,17 @@ impl GpuCapabilities {
         let max_workgroup_size_x = limits.max_compute_workgroup_size_x;
         let max_workgroup_size_y = limits.max_compute_workgroup_size_y;
         let max_workgroup_size_z = limits.max_compute_workgroup_size_z;
-        // Subgroup size is not directly available from wgpu limits;
-        // use a heuristic based on vendor/adapter
-        let subgroup_size = if subgroups { 32u32 } else { 0 };
+        // The subgroup width comes from the adapter, not a wave32 guess: AMD
+        // can be wave64 and some Intel parts report 8/16. Shaders that care use
+        // the `subgroup_size` built-in at runtime; this value is for kernel
+        // selection and diagnostics only.
+        let subgroup_size = if subgroups {
+            adapter_info
+                .subgroup_max_size
+                .max(adapter_info.subgroup_min_size)
+        } else {
+            0
+        };
         let max_bind_groups = limits.max_bind_groups;
 
         // Derived capabilities

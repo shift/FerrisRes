@@ -291,6 +291,13 @@ impl WgpuCompute {
         } else {
             wgpu::Features::empty()
         };
+        // Attention / reduction kernels use subgroupAdd &c when available. Only
+        // request it when the adapter advertises it, so unrelated devices keep
+        // their previous feature set and the scalar kernels remain the default
+        // there.
+        if adapter.features().contains(wgpu::Features::SUBGROUP) {
+            required_features |= wgpu::Features::SUBGROUP;
+        }
         // Profiling only; no pass requests timestamps unless
         // `FERRISRES_KERNEL_PROFILE` is set, so enabling the feature costs
         // nothing on a normal run.
