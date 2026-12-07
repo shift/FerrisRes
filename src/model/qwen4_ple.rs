@@ -55,6 +55,8 @@ pub struct PleConfig {
     pub image_token_id: Option<i32>,
     /// `embedding_length_per_layer_input`; the row width (128).
     pub head_dim: usize,
+    /// `ple.layers`: zero-based layer indices that own a PLE module.
+    pub layers: Vec<usize>,
     /// `ple.layer_multipliers`, one per context position.
     pub layer_multipliers: Vec<u64>,
     /// `ple.head_offsets`, one per head.
@@ -76,6 +78,12 @@ impl PleConfig {
 
     /// Validate every bound the reference checks before using the table.
     pub fn validate(&self) -> Result<()> {
+        if self.layers.len() != 1 {
+            return Err(FerrisResError::Unsupported(format!(
+                "PLE layers lists {} entries; only one PLE module is supported",
+                self.layers.len()
+            )));
+        }
         if self.ngram_size < 2 || self.ngram_size > MAX_PLE_NGRAM {
             return Err(FerrisResError::Shape(format!(
                 "PLE n-gram size {} is out of range 2..={}",
@@ -182,6 +190,7 @@ impl PleConfig {
             eos_token_id,
             image_token_id,
             head_dim,
+            layers: layers.iter().map(|&l| l as usize).collect(),
             layer_multipliers: metadata_array_u64(
                 gguf.metadata
                     .get(&key("layer_multipliers"))
@@ -746,6 +755,7 @@ mod tests {
             eos_token_id: 248044,
             image_token_id: Some(248056),
             head_dim: 32,
+            layers: vec![1],
             layer_multipliers: vec![23703573157769, 20109073645365, 8052911324071],
             head_offsets: vec![
                 0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960,
@@ -1105,6 +1115,7 @@ mod tests {
         assert_eq!(parsed.n_heads(), 16);
         assert_eq!(parsed.head_dim, 128);
         assert_eq!(parsed.image_token_id, None);
+        assert_eq!(parsed.layers, vec![1]);
         assert_eq!(parsed.layer_multipliers, cfg.layer_multipliers);
     }
 }
