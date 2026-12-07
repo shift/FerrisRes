@@ -14,6 +14,7 @@ pub mod domain_detector;
 pub mod ee;
 pub mod emergence_benchmark;
 pub mod episodic_memory;
+pub mod gemma_prefix_cache;
 pub mod generator;
 pub mod host_tools;
 pub mod hull_kv_cache;
