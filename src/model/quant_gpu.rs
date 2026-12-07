@@ -891,6 +891,7 @@ mod tests {
             q_bias: None,
             k_bias: None,
             v_bias: None,
+            attn_gate: None,
             moe: None,
         };
         let mut cfg = ModelConfig::minicpm5_1b();

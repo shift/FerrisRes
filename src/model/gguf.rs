@@ -27,6 +27,7 @@ use wgpu::{BufferDescriptor, BufferUsages, Device, Queue};
 use crate::compute::GpuBuffer;
 use crate::error::{FerrisResError, Result};
 use crate::model::iq2_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
+use crate::model::iq3s_tables::IQ3S_GRID;
 
 // ---------------------------------------------------------------------------
 // GGUF constants
@@ -148,6 +149,8 @@ impl GgmlType {
             Self::IQ2xs => 256,
             Self::IQ2s => 256,
             Self::IQ3xxxs => 256,
+            Self::IQ3s => 256,
+            Self::IQ4xs => 256,
             _ => 1,
         }
     }
@@ -195,6 +198,10 @@ impl GgmlType {
             Self::IQ2s => 82,
             // IQ3_XXS: d(2) + qs[3*(QK_K/8)] = 2 + 96 = 98
             Self::IQ3xxxs => 98,
+            // IQ3_S: d(2) + qs[64] + qh[8] + signs[32] + scales[4] = 110.
+            Self::IQ3s => 110,
+            // IQ4_XS: d(2) + scales_h(2) + scales_l[4] + qs[128] = 136.
+            Self::IQ4xs => 136,
             _ => 4,
         }
     }
@@ -218,6 +225,8 @@ impl GgmlType {
                 | Self::IQ2xs
                 | Self::IQ2s
                 | Self::IQ3xxxs
+                | Self::IQ3s
+                | Self::IQ4xs
         )
     }
 
@@ -241,6 +250,8 @@ impl GgmlType {
                 | Self::IQ2xs
                 | Self::IQ2s
                 | Self::IQ3xxxs
+                | Self::IQ3s
+                | Self::IQ4xs
         )
     }
 }
@@ -1008,6 +1019,143 @@ fn dequantize_iq3_xxs(raw: &[u8], n_elements: usize) -> Vec<f32> {
     out
 }
 
+/// Bit-accurate IQ3_S dequantization.
+/// Block layout (110 bytes, 256 elements), matching `block_iq3_s`:
+///   d[2]: f16 super-block scale
+///   qs[64]: low 8 bits of each 9-bit grid index
+///   qh[8]: high grid bits
+///   signs[32]: sign masks
+///   scales[4]: two 4-bit sub-block scales per byte
+/// Reference: llama.cpp dequantize_row_iq3_s()
+fn dequantize_iq3_s(raw: &[u8], n_elements: usize) -> Vec<f32> {
+    const BLOCK_SIZE: usize = 256;
+    const BYTES_PER_BLOCK: usize = 110;
+    let n_blocks = n_elements / BLOCK_SIZE;
+    let mut out = vec![0.0f32; n_elements];
+
+    for b in 0..n_blocks {
+        let bs = b * BYTES_PER_BLOCK;
+        if bs + BYTES_PER_BLOCK > raw.len() {
+            break;
+        }
+
+        let d = f16_to_f32(u16::from_le_bytes([raw[bs], raw[bs + 1]]));
+        let qs_base = bs + 2;
+        let qh_base = qs_base + 64;
+        let signs_base = qh_base + 8;
+        let scales_base = signs_base + 32;
+        let y_base = b * BLOCK_SIZE;
+
+        for pair in 0..4 {
+            let scale = raw[scales_base + pair];
+            let db1 = d * (1.0 + 2.0 * (scale & 0xf) as f32);
+            let db2 = d * (1.0 + 2.0 * (scale >> 4) as f32);
+            let qs = qs_base + pair * 16;
+            let signs = signs_base + pair * 8;
+
+            // First 32 values: qh[0], db1.
+            for l in 0..4 {
+                let idx1 = (raw[qs + 2 * l] as usize)
+                    | ((((raw[qh_base + pair * 2] as u32) << (8 - 2 * l)) & 256) as usize);
+                let idx2 = (raw[qs + 2 * l + 1] as usize)
+                    | ((((raw[qh_base + pair * 2] as u32) << (7 - 2 * l)) & 256) as usize);
+                let grid1 = IQ3S_GRID[idx1].to_le_bytes();
+                let grid2 = IQ3S_GRID[idx2].to_le_bytes();
+                let sign = raw[signs + l];
+                let y = y_base + pair * 64 + 8 * l;
+                for j in 0..4 {
+                    let s1 = if sign & KMASK_IQ2XS[j] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    let s2 = if sign & KMASK_IQ2XS[j + 4] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    out[y + j] = db1 * grid1[j] as f32 * s1;
+                    out[y + j + 4] = db1 * grid2[j] as f32 * s2;
+                }
+            }
+
+            // Second 32 values: qh[1], db2, next qs/signs bytes.
+            for l in 0..4 {
+                let idx1 = (raw[qs + 8 + 2 * l] as usize)
+                    | ((((raw[qh_base + pair * 2 + 1] as u32) << (8 - 2 * l)) & 256) as usize);
+                let idx2 = (raw[qs + 8 + 2 * l + 1] as usize)
+                    | ((((raw[qh_base + pair * 2 + 1] as u32) << (7 - 2 * l)) & 256) as usize);
+                let grid1 = IQ3S_GRID[idx1].to_le_bytes();
+                let grid2 = IQ3S_GRID[idx2].to_le_bytes();
+                let sign = raw[signs + 4 + l];
+                let y = y_base + pair * 64 + 32 + 8 * l;
+                for j in 0..4 {
+                    let s1 = if sign & KMASK_IQ2XS[j] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    let s2 = if sign & KMASK_IQ2XS[j + 4] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    out[y + j] = db2 * grid1[j] as f32 * s1;
+                    out[y + j + 4] = db2 * grid2[j] as f32 * s2;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Non-linear 4-bit lookup used by IQ4_XS.
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Bit-accurate IQ4_XS dequantization.
+/// Block layout (136 bytes, 256 elements), matching `block_iq4_xs`:
+///   d[2]: f16 super-block scale
+///   scales_h[2]: two high bits per 32-element sub-block
+///   scales_l[4]: four low bits per sub-block
+///   qs[128]: 4-bit non-linear quant values
+/// Reference: llama.cpp dequantize_row_iq4_xs()
+fn dequantize_iq4_xs(raw: &[u8], n_elements: usize) -> Vec<f32> {
+    const BLOCK_SIZE: usize = 256;
+    const BYTES_PER_BLOCK: usize = 136;
+    let n_blocks = n_elements / BLOCK_SIZE;
+    let mut out = vec![0.0f32; n_elements];
+
+    for b in 0..n_blocks {
+        let bs = b * BYTES_PER_BLOCK;
+        if bs + BYTES_PER_BLOCK > raw.len() {
+            break;
+        }
+
+        let d = f16_to_f32(u16::from_le_bytes([raw[bs], raw[bs + 1]]));
+        let scales_h = u16::from_le_bytes([raw[bs + 2], raw[bs + 3]]);
+        let scales_l = bs + 4;
+        let qs = bs + 8;
+        let y_base = b * BLOCK_SIZE;
+
+        for ib in 0..8 {
+            let low = (raw[scales_l + ib / 2] >> (4 * (ib % 2))) & 0xf;
+            let high = ((scales_h >> (2 * ib)) & 3) as u8;
+            let ls = (low | (high << 4)) as i32;
+            let dl = d * (ls - 32) as f32;
+            for j in 0..16 {
+                let byte = raw[qs + ib * 16 + j];
+                out[y_base + ib * 32 + j] = dl * KVALUES_IQ4NL[(byte & 0xf) as usize] as f32;
+                out[y_base + ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+            }
+        }
+    }
+
+    out
+}
+
 // Reuse the f16_to_f32 from safetensors.rs
 pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 1;
@@ -1105,6 +1253,24 @@ pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> 
                 )));
             }
             Ok(dequantize_iq3_xxs(raw, n_elements))
+        }
+        GgmlType::IQ3s => {
+            if n_elements % 256 != 0 {
+                return Err(FerrisResError::Shape(format!(
+                    "IQ3_S tensor: element count {} is not a multiple of 256",
+                    n_elements
+                )));
+            }
+            Ok(dequantize_iq3_s(raw, n_elements))
+        }
+        GgmlType::IQ4xs => {
+            if n_elements % 256 != 0 {
+                return Err(FerrisResError::Shape(format!(
+                    "IQ4_XS tensor: element count {} is not a multiple of 256",
+                    n_elements
+                )));
+            }
+            Ok(dequantize_iq4_xs(raw, n_elements))
         }
         other => Err(FerrisResError::Unsupported(format!(
             "Cannot dequantize GGML type {:?}",
@@ -1229,6 +1395,14 @@ impl GgufFile {
             GgufValue::Int32(n) => Some(*n as f64),
             GgufValue::UInt64(n) => Some(*n as f64),
             GgufValue::Int64(n) => Some(*n as f64),
+            _ => None,
+        })
+    }
+
+    /// Get a metadata value as bool.
+    pub fn metadata_bool(&self, key: &str) -> Option<bool> {
+        self.metadata.get(key).and_then(|v| match v {
+            GgufValue::Bool(b) => Some(*b),
             _ => None,
         })
     }
@@ -2232,6 +2406,58 @@ mod tests {
         assert_eq!(down.dimensions, vec![32, 64, 4]);
         let down_rows: usize = down.dimensions[1..].iter().map(|&d| d as usize).product();
         assert_eq!(down_rows, 256); // 4 experts x 64 rows
+    }
+
+    #[test]
+    fn iq3_s_metadata_and_dequant_layout() {
+        assert_eq!(GgmlType::from_u32(21), GgmlType::IQ3s);
+        assert_eq!(GgmlType::IQ3s.block_size(), 256);
+        assert_eq!(GgmlType::IQ3s.bytes_per_block(), 110);
+        assert!(GgmlType::IQ3s.supports_dequant());
+
+        // d=1, scales[0]=0x21 -> db1=3, db2=5. The first grid index is 1
+        // (0x01010103 -> bytes [3,1,1,1]) and signs[0]=1 flips its first value;
+        // the second grid index is 0. All other sub-blocks stay at 1.
+        let mut raw = vec![0u8; 110];
+        raw[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        raw[2] = 1; // qs[0]
+        raw[74] = 1; // signs[0]
+        raw[106] = 0x21; // scales[0]
+        let out = dequantize(&raw, GgmlType::IQ3s, 256).expect("IQ3_S dequantises");
+        assert_eq!(out.len(), 256);
+        assert!((out[0] - (-9.0)).abs() < 1e-6, "out[0]={}", out[0]);
+        for i in 1..32 {
+            assert!((out[i] - 3.0).abs() < 1e-6, "out[{}]={}", i, out[i]);
+        }
+        for i in 32..64 {
+            assert!((out[i] - 5.0).abs() < 1e-6, "out[{}]={}", i, out[i]);
+        }
+        for i in 64..256 {
+            assert!((out[i] - 1.0).abs() < 1e-6, "out[{}]={}", i, out[i]);
+        }
+    }
+
+    #[test]
+    fn iq4_xs_metadata_and_dequant_layout() {
+        assert_eq!(GgmlType::from_u32(23), GgmlType::IQ4xs);
+        assert_eq!(GgmlType::IQ4xs.block_size(), 256);
+        assert_eq!(GgmlType::IQ4xs.bytes_per_block(), 136);
+        assert!(GgmlType::IQ4xs.supports_dequant());
+
+        let mut raw = vec![0u8; 136];
+        raw[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        raw[2] = 0x30; // scales_h: sub-block 2 high bits = 3
+        raw[4] = 0x21; // scales_l: ib0 low=1, ib1 low=2
+        raw[8] = 0x10; // ib0 j0: low index 0 (-127), high index 1 (-104)
+        let out = dequantize(&raw, GgmlType::IQ4xs, 256).expect("IQ4_XS dequantises");
+        assert_eq!(out.len(), 256);
+        // ib0: dl = 1*(1-32) = -31; kvalues[0]=-127, kvalues[1]=-104.
+        assert!((out[0] - 3937.0).abs() < 1e-4, "out[0]={}", out[0]);
+        assert!((out[16] - 3224.0).abs() < 1e-4, "out[16]={}", out[16]);
+        // ib1: low scale 2 -> dl=-30, index 0.
+        assert!((out[32] - 3810.0).abs() < 1e-4, "out[32]={}", out[32]);
+        // ib2: high bits 3 -> ls=48 -> dl=16, index 0.
+        assert!((out[64] - (-2032.0)).abs() < 1e-4, "out[64]={}", out[64]);
     }
 
     // Helper: convert f32 to f16 bits (simplified)

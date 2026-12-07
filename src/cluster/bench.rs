@@ -444,6 +444,8 @@ pub fn model_config_for_name(config_name: &str) -> Option<crate::model::model_ma
         "phi3-mini" => Some(ModelConfig::phi3_mini()),
         "qwen2-7b" => Some(ModelConfig::qwen2_7b()),
         "minicpm5-1b" => Some(ModelConfig::minicpm5_1b()),
+        "minicpm5-2b" => Some(ModelConfig::minicpm5_2b()),
+        "minicpm5-15b-a2.5b" => Some(ModelConfig::minicpm5_15b_a2_5b()),
         _ => None,
     }
 }

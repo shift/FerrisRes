@@ -208,7 +208,7 @@ FerrisRes includes a full cognitive architecture for self-improving AI:
 ### Model Loading
 
 - **Safetensors** — F32/F16/BF16, multi-shard, architecture detection
-- **GGUF** — v2/v3, Q8_0/Q4_0/Q4_K/Q5_K/Q6_K dequantization, name mapping
+- **GGUF** — v2/v3, Q8_0/Q4_0/Q2_K/Q4_K/Q5_K/Q6_K and IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS dequantization, mmap'd MoE experts, name mapping
 - **Standard transformer** — O(n²) compatibility mode for LLaMA/Mistral/Gemma
 - **Architecture dispatcher** — auto-detect model type from weights, `AnyModel` unified interface
 

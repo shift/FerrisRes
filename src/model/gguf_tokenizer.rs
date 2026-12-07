@@ -46,6 +46,20 @@ pub const QWEN4_PRE_TOKENIZER_REGEX: &str = concat!(
     r"|\s+",
 );
 
+/// The MiniCPM5 pre-tokenizer regex, matching llama.cpp's
+/// `LLAMA_VOCAB_PRE_TYPE_MINICPM5` (two sequential expressions collapsed into
+/// one union; the `\p{N}{1,3}` alternative comes first so digit runs split
+/// into groups of at most three, as the reference does).
+pub const MINICPM5_PRE_TOKENIZER_REGEX_RUST: &str = concat!(
+    r"\p{N}{1,3}",
+    r"|(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])",
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}]+",
+    r"|\p{N}+",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*",
+    r"|\s*[\r\n]+",
+    r"|\s+",
+);
+
 /// The same regex without the negative lookahead, for Rust's `regex` crate.
 ///
 /// Encoding adds the `\s+(?!\S)` split in `pre_tokenize` instead, re-running
@@ -136,9 +150,9 @@ impl GgufTokenizer {
         let pre = metadata_string(gguf, "tokenizer.ggml.pre")
             .unwrap_or("default")
             .to_string();
-        if pre != "qwen4" && pre != "qwen35" && pre != "default" {
+        if pre != "qwen4" && pre != "qwen35" && pre != "minicpm5" && pre != "default" {
             bail!(
-                "unsupported GGUF pre-tokenizer '{}' (implemented: qwen4, qwen35, default)",
+                "unsupported GGUF pre-tokenizer '{}' (implemented: qwen4, qwen35, minicpm5, default)",
                 pre
             );
         }
@@ -196,7 +210,7 @@ impl GgufTokenizer {
             intern_string(&mut intern, &mut intern_texts, &result);
         }
 
-        let ignore_merges = pre == "qwen4";
+        let ignore_merges = pre == "qwen4" || pre == "minicpm5";
         let clean_spaces = match gguf.metadata.get("tokenizer.ggml.clean_spaces") {
             Some(GgufValue::Bool(v)) => *v,
             _ => false,
@@ -219,8 +233,13 @@ impl GgufTokenizer {
         // Longest first, matching llama.cpp's cache_special_tokens ordering.
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
 
-        let pre_regex = Regex::new(QWEN4_PRE_TOKENIZER_REGEX_RUST)
-            .expect("the built-in Qwen4 pre-tokenizer regex is valid");
+        let pre_regex = if pre == "minicpm5" {
+            Regex::new(MINICPM5_PRE_TOKENIZER_REGEX_RUST)
+                .expect("the built-in MiniCPM5 pre-tokenizer regex is valid")
+        } else {
+            Regex::new(QWEN4_PRE_TOKENIZER_REGEX_RUST)
+                .expect("the built-in Qwen4 pre-tokenizer regex is valid")
+        };
 
         Ok(Self {
             model,

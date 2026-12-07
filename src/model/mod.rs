@@ -17,6 +17,7 @@ pub mod gpu_forward;
 pub mod hyper_connection;
 pub mod image_preprocessor;
 pub mod iq2_tables;
+pub mod iq3s_tables;
 pub mod linear;
 pub mod linear_attention;
 pub mod lm_head;
