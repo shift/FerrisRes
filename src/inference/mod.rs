@@ -53,6 +53,7 @@ pub mod turboquant_kv;
 pub mod two_phase;
 pub mod unified_generator;
 pub mod video_compression;
+pub mod vision_tool;
 pub mod vla;
 pub mod wasm_sandbox;
 

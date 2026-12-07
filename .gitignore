@@ -28,3 +28,7 @@ training_data.txt
 # Python bytecode (never commit notebook/Kaggle caches)
 __pycache__/
 *.pyc
+
+# Cactus engine: fetch with scripts/vision/fetch_engine.sh, never commit
+vendor/cactus/
+*.cact
