@@ -131,7 +131,7 @@ pub struct TrainReport {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 5;
+const CHECKPOINT_VERSION: u32 = 6;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -145,15 +145,6 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     let cfg = options.config;
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
-
-    if options.rirope_block_size.is_some() && options.resume.is_some() {
-        return Err(FerrisResError::Unsupported(
-            "--rirope-block-size cannot be combined with --resume: position\n\
-             reindexing must be native from the first training step; start a\n\
-             fresh run or continue the checkpoint as-is"
-                .to_string(),
-        ));
-    }
 
     let (mut model, mut adam, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
@@ -174,6 +165,8 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                     path.display()
                 )));
             }
+            ensure_checkpoint_features(path, &model, options)?;
+            ensure_mtp_precision(path, &model, options.precision)?;
             tracing::info!(
                 event = "resuming_checkpoint_step",
                 "Resuming {} at step {}",
@@ -204,15 +197,10 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
             (model, adam, 0, options.seed)
         }
     };
-    if options.mtp_loss_weight.is_some() && options.resume.is_some() {
-        return Err(FerrisResError::Unsupported(
-            "--mtp-loss-weight cannot be combined with --resume: the MTP module\n\
-             must be present from the first training step; add it to a fresh run\n\
-             or continue the checkpoint as-is"
-                .to_string(),
-        ));
-    }
-    if options.mtp_loss_weight.is_some() && options.precision != Precision::F32 {
+    if options.resume.is_none()
+        && options.mtp_loss_weight.is_some()
+        && options.precision != Precision::F32
+    {
         return Err(FerrisResError::Unsupported(
             "--mtp-loss-weight currently requires --precision f32".to_string(),
         ));
@@ -726,6 +714,94 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
     Ok(())
 }
 
+/// Reconcile the optional MTP and RiRoPE features with a checkpoint.
+///
+/// A resumed run inherits both specs from the checkpoint. Passing the same
+/// flag explicitly is allowed only when it matches exactly; a mismatch (or
+/// asking for a feature the checkpoint does not contain) is refused by name
+/// instead of silently training a different model.
+pub(crate) fn ensure_checkpoint_features(
+    path: &Path,
+    model: &F32Model,
+    options: &TrainOptions,
+) -> Result<()> {
+    match (&model.mtp, options.mtp_loss_weight) {
+        (Some(mtp), Some(requested)) if requested != mtp.loss_weight => {
+            return Err(FerrisResError::Unsupported(format!(
+                "checkpoint {} was trained with --mtp-loss-weight {} but this run passes {}; \
+                 resume with the stored weight or omit the flag",
+                path.display(),
+                mtp.loss_weight,
+                requested
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(FerrisResError::Unsupported(format!(
+                "checkpoint {} has no MTP module, so --mtp-loss-weight cannot be enabled on \
+                 resume; start a fresh run with MTP from the first step",
+                path.display()
+            )));
+        }
+        _ => {}
+    }
+
+    match (model.rope_reindex, options.rirope_block_size) {
+        (Some(spec), Some(block_size)) => {
+            let requested = crate::training::rirope::RopeReindexSpec {
+                kind: crate::training::rirope::ReindexKind::BlockLocal,
+                block_size,
+                anchor_stride: options.rirope_anchor_stride,
+            };
+            if requested != spec {
+                return Err(FerrisResError::Unsupported(format!(
+                    "checkpoint {} was trained with RiRoPE {:?}, but this run passes \
+                     --rirope-block-size {} --rirope-anchor-stride {:?}; resume with the stored \
+                     spec or omit the RiRoPE flags",
+                    path.display(),
+                    spec,
+                    block_size,
+                    options.rirope_anchor_stride
+                )));
+            }
+        }
+        (Some(spec), None) if options.rirope_anchor_stride.is_some() => {
+            return Err(FerrisResError::Unsupported(format!(
+                "checkpoint {} was trained with RiRoPE {:?} but this run passes only \
+                 --rirope-anchor-stride; pass --rirope-block-size {} to match the checkpoint \
+                 or omit both flags",
+                path.display(),
+                spec,
+                spec.block_size
+            )));
+        }
+        (None, _)
+            if options.rirope_block_size.is_some() || options.rirope_anchor_stride.is_some() =>
+        {
+            return Err(FerrisResError::Unsupported(format!(
+                "checkpoint {} has no RiRoPE spec, so the RiRoPE flags cannot be enabled on \
+                 resume; start a fresh run with RiRoPE from the first step",
+                path.display()
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// MTP is only implemented by the f32 training path. Check both the CLI flag
+/// and a checkpoint that already carries the module.
+fn ensure_mtp_precision(path: &Path, model: &F32Model, precision: Precision) -> Result<()> {
+    if (model.mtp.is_some()) && precision != Precision::F32 {
+        return Err(FerrisResError::Unsupported(format!(
+            "checkpoint {} contains an MTP module, which currently requires --precision f32 \
+             (this run uses {})",
+            path.display(),
+            precision.as_str()
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint format
 // ---------------------------------------------------------------------------
@@ -737,6 +813,10 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
 //   config: 8 x u64 (hidden, layers, heads, kv_heads, head_dim, intermediate,
 //           vocab, max_seq) + rope_theta f32 + eps f32
 //   block: num_blocks u64, layers_per_block u64, boundary count u64, boundaries
+//   features (version 6 onwards):
+//       mtp_present u32; if present, loss_weight f32
+//       rirope_present u32; if present, kind u32, block_size u64,
+//           anchor_present u32; if present, anchor_stride u64
 //   tensors: count u64, then name (len u64 + UTF-8), element count u64, f32s
 //   adam: t u32, m (len u64 + f32s), v (len u64 + f32s)
 //   sampler_seed u64 (version 5 onwards)
@@ -745,7 +825,12 @@ fn ensure_architecture(path: &Path, checkpoint: &F32Config, requested: &F32Confi
 // metadata; a version 1 or 2 checkpoint is read as 1 visit, 1 expert, untied.
 // Version 4 adds the per-layer attention pattern; versions 1-3 are read as
 // full attention. Version 5 adds the window-sampler seed, so a resume continues
-// the same shuffled permutation instead of restarting it. The header duplicates
+// the same shuffled permutation instead of restarting it. Version 6 adds the
+// optional MTP module's loss weight and the RiRoPE reindexing spec. The MTP
+// parameter tensors were already saved by `F32Model::tensors()`; the version 6
+// header is what tells the loader to rebuild `mtp` before reading them. A
+// version 1-5 checkpoint has no feature block and loads with both features
+// disabled, exactly as before. The header duplicates
 // `num_layers`/`visits`/`experts`/`tie_embeddings`/`attention` so a resume
 // refuses a mismatch before it rebuilds a tensor layout.
 
@@ -797,6 +882,34 @@ pub(crate) fn save_checkpoint(
         write_u64(&mut w, model.block_config.boundary_layers.len() as u64)?;
         for &boundary in &model.block_config.boundary_layers {
             write_u64(&mut w, boundary as u64)?;
+        }
+
+        // Version 6 feature block. The MTP tensor values are written in the
+        // normal tensor section; only the loss weight (which is not a tensor)
+        // and the RiRoPE spec need their own fields. The MTP initialisation
+        // seed is not needed: a resume reads every MTP parameter back, and
+        // `set_mtp` is only used to allocate the same shapes before that read.
+        match &model.mtp {
+            Some(mtp) => {
+                write_u32(&mut w, 1)?;
+                write_f32(&mut w, mtp.loss_weight)?;
+            }
+            None => write_u32(&mut w, 0)?,
+        }
+        match &model.rope_reindex {
+            Some(spec) => {
+                write_u32(&mut w, 1)?;
+                write_u32(&mut w, spec.kind.code())?;
+                write_u64(&mut w, spec.block_size as u64)?;
+                match spec.anchor_stride {
+                    Some(stride) => {
+                        write_u32(&mut w, 1)?;
+                        write_u64(&mut w, stride as u64)?;
+                    }
+                    None => write_u32(&mut w, 0)?,
+                }
+            }
+            None => write_u32(&mut w, 0)?,
         }
 
         write_u64(&mut w, tensors.len() as u64)?;
@@ -924,7 +1037,70 @@ pub(crate) fn load_checkpoint(
         },
     };
 
+    let (mtp_loss_weight, rirope) = if version >= 6 {
+        let mtp_loss_weight = match read_u32(&mut r)? {
+            0 => None,
+            1 => Some(read_f32(&mut r)?),
+            other => {
+                return Err(FerrisResError::Shape(format!(
+                    "checkpoint {} records invalid MTP presence {}",
+                    path.display(),
+                    other
+                )))
+            }
+        };
+        let rirope = match read_u32(&mut r)? {
+            0 => None,
+            1 => {
+                let code = read_u32(&mut r)?;
+                let kind =
+                    crate::training::rirope::ReindexKind::from_code(code).ok_or_else(|| {
+                        FerrisResError::Shape(format!(
+                            "checkpoint {} records unknown RiRoPE kind code {}",
+                            path.display(),
+                            code
+                        ))
+                    })?;
+                let block_size = read_u64(&mut r)? as usize;
+                let anchor_stride = match read_u32(&mut r)? {
+                    0 => None,
+                    1 => Some(read_u64(&mut r)? as usize),
+                    other => {
+                        return Err(FerrisResError::Shape(format!(
+                            "checkpoint {} records invalid RiRoPE anchor presence {}",
+                            path.display(),
+                            other
+                        )))
+                    }
+                };
+                Some(crate::training::rirope::RopeReindexSpec {
+                    kind,
+                    block_size,
+                    anchor_stride,
+                })
+            }
+            other => {
+                return Err(FerrisResError::Shape(format!(
+                    "checkpoint {} records invalid RiRoPE presence {}",
+                    path.display(),
+                    other
+                )))
+            }
+        };
+        (mtp_loss_weight, rirope)
+    } else {
+        (None, None)
+    };
+
     let mut model = F32Model::new_random_with_blocks(config, block_config, 0);
+    // Rebuild the optional modules before `tensors_mut()`, so the tensor
+    // layout includes `mtp.norm`/`mtp.proj` and their values can be read.
+    // The MTP seed is irrelevant here because every MTP parameter is
+    // overwritten from the checkpoint's tensor section below.
+    if let Some(weight) = mtp_loss_weight {
+        model.set_mtp(weight, 0);
+    }
+    model.set_rope_reindex(rirope);
     let tensor_count = read_u64(&mut r)? as usize;
     {
         let mut tensors = model.tensors_mut();
@@ -1183,6 +1359,122 @@ mod schedule_tests {
             crate::model::linear_attention::AttentionPattern::Hybrid3To1
         );
         assert_eq!(loaded.param_count(), model.param_count());
+        assert_eq!(loaded_adam.m.len(), model.param_count());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_mtp_and_rirope() {
+        use crate::training::rirope::{ReindexKind, RopeReindexSpec};
+
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+        };
+        let mut model = F32Model::new_random(cfg, 7);
+        model.set_mtp(0.5, 99);
+        let spec = RopeReindexSpec {
+            kind: ReindexKind::BlockLocal,
+            block_size: 4,
+            anchor_stride: Some(6),
+        };
+        model.set_rope_reindex(Some(spec));
+        let adam = Adam::new(&model);
+        let path =
+            std::env::temp_dir().join(format!("frs-feature-checkpoint-{}.bin", std::process::id()));
+        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED)
+            .expect("feature checkpoint saves");
+
+        let (loaded, loaded_adam, step, _, sampler_seed) = load_checkpoint(&path).unwrap();
+        assert_eq!(step, 3);
+        assert_eq!(sampler_seed, Some(0x5EED));
+        assert_eq!(loaded.rope_reindex, Some(spec));
+        let mtp = loaded.mtp.as_ref().expect("MTP module must be rebuilt");
+        assert_eq!(mtp.loss_weight, 0.5);
+        let original = model.mtp.as_ref().unwrap();
+        assert_eq!(mtp.norm_w, original.norm_w);
+        assert_eq!(mtp.proj, original.proj);
+        assert_eq!(loaded_adam.m.len(), model.param_count());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_version_5_checkpoint_without_features_still_loads() {
+        use std::io::{Cursor, Read};
+
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+        };
+        let model = F32Model::new_random(cfg, 7);
+        let adam = Adam::new(&model);
+        let path =
+            std::env::temp_dir().join(format!("frs-v6-checkpoint-{}.bin", std::process::id()));
+        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED)
+            .expect("checkpoint saves");
+        let bytes = std::fs::read(&path).unwrap();
+
+        // Locate the version 6 feature block after the block-boundary list,
+        // then rewrite the file as a version 5 checkpoint: no feature fields.
+        let mut r = Cursor::new(bytes.as_slice());
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, CHECKPOINT_MAGIC);
+        let _version = read_u32(&mut r).unwrap();
+        let _step = read_u64(&mut r).unwrap();
+        let _precision = read_u32(&mut r).unwrap();
+        for _ in 0..3 {
+            let _ = read_u64(&mut r).unwrap();
+        }
+        let _tied = read_u32(&mut r).unwrap();
+        let _attention = read_u32(&mut r).unwrap();
+        let _config = read_config(&mut r, 6).unwrap();
+        let _num_blocks = read_u64(&mut r).unwrap();
+        let _layers_per_block = read_u64(&mut r).unwrap();
+        let boundaries = read_u64(&mut r).unwrap() as usize;
+        for _ in 0..boundaries {
+            let _ = read_u64(&mut r).unwrap();
+        }
+        let feature_start = r.position() as usize;
+        let feature_end = feature_start + 8; // mtp_present + rirope_present
+        let mut legacy = Vec::with_capacity(bytes.len() - 8);
+        legacy.extend_from_slice(&bytes[..feature_start]);
+        legacy.extend_from_slice(&bytes[feature_end..]);
+        legacy[8..12].copy_from_slice(&5u32.to_le_bytes());
+        std::fs::write(&path, &legacy).unwrap();
+
+        let (loaded, loaded_adam, step, _, sampler_seed) = load_checkpoint(&path).unwrap();
+        assert_eq!(step, 3);
+        assert_eq!(sampler_seed, Some(0x5EED));
+        assert!(loaded.mtp.is_none(), "v5 checkpoint must load without MTP");
+        assert!(
+            loaded.rope_reindex.is_none(),
+            "v5 checkpoint must load without RiRoPE"
+        );
         assert_eq!(loaded_adam.m.len(), model.param_count());
         let _ = std::fs::remove_file(&path);
     }

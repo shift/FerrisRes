@@ -133,8 +133,9 @@ enum Commands {
         tie_embeddings: bool,
         /// RiRoPE (arXiv 2611.37952): block size for native block-local
         /// position reindexing during training. The model learns the
-        /// reindexed phase geometry it will use at inference; must be set
-        /// before training starts. Fresh runs only.
+        /// reindexed phase geometry it will use at inference; it must be
+        /// present from the first step. Stored in the checkpoint and reused
+        /// on --resume; a repeated flag must match the stored spec.
         #[arg(long)]
         rirope_block_size: Option<usize>,
         /// Anchor stride for RiRoPE block-local reindexing; tiles blocks
@@ -144,7 +145,9 @@ enum Commands {
         /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
         /// auxiliary-loss weight. The head trains alongside the target model
         /// and must be present from the first step; it cannot be added to a
-        /// finished checkpoint. F32 precision only, fresh runs only.
+        /// checkpoint that never had it. Stored in the checkpoint and reused
+        /// on --resume; a repeated flag must match the stored weight.
+        /// F32 precision only.
         #[arg(long)]
         mtp_loss_weight: Option<f32>,
         /// Use the 3:1 hybrid arrangement: three constant-state linear

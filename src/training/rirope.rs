@@ -77,6 +77,25 @@ pub enum ReindexKind {
     SlidingWindow,
 }
 
+impl ReindexKind {
+    /// Stable on-disk code used by the `FRTRAIN1` version 6 feature block.
+    pub fn code(self) -> u32 {
+        match self {
+            ReindexKind::BlockLocal => 0,
+            ReindexKind::SlidingWindow => 1,
+        }
+    }
+
+    /// Inverse of [`Self::code`]; `None` for an unknown code.
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(ReindexKind::BlockLocal),
+            1 => Some(ReindexKind::SlidingWindow),
+            _ => None,
+        }
+    }
+}
+
 /// Declarative description of a reindexing pattern, stored on the model so
 /// the plan can be rebuilt for any sequence length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

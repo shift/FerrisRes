@@ -539,8 +539,21 @@ impl GpuModel {
     }
 
     /// Copy every parameter back into `F32Model::tensors` order.
+    ///
+    /// The optional MTP module and RiRoPE spec are part of the model, not just
+    /// the parameter buffers, so they are reconstructed here too. Without
+    /// this, a GPU checkpoint would silently drop both even though the GPU
+    /// forward pass trained them.
     pub fn to_f32_model(&self) -> Result<F32Model> {
         let mut model = F32Model::new_random(self.config, 0);
+        if self.weights.contains_key("mtp.norm") {
+            // Presence comes from the uploaded tensors, not the loss weight: a
+            // zero-weight MTP module is still part of the checkpoint. The seed
+            // only shapes the buffers; every value is overwritten from the
+            // GPU's `mtp.norm`/`mtp.proj` below.
+            model.set_mtp(self.mtp_loss_weight, 0);
+        }
+        model.set_rope_reindex(self.rirope);
         {
             let mut tensors = model.tensors_mut();
             for (name, values) in tensors.iter_mut() {
