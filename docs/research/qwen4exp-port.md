@@ -515,6 +515,19 @@ Notes for the follow-up tokenizer task:
 - The chat template and special tokens are outside the pre-tokenizer and should
   be read from `tokenizer_config.json`.
 
+**Implementation (done).** `src/model/gguf_tokenizer.rs` reads the tokenizer
+straight from GGUF metadata (`tokens`, `token_type`, `merges`, bos/eos/unk/pad,
+`add_bos_token`, `add_space_prefix`, `clean_spaces`, chat template), implements
+the QWEN35 regex and byte-level BPE with `ignore_merges`, and exposes
+`encode`/`encode_raw`/`decode`/`decode_raw`. It also writes an equivalent
+HuggingFace `tokenizer.json` (`write_tokenizer_json`) for the existing
+`HfTokenizer` path. `ferrisres infer` uses it with `--tokenizer gguf`,
+`--tokenizer model.gguf`, or automatically when `--model-format gguf` supplies
+the model and no `--tokenizer` is given. `examples/gguf_tokenize.rs` dumps ids.
+Token ids for English, German, Russian, Arabic, CJK, Korean, emoji, Rust, JSON,
+tool calls, special tokens and whitespace edge cases match llama.cpp b13016
+`llama-tokenize` exactly.
+
 ---
 
 ## 6. FerrisRes implementation plan
@@ -582,9 +595,10 @@ Suggested order (each step gated by the golden tests in §7):
 10. **MTP / speculative decode.** Load `nextn.*`, build the one-block draft
     graph, reuse the main KV/indexer caches, compare greedy acceptance and
     logits with the reference.
-11. **Tokenizer.** Implement the QWEN35 pre-tokenizer and `ignore_merges`;
-    golden token IDs for English, German, JSON, Rust, CJK, emoji, whitespace and
-    long digit runs.
+11. **Tokenizer (done).** `GgufTokenizer` implements the QWEN35 pre-tokenizer,
+    `ignore_merges`, `clean_spaces`, byte-level BPE and GGUF special tokens;
+    golden token IDs for English, German, Russian, Arabic, JSON, Rust, CJK,
+    Korean, emoji, whitespace and long digit runs match `llama-tokenize`.
 
 ---
 

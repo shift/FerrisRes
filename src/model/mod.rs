@@ -13,6 +13,7 @@ pub mod expert_loader;
 pub mod gemma_mapper;
 pub mod generation_head;
 pub mod gguf;
+pub mod gguf_tokenizer;
 pub mod gpu_forward;
 pub mod hyper_connection;
 pub mod image_preprocessor;
@@ -55,6 +56,7 @@ pub use dispatcher::{
 };
 pub use embedding::TokenEmbedding;
 pub use gguf::{load_gguf, GgmlType, GgufFile, GgufTensorInfo, LoadedGgufTensor};
+pub use gguf_tokenizer::GgufTokenizer;
 pub use image_preprocessor::ImagePreprocessor;
 pub use linear::Linear;
 pub use linear_attention::{AttentionKind, AttentionPattern};
