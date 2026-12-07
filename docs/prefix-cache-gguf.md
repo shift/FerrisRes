@@ -17,6 +17,13 @@ only to the simple dense-Llama stack (MiniCPM5): no sandwich norms, no Q/K/V
 norm, no PLE, no shared-KV layers and dense FFNs. Architectures that fall back
 to a full recompute keep the `prefix_cache_unsupported` warning.
 
+`--device gpu --model-format gguf` uses the same session and the same on-disk
+format. On the Vulkan hybrid path the K/V cache is already the CPU-visible f32
+`DenseKvCache`; only the projection GEMMs and LM head run on the GPU. The
+restored snapshot is therefore loaded into that cache unchanged, and only the
+suffix is projected on Vulkan. See [`vulkan-gguf.md`](vulkan-gguf.md) for the
+HD 530 measurement.
+
 Without `--prefix-cache` nothing is allocated or read: the model still runs one
 full `forward_cached` prefill per invocation, exactly as before.
 

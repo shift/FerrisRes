@@ -66,6 +66,12 @@ const FORMAT_VERSION: u32 = 1;
 /// field order, so the same identity inputs mean the same thing.
 const KEY_DOMAIN: &[u8] = b"ferrisres/prefix-kv/v1";
 
+/// Forward function for a dense KV-cached stack. The CPU path passes
+/// [`ModelTeacher::forward_cached`]; the Vulkan GGUF path passes
+/// [`ModelTeacher::forward_cached_gpu`]. Both append to the same
+/// [`DenseKvCache`], so the snapshot format and the restored cache are shared.
+pub type DenseForward<'a> = &'a dyn Fn(&[u32], &mut DenseKvCache) -> Vec<f32>;
+
 /// One prompt's prefill result, ready for the decode loop.
 pub struct PromptPrefill {
     /// Next-token logits for the last prompt position.
@@ -214,6 +220,21 @@ impl ModelPrefixSession {
         token_ids: &[u32],
         capacity: usize,
     ) -> PromptPrefill {
+        let forward = |ids: &[u32], cache: &mut DenseKvCache| teacher.forward_cached(ids, cache);
+        self.prefill_with(teacher, token_ids, capacity, &forward)
+    }
+
+    /// Like [`Self::prefill`], but runs the suffix through `forward` instead of
+    /// the CPU `forward_cached`. The Vulkan GGUF path passes a closure that
+    /// calls [`ModelTeacher::forward_cached_gpu`]; K/V still land in the same
+    /// [`DenseKvCache`], so snapshots are interchangeable with the CPU path.
+    pub fn prefill_with(
+        &mut self,
+        teacher: &ModelTeacher,
+        token_ids: &[u32],
+        capacity: usize,
+        forward: DenseForward<'_>,
+    ) -> PromptPrefill {
         if token_ids.is_empty() {
             return PromptPrefill {
                 logits: Vec::new(),
@@ -224,7 +245,7 @@ impl ModelPrefixSession {
         }
         if !teacher.supports_kv_cache() {
             let mut cache = teacher.new_kv_cache(capacity.max(token_ids.len()).max(1));
-            let logits = teacher.forward_cached(token_ids, &mut cache);
+            let logits = forward(token_ids, &mut cache);
             return PromptPrefill {
                 logits,
                 cache,
@@ -265,7 +286,7 @@ impl ModelPrefixSession {
 
         let logits = match cached_logits {
             Some(logits) => logits,
-            None => teacher.forward_cached(&token_ids[covered_len..], &mut cache),
+            None => forward(&token_ids[covered_len..], &mut cache),
         };
 
         // Store the full prompt (with next-token logits) as the next prefix. A
@@ -931,6 +952,29 @@ mod tests {
         assert_eq!(exact.covered_len, second_prompt.len());
         assert_eq!(exact.prefilled_tokens, 0);
         assert!(max_abs_diff(&exact.logits, &reference) <= 1e-4);
+    }
+
+    #[test]
+    fn prefill_with_custom_forward_matches_prefill_and_splits_tokens() {
+        let teacher = tiny_llama_teacher();
+        let dir = TempDir::new("custom-forward");
+        let mut sess = session(dir.path(), 16 * 1024 * 1024, "custom");
+        let forward = |ids: &[u32], cache: &mut DenseKvCache| teacher.forward_cached(ids, cache);
+
+        let first_ids = prompt(12, 71);
+        let first = sess.prefill_with(&teacher, &first_ids, 64, &forward);
+        assert_eq!(first.covered_len, 0);
+        assert_eq!(first.prefilled_tokens, first_ids.len());
+
+        let mut second_ids = first_ids[..8].to_vec();
+        second_ids.extend(prompt(5, 72));
+        let second = sess.prefill_with(&teacher, &second_ids, 64, &forward);
+        assert_eq!(second.covered_len, 8);
+        assert_eq!(second.prefilled_tokens, second_ids.len() - 8);
+
+        let mut fresh = teacher.new_kv_cache(64);
+        let reference = teacher.forward_cached(&second_ids, &mut fresh);
+        assert!(max_abs_diff(&second.logits, &reference) <= 1e-4);
     }
 
     #[test]

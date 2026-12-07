@@ -131,8 +131,13 @@ are read from the mapping.
   tok/s; Intel HD 530 Vulkan 1.63 / **1.68**; llvmpipe 0.141 / 0.144. On this
   integrated GPU Vulkan wins decode slightly and loses prefill; a discrete GPU
   is unmeasured (Kaggle queue).
-- **Not on Vulkan GGUF yet:** prefix/tool-prefix cache (full prefill, reports
-  `prefix_cache=false`), MoE, Gemma sandwich/PLE/shared-KV, Qwen4, and
+- **Prefix / tool-prefix cache:** supported on Vulkan GGUF. K/V already lives
+  in the CPU-visible f32 `DenseKvCache`; the snapshot is restored there and only
+  the suffix runs through the GPU projection path. 256-token exact repeat on
+  HD 530 (debug, noisy host): 230,083 ms full prefill vs **1,653 ms** warm
+  (139×, 0 tokens prefilled, bit-identical logits). Reports
+  `prefix_cache=true` / `tool_prefix_cache=true`.
+- **Not on Vulkan GGUF yet:** MoE, Gemma sandwich/PLE/shared-KV, Qwen4, and
   Q5_K/Q4_0/Q2_K/IQ quant types.
 - `ferrisres capabilities --json` reports per-backend quant types and feature
   booleans for cluster placement.

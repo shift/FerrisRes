@@ -2859,6 +2859,50 @@ async fn cmd_infer(
         // Wrap in teacher for forward() access
         let teacher = ModelTeacher::new(loaded_model);
 
+        // Prefix reuse on the dense-LLaMA GGUF path. The same session serves
+        // the CPU decode loop and the Vulkan GGUF branch: K/V live in the same
+        // f32 `DenseKvCache`, so a snapshot is interchangeable between them.
+        // Only this stack has the incremental forward; sandwich/PLE/shared-KV/
+        // MoE keep the full-recompute path and the old warning.
+        if prefix_cache.is_some() {
+            ferrisres::inference::ensure_prefix_supported(engine_cfg.kv_cache)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+        }
+        let mut prefix_session = if prefix_cache.is_some() {
+            if teacher.supports_kv_cache() {
+                let mut artifacts: Vec<std::path::PathBuf> = vec![model_path.to_path_buf()];
+                if let Some(ref cp) = config_path {
+                    artifacts.push(std::path::PathBuf::from(cp));
+                }
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
+                let dir = prefix_cache.as_deref().expect("checked above");
+                let fingerprint =
+                    ferrisres::inference::prefix_cache_wiring::artifact_fingerprint(&refs)
+                        .map_err(|e| {
+                            anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
+                        })?;
+                Some(
+                    ferrisres::inference::tool_prefix_cache::ToolPrefixSession::open(
+                        std::path::Path::new(dir),
+                        cache_budget_bytes,
+                        fingerprint,
+                        tokenizer_version.clone(),
+                        effective_template.clone(),
+                        ferrisres::inference::prefix_cache_wiring::principal_from_env(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
+                )
+            } else {
+                warn!(
+                    event = "prefix_cache_unsupported",
+                    "Prefix cache is not used on this architecture: only the dense-LLaMA stack (MiniCPM5) has an incremental KV path. Gemma sandwich/PLE/shared-KV/MoE models run a full forward per step; use --student or a native checkpoint."
+                );
+                None
+            }
+        } else {
+            None
+        };
+
         // Vulkan GGUF path: quantised projections and LM head on the GPU, the
         // audited CPU attention/activation stack between them. A requested GPU
         // run falls back to CPU and names the reason; it never silently runs
@@ -2873,6 +2917,10 @@ async fn cmd_infer(
                 &stop_token_sequences,
                 &decoder,
                 armor_layer.as_mut(),
+                prefix_session.as_mut(),
+                tool_system,
+                canonical_tool_defs.as_deref(),
+                &*encode_text,
             ) {
                 Ok(Some(gen_tokens)) => {
                     let output_text = decoder(&gen_tokens);
@@ -2913,48 +2961,6 @@ async fn cmd_infer(
 
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
-
-        // Prefix reuse on the dense-LLaMA GGUF path. Only this stack has the
-        // incremental `forward_cached`; sandwich/PLE/shared-KV/MoE keep the
-        // full-recompute path and the old warning.
-        if prefix_cache.is_some() {
-            ferrisres::inference::ensure_prefix_supported(engine_cfg.kv_cache)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
-        }
-        let mut prefix_session = if prefix_cache.is_some() {
-            if teacher.supports_kv_cache() {
-                let mut artifacts: Vec<std::path::PathBuf> = vec![model_path.to_path_buf()];
-                if let Some(ref cp) = config_path {
-                    artifacts.push(std::path::PathBuf::from(cp));
-                }
-                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
-                let dir = prefix_cache.as_deref().expect("checked above");
-                let fingerprint =
-                    ferrisres::inference::prefix_cache_wiring::artifact_fingerprint(&refs)
-                        .map_err(|e| {
-                            anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
-                        })?;
-                Some(
-                    ferrisres::inference::tool_prefix_cache::ToolPrefixSession::open(
-                        std::path::Path::new(dir),
-                        cache_budget_bytes,
-                        fingerprint,
-                        tokenizer_version.clone(),
-                        effective_template.clone(),
-                        ferrisres::inference::prefix_cache_wiring::principal_from_env(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
-                )
-            } else {
-                warn!(
-                    event = "prefix_cache_unsupported",
-                    "Prefix cache is not used on this architecture: only the dense-LLaMA stack (MiniCPM5) has an incremental KV path. Gemma sandwich/PLE/shared-KV/MoE models run a full forward per step; use --student or a native checkpoint."
-                );
-                None
-            }
-        } else {
-            None
-        };
 
         // Autoregressive generation on CPU
         let gen_tokens = generate_cpu(
@@ -5781,6 +5787,7 @@ fn parse_tools_arg(arg: &str) -> anyhow::Result<serde_json::Value> {
 /// Returns `Ok(None)` when the model is not the dense-LLaMA quantised stack
 /// this path implements, so the caller can continue on CPU without pretending
 /// the GPU ran anything.
+#[allow(clippy::too_many_arguments)]
 fn run_gpu_gguf(
     model: &ModelTeacher,
     prompt_tokens: &[u32],
@@ -5790,6 +5797,10 @@ fn run_gpu_gguf(
     stop_token_sequences: &[Vec<u32>],
     decoder: &dyn Fn(&[u32]) -> String,
     _armor: Option<&mut ferrisres::ArmorLayer>,
+    mut prefix_cache: Option<&mut ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
+    tool_system: Option<&str>,
+    tool_defs: Option<&[serde_json::Value]>,
+    encode_text: &dyn Fn(&str) -> Vec<u32>,
 ) -> anyhow::Result<Option<Vec<u32>>> {
     use ferrisres::model::quant_gpu::QuantGpuModel;
 
@@ -5870,13 +5881,59 @@ fn run_gpu_gguf(
     let mut next_input: Vec<u32> = prompt_tokens.to_vec();
     let gen_start = std::time::Instant::now();
     let mut prefill_secs = 0.0f64;
+    let mut prefill_tokens = prompt_len;
+    let mut cached_tokens = 0usize;
 
     for step in 0..max_new_tokens {
-        let input = std::mem::take(&mut next_input);
-        let logits = model.forward_cached_gpu(&input, &mut cache, &gpu);
-        if step == 0 {
-            prefill_secs = gen_start.elapsed().as_secs_f64();
-        }
+        let logits = if step == 0 {
+            if let Some(session) = prefix_cache.as_deref_mut() {
+                let tool_value = tool_defs.map(|defs| serde_json::Value::Array(defs.to_vec()));
+                let forward =
+                    |ids: &[u32], cache: &mut ferrisres::model::model_mapper::DenseKvCache| {
+                        model.forward_cached_gpu(ids, cache, &gpu)
+                    };
+                let out = session.prefill_with(
+                    model,
+                    prompt_tokens,
+                    capacity,
+                    tool_system,
+                    tool_value.as_ref(),
+                    encode_text,
+                    &forward,
+                );
+                info!(
+                    event = "prefix_cache",
+                    hit = out.cached_tokens > 0,
+                    cached_tokens = out.cached_tokens,
+                    prefill_tokens = out.prefill_tokens,
+                    tool_prefix_hit_len = out.tool_prefix_hit_len,
+                    tool_prefix_hit_tools = out.tool_prefix_hit_tools,
+                    prompt_tokens = prompt_tokens.len(),
+                    source = ?out.source,
+                    device = "gpu",
+                    "Prefix KV cache {}: {} cached, {} prefilled of {} prompt tokens (tool prefix: {} tokens / {} tools)",
+                    if out.cached_tokens > 0 { "hit" } else { "miss" },
+                    out.cached_tokens,
+                    out.prefill_tokens,
+                    prompt_tokens.len(),
+                    out.tool_prefix_hit_len,
+                    out.tool_prefix_hit_tools,
+                );
+                cache = out.cache;
+                cached_tokens = out.cached_tokens;
+                prefill_tokens = out.prefill_tokens;
+                prefill_secs = gen_start.elapsed().as_secs_f64();
+                out.logits
+            } else {
+                let input = std::mem::take(&mut next_input);
+                let out = model.forward_cached_gpu(&input, &mut cache, &gpu);
+                prefill_secs = gen_start.elapsed().as_secs_f64();
+                out
+            }
+        } else {
+            let input = std::mem::take(&mut next_input);
+            model.forward_cached_gpu(&input, &mut cache, &gpu)
+        };
         let mut logits = logits;
         let next_token = processor.process_and_sample(&mut logits) as u32;
         processor.record_token(next_token);
@@ -5892,6 +5949,28 @@ fn run_gpu_gguf(
         next_input = vec![next_token];
     }
 
+    // Persist the prompt plus every token whose K/V the cache actually holds.
+    // The last sampled token is not fed back when generation stops, so the
+    // cache can be one row shorter than `all_tokens`.
+    if let Some(session) = prefix_cache.as_deref_mut() {
+        let cache_len = cache.len;
+        if cache_len <= all_tokens.len() {
+            match session.persist(model, &all_tokens[..cache_len], &cache) {
+                Ok(()) => info!(
+                    event = "prefix_cache_persisted",
+                    tokens = cache_len,
+                    device = "gpu",
+                    "Persisted the extended KV prefix"
+                ),
+                Err(err) => warn!(
+                    event = "prefix_cache_persist_skipped",
+                    error = %err,
+                    "Extended KV prefix was not persisted"
+                ),
+            }
+        }
+    }
+
     let total_secs = gen_start.elapsed().as_secs_f64();
     let decode_secs = (total_secs - prefill_secs).max(1e-9);
     let generated = all_tokens.len().saturating_sub(prompt_len);
@@ -5900,6 +5979,8 @@ fn run_gpu_gguf(
         adapter = gpu.adapter_name(),
         software = gpu.software,
         prompt_len,
+        prefill_tokens,
+        cached_tokens,
         generated,
         prefill_ms = (prefill_secs * 1000.0) as u64,
         decode_ms = (decode_secs * 1000.0) as u64,
