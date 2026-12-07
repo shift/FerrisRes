@@ -103,6 +103,7 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            16 => Self::IQ2xxxs,
             24 => Self::I8,
             25 => Self::I16,
             26 => Self::I32,
@@ -134,6 +135,8 @@ impl GgmlType {
             Self::Q5K => 256,
             Self::Q6K => 256,
             Self::Q8K => 256,
+            // IQ2_XXS also uses QK_K = 256 elements per super-block.
+            Self::IQ2xxxs => 256,
             _ => 1,
         }
     }
@@ -172,6 +175,9 @@ impl GgmlType {
             Self::Q6K => 210,
             // Q8_K: d(2) + dmin(2) + qs[256] = 292 (approximate)
             Self::Q8K => 292,
+            // IQ2_XXS: d(2) + qs[QK_K/8 = 32] * 2 bytes = 66
+            // (sizeof(block_iq2_xxs), verified in ggml-common.h).
+            Self::IQ2xxxs => 66,
             _ => 4,
         }
     }
@@ -191,6 +197,7 @@ impl GgmlType {
                 | Self::Q4K
                 | Self::Q5K
                 | Self::Q6K
+                | Self::IQ2xxxs
         )
     }
 
@@ -210,6 +217,7 @@ impl GgmlType {
                 | Self::Q5K
                 | Self::Q6K
                 | Self::Q8K
+                | Self::IQ2xxxs
         )
     }
 }
@@ -702,6 +710,341 @@ fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// IQ2_XXS
+// ---------------------------------------------------------------------------
+
+// Verbatim from llama.cpp `ggml-common.h` (llama b13016):
+//   GGML_TABLE_BEGIN(uint64_t, iq2xxs_grid, 256)
+// Each u64 is addressed as eight little-endian grid bytes, matching the
+// reference's `(const uint8_t *)(iq2xxs_grid + idx)` cast.
+const IQ2XXS_GRID: [u64; 256] = [
+    0x0808080808080808,
+    0x080808080808082b,
+    0x0808080808081919,
+    0x0808080808082b08,
+    0x0808080808082b2b,
+    0x0808080808190819,
+    0x0808080808191908,
+    0x08080808082b0808,
+    0x08080808082b082b,
+    0x08080808082b2b08,
+    0x08080808082b2b2b,
+    0x0808080819080819,
+    0x0808080819081908,
+    0x0808080819190808,
+    0x0808080819192b08,
+    0x08080808192b0819,
+    0x08080808192b1908,
+    0x080808082b080808,
+    0x080808082b08082b,
+    0x080808082b082b2b,
+    0x080808082b2b082b,
+    0x0808081908080819,
+    0x0808081908081908,
+    0x0808081908190808,
+    0x0808081908191919,
+    0x0808081919080808,
+    0x080808192b081908,
+    0x080808192b192b08,
+    0x0808082b08080808,
+    0x0808082b0808082b,
+    0x0808082b082b082b,
+    0x0808082b2b08082b,
+    0x0808190808080819,
+    0x0808190808081908,
+    0x0808190808190808,
+    0x08081908082b0819,
+    0x08081908082b1908,
+    0x0808190819080808,
+    0x080819081908082b,
+    0x0808190819082b08,
+    0x08081908192b0808,
+    0x080819082b080819,
+    0x080819082b081908,
+    0x080819082b190808,
+    0x080819082b2b1908,
+    0x0808191908080808,
+    0x080819190808082b,
+    0x0808191908082b08,
+    0x08081919082b0808,
+    0x080819191908192b,
+    0x08081919192b2b19,
+    0x080819192b080808,
+    0x080819192b190819,
+    0x0808192b08082b19,
+    0x0808192b08190808,
+    0x0808192b19080808,
+    0x0808192b2b081908,
+    0x0808192b2b2b1908,
+    0x08082b0808080808,
+    0x08082b0808081919,
+    0x08082b0808082b08,
+    0x08082b0808191908,
+    0x08082b08082b2b08,
+    0x08082b0819080819,
+    0x08082b0819081908,
+    0x08082b0819190808,
+    0x08082b081919082b,
+    0x08082b082b082b08,
+    0x08082b1908081908,
+    0x08082b1919080808,
+    0x08082b2b0808082b,
+    0x08082b2b08191908,
+    0x0819080808080819,
+    0x0819080808081908,
+    0x0819080808190808,
+    0x08190808082b0819,
+    0x0819080819080808,
+    0x08190808192b0808,
+    0x081908082b081908,
+    0x081908082b190808,
+    0x081908082b191919,
+    0x0819081908080808,
+    0x0819081908082b08,
+    0x08190819082b0808,
+    0x0819081919190808,
+    0x0819081919192b2b,
+    0x081908192b080808,
+    0x0819082b082b1908,
+    0x0819082b19081919,
+    0x0819190808080808,
+    0x0819190808082b08,
+    0x08191908082b0808,
+    0x08191908082b1919,
+    0x0819190819082b19,
+    0x081919082b080808,
+    0x0819191908192b08,
+    0x08191919192b082b,
+    0x0819192b08080808,
+    0x0819192b0819192b,
+    0x08192b0808080819,
+    0x08192b0808081908,
+    0x08192b0808190808,
+    0x08192b0819080808,
+    0x08192b082b080819,
+    0x08192b1908080808,
+    0x08192b1908081919,
+    0x08192b192b2b0808,
+    0x08192b2b19190819,
+    0x082b080808080808,
+    0x082b08080808082b,
+    0x082b080808082b2b,
+    0x082b080819081908,
+    0x082b0808192b0819,
+    0x082b08082b080808,
+    0x082b08082b08082b,
+    0x082b0819082b2b19,
+    0x082b081919082b08,
+    0x082b082b08080808,
+    0x082b082b0808082b,
+    0x082b190808080819,
+    0x082b190808081908,
+    0x082b190808190808,
+    0x082b190819080808,
+    0x082b19081919192b,
+    0x082b191908080808,
+    0x082b191919080819,
+    0x082b1919192b1908,
+    0x082b192b2b190808,
+    0x082b2b0808082b08,
+    0x082b2b08082b0808,
+    0x082b2b082b191908,
+    0x082b2b2b19081908,
+    0x1908080808080819,
+    0x1908080808081908,
+    0x1908080808190808,
+    0x1908080808192b08,
+    0x19080808082b0819,
+    0x19080808082b1908,
+    0x1908080819080808,
+    0x1908080819082b08,
+    0x190808081919192b,
+    0x19080808192b0808,
+    0x190808082b080819,
+    0x190808082b081908,
+    0x190808082b190808,
+    0x1908081908080808,
+    0x19080819082b0808,
+    0x19080819192b0819,
+    0x190808192b080808,
+    0x190808192b081919,
+    0x1908082b08080819,
+    0x1908082b08190808,
+    0x1908082b19082b08,
+    0x1908082b1919192b,
+    0x1908082b192b2b08,
+    0x1908190808080808,
+    0x1908190808082b08,
+    0x19081908082b0808,
+    0x190819082b080808,
+    0x190819082b192b19,
+    0x190819190819082b,
+    0x19081919082b1908,
+    0x1908192b08080808,
+    0x19082b0808080819,
+    0x19082b0808081908,
+    0x19082b0808190808,
+    0x19082b0819080808,
+    0x19082b0819081919,
+    0x19082b1908080808,
+    0x19082b1919192b08,
+    0x19082b19192b0819,
+    0x19082b192b08082b,
+    0x19082b2b19081919,
+    0x19082b2b2b190808,
+    0x1919080808080808,
+    0x1919080808082b08,
+    0x1919080808190819,
+    0x1919080808192b19,
+    0x19190808082b0808,
+    0x191908082b080808,
+    0x191908082b082b08,
+    0x1919081908081908,
+    0x191908191908082b,
+    0x191908192b2b1908,
+    0x1919082b2b190819,
+    0x191919082b190808,
+    0x191919082b19082b,
+    0x1919191908082b2b,
+    0x1919192b08080819,
+    0x1919192b19191908,
+    0x19192b0808080808,
+    0x19192b0808190819,
+    0x19192b0808192b19,
+    0x19192b08192b1908,
+    0x19192b1919080808,
+    0x19192b2b08082b08,
+    0x192b080808081908,
+    0x192b080808190808,
+    0x192b080819080808,
+    0x192b0808192b2b08,
+    0x192b081908080808,
+    0x192b081919191919,
+    0x192b082b08192b08,
+    0x192b082b192b0808,
+    0x192b190808080808,
+    0x192b190808081919,
+    0x192b191908190808,
+    0x192b19190819082b,
+    0x192b19192b081908,
+    0x192b2b081908082b,
+    0x2b08080808080808,
+    0x2b0808080808082b,
+    0x2b08080808082b2b,
+    0x2b08080819080819,
+    0x2b0808082b08082b,
+    0x2b08081908081908,
+    0x2b08081908192b08,
+    0x2b08081919080808,
+    0x2b08082b08190819,
+    0x2b08190808080819,
+    0x2b08190808081908,
+    0x2b08190808190808,
+    0x2b08190808191919,
+    0x2b08190819080808,
+    0x2b081908192b0808,
+    0x2b08191908080808,
+    0x2b0819191908192b,
+    0x2b0819192b191908,
+    0x2b08192b08082b19,
+    0x2b08192b19080808,
+    0x2b08192b192b0808,
+    0x2b082b080808082b,
+    0x2b082b1908081908,
+    0x2b082b2b08190819,
+    0x2b19080808081908,
+    0x2b19080808190808,
+    0x2b190808082b1908,
+    0x2b19080819080808,
+    0x2b1908082b2b0819,
+    0x2b1908190819192b,
+    0x2b1908192b080808,
+    0x2b19082b19081919,
+    0x2b19190808080808,
+    0x2b191908082b082b,
+    0x2b19190819081908,
+    0x2b19191919190819,
+    0x2b192b082b080819,
+    0x2b192b19082b0808,
+    0x2b2b08080808082b,
+    0x2b2b080819190808,
+    0x2b2b08082b081919,
+    0x2b2b081908082b19,
+    0x2b2b082b08080808,
+    0x2b2b190808192b08,
+    0x2b2b2b0819190808,
+    0x2b2b2b1908081908,
+];
+
+// GGML_TABLE_BEGIN(uint8_t, ksigns_iq2xs, 128)
+const KSIGNS_IQ2XS: [u8; 128] = [
+    0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15, 144, 17, 18, 147, 20, 149,
+    150, 23, 24, 153, 154, 27, 156, 29, 30, 159, 160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170,
+    43, 172, 45, 46, 175, 48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63,
+    192, 65, 66, 195, 68, 197, 198, 71, 72, 201, 202, 75, 204, 77, 78, 207, 80, 209, 210, 83, 212,
+    85, 86, 215, 216, 89, 90, 219, 92, 221, 222, 95, 96, 225, 226, 99, 228, 101, 102, 231, 232,
+    105, 106, 235, 108, 237, 238, 111, 240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123,
+    252, 125, 126, 255,
+];
+
+// GGML_TABLE_BEGIN(uint8_t, kmask_iq2xs, 8)
+const KMASK_IQ2XS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Bit-accurate IQ2_XXS dequantization.
+///
+/// Block layout (66 bytes, 256 elements), matching `block_iq2_xxs`:
+///   d: f16 super-block scale (2 bytes)
+///   qs[32]: 32 u16 (64 bytes); each group of four u16 (8 bytes) encodes one
+///           32-element sub-block:
+///     - first u32: four 8-bit indices into `iq2xxs_grid`
+///     - second u32: four 7-bit sign indices (bits 0..27) + 4-bit scale
+///       (bits 28..31)
+/// Reference: llama.cpp `dequantize_row_iq2_xxs()`.
+fn dequantize_iq2_xxs(raw: &[u8], n_elements: usize) -> Vec<f32> {
+    const BLOCK_SIZE: usize = 256;
+    const BYTES_PER_BLOCK: usize = 66;
+    let n_blocks = n_elements.div_ceil(BLOCK_SIZE);
+    let mut out = Vec::with_capacity(n_elements);
+
+    for b in 0..n_blocks {
+        let bs = b * BYTES_PER_BLOCK;
+        if bs + BYTES_PER_BLOCK > raw.len() {
+            let remaining = n_elements.saturating_sub(b * BLOCK_SIZE);
+            out.extend(std::iter::repeat(0.0f32).take(remaining));
+            continue;
+        }
+
+        let d = f16_to_f32(u16::from_le_bytes([raw[bs], raw[bs + 1]]));
+
+        for ib32 in 0..BLOCK_SIZE / 32 {
+            // `memcpy(aux32, x[i].qs + 4*ib32, 2*sizeof(uint32_t))`:
+            // 4 u16 == 8 bytes == two u32, little-endian.
+            let qs = bs + 2 + 8 * ib32;
+            let aux32_0 = u32::from_le_bytes([raw[qs], raw[qs + 1], raw[qs + 2], raw[qs + 3]]);
+            let aux32_1 = u32::from_le_bytes([raw[qs + 4], raw[qs + 5], raw[qs + 6], raw[qs + 7]]);
+            let db = d * (0.5 + (aux32_1 >> 28) as f32) * 0.25;
+
+            let aux8 = aux32_0.to_le_bytes();
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[((aux32_1 >> (7 * l)) & 127) as usize];
+                for j in 0..8 {
+                    let sign = if signs & KMASK_IQ2XS[j] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    out.push(db * grid[j] as f32 * sign);
+                }
+            }
+        }
+    }
+
+    out.truncate(n_elements);
+    out
+}
+
 // Reuse the f16_to_f32 from safetensors.rs
 pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 1;
@@ -788,6 +1131,7 @@ pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> 
         GgmlType::Q4K => Ok(dequantize_q4_k(raw, n_elements)),
         GgmlType::Q5K => Ok(dequantize_q5_k(raw, n_elements)),
         GgmlType::Q6K => Ok(dequantize_q6_k(raw, n_elements)),
+        GgmlType::IQ2xxxs => Ok(dequantize_iq2_xxs(raw, n_elements)),
         other => Err(FerrisResError::Unsupported(format!(
             "Cannot dequantize GGML type {:?}",
             other
@@ -1269,6 +1613,166 @@ mod tests {
             assert!((out[l + 96] - (-30.0)).abs() < 1e-5);
             assert!((out[128 + l] - (-31.0)).abs() < 1e-5);
             assert!((out[128 + l + 64] - (-30.0)).abs() < 1e-5);
+        }
+    }
+
+    /// Hand-picked IQ2_XXS block. Expected values below were produced by a
+    /// standalone Python reference (`dequantize_row_iq2_xxs` semantics plus
+    /// the tables from `ggml-common.h`), not by this Rust code.
+    ///
+    /// d = 1.0; the eight 32-element sub-blocks exercise every grid index
+    /// width, all four sign selectors, and scale nibbles 0,2,7,1,15,3,8,0.
+    const IQ2_XXS_GOLDEN_BLOCK: [u8; 66] = [
+        0, 60, 0, 1, 2, 3, 0, 0, 0, 0, 255, 128, 42, 7, 1, 193, 224, 47, 10, 20, 30, 40, 192, 160,
+        255, 127, 4, 5, 6, 7, 4, 4, 4, 20, 8, 9, 10, 11, 33, 225, 152, 252, 12, 13, 14, 15, 5, 5,
+        5, 53, 16, 17, 18, 19, 80, 50, 254, 143, 20, 21, 22, 23, 255, 223, 231, 1,
+    ];
+
+    #[rustfmt::skip]
+    const IQ2_XXS_GOLDEN_BITS: [u32; 256] = [
+        0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+        0x40ac0000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+        0x40480000, 0x40480000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+        0x3f800000, 0x40ac0000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
+        0xc0a00000, 0x417a0000, 0x40a00000, 0x40a00000, 0x417a0000, 0x41d70000, 0x41d70000, 0xc1d70000,
+        0x40a00000, 0xc1d70000, 0x40a00000, 0x40a00000, 0x40a00000, 0x41d70000, 0x41d70000, 0xc0a00000,
+        0xc0a00000, 0xc17a0000, 0x40a00000, 0x41d70000, 0x40a00000, 0x417a0000, 0x40a00000, 0x40a00000,
+        0xc0a00000, 0xc0a00000, 0xc1d70000, 0xc0a00000, 0xc0a00000, 0xc0a00000, 0xc0a00000, 0xc0a00000,
+        0x42a14000, 0x42a14000, 0x42a14000, 0x41700000, 0x41700000, 0x41700000, 0xc1700000, 0xc1700000,
+        0xc2a14000, 0x41700000, 0x42a14000, 0x42a14000, 0x41700000, 0x41700000, 0xc1700000, 0x41700000,
+        0x42a14000, 0xc1700000, 0xc2a14000, 0xc1700000, 0xc2a14000, 0xc1700000, 0xc1700000, 0x41700000,
+        0xc1700000, 0xc1700000, 0xc2a14000, 0xc23b8000, 0xc1700000, 0xc23b8000, 0xc1700000, 0xc1700000,
+        0x41810000, 0x41810000, 0xc0400000, 0x40400000, 0x40400000, 0x40400000, 0x40400000, 0xc0400000,
+        0x41160000, 0x40400000, 0x41160000, 0xc0400000, 0x40400000, 0x40400000, 0x40400000, 0xc0400000,
+        0x40400000, 0x41160000, 0x41160000, 0x40400000, 0xc0400000, 0x40400000, 0x40400000, 0xc0400000,
+        0x40400000, 0x40400000, 0x41810000, 0x40400000, 0x40400000, 0xc0400000, 0x40400000, 0xc0400000,
+        0xc326a000, 0x41f80000, 0x4326a000, 0x41f80000, 0x41f80000, 0xc1f80000, 0x41f80000, 0x41f80000,
+        0x41f80000, 0xc326a000, 0x4326a000, 0x41f80000, 0x41f80000, 0x41f80000, 0xc1f80000, 0x41f80000,
+        0xc326a000, 0xc326a000, 0x4326a000, 0x41f80000, 0x41f80000, 0xc1f80000, 0xc1f80000, 0x41f80000,
+        0x42c1c000, 0x41f80000, 0xc1f80000, 0x42c1c000, 0x41f80000, 0xc1f80000, 0xc1f80000, 0xc1f80000,
+        0xc0e00000, 0x41af0000, 0xc0e00000, 0x41af0000, 0x40e00000, 0x40e00000, 0x40e00000, 0x40e00000,
+        0x40e00000, 0xc0e00000, 0x41af0000, 0xc1af0000, 0x40e00000, 0x40e00000, 0x40e00000, 0x40e00000,
+        0x40e00000, 0x42168000, 0xc1af0000, 0x41af0000, 0xc0e00000, 0x40e00000, 0x40e00000, 0x40e00000,
+        0x41af0000, 0x40e00000, 0x42168000, 0xc1af0000, 0x40e00000, 0xc0e00000, 0x40e00000, 0x40e00000,
+        0x41880000, 0x42548000, 0x42b6c000, 0x42548000, 0xc1880000, 0x41880000, 0xc1880000, 0x41880000,
+        0x41880000, 0x41880000, 0xc1880000, 0x42b6c000, 0x41880000, 0xc1880000, 0xc1880000, 0xc1880000,
+        0x42b6c000, 0x41880000, 0x41880000, 0xc2b6c000, 0xc1880000, 0xc1880000, 0xc1880000, 0x41880000,
+        0xc2b6c000, 0xc2b6c000, 0xc1880000, 0xc2b6c000, 0xc1880000, 0xc1880000, 0xc1880000, 0xc1880000,
+        0xc0ac0000, 0xbf800000, 0xc0ac0000, 0xc0ac0000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000,
+        0xc0480000, 0xbf800000, 0xbf800000, 0xbf800000, 0xc0480000, 0xbf800000, 0x3f800000, 0x3f800000,
+        0xbf800000, 0xc0480000, 0xbf800000, 0xbf800000, 0xc0480000, 0x3f800000, 0x3f800000, 0xbf800000,
+        0xbf800000, 0xbf800000, 0xc0480000, 0xbf800000, 0x40480000, 0x3f800000, 0x3f800000, 0x3f800000,
+    ];
+
+    #[test]
+    fn iq2_xxs_tables_have_expected_lengths() {
+        assert_eq!(IQ2XXS_GRID.len(), 256);
+        assert_eq!(KSIGNS_IQ2XS.len(), 128);
+        assert_eq!(KMASK_IQ2XS.len(), 8);
+    }
+
+    #[test]
+    fn iq2_xxs_metadata_is_correct() {
+        assert_eq!(GgmlType::from_u32(16), GgmlType::IQ2xxxs);
+        assert_eq!(GgmlType::IQ2xxxs.block_size(), 256);
+        assert_eq!(GgmlType::IQ2xxxs.bytes_per_block(), 66);
+        assert!(GgmlType::IQ2xxxs.is_quantized());
+        assert!(GgmlType::IQ2xxxs.supports_dequant());
+    }
+
+    #[test]
+    fn iq2_xxs_golden_vector_matches_python_reference() {
+        let vals = dequantize(&IQ2_XXS_GOLDEN_BLOCK, GgmlType::IQ2xxxs, 256)
+            .expect("golden IQ2_XXS dequantises");
+        assert_eq!(vals.len(), 256);
+        for (i, (got, want)) in vals.iter().zip(IQ2_XXS_GOLDEN_BITS.iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                *want,
+                "dequant[{}] = {} ({:#010x}), want {} ({:#010x})",
+                i,
+                got,
+                got.to_bits(),
+                f32::from_bits(*want),
+                want
+            );
+        }
+    }
+
+    /// Test-local reimplementation of the reference loop, used to check a real
+    /// block when a GGUF prefix/full model contains IQ2_XXS data before EOF.
+    fn iq2_xxs_reference_block(block: &[u8]) -> Vec<f32> {
+        assert_eq!(block.len(), 66);
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let mut out = Vec::with_capacity(256);
+        for ib32 in 0..8 {
+            let qs = 2 + 8 * ib32;
+            let idx_word =
+                u32::from_le_bytes([block[qs], block[qs + 1], block[qs + 2], block[qs + 3]]);
+            let sign_word =
+                u32::from_le_bytes([block[qs + 4], block[qs + 5], block[qs + 6], block[qs + 7]]);
+            let db = d * (0.5 + (sign_word >> 28) as f32) * 0.25;
+            for l in 0..4 {
+                let g = IQ2XXS_GRID[((idx_word >> (8 * l)) & 0xff) as usize];
+                let signs = KSIGNS_IQ2XS[((sign_word >> (7 * l)) & 127) as usize];
+                for j in 0..8 {
+                    let grid_byte = ((g >> (8 * j)) & 0xff) as f32;
+                    let sign = if signs & (1 << j) != 0 { -1.0 } else { 1.0 };
+                    out.push(db * grid_byte * sign);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn iq2_xxs_real_block_if_prefix_contains_one() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let path = Path::new("/tmp/qwen4_iq2_head.gguf");
+        if !path.exists() {
+            eprintln!("skip: {} not present", path.display());
+            return;
+        }
+        let gguf = load_gguf(path).expect("parse IQ2_XXS GGUF prefix");
+        let mut iq2: Vec<_> = gguf
+            .tensor_infos
+            .values()
+            .filter(|i| i.ggml_type == GgmlType::IQ2xxxs)
+            .collect();
+        iq2.sort_by_key(|i| i.offset);
+        let Some(info) = iq2.first() else {
+            eprintln!("skip: no IQ2_XXS tensors in {}", path.display());
+            return;
+        };
+
+        let file_len = std::fs::metadata(path).expect("stat prefix").len();
+        let abs = gguf.data_offset + info.offset;
+        if abs + 66 > file_len {
+            eprintln!(
+                "skip: first IQ2_XXS block ({}) at byte {} is beyond prefix length {}",
+                info.name, abs, file_len
+            );
+            return;
+        }
+
+        let mut file = File::open(path).expect("open prefix");
+        file.seek(SeekFrom::Start(abs)).expect("seek block");
+        let mut block = [0u8; 66];
+        file.read_exact(&mut block).expect("read block");
+
+        let got = dequantize(&block, GgmlType::IQ2xxxs, 256).expect("dequantise real block");
+        let want = iq2_xxs_reference_block(&block);
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{}[{}]: {} vs {}",
+                info.name,
+                i,
+                g,
+                w
+            );
         }
     }
 

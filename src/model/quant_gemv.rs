@@ -860,6 +860,58 @@ mod tests {
         }
     }
 
+    /// IQ2_XXS block that decodes to a constant `d` in every lane: d is the
+    /// super-block scale, the grid index word is zero (grid[0] is all 0x08),
+    /// signs and scale nibble are zero, so `db = d * 0.125` and `08 * db = d`.
+    fn golden_iq2_xxs_flat_block(d: f32) -> Vec<u8> {
+        let mut block = vec![0u8; 66];
+        block[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        block
+    }
+
+    #[test]
+    fn iq2_xxs_multi_block_row_stride() {
+        // Three consecutive blocks with d = 1, 2, 3. A row-stride bug reads the
+        // wrong block for rows 1 and 2; each row's dot must scale with its d.
+        let factors = [1.0f32, 2.0, 3.0];
+        let mut data = Vec::new();
+        for f in factors {
+            data.extend(golden_iq2_xxs_flat_block(f));
+        }
+        let t = QuantTensor::from_owned(data, GgmlType::IQ2xxxs, factors.len(), 256)
+            .expect("IQ2_XXS quant tensor validates");
+
+        for (r, f) in factors.iter().enumerate() {
+            let mut row = vec![0.0f32; 256];
+            t.row_f32_into(r, &mut row);
+            for (i, v) in row.iter().enumerate() {
+                assert_eq!(
+                    v.to_bits(),
+                    f.to_bits(),
+                    "row {} dequant[{}] = {}, want {}",
+                    r,
+                    i,
+                    v,
+                    f
+                );
+            }
+        }
+
+        let x = vec![1.0f32; 256];
+        let got = t.gemv(&x);
+        for (r, f) in factors.iter().enumerate() {
+            let want = 256.0 * f;
+            assert!(
+                (got[r] - want).abs() <= 1e-3,
+                "row {}: got {}, want {} (d={})",
+                r,
+                got[r],
+                want,
+                f
+            );
+        }
+    }
+
     #[test]
     fn rejects_unsupported_ggml_type() {
         assert!(GgmlType::Q4K.supports_dequant());
