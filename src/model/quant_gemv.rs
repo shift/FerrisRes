@@ -260,6 +260,48 @@ impl QuantTensor {
         }
     }
 
+    /// Can this row use the quantised-activation IQ kernels?
+    fn q8_supported(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            q8_enabled()
+                && matches!(
+                    self.ggml_type,
+                    GgmlType::IQ2xxxs | GgmlType::IQ2xs | GgmlType::IQ2s | GgmlType::IQ3xxxs
+                )
+                && self.cols % 256 == 0
+                && has_avx2_fma()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Fused IQ row dot against Q8 activations.
+    fn dot_row_q8(&self, row: usize, act: &Q8Activations) -> f32 {
+        let raw = self.row_raw(row);
+        let cols = self.cols;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx2_fma() {
+                // SAFETY: guarded by the feature check.
+                return unsafe {
+                    match self.ggml_type {
+                        GgmlType::IQ2xxxs => dot_iq2_xxs_q8(raw, act, cols),
+                        GgmlType::IQ2xs => dot_iq2_xs_q8(raw, act, cols),
+                        GgmlType::IQ2s => dot_iq2_s_q8(raw, act, cols),
+                        GgmlType::IQ3xxxs => dot_iq3_xxs_q8(raw, act, cols),
+                        _ => unreachable!("q8_supported checked the type"),
+                    }
+                };
+            }
+        }
+        // q8_supported() gates this call site, so this is unreachable on the
+        // supported targets; on other targets the scalar path is used.
+        unreachable!("dot_row_q8 called without AVX2 FMA support")
+    }
+
     /// `out = W · x` for a single activation vector (decode GEMV).
     pub fn gemv_into(&self, x: &[f32], out: &mut [f32]) {
         self.gemv_rows_into(x, out, 0, self.rows);
@@ -274,6 +316,11 @@ impl QuantTensor {
 
         let cols = self.cols;
         let x = &x[..cols];
+        let q8 = if self.q8_supported() {
+            Some(Q8Activations::quantize(x))
+        } else {
+            None
+        };
         let work = n.saturating_mul(cols);
         let nt = rayon::current_num_threads().max(1);
         if work >= (1 << 15) && n > 1 {
@@ -287,12 +334,18 @@ impl QuantTensor {
                 .for_each(|(ci, chunk_out)| {
                     let r0 = row_start + ci * chunk;
                     for (i, o) in chunk_out.iter_mut().enumerate() {
-                        *o = self.dot_row(r0 + i, x);
+                        *o = match &q8 {
+                            Some(act) => self.dot_row_q8(r0 + i, act),
+                            None => self.dot_row(r0 + i, x),
+                        };
                     }
                 });
         } else {
             for (r, o) in out[..n].iter_mut().enumerate() {
-                *o = self.dot_row(row_start + r, x);
+                *o = match &q8 {
+                    Some(act) => self.dot_row_q8(row_start + r, act),
+                    None => self.dot_row(row_start + r, x),
+                };
             }
         }
     }
@@ -304,8 +357,16 @@ impl QuantTensor {
         assert!(out.len() >= n, "gemv: output too short");
         assert!(row_start + n <= self.rows, "gemv: row range out of bounds");
         let x = &x[..self.cols];
+        let q8 = if self.q8_supported() {
+            Some(Q8Activations::quantize(x))
+        } else {
+            None
+        };
         for (r, o) in out[..n].iter_mut().enumerate() {
-            *o = self.dot_row(row_start + r, x);
+            *o = match &q8 {
+                Some(act) => self.dot_row_q8(row_start + r, act),
+                None => self.dot_row(row_start + r, x),
+            };
         }
     }
 
@@ -719,6 +780,80 @@ fn dot_iq3_xxs(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Q8 activation quantisation (IQ / integer kernels)
+// ---------------------------------------------------------------------------
+//
+// The IQ grid values are small non-negative bytes and the sign is a bit mask,
+// so the product is an unsigned-byte × signed-byte dot. Quantising the
+// activation vector to i8 once per GEMV lets the AVX2 kernels use
+// `vpmaddubsw`/`vpmaddwd`, which do four 8-bit multiply-accumulates per lane
+// instead of two f32 FMAs. This mirrors the reference's Q8_K activation path.
+
+/// An activation vector quantised to symmetric i8 in 32-value blocks.
+pub(crate) struct Q8Activations {
+    q: Vec<i8>,
+    /// Per-32-block scale (`max_abs / 127`); zero blocks stay zero.
+    d: Vec<f32>,
+}
+
+impl Q8Activations {
+    fn quantize(x: &[f32]) -> Self {
+        let n = x.len();
+        let nb = n.div_ceil(32);
+        let mut q = vec![0i8; nb * 32];
+        let mut d = vec![0.0f32; nb];
+        for b in 0..nb {
+            let start = b * 32;
+            let end = (start + 32).min(n);
+            let mut amax = 0.0f32;
+            for &v in &x[start..end] {
+                amax = amax.max(v.abs());
+            }
+            if amax == 0.0 {
+                continue;
+            }
+            let scale = amax / 127.0;
+            let inv = 1.0 / scale;
+            d[b] = scale;
+            for (i, &v) in x[start..end].iter().enumerate() {
+                q[start + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        Self { q, d }
+    }
+}
+
+/// Per-sign-mask sign lanes: `-1` where the grid lane is negative, `+1`
+/// otherwise. Fed to `vpsignb` to negate the quantised activation lanes.
+#[cfg(target_arch = "x86_64")]
+fn sign_bytes_table() -> &'static [u64; 256] {
+    use std::sync::OnceLock;
+    static T: OnceLock<Box<[u64; 256]>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = Box::new([0u64; 256]);
+        for (s, out) in t.iter_mut().enumerate() {
+            let mut bytes = [1u8; 8];
+            for (j, b) in bytes.iter_mut().enumerate() {
+                if s & (1 << j) != 0 {
+                    *b = 0xFF;
+                }
+            }
+            *out = u64::from_le_bytes(bytes);
+        }
+        t
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn hsum128_epi32(v: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    let s = _mm_hadd_epi32(v, v);
+    let s = _mm_hadd_epi32(s, s);
+    _mm_cvtsi128_si32(s)
+}
+
+// ---------------------------------------------------------------------------
 // AVX2 kernels (x86_64)
 // ---------------------------------------------------------------------------
 //
@@ -1068,6 +1203,169 @@ unsafe fn dot_iq3_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     sum
 }
 
+/// One 32-value IQ block against quantised activations. `grids` holds the
+/// four 8-byte grid entries, `signs` the matching sign masks; returns the
+/// integer partial sums of the first and second 16 values.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn iq32_q8(
+    grids: [u64; 4],
+    signs: [u8; 4],
+    xq: &[i8],
+) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let sb = sign_bytes_table();
+    let g = _mm256_set_epi64x(
+        grids[3] as i64,
+        grids[2] as i64,
+        grids[1] as i64,
+        grids[0] as i64,
+    );
+    let s = _mm256_set_epi64x(
+        sb[signs[3] as usize] as i64,
+        sb[signs[2] as usize] as i64,
+        sb[signs[1] as usize] as i64,
+        sb[signs[0] as usize] as i64,
+    );
+    let xv = _mm256_loadu_si256(xq.as_ptr() as *const __m256i);
+    let xs = _mm256_sign_epi8(xv, s);
+    let prod = _mm256_maddubs_epi16(g, xs);
+    let sums = _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+    let lo = hsum128_epi32(_mm256_castsi256_si128(sums));
+    let hi = hsum128_epi32(_mm256_extracti128_si256(sums, 1));
+    (lo, hi)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq2_xxs_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 66;
+        let d = f16_at(raw, bs);
+        let xq = &act.q[b * BS..(b + 1) * BS];
+        for ib32 in 0..8 {
+            let qs = bs + 2 + 8 * ib32;
+            let aux0 = u32::from_le_bytes([raw[qs], raw[qs + 1], raw[qs + 2], raw[qs + 3]]);
+            let aux1 = u32::from_le_bytes([raw[qs + 4], raw[qs + 5], raw[qs + 6], raw[qs + 7]]);
+            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+            let aux8 = aux0.to_le_bytes();
+            let mut grids = [0u64; 4];
+            let mut signs = [0u8; 4];
+            for l in 0..4 {
+                grids[l] = IQ2XXS_GRID[aux8[l] as usize];
+                signs[l] = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+            }
+            let (lo, hi) = iq32_q8(grids, signs, &xq[ib32 * 32..ib32 * 32 + 32]);
+            let sx = act.d[b * 8 + ib32];
+            sum += sx * db * (lo + hi) as f32;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq2_xs_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 74;
+        let d = f16_at(raw, bs);
+        let scales = bs + 2 + 64;
+        let xq = &act.q[b * BS..(b + 1) * BS];
+        for ib32 in 0..8 {
+            let sc = raw[scales + ib32];
+            let db0 = d * (0.5 + (sc & 0x0F) as f32) * 0.25;
+            let db1 = d * (0.5 + (sc >> 4) as f32) * 0.25;
+            let mut grids = [0u64; 4];
+            let mut signs = [0u8; 4];
+            for l in 0..4 {
+                let qoff = bs + 2 + 2 * (4 * ib32 + l);
+                let q = u16::from_le_bytes([raw[qoff], raw[qoff + 1]]);
+                grids[l] = IQ2XS_GRID[(q & 511) as usize];
+                signs[l] = KSIGNS_IQ2XS[(q >> 9) as usize];
+            }
+            let (lo, hi) = iq32_q8(grids, signs, &xq[ib32 * 32..ib32 * 32 + 32]);
+            let sx = act.d[b * 8 + ib32];
+            sum += sx * (db0 * lo as f32 + db1 * hi as f32);
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq2_s_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 82;
+        let d = f16_at(raw, bs);
+        let qs = bs + 2;
+        let signs_off = bs + 34;
+        let qh = bs + 66;
+        let scales = bs + 74;
+        let xq = &act.q[b * BS..(b + 1) * BS];
+        for ib32 in 0..8 {
+            let sc = raw[scales + ib32];
+            let db0 = d * (0.5 + (sc & 0x0F) as f32) * 0.25;
+            let db1 = d * (0.5 + (sc >> 4) as f32) * 0.25;
+            let qhb = raw[qh + ib32] as u32;
+            let mut grids = [0u64; 4];
+            let mut signs = [0u8; 4];
+            for l in 0..4 {
+                let low = raw[qs + 4 * ib32 + l] as u32;
+                let high = (qhb << (8 - 2 * l)) & 0x300;
+                grids[l] = IQ2S_GRID[(low | high) as usize];
+                signs[l] = raw[signs_off + 4 * ib32 + l];
+            }
+            let (lo, hi) = iq32_q8(grids, signs, &xq[ib32 * 32..ib32 * 32 + 32]);
+            let sx = act.d[b * 8 + ib32];
+            sum += sx * (db0 * lo as f32 + db1 * hi as f32);
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq3_xxs_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    use crate::model::gguf::IQ3XXS_GRID;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 98;
+        let d = f16_at(raw, bs);
+        let qs = bs + 2;
+        let aux_base = qs + 64;
+        let xq = &act.q[b * BS..(b + 1) * BS];
+        for ib32 in 0..8 {
+            let ss = aux_base + 4 * ib32;
+            let aux = u32::from_le_bytes([raw[ss], raw[ss + 1], raw[ss + 2], raw[ss + 3]]);
+            let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+            let mut grids = [0u64; 4];
+            let mut signs = [0u8; 4];
+            for l in 0..4 {
+                let g1 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l] as usize] as u64;
+                let g2 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l + 1] as usize] as u64;
+                grids[l] = g1 | (g2 << 32);
+                signs[l] = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+            }
+            let (lo, hi) = iq32_q8(grids, signs, &xq[ib32 * 32..ib32 * 32 + 32]);
+            let sx = act.d[b * 8 + ib32];
+            sum += sx * db * (lo + hi) as f32;
+        }
+    }
+    sum
+}
+
 /// Fused Q5_K row dot, AVX2. Layout matches [`dot_q5_k`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -1172,6 +1470,20 @@ fn dot_q6_k_dispatch(raw: &[u8], x: &[f32], cols: usize) -> f32 {
         }
     }
     dot_q6_k(raw, x, cols)
+}
+
+/// IQ quantised-activation kernels are opt-in via `FERRISRES_Q8=1`.
+///
+/// They are not the default: on the 35 W Coffee Lake target the f32 kernels
+/// are equally fast once the package is power-limited, and f32 activations
+/// keep the reference-parity top-1 identical. Enabled they are useful for
+/// comparison and for CPUs with more power headroom.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn q8_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERRISRES_Q8").is_some())
 }
 
 /// Do the CPU support AVX2 + FMA? Cached per process.
@@ -1360,6 +1672,35 @@ mod tests {
                     block,
                     avx,
                     want
+                );
+                let act = Q8Activations::quantize(&x);
+                let q8 = unsafe {
+                    match ty {
+                        GgmlType::IQ2xxxs => dot_iq2_xxs_q8(&raw, &act, 512),
+                        GgmlType::IQ2xs => dot_iq2_xs_q8(&raw, &act, 512),
+                        GgmlType::IQ2s => dot_iq2_s_q8(&raw, &act, 512),
+                        GgmlType::IQ3xxxs => dot_iq3_xxs_q8(&raw, &act, 512),
+                        _ => unreachable!(),
+                    }
+                };
+                // Compare against the exact dot with the same quantised
+                // activations: this checks the integer kernel, not the
+                // (expected) Q8 approximation error.
+                let xq: Vec<f32> = act
+                    .q
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &q)| q as f32 * act.d[i / 32])
+                    .collect();
+                let vals = dequantize(&raw, ty, 512).unwrap();
+                let want_q8 = dot_f32(&vals, &xq, 512);
+                assert!(
+                    rel(q8, want_q8) <= 1e-3,
+                    "{:?} q8 block {}: {} vs exact-q8 {}",
+                    ty,
+                    block,
+                    q8,
+                    want_q8
                 );
             }
         }
