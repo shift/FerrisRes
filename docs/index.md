@@ -45,7 +45,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | data | `source-index.md`, `corpus-manifest.md`, `corpus-builder.md`, `dataset-formats.md`, `data-plan.md` |
 | tokenizer | `tokenizer.md` |
 | training | `train-and-export.md`, `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
-| runtime | `runtime-caches.md`, `long-running.md`, `subagents.md`, `quantization.md` |
+| runtime | `runtime-caches.md`, `long-running.md`, `subagents.md`, `quantization.md`, `vulkan-gguf.md`, `feature-matrix.md` |
 | evaluation | `eval-plan.md`, `eval-runner.md`, `token-economics.md` |
 | release | `release-runbook.md`, `model-card-template.md`, `naming.md`, `model-licensing.md`, `provenance-register.md` |
 | safety | `model-safety-card.md`, `security.md` |
@@ -97,6 +97,8 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `molt.md` | Mixture-of-Loops assessment and clean-room rule |
 | `naming.md` | ids, versions, artefacts, specialists |
 | `performance-this-host.md` | decode, prefill and training expectations |
+| `vulkan-gguf.md` | Vulkan GGUF quant kernels, conformance and the measured CPU-vs-GPU matrix |
+| `feature-matrix.md` | verified CPU vs Vulkan feature states per model family |
 | `persona-and-principals.md` | souls, principals, child rules |
 | `prefill-performance.md` | prefill levers and the roofline |
 | `principal-awareness.md` | who is in the conversation, and what may never be inferred |

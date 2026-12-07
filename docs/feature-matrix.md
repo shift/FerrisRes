@@ -116,6 +116,28 @@ are read from the mapping.
    shared-expert checkpoint has been run.
 
 
+## Vulkan GGUF (Intel HD 530, verified)
+
+- **On GPU:** Q/K/V/O, gate/up/down and the 130k-row LM head, for
+  **Q4_K/Q6_K/Q8_0/F16/F32**. Weights are uploaded verbatim once and decoded
+  from the exact GGUF block layout. Unsupported types refuse and fall back to
+  CPU rather than zero-filling.
+- **On CPU:** token embedding gather, RMSNorm, RoPE, attention, SwiGLU,
+  residuals. KV-cached decode and batched prefill both run.
+- **Conformance:** max-abs logit diff vs CPU **3.9e-5** (prefill) / **3.2e-5**
+  (decode); greedy output identical on CPU, Intel Vulkan and llvmpipe
+  (`" Paris, a city"`).
+- **Measured (6-token prompt, 4 generated):** CPU 2.70 prefill / 1.50 decode
+  tok/s; Intel HD 530 Vulkan 1.63 / **1.68**; llvmpipe 0.141 / 0.144. On this
+  integrated GPU Vulkan wins decode slightly and loses prefill; a discrete GPU
+  is unmeasured (Kaggle queue).
+- **Not on Vulkan GGUF yet:** prefix/tool-prefix cache (full prefill, reports
+  `prefix_cache=false`), MoE, Gemma sandwich/PLE/shared-KV, Qwen4, and
+  Q5_K/Q4_0/Q2_K/IQ quant types.
+- `ferrisres capabilities --json` reports per-backend quant types and feature
+  booleans for cluster placement.
+
+
 ## Not supported
 
 | Feature | Why |

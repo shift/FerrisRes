@@ -135,14 +135,25 @@ impl QuantTensor {
         Ok(())
     }
 
-    fn block_size(&self) -> usize {
+    /// Elements per quantisation block (1 for unquantised types).
+    pub fn block_size(&self) -> usize {
         self.ggml_type.block_size().max(1)
     }
 
-    fn bytes_per_row(&self) -> usize {
+    /// Number of bytes in one output row.
+    pub fn bytes_per_row(&self) -> usize {
         let bs = self.block_size();
         let n_blocks = self.cols.div_ceil(bs);
         n_blocks * self.ggml_type.bytes_per_block()
+    }
+
+    /// Contiguous raw bytes for the whole tensor, in GGUF row-major layout.
+    ///
+    /// Used by the GPU uploader: the block layout is copied verbatim so the
+    /// shader decodes the same bytes the CPU [`Self::gemv`] path reads.
+    pub fn raw_bytes(&self) -> &[u8] {
+        let len = self.bytes_per_row() * self.rows;
+        &self.storage.as_slice()[self.offset..self.offset + len]
     }
 
     /// Aliased for readability at call sites.

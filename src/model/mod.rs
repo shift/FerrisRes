@@ -22,6 +22,7 @@ pub mod model_mapper;
 pub mod moe_linear;
 pub mod qa_tokenizer;
 pub mod quant_gemv;
+pub mod quant_gpu;
 pub mod quantized_model;
 pub mod safetensors;
 pub mod shard;

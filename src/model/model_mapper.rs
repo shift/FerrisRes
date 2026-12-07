@@ -3671,7 +3671,36 @@ impl ModelTeacher {
             let start = (seq - 1) * vs;
             return logits[start..start + vs].to_vec();
         }
-        self.run_llama_tokens(token_ids, cache, false, false).logits
+        self.run_llama_tokens(token_ids, cache, false, false, None)
+            .logits
+    }
+
+    /// Incremental forward with the quantised projections and LM head on the
+    /// GPU. The CPU attention/norm/activation code is byte-identical to
+    /// [`Self::forward_cached`]; only the seven projection matmuls per layer
+    /// and the LM head move to [`crate::model::quant_gpu::QuantGpuModel`].
+    ///
+    /// Requires the dense-LLaMA KV-cached stack (`supports_kv_cache`) and a
+    /// model loaded from quantised GGUF bytes.
+    pub fn forward_cached_gpu(
+        &self,
+        token_ids: &[u32],
+        cache: &mut DenseKvCache,
+        gpu: &crate::model::quant_gpu::QuantGpuModel,
+    ) -> Vec<f32> {
+        if token_ids.is_empty() {
+            return Vec::new();
+        }
+        assert!(
+            self.supports_kv_cache(),
+            "GPU GGUF decode requires the dense-LLaMA KV-cached stack"
+        );
+        assert!(
+            self.model.quant_weights.is_some(),
+            "GPU GGUF decode requires quantised GGUF weights"
+        );
+        self.run_llama_tokens(token_ids, cache, false, false, Some(gpu))
+            .logits
     }
 
     /// Shared LLaMA-style incremental forward used by `forward_cached` (decode)
@@ -3687,6 +3716,7 @@ impl ModelTeacher {
         cache: &mut dyn crate::inference::cached_kv::CachedKv,
         collect_states: bool,
         all_logits: bool,
+        gpu: Option<&crate::model::quant_gpu::QuantGpuModel>,
     ) -> ForwardResult {
         let config = &self.model.config;
         let hd = config.hidden_dim;
@@ -3740,17 +3770,44 @@ impl ModelTeacher {
             let residual = std::mem::take(&mut hidden);
             let normed = rms_norm(&residual, &layer.attn.input_norm, hd, 1e-6);
 
-            let mut q = match ql {
-                Some(w) => w.q_proj.matmul(&normed, n_new),
-                None => matmul(&normed, &layer.attn.q_proj, n_new, hd, layer_q_dim),
+            let mut q = if let Some(g) = gpu {
+                g.gemm_layer(
+                    layer_idx,
+                    crate::model::quant_gpu::QuantProjection::Q,
+                    &normed,
+                    n_new,
+                )
+            } else {
+                match ql {
+                    Some(w) => w.q_proj.matmul(&normed, n_new),
+                    None => matmul(&normed, &layer.attn.q_proj, n_new, hd, layer_q_dim),
+                }
             };
-            let mut k = match ql {
-                Some(w) => w.k_proj.matmul(&normed, n_new),
-                None => matmul(&normed, &layer.attn.k_proj, n_new, hd, layer_kv_dim),
+            let mut k = if let Some(g) = gpu {
+                g.gemm_layer(
+                    layer_idx,
+                    crate::model::quant_gpu::QuantProjection::K,
+                    &normed,
+                    n_new,
+                )
+            } else {
+                match ql {
+                    Some(w) => w.k_proj.matmul(&normed, n_new),
+                    None => matmul(&normed, &layer.attn.k_proj, n_new, hd, layer_kv_dim),
+                }
             };
-            let mut v = match ql {
-                Some(w) => w.v_proj.matmul(&normed, n_new),
-                None => matmul(&normed, &layer.attn.v_proj, n_new, hd, layer_kv_dim),
+            let mut v = if let Some(g) = gpu {
+                g.gemm_layer(
+                    layer_idx,
+                    crate::model::quant_gpu::QuantProjection::V,
+                    &normed,
+                    n_new,
+                )
+            } else {
+                match ql {
+                    Some(w) => w.v_proj.matmul(&normed, n_new),
+                    None => matmul(&normed, &layer.attn.v_proj, n_new, hd, layer_kv_dim),
+                }
             };
             // Reversible low-rank terms, applied after the frozen (possibly
             // quantised) projection. Disabled sidecar → no-op.
@@ -3855,9 +3912,18 @@ impl ModelTeacher {
                 }
             }
 
-            let mut attn = match ql {
-                Some(w) => w.o_proj.matmul(&attn_out, n_new),
-                None => matmul(&attn_out, &layer.attn.o_proj, n_new, layer_q_dim, hd),
+            let mut attn = if let Some(g) = gpu {
+                g.gemm_layer(
+                    layer_idx,
+                    crate::model::quant_gpu::QuantProjection::O,
+                    &attn_out,
+                    n_new,
+                )
+            } else {
+                match ql {
+                    Some(w) => w.o_proj.matmul(&attn_out, n_new),
+                    None => matmul(&attn_out, &layer.attn.o_proj, n_new, layer_q_dim, hd),
+                }
             };
             self.model
                 .add_lora_delta(layer_idx, "o_proj", &attn_out, n_new, &mut attn);
@@ -3881,13 +3947,31 @@ impl ModelTeacher {
                         down_proj,
                     } => {
                         // Gate and up projections (SwiGLU / GeGLU).
-                        let mut gate_raw = match ql {
-                            Some(w) => w.gate_proj.matmul(&normed2, n_new),
-                            None => matmul(&normed2, gate_proj, n_new, hd, layer_inter_dim),
+                        let mut gate_raw = if let Some(g) = gpu {
+                            g.gemm_layer(
+                                layer_idx,
+                                crate::model::quant_gpu::QuantProjection::Gate,
+                                &normed2,
+                                n_new,
+                            )
+                        } else {
+                            match ql {
+                                Some(w) => w.gate_proj.matmul(&normed2, n_new),
+                                None => matmul(&normed2, gate_proj, n_new, hd, layer_inter_dim),
+                            }
                         };
-                        let mut up = match ql {
-                            Some(w) => w.up_proj.matmul(&normed2, n_new),
-                            None => matmul(&normed2, up_proj, n_new, hd, layer_inter_dim),
+                        let mut up = if let Some(g) = gpu {
+                            g.gemm_layer(
+                                layer_idx,
+                                crate::model::quant_gpu::QuantProjection::Up,
+                                &normed2,
+                                n_new,
+                            )
+                        } else {
+                            match ql {
+                                Some(w) => w.up_proj.matmul(&normed2, n_new),
+                                None => matmul(&normed2, up_proj, n_new, hd, layer_inter_dim),
+                            }
                         };
                         self.model.add_lora_delta(
                             layer_idx,
@@ -3912,9 +3996,18 @@ impl ModelTeacher {
                                 }
                             }
                         }
-                        let mut down = match ql {
-                            Some(w) => w.down_proj.matmul(&combined, n_new),
-                            None => matmul(&combined, down_proj, n_new, layer_inter_dim, hd),
+                        let mut down = if let Some(g) = gpu {
+                            g.gemm_layer(
+                                layer_idx,
+                                crate::model::quant_gpu::QuantProjection::Down,
+                                &combined,
+                                n_new,
+                            )
+                        } else {
+                            match ql {
+                                Some(w) => w.down_proj.matmul(&combined, n_new),
+                                None => matmul(&combined, down_proj, n_new, layer_inter_dim, hd),
+                            }
                         };
                         self.model.add_lora_delta(
                             layer_idx,
@@ -3960,9 +4053,13 @@ impl ModelTeacher {
 
         let mut logits = if all_logits {
             let normed = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
-            let mut out = match qw {
-                Some(q) => q.lm_head.matmul(&normed, n_new),
-                None => matmul(&normed, &self.model.lm_head, n_new, hd, vs),
+            let mut out = if let Some(g) = gpu {
+                g.gemm_lm_head(&normed, n_new)
+            } else {
+                match qw {
+                    Some(q) => q.lm_head.matmul(&normed, n_new),
+                    None => matmul(&normed, &self.model.lm_head, n_new, hd, vs),
+                }
             };
             // Layer index for a model-level head is 0; the adapter file uses
             // the same convention when a head adapter is present.
@@ -3972,9 +4069,13 @@ impl ModelTeacher {
         } else {
             let last = &hidden[(n_new - 1) * hd..n_new * hd];
             let normed = rms_norm(last, &self.model.final_norm, hd, 1e-6);
-            let mut out = match qw {
-                Some(q) => q.lm_head.gemv(&normed),
-                None => matmul(&normed, &self.model.lm_head, 1, hd, vs),
+            let mut out = if let Some(g) = gpu {
+                g.gemm_lm_head(&normed, 1)
+            } else {
+                match qw {
+                    Some(q) => q.lm_head.gemv(&normed),
+                    None => matmul(&normed, &self.model.lm_head, 1, hd, vs),
+                }
             };
             self.model
                 .add_lora_delta(0, "lm_head", &normed, 1, &mut out);
@@ -4000,7 +4101,7 @@ impl ModelTeacher {
         // optional per-layer states) are available.
         if self.model.quant_weights.is_some() {
             let mut cache = self.new_kv_cache(token_ids.len().max(1));
-            return self.run_llama_tokens(token_ids, &mut cache, collect_states, true);
+            return self.run_llama_tokens(token_ids, &mut cache, collect_states, true, None);
         }
 
         let config = &self.model.config;
