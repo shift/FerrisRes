@@ -263,17 +263,28 @@ impl QuantTensor {
         }
     }
 
-    /// Can this row use the quantised-activation IQ kernels?
-    fn q8_supported(&self) -> bool {
+    /// Can this row use the quantised-activation integer kernels?
+    ///
+    /// Q8_K-style activations are reused across rows and kernels, so it is
+    /// profitable for every block layout with a fused integer dot: the IQ
+    /// grids, the K-quants (Q4_K/Q5_K/Q6_K) and Q8_0.
+    pub(crate) fn q8_supported(&self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            q8_enabled()
-                && matches!(
-                    self.ggml_type,
-                    GgmlType::IQ2xxxs | GgmlType::IQ2xs | GgmlType::IQ2s | GgmlType::IQ3xxxs
-                )
-                && self.cols % 256 == 0
-                && has_avx2_fma()
+            let iq = matches!(
+                self.ggml_type,
+                GgmlType::IQ2xxxs
+                    | GgmlType::IQ2xs
+                    | GgmlType::IQ2s
+                    | GgmlType::IQ3xxxs
+                    | GgmlType::IQ3s
+                    | GgmlType::IQ4xs
+            );
+            let kquant = matches!(
+                self.ggml_type,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
+            );
+            q8_enabled() && (iq || kquant) && self.cols % 256 == 0 && has_avx2_fma()
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -281,7 +292,12 @@ impl QuantTensor {
         }
     }
 
-    /// Fused IQ row dot against Q8 activations.
+    /// Quantise an activation vector once for one or more Q8 GEMVs.
+    pub(crate) fn quantize_activations(x: &[f32]) -> Q8Activations {
+        Q8Activations::quantize(x)
+    }
+
+    /// Fused quantised row dot against reused Q8 activations.
     fn dot_row_q8(&self, row: usize, act: &Q8Activations) -> f32 {
         let raw = self.row_raw(row);
         let cols = self.cols;
@@ -295,6 +311,12 @@ impl QuantTensor {
                         GgmlType::IQ2xs => dot_iq2_xs_q8(raw, act, cols),
                         GgmlType::IQ2s => dot_iq2_s_q8(raw, act, cols),
                         GgmlType::IQ3xxxs => dot_iq3_xxs_q8(raw, act, cols),
+                        GgmlType::IQ3s => dot_iq3_s_q8(raw, act, cols),
+                        GgmlType::IQ4xs => dot_iq4_xs_q8(raw, act, cols),
+                        GgmlType::Q4K => dot_q4_k_q8(raw, act, cols),
+                        GgmlType::Q5K => dot_q5_k_q8(raw, act, cols),
+                        GgmlType::Q6K => dot_q6_k_q8(raw, act, cols),
+                        GgmlType::Q8_0 => dot_q8_0_q8(raw, act, cols),
                         _ => unreachable!("q8_supported checked the type"),
                     }
                 };
@@ -373,6 +395,58 @@ impl QuantTensor {
         }
     }
 
+    /// GEMV using activation quantised once by the caller.
+    ///
+    /// The same `act` is valid for every row of every tensor with the same
+    /// `cols`, so MoE gate/up (and all selected experts) share one
+    /// quantisation pass instead of one per projection.
+    pub(crate) fn gemv_rows_into_q8_serial(
+        &self,
+        act: &Q8Activations,
+        out: &mut [f32],
+        row_start: usize,
+        n: usize,
+    ) {
+        assert!(act.q.len() >= self.cols, "q8 gemv: activation too short");
+        assert!(out.len() >= n, "gemv: output too short");
+        assert!(row_start + n <= self.rows, "gemv: row range out of bounds");
+        assert!(
+            self.q8_supported(),
+            "q8 gemv requested for an unsupported tensor"
+        );
+        for (r, o) in out[..n].iter_mut().enumerate() {
+            *o = self.dot_row_q8(row_start + r, act);
+        }
+    }
+
+    /// Whole-tensor Q8 GEMV, parallelised over output rows like
+    /// [`Self::gemv_rows_into`].
+    pub(crate) fn gemv_into_q8(&self, act: &Q8Activations, out: &mut [f32]) {
+        let n = self.rows;
+        assert!(act.q.len() >= self.cols, "q8 gemv: activation too short");
+        assert!(out.len() >= n, "gemv: output too short");
+        assert!(
+            self.q8_supported(),
+            "q8 gemv requested for an unsupported tensor"
+        );
+        let work = n.saturating_mul(self.cols);
+        let nt = rayon::current_num_threads().max(1);
+        if work >= (1 << 15) && n > 1 {
+            let chunk = n.div_ceil(nt * 4).max(1);
+            out[..n]
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(ci, chunk_out)| {
+                    let r0 = ci * chunk;
+                    for (i, o) in chunk_out.iter_mut().enumerate() {
+                        *o = self.dot_row_q8(r0 + i, act);
+                    }
+                });
+        } else {
+            self.gemv_rows_into_q8_serial(act, out, 0, n);
+        }
+    }
+
     /// `out = W · x` for a single activation vector (decode GEMV).
     pub fn gemv(&self, x: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows];
@@ -401,19 +475,52 @@ impl QuantTensor {
             self.gemv_into(a, &mut out);
             return out;
         }
-        if self.rows.saturating_mul(self.cols).saturating_mul(m) >= (1 << 16) {
-            // Parallelise the flat output so both rows and tokens are split.
-            out.par_iter_mut().enumerate().for_each(|(i, ov)| {
-                let t = i / rows;
-                let r = i % rows;
-                *ov = self.dot_row(r, &a[t * cols..(t + 1) * cols]);
-            });
-        } else {
-            for t in 0..m {
-                let x = &a[t * cols..(t + 1) * cols];
-                for r in 0..rows {
-                    out[t * rows + r] = self.dot_row(r, x);
+        // Small expert batches (2-3 tokens) lose: the scalar block dequant is
+        // not amortised, so the fused per-token dot is cheaper.
+        const MULTIROW_MIN_TOKENS: usize = 4;
+        if m < MULTIROW_MIN_TOKENS || !multirow_enabled() {
+            if self.rows.saturating_mul(self.cols).saturating_mul(m) >= (1 << 16) {
+                out.par_iter_mut().enumerate().for_each(|(i, ov)| {
+                    let t = i / rows;
+                    let r = i % rows;
+                    *ov = self.dot_row(r, &a[t * cols..(t + 1) * cols]);
+                });
+            } else {
+                for t in 0..m {
+                    let x = &a[t * cols..(t + 1) * cols];
+                    for r in 0..rows {
+                        out[t * rows + r] = self.dot_row(r, x);
+                    }
                 }
+            }
+            return out;
+        }
+
+        // Prefill: one weight row serves all `m` token activations. Dequantise
+        // each row once into a small f32 tile and reuse it instead of reading
+        // (and decoding) the same quantised bytes m times.
+        let mut row_major = vec![0.0f32; rows * m];
+        let compute = |r: usize, dst: &mut [f32]| {
+            let mut tile = vec![0.0f32; cols];
+            self.row_f32_into(r, &mut tile);
+            for (t, d) in dst.iter_mut().enumerate() {
+                *d = dot_f32(&tile, &a[t * cols..(t + 1) * cols], cols);
+            }
+        };
+        if rows.saturating_mul(cols).saturating_mul(m) >= (1 << 16) {
+            row_major
+                .par_chunks_mut(m)
+                .enumerate()
+                .for_each(|(r, dst)| compute(r, dst));
+        } else {
+            for (r, dst) in row_major.chunks_mut(m).enumerate() {
+                compute(r, dst);
+            }
+        }
+        // QuantTensor matmul is token-major: out[t, r].
+        for t in 0..m {
+            for r in 0..rows {
+                out[t * rows + r] = row_major[r * m + t];
             }
         }
         out
@@ -877,10 +984,17 @@ fn dot_iq4_xs(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 // instead of two f32 FMAs. This mirrors the reference's Q8_K activation path.
 
 /// An activation vector quantised to symmetric i8 in 32-value blocks.
+///
+/// This mirrors llama.cpp's Q8_K activation layout: one shared quantised
+/// vector plus per-block scales, reused by every weight row. The integer
+/// kernels consume `q` directly; `s` carries the per-32 sum used by the
+/// min-correction in Q4_K/Q5_K so it does not have to be re-reduced.
 pub(crate) struct Q8Activations {
     q: Vec<i8>,
     /// Per-32-block scale (`max_abs / 127`); zero blocks stay zero.
     d: Vec<f32>,
+    /// Per-32-block integer sum of `q` (`Σ round(x / d)`).
+    s: Vec<i32>,
 }
 
 impl Q8Activations {
@@ -889,6 +1003,7 @@ impl Q8Activations {
         let nb = n.div_ceil(32);
         let mut q = vec![0i8; nb * 32];
         let mut d = vec![0.0f32; nb];
+        let mut s = vec![0i32; nb];
         for b in 0..nb {
             let start = b * 32;
             let end = (start + 32).min(n);
@@ -902,11 +1017,15 @@ impl Q8Activations {
             let scale = amax / 127.0;
             let inv = 1.0 / scale;
             d[b] = scale;
+            let mut ssum = 0i32;
             for (i, &v) in x[start..end].iter().enumerate() {
-                q[start + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                let qi = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                q[start + i] = qi;
+                ssum += qi as i32;
             }
+            s[b] = ssum;
         }
-        Self { q, d }
+        Self { q, d, s }
     }
 }
 
@@ -1413,6 +1532,298 @@ unsafe fn iq32_q8(grids: [u64; 4], signs: [u8; 4], xq: &[i8]) -> (i32, i32) {
     (lo, hi)
 }
 
+/// 32 unsigned-byte weights × 32 signed-byte activations → integer sum.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_u8_i8_32(wv: std::arch::x86_64::__m256i, x: *const i8) -> i32 {
+    use std::arch::x86_64::*;
+    let xv = _mm256_loadu_si256(x as *const __m256i);
+    let prod = _mm256_maddubs_epi16(wv, xv);
+    let sums = _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+    hsum128_epi32(_mm256_castsi256_si128(sums)) + hsum128_epi32(_mm256_extracti128_si256(sums, 1))
+}
+
+/// 32 signed-byte weights × 32 signed-byte activations → integer sum.
+///
+/// `vpmaddubsw` wants its first operand unsigned, so abs(weight) is used and
+/// the activation lane is negated wherever the weight is negative.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i8_32(w: *const i8, x: *const i8) -> i32 {
+    use std::arch::x86_64::*;
+    let wv = _mm256_loadu_si256(w as *const __m256i);
+    let xv = _mm256_loadu_si256(x as *const __m256i);
+    let aw = _mm256_abs_epi8(wv);
+    let xs = _mm256_sign_epi8(xv, wv);
+    let prod = _mm256_maddubs_epi16(aw, xs);
+    let sums = _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+    hsum128_epi32(_mm256_castsi256_si128(sums)) + hsum128_epi32(_mm256_extracti128_si256(sums, 1))
+}
+
+/// 16 signed-byte weights × 16 signed-byte activations → integer sum.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i8_16(w: *const i8, x: *const i8) -> i32 {
+    use std::arch::x86_64::*;
+    let wv = _mm_loadu_si128(w as *const __m128i);
+    let xv = _mm_loadu_si128(x as *const __m128i);
+    let aw = _mm_abs_epi8(wv);
+    let xs = _mm_sign_epi8(xv, wv);
+    let prod = _mm_maddubs_epi16(aw, xs);
+    let sums = _mm_madd_epi16(prod, _mm_set1_epi16(1));
+    hsum128_epi32(sums)
+}
+
+/// Expand 32 packed 4-bit K-quant weights, optionally adding the 5th bit
+/// from `qh` at position `bit`, into 32 unsigned bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn k_weights32(
+    qs: *const u8,
+    high: bool,
+    qh: *const u8,
+    bit: u8,
+    add_high: bool,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let qv = _mm256_loadu_si256(qs as *const __m256i);
+    let mut w = if high {
+        _mm256_and_si256(_mm256_srli_epi16(qv, 4), _mm256_set1_epi8(0x0F))
+    } else {
+        _mm256_and_si256(qv, _mm256_set1_epi8(0x0F))
+    };
+    if add_high {
+        let bitv = _mm256_set1_epi8(bit as i8);
+        let hv = _mm256_loadu_si256(qh as *const __m256i);
+        let m = _mm256_cmpeq_epi8(_mm256_and_si256(hv, bitv), bitv);
+        w = _mm256_or_si256(w, _mm256_and_si256(m, _mm256_set1_epi8(16)));
+    }
+    w
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_k_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 144;
+        let d = f16_at(raw, bs);
+        let dmin = f16_at(raw, bs + 2);
+        let scales = &raw[bs + 4..bs + 16];
+        let qs = raw.as_ptr().add(bs + 16);
+        let xq = act.q.as_ptr().add(b * BS);
+        for g in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+            let wlo = k_weights32(qs.add(g * 32), false, std::ptr::null(), 0, false);
+            let whi = k_weights32(qs.add(g * 32), true, std::ptr::null(), 0, false);
+            let ilo = dot_u8_i8_32(wlo, xq.add(g * 64));
+            let ihi = dot_u8_i8_32(whi, xq.add(g * 64 + 32));
+            let ad0 = act.d[b * 8 + 2 * g];
+            let ad1 = act.d[b * 8 + 2 * g + 1];
+            let sx0 = ad0 * act.s[b * 8 + 2 * g] as f32;
+            let sx1 = ad1 * act.s[b * 8 + 2 * g + 1] as f32;
+            sum += d * sc1 as f32 * ad0 * ilo as f32 - dmin * m1 as f32 * sx0
+                + d * sc2 as f32 * ad1 * ihi as f32
+                - dmin * m2 as f32 * sx1;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q5_k_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 176;
+        let d = f16_at(raw, bs);
+        let dmin = f16_at(raw, bs + 2);
+        let scales = &raw[bs + 4..bs + 16];
+        let qh = raw.as_ptr().add(bs + 16);
+        let qs = raw.as_ptr().add(bs + 48);
+        let xq = act.q.as_ptr().add(b * BS);
+        for g in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+            let wlo = k_weights32(qs.add(g * 32), false, qh, 1 << (2 * g), true);
+            let whi = k_weights32(qs.add(g * 32), true, qh, 1 << (2 * g + 1), true);
+            let ilo = dot_u8_i8_32(wlo, xq.add(g * 64));
+            let ihi = dot_u8_i8_32(whi, xq.add(g * 64 + 32));
+            let ad0 = act.d[b * 8 + 2 * g];
+            let ad1 = act.d[b * 8 + 2 * g + 1];
+            let sx0 = ad0 * act.s[b * 8 + 2 * g] as f32;
+            let sx1 = ad1 * act.s[b * 8 + 2 * g + 1] as f32;
+            sum += d * sc1 as f32 * ad0 * ilo as f32 - dmin * m1 as f32 * sx0
+                + d * sc2 as f32 * ad1 * ihi as f32
+                - dmin * m2 as f32 * sx1;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q6_k_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 210;
+        let d = f16_at(raw, bs + 208);
+        let xq = act.q.as_ptr().add(b * BS);
+        for g in 0..2 {
+            let ql = raw.as_ptr().add(bs + g * 64);
+            let qh = raw.as_ptr().add(bs + 128 + g * 32);
+            let sc = &raw[bs + 192 + g * 8..bs + 192 + g * 8 + 8];
+            let y = g * 128;
+            for h in 0..2 {
+                let l = h * 16;
+                let mut w = [_mm_setzero_si128(); 4];
+                for (j, wslot) in w.iter_mut().enumerate() {
+                    let (qlp, shift) = match j {
+                        0 => (ql.add(l), 0),
+                        1 => (ql.add(l + 32), 2),
+                        2 => (ql.add(l), 4),
+                        _ => (ql.add(l + 32), 6),
+                    };
+                    let qb = _mm_loadu_si128(qlp as *const __m128i);
+                    let hb = _mm_loadu_si128(qh.add(l) as *const __m128i);
+                    let lo = if j < 2 {
+                        _mm_and_si128(qb, _mm_set1_epi8(0x0F))
+                    } else {
+                        _mm_and_si128(_mm_srli_epi16(qb, 4), _mm_set1_epi8(0x0F))
+                    };
+                    let hi = _mm_and_si128(
+                        _mm_slli_epi16(
+                            _mm_and_si128(
+                                _mm_srl_epi16(hb, _mm_cvtsi32_si128(shift as i32)),
+                                _mm_set1_epi8(0x03),
+                            ),
+                            4,
+                        ),
+                        _mm_set1_epi8(0xF0u8 as i8),
+                    );
+                    *wslot = _mm_sub_epi8(_mm_or_si128(lo, hi), _mm_set1_epi8(32));
+                }
+                for (j, wslice) in w.iter().enumerate() {
+                    let i = dot_i8_i8_16(
+                        wslice as *const __m128i as *const i8,
+                        xq.add(y + l + j * 32),
+                    );
+                    let s = (sc[h + 2 * j] as i8) as f32;
+                    sum += act.d[b * 8 + g * 4 + j] * d * s * i as f32;
+                }
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q8_0_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 32;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 34;
+        let d = f16_at(raw, bs);
+        let w = raw.as_ptr().add(bs + 2) as *const i8;
+        let xq = act.q.as_ptr().add(b * BS);
+        let i = dot_i8_i8_32(w, xq);
+        sum += d * act.d[b] * i as f32;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq3_s_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 110;
+        let d = f16_at(raw, bs);
+        let qs = bs + 2;
+        let qh = qs + 64;
+        let signs = qh + 8;
+        let scales = signs + 32;
+        let xq = &act.q[b * BS..(b + 1) * BS];
+        for pair in 0..4 {
+            let sc = raw[scales + pair];
+            let db1 = d * (1.0 + 2.0 * (sc & 0x0F) as f32);
+            let db2 = d * (1.0 + 2.0 * (sc >> 4) as f32);
+            for half in 0..2 {
+                let db = if half == 0 { db1 } else { db2 };
+                let qhb = raw[qh + pair * 2 + half] as u32;
+                let qsb = qs + pair * 16 + half * 8;
+                let sgb = signs + pair * 8 + half * 4;
+                let yb = pair * 64 + half * 32;
+                let mut grids = [0u64; 4];
+                let mut sign_masks = [0u8; 4];
+                for l in 0..4 {
+                    let idx1 =
+                        (raw[qsb + 2 * l] as usize) | (((qhb << (8 - 2 * l)) & 256) as usize);
+                    let idx2 =
+                        (raw[qsb + 2 * l + 1] as usize) | (((qhb << (7 - 2 * l)) & 256) as usize);
+                    grids[l] = IQ3S_GRID[idx1] as u64 | ((IQ3S_GRID[idx2] as u64) << 32);
+                    sign_masks[l] = raw[sgb + l];
+                }
+                let (lo, hi) = iq32_q8(grids, sign_masks, &xq[yb..yb + 32]);
+                sum += act.d[b * 8 + pair * 2 + half] * db * (lo + hi) as f32;
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq4_xs_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let lut = iq4_lut();
+    let nib = _mm_set1_epi8(0x0F);
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 136;
+        let d = f16_at(raw, bs);
+        let scales_h = u16::from_le_bytes([raw[bs + 2], raw[bs + 3]]);
+        let scales_l = bs + 4;
+        let qs = raw.as_ptr().add(bs + 8);
+        let xq = act.q.as_ptr().add(b * BS);
+        for ib in 0..8 {
+            let low = (raw[scales_l + ib / 2] >> (4 * (ib % 2))) & 0x0F;
+            let high = ((scales_h >> (2 * ib)) & 3) as u8;
+            let ls = (low | (high << 4)) as i32;
+            let dl = d * (ls - 32) as f32;
+            let bytes = _mm_loadu_si128(qs.add(ib * 16) as *const __m128i);
+            let lo = _mm_shuffle_epi8(lut, _mm_and_si128(bytes, nib));
+            let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(bytes, 4), nib));
+            let a0 = _mm_loadu_si128(xq.add(ib * 32) as *const __m128i);
+            let a1 = _mm_loadu_si128(xq.add(ib * 32 + 16) as *const __m128i);
+            let prod0 = _mm_maddubs_epi16(_mm_abs_epi8(lo), _mm_sign_epi8(a0, lo));
+            let prod1 = _mm_maddubs_epi16(_mm_abs_epi8(hi), _mm_sign_epi8(a1, hi));
+            let s0 = hsum128_epi32(_mm_madd_epi16(prod0, _mm_set1_epi16(1)));
+            let s1 = hsum128_epi32(_mm_madd_epi16(prod1, _mm_set1_epi16(1)));
+            sum += act.d[b * 8 + ib] * dl * (s0 + s1) as f32;
+        }
+    }
+    sum
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_iq2_xxs_q8(raw: &[u8], act: &Q8Activations, cols: usize) -> f32 {
@@ -1650,6 +2061,18 @@ fn q8_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FERRISRES_Q8").is_some())
+}
+
+/// Multi-row prefill GEMV is on by default; `FERRISRES_MULTIROW=0` restores
+/// the per-token fused path for A/B measurement.
+fn multirow_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("FERRISRES_MULTIROW")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
 }
 
 /// Do the CPU support AVX2 + FMA? Cached per process.
@@ -2081,6 +2504,157 @@ mod tests {
         let got = dot_q8_0(&raw, &x, cols);
         let want = ref_dot(&raw, GgmlType::Q8_0, &x);
         assert!(rel(got, want) <= 1e-5, "got={} want={}", got, want);
+    }
+
+    /// Integer Q8 kernels must equal the f32 dot against the *same* quantised
+    /// activations. This isolates the kernel from Q8 approximation error.
+    #[test]
+    fn q8_integer_kernels_match_exact_quantised_dot() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut rng = Rng(0x5b8d_37a1_c0ff_ee11);
+        let cols = 512usize;
+        let x: Vec<f32> = (0..cols).map(|_| rng.f32()).collect();
+        let act = Q8Activations::quantize(&x);
+        let xq: Vec<f32> = act
+            .q
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| q as f32 * act.d[i / 32])
+            .collect();
+
+        let q4 = {
+            let mut raw = vec![0u8; 144 * 2];
+            for b in 0..2 {
+                rng.fill(&mut raw[b * 144 + 4..(b + 1) * 144]);
+                raw[b * 144..b * 144 + 2].copy_from_slice(&D_BITS);
+                raw[b * 144 + 2..b * 144 + 4].copy_from_slice(&DMIN_BITS);
+            }
+            raw
+        };
+        let q5 = {
+            let mut raw = vec![0u8; 176 * 2];
+            for b in 0..2 {
+                rng.fill(&mut raw[b * 176 + 4..(b + 1) * 176]);
+                raw[b * 176..b * 176 + 2].copy_from_slice(&D_BITS);
+                raw[b * 176 + 2..b * 176 + 4].copy_from_slice(&DMIN_BITS);
+            }
+            raw
+        };
+        let q6 = {
+            let mut raw = vec![0u8; 210 * 2];
+            for b in 0..2 {
+                rng.fill(&mut raw[b * 210..b * 210 + 208]);
+                raw[b * 210 + 208..b * 210 + 210].copy_from_slice(&D_BITS);
+            }
+            raw
+        };
+        let q8 = {
+            let mut raw = vec![0u8; 34 * 16];
+            for b in 0..16 {
+                raw[b * 34..b * 34 + 2].copy_from_slice(&D_BITS);
+                rng.fill(&mut raw[b * 34 + 2..(b + 1) * 34]);
+            }
+            raw
+        };
+        let iq3 = {
+            let mut raw = vec![0u8; 110 * 2];
+            for b in 0..2 {
+                rng.fill(&mut raw[b * 110 + 2..(b + 1) * 110]);
+                raw[b * 110..b * 110 + 2].copy_from_slice(&D_BITS);
+            }
+            raw
+        };
+        let iq4 = {
+            let mut raw = vec![0u8; 136 * 2];
+            for b in 0..2 {
+                rng.fill(&mut raw[b * 136 + 2..(b + 1) * 136]);
+                raw[b * 136..b * 136 + 2].copy_from_slice(&D_BITS);
+            }
+            raw
+        };
+
+        let cases: [(
+            GgmlType,
+            &[u8],
+            unsafe fn(&[u8], &Q8Activations, usize) -> f32,
+        ); 6] = [
+            (GgmlType::Q4K, &q4, dot_q4_k_q8),
+            (GgmlType::Q5K, &q5, dot_q5_k_q8),
+            (GgmlType::Q6K, &q6, dot_q6_k_q8),
+            (GgmlType::Q8_0, &q8, dot_q8_0_q8),
+            (GgmlType::IQ3s, &iq3, dot_iq3_s_q8),
+            (GgmlType::IQ4xs, &iq4, dot_iq4_xs_q8),
+        ];
+        let mut worst = 0.0f32;
+        for (ty, raw, kernel) in cases {
+            let vals = dequantize(raw, ty, cols).unwrap();
+            let want = dot_f32(&vals, &xq, cols);
+            let got = unsafe { kernel(raw, &act, cols) };
+            let err = (got - want).abs();
+            worst = worst.max(err);
+            assert!(
+                err <= 2e-2,
+                "{:?} q8 integer kernel: got {} want {} (abs err {})",
+                ty,
+                got,
+                want,
+                err
+            );
+        }
+        eprintln!("q8 integer kernels: worst |err| = {:.3e}", worst);
+    }
+
+    /// Multi-row prefill path must match the dequantise-then-dot reference for
+    /// every K-quant it now feeds.
+    #[test]
+    fn multi_row_matmul_matches_dequant_for_k_quants() {
+        let mut rng = Rng(0x13198a2e03707344);
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+            let bs = ty.bytes_per_block();
+            let block_elems = ty.block_size();
+            let cols = block_elems * 2;
+            let rows = 3usize;
+            let mut data = Vec::new();
+            for _ in 0..rows * 2 {
+                let mut blk = vec![0u8; bs];
+                rng.fill(&mut blk);
+                if ty == GgmlType::Q6K {
+                    blk[bs - 2..].copy_from_slice(&D_BITS);
+                } else if ty == GgmlType::Q8_0 {
+                    blk[0..2].copy_from_slice(&D_BITS);
+                } else {
+                    blk[0..2].copy_from_slice(&D_BITS);
+                    blk[2..4].copy_from_slice(&DMIN_BITS);
+                }
+                data.extend(blk);
+            }
+            let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+            let deq = t.dequantize();
+            for m in 2..=4usize {
+                let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+                let got = t.matmul(&a, m);
+                let mut worst = 0.0f32;
+                for tok in 0..m {
+                    for r in 0..rows {
+                        let want = dot_f32(
+                            &deq[r * cols..(r + 1) * cols],
+                            &a[tok * cols..(tok + 1) * cols],
+                            cols,
+                        );
+                        worst = worst.max((got[tok * rows + r] - want).abs());
+                    }
+                }
+                assert!(
+                    worst <= 5e-3,
+                    "{:?} multi-row m={}: worst abs err {}",
+                    ty,
+                    m,
+                    worst
+                );
+            }
+        }
     }
 
     /// Hand-built Q5_K block with known dequantised values (independent of

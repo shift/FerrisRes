@@ -158,3 +158,70 @@ kernels stay the default.
 - `test_topk_sigmoid_uses_selection_bias_and_scales_weights`.
 - `minicpm5_15b_moe_preset_matches_real_gguf_header` (opt-in:
   `FERRISRES_MINICPM5_MOE_GGUF=<file>`).
+
+## Q8 activation reuse + multi-row prefill (branch `feat/batched-gemv`)
+
+Status: **2026-12-08**, base `origin/main` `d96057d`. Same `gw` host,
+IQ2_S checkpoint, `--threads 5 --temperature 0`, 6-token prompt.
+
+### Kernels added (`src/model/quant_gemv.rs`)
+
+- A single reusable Q8 activation vector (`Q8Activations`) now stores the
+  signed i8 quants, per-32 scale, and per-32 integer sum. The sum lets the
+  Q4_K/Q5_K min correction stay in integer form (`d·s`), matching the
+  `Q8_K` bsums idea.
+- New AVX2 integer row dots, all compared against the f32 dot on the same
+  quantised activations:
+  - `dot_q4_k_q8`, `dot_q5_k_q8` (nibbles + 5th bit, signed min correction),
+  - `dot_q6_k_q8` (16-lane signed `vpmaddubsw` with abs/sign trick),
+  - `dot_q8_0_q8`,
+  - `dot_iq3_s_q8` (reuses the IQ grid/sign `iq32_q8` expander),
+  - `dot_iq4_xs_q8` (`vpshufb` non-linear LUT + integer dot).
+- `QuantTensor::gemv_into_q8` / `gemv_rows_into_q8_serial`: rows consume a
+  caller-quantised activation, so the MoE path quantises one token once and
+  reuses it across gate/up of all 16 selected experts (and the shared expert).
+  The whole-tensor variant is parallelised over rows exactly like `gemv`.
+- `QuantTensor::matmul` multi-row path: for `m >= 4` it dequantises each
+  weight row once into a small f32 tile and dots all token activations against
+  it, instead of re-reading/decoding the row per token. `m < 4` keeps the
+  fused per-token dots (the scalar tile dequant does not amortise there).
+  `FERRISRES_MULTIROW=0` restores the old per-token path for A/B.
+
+A batched-MoE-by-expert prefill path was also implemented and measured. At
+6-token prefill the top-16-of-160 routing produces mostly cnt=1/2 expert
+groups; grouping overhead and the failed amortisation made it slower
+(1.7 tok/s vs 2.3 tok/s), so it was removed rather than kept as dead code.
+
+### Results (two runs each, 50 s cooldown between runs)
+
+| build | prefill tok/s | decode tok/s | peak RSS |
+|---|---|---|---|
+| `origin/main` `d96057d` | 2.09 / 2.07 | 2.16 / 2.24 | 3,099,476 / 3,099,228 KB |
+| this branch, default | **2.32 / 2.24** | 2.07 / 2.08 | 3,098,560 / 3,098,032 KB |
+| this branch, `FERRISRES_Q8=1` | **2.43 / 2.34** | **3.07 / 2.31** | 3,094,124 / 3,094,460 KB |
+
+Best-window prefill improves ~11% from multi-row row reuse; decode is
+unchanged by multi-row. The Q8 integer path gives the best window (prefill
++16%, decode +37% against the baseline best window) but in the throttled
+window it is only ~3% over baseline, so `FERRISRES_Q8=1` stays opt-in rather
+than becoming the default on the 35 W part. All runs, including Q8, still
+emit exactly **` Paris, which is also the largest city`** (token ids
+`8181, 33, 617, 357, 901, 285`).
+
+### Tests
+
+- `q8_integer_kernels_match_exact_quantised_dot`: all six new kernels vs the
+  dequantise-then-dot reference on the same activation; worst |err| 1.1e-3.
+- `multi_row_matmul_matches_dequant_for_k_quants`: Q4_K/Q5_K/Q6_K/Q8_0,
+  m=2..4, worst |err| 1.6e-3.
+- Existing IQ tensor-route tests now also cover the multi-row `matmul` path.
+
+### Next bottleneck
+
+The remaining ~2.6x to llama.cpp is no longer row decoding or activation
+re-quantisation. It is the sparse expert gather itself: per token the CPU
+walks 16 different expert matrices with little chance to reuse weights across
+the 6-token prefill tile, plus the 35 W package cliff. A true grouped GEMM
+that tiles over tokens *and* experts (or llama.cpp-style grouped expert
+batches for longer prefill) is the next step; 6-token prefill is too short for
+the current grouping.
