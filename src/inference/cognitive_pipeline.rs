@@ -4,7 +4,7 @@
 //! end-to-end pipeline:
 //!
 //!   1. User prompt → ConceptMap.retrieve() → inject relevant concepts
-//!   2. Model generates (may emit [tool_call])
+//!   2. Model generates (may emit `<tool_call>{...}</tool_call>`)
 //!   3. Tool dispatch → WasmSandbox (sandboxed) or native
 //!   4. LlmComputer → execute CALM programs as tools
 //!   5. MirrorTest → self-evaluate tool/output quality
@@ -613,8 +613,11 @@ impl CognitivePipeline {
             None
         };
 
-        // Build augmented tool registry
+        // Build augmented tool registry. Host tools (including
+        // `vision_describe`) are always advertised so the model can call them;
+        // the opt-in cognitive tools below add to the same registry.
         let mut tool_registry = ToolRegistry::new(ToolSearchConfig::default());
+        tool_registry.register_all(crate::inference::host_tools::all_builtin_tools());
 
         // Register LLM-Computer as a tool
         if config.llm_computer_enabled {
@@ -1747,7 +1750,17 @@ impl CognitivePipeline {
             format!("{}{}{}", episode_context, domain_context, augmented_prompt)
         };
 
-        // Step 2: Generate
+        // Step 2: Generate. Advertise the registry (including built-in host
+        // tools) in the prompt so the model can emit a vocab-native
+        // `<tool_call>{...}</tool_call>`.
+        let tools_prompt = self
+            .tool_registry
+            .format_tools_prompt(&self.tool_registry.all_selected());
+        let full_prompt = if self.tool_registry.is_empty() {
+            full_prompt
+        } else {
+            format!("{}\n{}", tools_prompt, full_prompt)
+        };
         let output = generate_fn(&full_prompt);
 
         // Step 3: Check for tool calls
@@ -1758,22 +1771,9 @@ impl CognitivePipeline {
         let mut retries = 0;
         let mut tool_traces: Vec<ToolTrace> = Vec::new();
 
-        if let Some(start) = output.find("[tool_call]") {
-            let content_start = start + "[tool_call]".len();
-            let content_end = output.find("[/tool_call]").unwrap_or(output.len());
-            let call_text = &output[content_start..content_end];
-
-            let (name, args) = if let Some(paren) = call_text.find('(') {
-                (
-                    call_text[..paren].trim().to_string(),
-                    call_text[paren + 1..]
-                        .trim_end_matches(')')
-                        .trim()
-                        .to_string(),
-                )
-            } else {
-                (call_text.trim().to_string(), String::new())
-            };
+        if let Some(call) = self.tool_registry.parse_tool_call(&output) {
+            let name = call.tool_name;
+            let args = call.arguments;
 
             tool_called = true;
             tool_name = Some(name.clone());
@@ -2478,6 +2478,32 @@ mod tests {
     }
 
     #[test]
+    fn test_pipeline_prompt_advertises_builtin_vision_tool() {
+        use std::cell::RefCell;
+
+        let mut pipeline = CognitivePipeline::new(CognitivePipelineConfig::default());
+        let seen = RefCell::new(String::new());
+        let _ = pipeline.process_generation("describe photo.jpg", |prompt| {
+            *seen.borrow_mut() = prompt.to_string();
+            "ok".to_string()
+        });
+
+        let prompt = seen.into_inner();
+        assert!(
+            prompt.contains("vision_describe"),
+            "vision tool must be advertised: {prompt}"
+        );
+        assert!(
+            prompt.contains("<tool_call>"),
+            "prompt documents the vocab-native marker: {prompt}"
+        );
+        assert!(
+            pipeline.tool_registry().get("vision_describe").is_some(),
+            "vision_describe must be registered"
+        );
+    }
+
+    #[test]
     fn test_process_generation_with_tool_call() {
         let config = CognitivePipelineConfig {
             llm_computer_enabled: true,
@@ -2489,7 +2515,8 @@ mod tests {
         let mut pipeline = CognitivePipeline::new(config);
 
         let result = pipeline.process_generation("compute 3+5", |_prompt| {
-            "Let me compute: [tool_call]calm_execute(add 3 5)[/tool_call]".to_string()
+            r#"Let me compute: <tool_call>{"name": "calm_execute", "arguments": "add 3 5"}</tool_call>"#
+                .to_string()
         });
 
         assert!(result.tool_called);
@@ -2592,7 +2619,7 @@ mod tests {
 
         // Execute a tool call
         let _ = pipeline.process_generation("compute", |_prompt| {
-            "[tool_call]calm_execute(add 3 5)[/tool_call]".to_string()
+            r#"<tool_call>{"name": "calm_execute", "arguments": "add 3 5"}</tool_call>"#.to_string()
         });
 
         // Check usage was tracked

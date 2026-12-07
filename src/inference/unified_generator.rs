@@ -386,7 +386,7 @@ impl UnifiedTokenGenerator {
             if !output_tokens.is_empty() {
                 let tokenizer = SimpleTokenizer::new();
                 let output_text = tokenizer.decode(&output_tokens);
-                if output_text.contains("[tool_call]") {
+                if registry.parse_tool_call(&output_text).is_some() {
                     tracing::debug!(
                         "Tool call detected in unified generate output, registry has {} tools",
                         registry.len()

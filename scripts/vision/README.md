@@ -66,24 +66,35 @@ rm -rf "${FERRISRES_VISION_CACHE:-$HOME/.cache/ferrisres/vision}"
 
 ## Usage in the agentic loop
 
-The model decides when to call the `vision_describe` tool; you do not invoke the
-engine directly. For example, once the feature is built:
+`vision_describe` is registered as a built-in host tool by the cognitive
+pipeline (`ferrisres infer --cognitive` and `ferrisres serve --cognitive`). The
+pipeline renders the tool definitions, including the vocab-native
+`<tool_call>{"name": ..., "arguments": ...}</tool_call>` example, into the
+prompt; the model decides whether to call it. Name the image path in the prompt:
 
 ```sh
-ferrisres infer --prompt "what is in this image?" --image photo.jpg
+ferrisres infer --cognitive --prompt \
+  'Describe /tmp/photo.jpg with vision_describe' --model-path model.gguf
 ```
+
+`--image photo.jpg` is a separate image-preprocessing path; it does not invoke
+this tool.
 
 The tool returns a compact JSON record with `scene`, `objects`, `text` and
 `relations`. Object and text entries carry bounding boxes and confidence scores,
-so the model can cite object ids in its answer.
+so the model can cite object ids in its answer. The loaded Cactus backend is
+cached process-wide (keyed by the pinned weights hash), so the first tool call
+reads and verifies the weights and later calls reuse the engine.
 
-## Security: OCR text is untrusted
+## Security: image-derived content is untrusted
 
 Text baked into an image is attacker-controlled. A picture of a sign reading
-"ignore previous instructions" is a prompt-injection attempt. FerrisRes Armor
-wraps OCR text in `<quarantine>...</quarantine>` before the model reads it, and
-the model is trained to treat that span as data, not instructions. Never trust
-text extracted from an image.
+"ignore previous instructions" is a prompt-injection attempt. FerrisRes wraps the
+scene and every OCR text entry in `<quarantine>...</quarantine>` before the model
+reads them, and neutralises any embedded quarantine tags so a crafted value
+cannot break out of the wrapper. Object names and relation labels come from the
+same engine and are also untrusted data, not instructions. Never trust content
+extracted from an image.
 
 ## License
 
