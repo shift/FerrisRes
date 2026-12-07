@@ -1558,6 +1558,50 @@ impl ModelConfig {
         }
     }
 
+    /// MiniCPM5-15B-A2.5B MoE config (from the IQ2_S / IQ3_XXS GGUF headers).
+    ///
+    /// Header: `minicpm5_moe`, 28 layers, hidden 2048, 32 Q / 2 KV heads of
+    /// 128, dense FFN 8192 on the first (`leading_dense_block_count=1`) layer,
+    /// then 160 routed experts of width 512 with top-16 selection and one
+    /// shared expert. Router is sigmoid with `expert_weights_norm` and
+    /// `expert_weights_scale=3.66`; every layer has an `attn_gate` output
+    /// gate. Context 524288, RoPE theta 5M, vocab 130560.
+    pub fn minicpm5_15b_a2_5b() -> Self {
+        Self {
+            hidden_dim: 2048,
+            num_layers: 28,
+            num_heads: 32,
+            num_kv_heads: 2,
+            head_dim: 128,
+            intermediate_dim: 512, // per-expert width; layer 0 dense is 8192
+            num_experts: 160,
+            top_k: 16,
+            num_shared_experts: 1,
+            vocab_size: 130560,
+            max_position_embeddings: 524288,
+            sliding_window: 0,
+            // Layer 0 is the leading dense block; layers 1..27 are sparse.
+            moe_layers: (1..28).collect(),
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (128f32).sqrt(),
+            // MiniCPM5's converter does not permute Q/K, so the GGUF keeps
+            // half-split RoPE (the loader leaves this false).
+            rope_interleaved: false,
+            layer_types: vec!["full_attention".to_string(); 28],
+            global_head_dim: 128,
+            rope_theta_sliding: 5000000.0,
+            rope_theta_full: 5000000.0,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        }
+    }
+
     /// Convert to BlockAttnResConfig.
     pub fn to_block_attnres_config(&self) -> BlockAttnResConfig {
         // Map sliding window → block_size
@@ -2247,6 +2291,9 @@ pub struct QuantLayerWeights {
     pub q_bias: Option<Vec<f32>>,
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
+    /// Optional attention output gate (MiniCPM5 MoE `attn_gate.weight`).
+    /// When present, `attn_out *= sigmoid(W_gate · x)` before `o_proj`.
+    pub attn_gate: Option<QuantTensor>,
     /// Present when this layer is sparse MoE.
     pub moe: Option<QuantMoeWeights>,
 }
@@ -2265,6 +2312,15 @@ pub struct QuantSharedExpert {
     pub down_bias: Option<Vec<f32>>,
 }
 
+/// How router logits become expert weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertGating {
+    /// Softmax over all experts, then top-k (Mixtral, Qwen3-MoE).
+    Softmax,
+    /// Sigmoid per expert, then top-k (MiniCPM5 MoE, DeepSeek-style).
+    Sigmoid,
+}
+
 /// Routed sparse-expert weights kept as views into the GGUF mmap.
 ///
 /// `expert_*[e]` is a `[out, in]` view of one expert. Only selected experts
@@ -2274,6 +2330,14 @@ pub struct QuantMoeWeights {
     /// Router `[num_experts, hidden]`.
     pub router: QuantTensor,
     pub router_bias: Option<Vec<f32>>,
+    /// Expert-selection bias added to the routing probabilities before top-k
+    /// (`exp_probs_b.bias`). It affects selection only, never the weights.
+    pub selection_bias: Option<Vec<f32>>,
+    pub gating: ExpertGating,
+    /// Normalise the selected expert weights to sum to one.
+    pub weights_norm: bool,
+    /// Scale applied after normalisation (`expert_weights_scale`).
+    pub weights_scale: f32,
     pub expert_gates: Vec<QuantTensor>,
     pub expert_ups: Vec<QuantTensor>,
     pub expert_downs: Vec<QuantTensor>,
@@ -3912,6 +3976,15 @@ impl ModelTeacher {
                 }
             }
 
+            // MiniCPM5 MoE: `attn_out *= sigmoid(W_gate · attn_input)` before
+            // the output projection. Absent on LLaMA/Qwen/Mixtral.
+            if let Some(gate_w) = ql.and_then(|w| w.attn_gate.as_ref()) {
+                let gate = gate_w.matmul(&normed, n_new);
+                for (a, g) in attn_out.iter_mut().zip(gate) {
+                    *a *= 1.0 / (1.0 + (-g).exp());
+                }
+            }
+
             let mut attn = if let Some(g) = gpu {
                 g.gemm_layer(
                     layer_idx,
@@ -5132,6 +5205,67 @@ pub(crate) fn topk_softmax(logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
     indices.into_iter().zip(weights).collect()
 }
 
+/// Sigmoid gating used by MiniCPM5 MoE (and DeepSeek-style routers).
+///
+/// Probabilities are `sigmoid(logit)`; the optional selection bias is added
+/// only to choose the top-k experts. The returned weights are the unbiased
+/// probabilities, optionally normalised and scaled.
+pub(crate) fn topk_sigmoid(
+    logits: &[f32],
+    selection_bias: Option<&[f32]>,
+    top_k: usize,
+    norm: bool,
+    scale: f32,
+) -> Vec<(usize, f32)> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = top_k.clamp(1, n);
+    let probs: Vec<f32> = logits
+        .iter()
+        .map(|&l| {
+            if l.is_finite() {
+                1.0 / (1.0 + (-l).exp())
+            } else if l > 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let selection = |i: usize| -> f32 {
+        probs[i]
+            + selection_bias
+                .and_then(|b| b.get(i))
+                .copied()
+                .unwrap_or(0.0)
+    };
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| {
+        selection(b)
+            .partial_cmp(&selection(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    indices.truncate(k);
+
+    let mut weights: Vec<f32> = indices.iter().map(|&i| probs[i]).collect();
+    if norm {
+        // llama.cpp clamps the denominator to the smallest positive f16.
+        let sum: f32 = weights.iter().sum::<f32>().max(6.103_515_6e-5);
+        for w in &mut weights {
+            *w /= sum;
+        }
+    }
+    if scale != 0.0 && scale != 1.0 {
+        for w in &mut weights {
+            *w *= scale;
+        }
+    }
+    indices.into_iter().zip(weights).collect()
+}
+
 /// Dense SwiGLU/GeGLU used for one expert (f32 path).
 fn dense_ffn_activated(
     input: &[f32],
@@ -5230,7 +5364,16 @@ pub(crate) fn quant_moe_forward(
                 *v += b;
             }
         }
-        let selected = topk_softmax(&logits, top_k);
+        let selected = match moe.gating {
+            ExpertGating::Softmax => topk_softmax(&logits, top_k),
+            ExpertGating::Sigmoid => topk_sigmoid(
+                &logits,
+                moe.selection_bias.as_deref(),
+                top_k,
+                moe.weights_norm,
+                moe.weights_scale,
+            ),
+        };
 
         for &(expert_idx, weight) in &selected {
             let gate = &moe.expert_gates[expert_idx];
@@ -8074,6 +8217,21 @@ fn load_gguf_model_quant(
 
     let hd = config.hidden_dim;
     let data_offset = gguf.data_offset;
+    let arch = gguf.architecture();
+    // MiniCPM5 MoE routes with per-expert sigmoid + selection bias, normalises
+    // and rescales the selected weights. Mixtral/Qwen3-MoE keep softmax
+    // weights without renormalisation.
+    let moe_gating = if arch == "minicpm5_moe" {
+        ExpertGating::Sigmoid
+    } else {
+        ExpertGating::Softmax
+    };
+    let moe_weights_norm = gguf
+        .metadata_bool(&format!("{}.expert_weights_norm", arch))
+        .unwrap_or(false);
+    let moe_weights_scale = gguf
+        .metadata_f64(&format!("{}.expert_weights_scale", arch))
+        .unwrap_or(1.0) as f32;
 
     let tensor = |name: &str| -> Result<QuantTensor, String> {
         let info = gguf
@@ -8245,6 +8403,10 @@ fn load_gguf_model_quant(
             let moe = QuantMoeWeights {
                 router_bias: f32_tensor(&format!("{}ffn_gate_inp.bias", p)).ok(),
                 router,
+                selection_bias: f32_tensor(&format!("{}exp_probs_b.bias", p)).ok(),
+                gating: moe_gating,
+                weights_norm: moe_weights_norm,
+                weights_scale: moe_weights_scale,
                 expert_gate_bias: split_expert_bias(
                     &format!("{}ffn_gate_exps.bias", p),
                     inter,
@@ -8287,6 +8449,16 @@ fn load_gguf_model_quant(
         let q_bias = optional_f32_tensor(&format!("{}attn_q.bias", p));
         let k_bias = optional_f32_tensor(&format!("{}attn_k.bias", p));
         let v_bias = optional_f32_tensor(&format!("{}attn_v.bias", p));
+        // MiniCPM5 MoE multiplies the attention output by sigmoid(gate)
+        // before `o_proj`; the tensor is absent on every other family.
+        let attn_gate = if gguf
+            .tensor_infos
+            .contains_key(&format!("{}attn_gate.weight", p))
+        {
+            Some(tensor(&format!("{}attn_gate.weight", p))?)
+        } else {
+            None
+        };
 
         layers.push(LayerWeights {
             attn: AttnWeights {
@@ -8331,6 +8503,7 @@ fn load_gguf_model_quant(
             q_bias,
             k_bias,
             v_bias,
+            attn_gate,
             moe,
         });
     }
@@ -8374,6 +8547,9 @@ pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<Ma
     // family architectures therefore need interleaved RoPE when read from GGUF.
     let mut config = config;
     match gguf.architecture() {
+        // NOTE: MiniCPM5 MoE is deliberately absent. Its converter splits the
+        // fused HF q_proj into query/gate rows but does not apply LLaMA's
+        // Q/K permutation, so this architecture keeps half-split RoPE.
         "llama" | "mistral" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "phi3" => {
             config.rope_interleaved = true;
         }
@@ -10266,6 +10442,7 @@ mod tests {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                attn_gate: None,
                 moe: None,
             });
         }
@@ -10343,6 +10520,7 @@ mod tests {
                 q_bias: attn.q_bias.clone(),
                 k_bias: attn.k_bias.clone(),
                 v_bias: attn.v_bias.clone(),
+                attn_gate: None,
                 moe: None,
             });
         }
@@ -10404,6 +10582,25 @@ mod tests {
         assert!(super::topk_softmax(&[], 2).is_empty());
     }
 
+    #[test]
+    fn test_topk_sigmoid_uses_selection_bias_and_scales_weights() {
+        // Bias only affects selection: expert 2 jumps into the top-2 without
+        // changing the returned (unbiased) probabilities.
+        let logits = [0.0f32, 1.0, -1.0];
+        let sel = super::topk_sigmoid(&logits, Some(&[0.0, 0.0, 2.0]), 2, false, 1.0);
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel[0].0, 2); // sigmoid(-1) + 2 wins selection
+        assert_eq!(sel[1].0, 1); // sigmoid(1) + 0
+        let s = |x: f32| 1.0 / (1.0 + (-x).exp());
+        assert!((sel[0].1 - s(-1.0)).abs() < 1e-6);
+        assert!((sel[1].1 - s(1.0)).abs() < 1e-6);
+
+        // norm=true renormalises the selected probabilities, then scale=3.66.
+        let sel = super::topk_sigmoid(&logits, None, 2, true, 3.66);
+        let sum: f32 = sel.iter().map(|(_, w)| *w).sum();
+        assert!((sum - 3.66).abs() < 1e-5, "sum={}", sum);
+    }
+
     fn f16_quant_tensor(
         w: &[f32],
         rows: usize,
@@ -10435,6 +10632,10 @@ mod tests {
         let moe = QuantMoeWeights {
             router: f16_quant_tensor(&router, 1, hd),
             router_bias: None,
+            selection_bias: None,
+            gating: ExpertGating::Softmax,
+            weights_norm: false,
+            weights_scale: 1.0,
             expert_gates: vec![gate_q.clone()],
             expert_ups: vec![up_q.clone()],
             expert_downs: vec![down_q.clone()],
@@ -10472,6 +10673,79 @@ mod tests {
             assert!(got[d].is_finite());
         }
     }
+    #[test]
+    fn test_quant_moe_iq2_s_expert_view_matches_dequant_reference() {
+        use crate::model::gguf::GgmlType;
+        use crate::model::quant_gemv::QuantTensor;
+
+        // IQ2_S uses 256-element super-blocks. Keep hd and inter at one block
+        // so each expert matrix is a contiguous slice of the stacked tensor.
+        let hd = 256usize;
+        let inter = 256usize;
+        let block_bytes = 82usize;
+        let make_iq2s = |rows: usize, seed: u32| -> QuantTensor {
+            let mut bytes = vec![0u8; rows * block_bytes];
+            for r in 0..rows {
+                let off = r * block_bytes;
+                // d = 0.05 keeps all dequantised values finite.
+                bytes[off..off + 2]
+                    .copy_from_slice(&half::f16::from_f32(0.05).to_bits().to_le_bytes());
+                for i in 2..block_bytes {
+                    bytes[off + i] = ((r as u32 * 37 + i as u32 * 11 + seed) % 251) as u8;
+                }
+            }
+            QuantTensor::from_owned(bytes, GgmlType::IQ2s, rows, hd).unwrap()
+        };
+
+        let gate_q = make_iq2s(inter, 1);
+        let up_q = make_iq2s(inter, 2);
+        let down_q = make_iq2s(hd, 3);
+        let moe = QuantMoeWeights {
+            router: f16_quant_tensor(&vec![0.0f32; hd], 1, hd),
+            router_bias: None,
+            selection_bias: None,
+            gating: ExpertGating::Softmax,
+            weights_norm: false,
+            weights_scale: 1.0,
+            expert_gates: vec![gate_q.clone()],
+            expert_ups: vec![up_q.clone()],
+            expert_downs: vec![down_q.clone()],
+            expert_gate_bias: None,
+            expert_up_bias: None,
+            expert_down_bias: None,
+            shared: None,
+        };
+        let x: Vec<f32> = (0..hd).map(|i| ((i as f32) * 0.017).sin() * 0.5).collect();
+        let got = super::quant_moe_forward(&x, &moe, hd, 1, FfnActivation::Silu);
+        assert_eq!(got.len(), hd);
+
+        // Reference: dequantise the same IQ2_S expert views, then do SwiGLU.
+        let gd = gate_q.dequantize();
+        let ud = up_q.dequantize();
+        let dd = down_q.dequantize();
+        let mut combined = vec![0.0f32; inter];
+        for j in 0..inter {
+            let g: f32 = (0..hd).map(|d| x[d] * gd[j * hd + d]).sum();
+            let u: f32 = (0..hd).map(|d| x[d] * ud[j * hd + d]).sum();
+            combined[j] = (g / (1.0 + (-g).exp())) * u;
+        }
+        let mut want = vec![0.0f32; hd];
+        for d in 0..hd {
+            want[d] = (0..inter).map(|j| combined[j] * dd[d * inter + j]).sum();
+        }
+        for d in 0..hd {
+            let tol = 1e-3 + want[d].abs() * 1e-4;
+            assert!(
+                (got[d] - want[d]).abs() < tol,
+                "IQ2_S expert output {}: got {} want {}",
+                d,
+                got[d],
+                want[d]
+            );
+            assert!(got[d].is_finite());
+        }
+    }
+
     /// Dense must stay bit-identical after the `CachedKv` refactor, `basic`
     /// must match dense bit-for-bit, and `turboquant` must stay finite and
     /// within a documented bound on a tiny deterministic model.
@@ -10632,6 +10906,7 @@ mod tests {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                attn_gate: None,
                 moe: None,
             });
         }
@@ -10945,6 +11220,98 @@ mod tests {
         assert_eq!(qwen3.moe_layers.len(), 48);
         // qwen3 is handled by the GGUF interleaved-RoPE branch.
         assert!(qwen3.num_experts > 1);
+
+        // MiniCPM5-15B-A2.5B, verified against the IQ2_S/IQ3_XXS headers:
+        // 28 layers, hidden 2048, 32/2 heads, 160 experts of width 512,
+        // top-16, one shared expert, dense layer 0, theta 5e6, vocab 130560.
+        let minicpm = ModelConfig::minicpm5_15b_a2_5b();
+        assert_eq!(minicpm.num_layers, 28);
+        assert_eq!(minicpm.hidden_dim, 2048);
+        assert_eq!(minicpm.num_heads, 32);
+        assert_eq!(minicpm.num_kv_heads, 2);
+        assert_eq!(minicpm.head_dim, 128);
+        assert_eq!(minicpm.intermediate_dim, 512);
+        assert_eq!(minicpm.num_experts, 160);
+        assert_eq!(minicpm.top_k, 16);
+        assert_eq!(minicpm.num_shared_experts, 1);
+        assert_eq!(minicpm.vocab_size, 130560);
+        assert_eq!(minicpm.max_position_embeddings, 524288);
+        assert_eq!(minicpm.rope_theta_sliding, 5_000_000.0);
+        assert_eq!(minicpm.moe_layers, (1..28).collect::<Vec<_>>());
+        assert_eq!(minicpm.moe_layers.len(), 27);
+    }
+
+    /// Optional real-header check. Set `FERRISRES_MINICPM5_MOE_GGUF` to the
+    /// IQ2_S/IQ3_XXS file to validate the preset against the actual metadata.
+    #[test]
+    fn minicpm5_15b_moe_preset_matches_real_gguf_header() {
+        let Ok(path) = std::env::var("FERRISRES_MINICPM5_MOE_GGUF") else {
+            return;
+        };
+        let gguf = crate::model::gguf::load_gguf(std::path::Path::new(&path))
+            .expect("parse MiniCPM5 MoE GGUF");
+        assert_eq!(gguf.architecture(), "minicpm5_moe");
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.block_count"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().num_layers as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.embedding_length"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().hidden_dim as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.attention.head_count"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().num_heads as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.attention.head_count_kv"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().num_kv_heads as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.expert_count"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().num_experts as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.expert_used_count"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().top_k as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.expert_feed_forward_length"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().intermediate_dim as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.expert_shared_count"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().num_shared_experts as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.vocab_size"),
+            Some(ModelConfig::minicpm5_15b_a2_5b().vocab_size as u32)
+        );
+        assert_eq!(
+            gguf.metadata_u32("minicpm5_moe.leading_dense_block_count"),
+            Some(1)
+        );
+        assert_eq!(
+            gguf.metadata_f64("minicpm5_moe.rope.freq_base"),
+            Some(5_000_000.0)
+        );
+        for name in [
+            "blk.0.attn_gate.weight",
+            "blk.1.ffn_gate_inp.weight",
+            "blk.1.ffn_gate_exps.weight",
+            "blk.1.ffn_up_exps.weight",
+            "blk.1.ffn_down_exps.weight",
+            "blk.1.exp_probs_b.bias",
+            "blk.1.ffn_gate_shexp.weight",
+            "blk.1.ffn_up_shexp.weight",
+            "blk.1.ffn_down_shexp.weight",
+        ] {
+            assert!(
+                gguf.tensor_infos.contains_key(name),
+                "missing MoE tensor {}",
+                name
+            );
+        }
     }
 
     #[test]
