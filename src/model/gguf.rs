@@ -1109,6 +1109,46 @@ impl GgufFile {
                 format!("layers.{}.ff_down.weight", i),
             );
 
+            // Sparse MoE (Mixtral / Qwen2-MoE / Qwen3-MoE).
+            // `ffn_gate_inp` is the router [num_experts, hidden].
+            // The `*_exps` tensors are stacked [in, out, num_experts] in
+            // GGML order; the loader splits them per expert.
+            map.insert(
+                format!("{}ffn_gate_inp.weight", prefix),
+                format!("layers.{}.moe_router.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_gate_exps.weight", prefix),
+                format!("layers.{}.moe_expert_gate.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_up_exps.weight", prefix),
+                format!("layers.{}.moe_expert_up.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_down_exps.weight", prefix),
+                format!("layers.{}.moe_expert_down.weight", i),
+            );
+
+            // Optional shared expert (Qwen2-MoE style). Qwen3-MoE and Mixtral
+            // have no shared expert, so these names are simply absent there.
+            map.insert(
+                format!("{}ffn_gate_inp_shexp.weight", prefix),
+                format!("layers.{}.moe_shared_router.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_gate_shexp.weight", prefix),
+                format!("layers.{}.moe_shared_gate.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_up_shexp.weight", prefix),
+                format!("layers.{}.moe_shared_up.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_down_shexp.weight", prefix),
+                format!("layers.{}.moe_shared_down.weight", i),
+            );
+
             // Gemma 4 extras
             map.insert(
                 format!("{}post_attention_norm.weight", prefix),
@@ -1170,6 +1210,27 @@ impl GgufFile {
             "token_embd_per_layer.weight".into(),
             "model.language_model.embed_tokens_per_layer.weight".into(),
         );
+
+        // Generic bias passthrough: for every `X.bias` present in the file,
+        // derive its target from the mapped `X.weight` (same target name with
+        // the suffix changed). This covers attention, dense FFN, router and
+        // stacked expert biases without enumerating each one above.
+        let bias_names: Vec<String> = self
+            .tensor_infos
+            .keys()
+            .filter(|n| n.ends_with(".bias"))
+            .cloned()
+            .collect();
+        for bias in bias_names {
+            let weight_name = format!("{}.weight", bias.trim_end_matches(".bias"));
+            if let Some(target) = map.get(&weight_name) {
+                let target_bias = target
+                    .strip_suffix(".weight")
+                    .map(|p| format!("{}.bias", p))
+                    .unwrap_or_else(|| format!("{}.bias", target));
+                map.insert(bias, target_bias);
+            }
+        }
 
         map
     }
@@ -1371,6 +1432,125 @@ mod tests {
             name_map.get("blk.2.attn_q.weight"),
             Some(&"layers.2.q_proj.weight".to_string())
         );
+    }
+
+    fn moe_gguf_fixture() -> GgufFile {
+        let hd = 64usize;
+        let inter = 32usize;
+        let experts = 4usize;
+        let mut tensor_infos = HashMap::new();
+        let mut add = |name: &str, dims: Vec<u64>| {
+            tensor_infos.insert(
+                name.to_string(),
+                GgufTensorInfo {
+                    name: name.to_string(),
+                    n_dimensions: dims.len() as u32,
+                    dimensions: dims,
+                    ggml_type: GgmlType::F16,
+                    offset: 0,
+                },
+            );
+        };
+        add("token_embd.weight", vec![hd as u64, 128]);
+        for i in 0..2 {
+            let p = format!("blk.{}.", i);
+            // GGML order: ne[0] = input, ne[1] = output (x experts).
+            add(
+                &format!("{}ffn_gate_inp.weight", p),
+                vec![hd as u64, experts as u64],
+            );
+            add(
+                &format!("{}ffn_gate_exps.weight", p),
+                vec![hd as u64, inter as u64, experts as u64],
+            );
+            add(
+                &format!("{}ffn_up_exps.weight", p),
+                vec![hd as u64, inter as u64, experts as u64],
+            );
+            add(
+                &format!("{}ffn_down_exps.weight", p),
+                vec![inter as u64, hd as u64, experts as u64],
+            );
+            add(
+                &format!("{}ffn_gate_exps.bias", p),
+                vec![inter as u64, experts as u64],
+            );
+            add(
+                &format!("{}ffn_up_exps.bias", p),
+                vec![inter as u64, experts as u64],
+            );
+            add(
+                &format!("{}ffn_down_exps.bias", p),
+                vec![hd as u64, experts as u64],
+            );
+            add(&format!("{}ffn_gate_inp.bias", p), vec![experts as u64]);
+        }
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("qwen3".into()),
+        );
+        GgufFile {
+            version: 3,
+            tensor_count: tensor_infos.len() as u64,
+            metadata,
+            tensor_infos,
+            data_offset: 4096,
+            alignment: 32,
+            path: PathBuf::from("moe.gguf"),
+        }
+    }
+
+    #[test]
+    fn test_standard_name_map_moe() {
+        let file = moe_gguf_fixture();
+        assert_eq!(file.infer_num_layers(), 2);
+        assert_eq!(file.architecture(), "qwen3");
+        let map = file.standard_name_map();
+        assert_eq!(
+            map.get("blk.1.ffn_gate_inp.weight"),
+            Some(&"layers.1.moe_router.weight".to_string())
+        );
+        assert_eq!(
+            map.get("blk.0.ffn_gate_exps.weight"),
+            Some(&"layers.0.moe_expert_gate.weight".to_string())
+        );
+        assert_eq!(
+            map.get("blk.0.ffn_up_exps.weight"),
+            Some(&"layers.0.moe_expert_up.weight".to_string())
+        );
+        assert_eq!(
+            map.get("blk.1.ffn_down_exps.weight"),
+            Some(&"layers.1.moe_expert_down.weight".to_string())
+        );
+        // Generic `*.bias` derivation.
+        assert_eq!(
+            map.get("blk.0.ffn_gate_exps.bias"),
+            Some(&"layers.0.moe_expert_gate.bias".to_string())
+        );
+        assert_eq!(
+            map.get("blk.1.ffn_down_exps.bias"),
+            Some(&"layers.1.moe_expert_down.bias".to_string())
+        );
+        assert_eq!(
+            map.get("blk.0.ffn_gate_inp.bias"),
+            Some(&"layers.0.moe_router.bias".to_string())
+        );
+    }
+
+    #[test]
+    fn test_moe_stacked_tensor_shapes() {
+        let file = moe_gguf_fixture();
+        let gate = &file.tensor_infos["blk.0.ffn_gate_exps.weight"];
+        // 3-D stacked expert: ne[0]=hidden, ne[1]=intermediate, ne[2]=experts.
+        assert_eq!(gate.dimensions, vec![64, 32, 4]);
+        assert_eq!(gate.dimensions[0], 64);
+        let rows: usize = gate.dimensions[1..].iter().map(|&d| d as usize).product();
+        assert_eq!(rows, 128); // 4 experts x 32 rows
+        let down = &file.tensor_infos["blk.0.ffn_down_exps.weight"];
+        assert_eq!(down.dimensions, vec![32, 64, 4]);
+        let down_rows: usize = down.dimensions[1..].iter().map(|&d| d as usize).product();
+        assert_eq!(down_rows, 256); // 4 experts x 64 rows
     }
 
     // Helper: convert f32 to f16 bits (simplified)

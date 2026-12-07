@@ -91,6 +91,29 @@ impl QuantTensor {
         Ok(t)
     }
 
+    /// View a contiguous range of rows as an independent tensor.
+    ///
+    /// GGUF stacks experts along the outer dimension, so expert `e` of a
+    /// `[num_experts * out, in]` tensor is `slice_rows(e * out, out)`. The
+    /// returned view aliases the same storage; only the byte offset changes.
+    pub fn slice_rows(&self, start_row: usize, num_rows: usize) -> Result<Self, String> {
+        if num_rows == 0 || start_row.saturating_add(num_rows) > self.rows {
+            return Err(format!(
+                "row slice out of bounds: start={} count={} rows={}",
+                start_row, num_rows, self.rows
+            ));
+        }
+        let t = Self {
+            storage: self.storage.clone(),
+            offset: self.offset + start_row * self.row_bytes(),
+            ggml_type: self.ggml_type,
+            rows: num_rows,
+            cols: self.cols,
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !self.ggml_type.supports_dequant() {
             return Err(format!(
@@ -927,5 +950,31 @@ mod tests {
                 want
             );
         }
+    }
+
+    #[test]
+    fn slice_rows_views_stacked_experts() {
+        // Stack of 3 experts, each 2 rows x 4 cols, stored as F16.
+        let experts = 3usize;
+        let per = 2usize;
+        let cols = 4usize;
+        let mut data = vec![0u8; experts * per * cols * 2];
+        let mut val = 1.0f32;
+        for chunk in data.chunks_exact_mut(2) {
+            chunk.copy_from_slice(&half::f16::from_f32(val).to_bits().to_le_bytes());
+            val += 1.0;
+        }
+        let stack = QuantTensor::from_owned(data, GgmlType::F16, experts * per, cols).unwrap();
+        assert_eq!((stack.rows, stack.cols), (6, 4));
+        for e in 0..experts {
+            let view = stack.slice_rows(e * per, per).unwrap();
+            assert_eq!((view.rows, view.cols), (per, cols));
+            assert_eq!(
+                view.dequantize(),
+                stack.dequantize()[e * per * cols..(e + 1) * per * cols]
+            );
+        }
+        assert!(stack.slice_rows(5, 2).is_err());
+        assert!(stack.slice_rows(0, 0).is_err());
     }
 }

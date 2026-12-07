@@ -1,4 +1,4 @@
-# Dense-model support matrix
+# Dense and MoE model support matrix
 
 Status: **2026-12-07.** This file separates three things that are easy to
 confuse: a model we actually ran end-to-end, a preset that exists but has no
@@ -61,12 +61,67 @@ supported.**
 Existing LLaMA 3.1 8B / 70B and Phi-3-mini presets remain in the same
 implemented-unverified bucket unless someone runs a checkpoint through them.
 
+## MoE support
+
+## MoE feature matrix
+
+| Model family | GGUF tensor mapping | Quantised MoE forward | Preset | Status |
+|---|---|---|---|---|
+| Mixtral 8x7B | ✅ `ffn_gate_inp`, `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`, biases | ✅ top-2 routed, no shared expert | ✅ `mixtral_8x7b` | 🟡 implemented-unverified |
+| Qwen3-30B-A3B | ✅ same names (+ optional biases) | ✅ top-8 routed, no shared expert | ✅ `qwen3_30b_a3b` | 🟡 implemented-unverified |
+| Qwen2-MoE style shared expert | ✅ `ffn_gate_inp_shexp`, `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` | ✅ shared FFN added, sigmoid-gated when the shared router is present | — (no preset) | 🟡 implemented-unverified |
+| Ferris native MoE (`CpuMoELayer`) | N/A | ✅ f32 CPU path | existing presets | ✅ verified (native) |
+
+### GGUF tensor names added
+
+Per layer `N`:
+
+| GGUF tensor | Standard name | Shape (GGML `ne[]`) |
+|---|---|---|
+| `blk.N.ffn_gate_inp.weight` | `layers.N.moe_router.weight` | `[hidden, num_experts]` |
+| `blk.N.ffn_gate_exps.weight` | `layers.N.moe_expert_gate.weight` | `[hidden, intermediate, num_experts]` |
+| `blk.N.ffn_up_exps.weight` | `layers.N.moe_expert_up.weight` | `[hidden, intermediate, num_experts]` |
+| `blk.N.ffn_down_exps.weight` | `layers.N.moe_expert_down.weight` | `[intermediate, hidden, num_experts]` |
+| `blk.N.ffn_gate_inp_shexp.weight` | `layers.N.moe_shared_router.weight` | `[hidden]` |
+| `blk.N.ffn_gate_shexp.weight` | `layers.N.moe_shared_gate.weight` | `[hidden, shared_intermediate]` |
+| `blk.N.ffn_up_shexp.weight` | `layers.N.moe_shared_up.weight` | `[hidden, shared_intermediate]` |
+| `blk.N.ffn_down_shexp.weight` | `layers.N.moe_shared_down.weight` | `[shared_intermediate, hidden]` |
+
+Every `*.bias` present in the file is mapped automatically by deriving its
+target from the mapped `*.weight` tensor, e.g.
+`ffn_gate_exps.bias → layers.N.moe_expert_gate.bias`.
+
+Stacked expert tensors are kept as a single mmap view; each expert is a
+`QuantTensor::slice_rows` view. Only the top-k experts selected by the router
+are read from the mapping.
+
+
+### MoE blockers
+
+
+1. **IQ quant types (IQ2_S / IQ3_XXS)** — MiniCPM5-15B-A2.5B on `gw`
+   (`ssh 192.168.1.148`, 31 GiB RAM, ~13 GB free) is a runnable-size MoE
+   checkpoint, but it uses IQ2/IQ3 quantisation. The audited dequantisers on
+   this branch cover F32/F16/BF16/Q4_0/Q5_K/Q6_K/Q8_0/Q2_K/Q4_K only; IQ
+   support lives on the Qwen4 branch and is not merged here. Those weights
+   therefore cannot be loaded yet.
+2. **No runnable real MoE checkpoint** — the ~25 GB Qwen3.6 MoE present on the
+   local host cannot be copied or fully loaded within available RAM/disk, so a
+   real end-to-end run was not possible for Mixtral or Qwen3-MoE.
+3. **Presets remain implemented-unverified** until either (1) IQ dequant is
+   merged, or (2) a smaller runnable MoE GGUF (Q4_K/Q5_K/Q6_K/Q8_0) is made
+   available on a host with enough headroom.
+4. **Shared-expert f32 fallback** — the mmap-quantised path supports shared
+   experts. The legacy full-f32 fallback also loads them from GGUF, but no real
+   shared-expert checkpoint has been run.
+
+
 ## Not supported
 
 | Feature | Why |
 |---|---|
 | HuggingFace `config.json` auto-detection | There is none. Support = a preset + correct tensor/bias map + tokenizer + test. A new family needs code, not just a config file. |
-| Architectures outside the LLaMA/Gemma-dense paths | No MLA (DeepSeek), Mamba/SSM, RWKV, or new attention variants. MoE only through the existing Gemma/Qwen4 paths. |
+| Architectures outside the LLaMA/Gemma-dense paths | No MLA (DeepSeek), Mamba/SSM, RWKV, or new attention variants. Mixtral/Qwen3-MoE mapping exists but is implemented-unverified until a real checkpoint is run. |
 | Arbitrary projection biases | Only Q/K/V projection biases (Qwen2/2.5). No O-projection or FFN biases. |
 | Quant types beyond the mmap path | F16 / Q3_K / Q4_K / Q5_K / Q6_K / Q8_0; other GGML types fall back to or require the f32 loader. |
 | Qwen2.5 with untested tokenizers | A real HF `tokenizer.json` should work, but the only Qwen2.5 run here used the GGUF-derived tokenizer described above. |

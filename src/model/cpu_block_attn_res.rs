@@ -4554,6 +4554,7 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    ..
                 } => {
                     let mut moe_layer =
                         CpuMoELayer::new(hd, layer_inter_dim, config.num_experts, config.top_k);
