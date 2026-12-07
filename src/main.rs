@@ -590,6 +590,16 @@ enum Commands {
         /// Optional Bearer token required by /v1/* endpoints.
         #[arg(long)]
         api_key: Option<String>,
+        /// Reuse the attention K/V of an unchanged prompt prefix, persisted in
+        /// this directory. Only the dense-LLaMA GGUF path uses it; entries are
+        /// keyed by the model artefact, the tokenizer bytes, the rendered chat
+        /// template and stop set, and the principal.
+        #[arg(long)]
+        prefix_cache: Option<String>,
+        /// In-memory budget for the server prefix KV cache, in bytes. Entries
+        /// beyond it are evicted LRU; disk entries are kept.
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        cache_budget_bytes: usize,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -925,6 +935,8 @@ async fn main() -> anyhow::Result<()> {
             stop_sequences,
             chat_template,
             api_key,
+            prefix_cache,
+            cache_budget_bytes,
         } => {
             cmd_serve(
                 model_path,
@@ -940,6 +952,8 @@ async fn main() -> anyhow::Result<()> {
                 stop_sequences,
                 chat_template,
                 api_key,
+                prefix_cache,
+                cache_budget_bytes,
             )
             .await
         }
@@ -1739,12 +1753,24 @@ async fn cmd_infer(
         // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
         // loads is identified by its bytes; the fallback simple tokenizer by a
         // fixed name.
-        let tokenizer_version = match tokenizer_path.as_deref() {
-            Some(p) => match std::fs::read(p) {
-                Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
-                Err(_) => "simple-tokenizer-v1".to_string(),
-            },
-            None => "simple-tokenizer-v1".to_string(),
+        let tokenizer_version = {
+            let base = match tokenizer_path.as_deref() {
+                Some(p) => match std::fs::read(p) {
+                    Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                    Err(_) => "simple-tokenizer-v1".to_string(),
+                },
+                None => "simple-tokenizer-v1".to_string(),
+            };
+            // A template changes the rendered prompt, and the stop set changes
+            // what generation may append; fold both into the cache identity so
+            // a changed renderer or stop set is a miss, not a stale hit.
+            let stops = stop_sequences.join("\u{1f}");
+            format!(
+                "{}\0template={}\0stops={}",
+                base,
+                template.as_deref().unwrap_or(""),
+                stops
+            )
         };
 
         // Build the opt-in prefix cache for one artefact. Off unless
@@ -2206,12 +2232,42 @@ async fn cmd_infer(
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
 
-        if prefix_cache.is_some() {
-            warn!(
-                event = "prefix_cache_unsupported",
-                "Prefix cache is not used on this path: the teacher model runs a full forward per step. Add --student or a native checkpoint to get the KV-cached path."
-            );
-        }
+        // Prefix reuse on the dense-LLaMA GGUF path. Only this stack has the
+        // incremental `forward_cached`; sandwich/PLE/shared-KV/MoE keep the
+        // full-recompute path and the old warning.
+        let mut gemma_prefix_session = if prefix_cache.is_some() {
+            if teacher.supports_kv_cache() {
+                let mut artifacts: Vec<std::path::PathBuf> = vec![model_path.to_path_buf()];
+                if let Some(ref cp) = config_path {
+                    artifacts.push(std::path::PathBuf::from(cp));
+                }
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
+                let dir = prefix_cache.as_deref().expect("checked above");
+                let fingerprint =
+                    ferrisres::inference::prefix_cache_wiring::artifact_fingerprint(&refs)
+                        .map_err(|e| {
+                            anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
+                        })?;
+                Some(
+                    ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession::open(
+                        std::path::Path::new(dir),
+                        cache_budget_bytes,
+                        fingerprint,
+                        tokenizer_version.clone(),
+                        ferrisres::inference::prefix_cache_wiring::principal_from_env(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
+                )
+            } else {
+                warn!(
+                    event = "prefix_cache_unsupported",
+                    "Prefix cache is not used on this architecture: only the dense-LLaMA stack (MiniCPM5) has an incremental KV path. Gemma sandwich/PLE/shared-KV/MoE models run a full forward per step; use --student or a native checkpoint."
+                );
+                None
+            }
+        } else {
+            None
+        };
 
         // Autoregressive generation on CPU
         let gen_tokens = generate_cpu(
@@ -2224,6 +2280,7 @@ async fn cmd_infer(
             },
             None,
             &stop_token_sequences,
+            gemma_prefix_session.as_mut(),
         );
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
@@ -4375,6 +4432,8 @@ async fn cmd_serve(
     stop_sequences: Vec<String>,
     chat_template_name: String,
     api_key: Option<String>,
+    prefix_cache: Option<String>,
+    cache_budget_bytes: usize,
 ) -> anyhow::Result<()> {
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
@@ -4468,6 +4527,72 @@ async fn cmd_serve(
         "Rendering chat requests with this template"
     );
 
+    // Prefix-cache identity. The tokenizer bytes are part of the version, and
+    // the rendered template and stop set are folded in because both change the
+    // prompt or the accepted continuation. This mirrors `cmd_infer`.
+    let tokenizer_version = {
+        let base = match tokenizer_path.as_deref() {
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                Err(_) => "simple-tokenizer-v1".to_string(),
+            },
+            None => "simple-tokenizer-v1".to_string(),
+        };
+        format!(
+            "{}\0template={}\0stops={}",
+            base,
+            chat_template.as_str(),
+            stop_sequences.join("\u{1f}")
+        )
+    };
+
+    // Open the GGUF teacher prefix session now, while the artefact paths are
+    // still known. The session moves into the handler, which already serialises
+    // generation behind its mutex, so no extra locking is needed.
+    let prefix_cache_session = if let Some(ref dir) = prefix_cache {
+        match loaded_model.as_ref() {
+            Some(model) if model.supports_kv_cache() => {
+                let artifacts: Vec<std::path::PathBuf> = model_path
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect();
+                let refs: Vec<&std::path::Path> =
+                    artifacts.iter().map(|p| p.as_path()).collect();
+                let fingerprint =
+                    ferrisres::inference::prefix_cache_wiring::artifact_fingerprint(&refs)
+                        .map_err(|e| {
+                            anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
+                        })?;
+                Some(
+                    ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession::open(
+                        std::path::Path::new(dir),
+                        cache_budget_bytes,
+                        fingerprint,
+                        tokenizer_version,
+                        ferrisres::inference::prefix_cache_wiring::principal_from_env(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
+                )
+            }
+            Some(_) => {
+                warn!(
+                    event = "prefix_cache_unsupported",
+                    "Prefix cache is not used on this architecture: only the dense-LLaMA GGUF stack has an incremental KV path. Gemma sandwich/PLE/shared-KV/MoE models keep a full forward per step."
+                );
+                None
+            }
+            None => {
+                warn!(
+                    event = "prefix_cache_unsupported",
+                    "Prefix cache is not used because no --model-path was provided."
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Build cognitive pipeline if requested
     let _cognitive_pipeline = if cognitive {
         use ferrisres::inference::cognitive_pipeline::{
@@ -4507,6 +4632,7 @@ async fn cmd_serve(
         _armor: armor,
         stop_token_sequences,
         chat_template,
+        prefix_cache: prefix_cache_session,
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -4545,6 +4671,9 @@ struct FerrisResApiHandler {
     stop_token_sequences: Vec<Vec<u32>>,
     /// Renderer for /v1/chat/completions.
     chat_template: ChatTemplate,
+    /// Opt-in GGUF teacher prefix KV cache. The server already serialises
+    /// generation behind this handler's mutex, so the session lives here.
+    prefix_cache: Option<ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
 }
 
 impl FerrisResApiHandler {
@@ -4586,7 +4715,7 @@ impl FerrisResApiHandler {
     }
 
     fn generate(
-        &self,
+        &mut self,
         prompt: &str,
         max_tokens: usize,
         config: &ferrisres::inference::LogitProcessorConfig,
@@ -4609,6 +4738,7 @@ impl FerrisResApiHandler {
             config,
             eos,
             stop_token_sequences,
+            self.prefix_cache.as_mut(),
             &mut on_token,
         );
         let text = self.tokenizer.decode(&gen_tokens);
@@ -4714,12 +4844,15 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         let mut decoded_so_far = String::new();
         let mut suppress_tool_text = false;
+        // Clone the tokenizer (an Arc handle) so the closure does not borrow
+        // `self` while `generate` takes it mutably for the prefix session.
+        let tokenizer = self.tokenizer.clone();
         let output = self.generate(&prompt, max_tokens, &config, &stops, |generated| {
             if suppress_tool_text {
                 return;
             }
-            let raw = self.tokenizer.decode_raw(generated);
-            let text = self.tokenizer.decode(generated);
+            let raw = tokenizer.decode_raw(generated);
+            let text = tokenizer.decode(generated);
             if raw.contains("<tool_call>") || raw.contains("<|tool_call_start|>") {
                 // Do not stream raw control tokens; the tool calls are sent in
                 // their OpenAI shape at the end instead.
@@ -4818,6 +4951,7 @@ fn generate_cpu(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
+    prefix_cache: Option<&mut ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
 ) -> Vec<u32> {
     generate_cpu_streaming(
         model,
@@ -4826,6 +4960,7 @@ fn generate_cpu(
         logit,
         eos_token_id,
         stop_token_sequences,
+        prefix_cache,
         &mut |_| {},
     )
 }
@@ -4842,6 +4977,7 @@ fn generate_cpu_streaming(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
+    mut prefix_cache: Option<&mut ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
     on_token: &mut dyn FnMut(&[u32]),
 ) -> Vec<u32> {
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
@@ -4852,8 +4988,11 @@ fn generate_cpu_streaming(
 
     // Incremental decode for architectures that support it: prefill the prompt
     // once, then feed one token per step instead of recomputing the prefix.
+    // The opt-in prefix session replaces the full prefill with a cached prefix
+    // plus a suffix-only run, but only on this same supported stack.
+    let kv_capacity = prompt_len + max_new_tokens + 16;
     let mut kv_cache = if model.supports_kv_cache() {
-        Some(model.new_kv_cache(prompt_len + max_new_tokens + 16))
+        Some(model.new_kv_cache(kv_capacity))
     } else {
         None
     };
@@ -4863,12 +5002,35 @@ fn generate_cpu_streaming(
 
     for step in 0..max_new_tokens {
         let last_logits: Vec<f32> = if let Some(ref mut cache) = kv_cache {
-            let out = model.forward_cached(&next_input, cache);
-            next_input = Vec::new();
             if step == 0 {
-                prefill_secs = gen_start.elapsed().as_secs_f64();
+                if let Some(session) = prefix_cache.as_deref_mut() {
+                    let out = session.prefill(model, prompt_tokens, kv_capacity);
+                    info!(
+                        event = "prefix_cache",
+                        hit = out.covered_len > 0,
+                        covered_tokens = out.covered_len,
+                        prefilled_tokens = out.prefilled_tokens,
+                        prompt_tokens = prompt_tokens.len(),
+                        "Prefix KV cache {}: {} of {} prompt tokens prefilled",
+                        if out.covered_len > 0 { "hit" } else { "miss" },
+                        out.prefilled_tokens,
+                        prompt_tokens.len(),
+                    );
+                    *cache = out.cache;
+                    next_input = Vec::new();
+                    prefill_secs = gen_start.elapsed().as_secs_f64();
+                    out.logits
+                } else {
+                    let out = model.forward_cached(&next_input, cache);
+                    next_input = Vec::new();
+                    prefill_secs = gen_start.elapsed().as_secs_f64();
+                    out
+                }
+            } else {
+                let out = model.forward_cached(&next_input, cache);
+                next_input = Vec::new();
+                out
             }
-            out
         } else {
             // Fallback: rerun the full prefix (Gemma sandwich/PLE/shared-KV).
             let logits = model.forward(&all_tokens);
@@ -4956,6 +5118,26 @@ fn generate_cpu_streaming(
                 tokens = all_tokens.len(),
                 "Generating..."
             );
+        }
+    }
+
+    // Persist the prompt plus every token whose K/V the cache actually holds.
+    // The last sampled token is not fed back when generation stops, so the
+    // cache can be one row shorter than `all_tokens`.
+    if let (Some(session), Some(cache)) = (prefix_cache.as_deref_mut(), kv_cache.as_ref()) {
+        if cache.len <= all_tokens.len() {
+            match session.persist(model, &all_tokens[..cache.len], cache) {
+                Ok(()) => info!(
+                    event = "prefix_cache_persisted",
+                    tokens = cache.len,
+                    "Persisted the extended KV prefix"
+                ),
+                Err(err) => warn!(
+                    event = "prefix_cache_persist_skipped",
+                    error = %err,
+                    "Extended KV prefix was not persisted"
+                ),
+            }
         }
     }
 
@@ -5390,15 +5572,6 @@ fn rand_in_range(lo: f32, hi: f32) -> f32 {
         .wrapping_add(1442695040888963407);
     let x = ((state >> 33) as u32) as f32 / u32::MAX as f32;
     lo + x * (hi - lo)
-}
-
-/// Simple hash for generating unique IDs.
-fn chrono_hash(s: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    s.hash(&mut hasher);
-    format!("{:x}", hasher.finish())
 }
 
 /// Real, reversible A/B trial: frozen base vs LoRA sidecar on a probe set.

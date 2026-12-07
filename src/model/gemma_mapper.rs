@@ -3032,6 +3032,29 @@ impl Gemma4KvCache {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+
+    /// Per-layer K buffers, laid out `[capacity × kv_dim]`.
+    pub fn layer_k(&self) -> &[Vec<f32>] {
+        &self.k
+    }
+
+    /// Per-layer V buffers, laid out `[capacity × kv_dim]`.
+    pub fn layer_v(&self) -> &[Vec<f32>] {
+        &self.v
+    }
+
+    /// Rebuild a cache from per-layer K/V buffers. The caller must ensure each
+    /// buffer is `capacity × kv_dim` and `len <= capacity`.
+    pub fn from_layer_kv(k: Vec<Vec<f32>>, v: Vec<Vec<f32>>, capacity: usize, len: usize) -> Self {
+        debug_assert_eq!(k.len(), v.len());
+        debug_assert!(len <= capacity);
+        Self {
+            k,
+            v,
+            capacity,
+            len,
+        }
+    }
 }
 
 pub struct Gemma4Teacher {
@@ -7637,6 +7660,106 @@ impl MappedGemma4Model {
     }
 }
 // ---------------------------------------------------------------------------
+
+/// In-memory fixture shared by tests in other modules. It is the same tiny
+/// LLaMA-style stack as the synthetic safetensors tests, built directly so the
+/// prefix-cache tests do not need a temporary weight file.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    fn init(n: usize, phase: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| 0.03 * ((i as f32 + phase) * 0.11).sin())
+            .collect()
+    }
+
+    pub(crate) fn tiny_llama_teacher() -> Gemma4Teacher {
+        let hidden_dim = 32;
+        let num_layers = 2;
+        let num_heads = 4;
+        let num_kv_heads = 4;
+        let head_dim = 8;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let intermediate_dim = 64;
+        let vocab_size = 128;
+        let config = Gemma4Config {
+            hidden_dim,
+            num_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            intermediate_dim,
+            num_experts: 1,
+            top_k: 1,
+            vocab_size,
+            max_position_embeddings: 256,
+            sliding_window: 32,
+            moe_layers: vec![],
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            rope_interleaved: false,
+            layer_types: vec![],
+            global_head_dim: head_dim,
+            rope_theta_sliding: 10000.0,
+            rope_theta_full: 10000.0,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        };
+
+        let layers = (0..num_layers)
+            .map(|idx| Gemma4LayerWeights {
+                attn: Gemma4AttnWeights {
+                    q_proj: init(hidden_dim * q_dim, idx as f32),
+                    k_proj: init(hidden_dim * kv_dim, idx as f32 + 1.0),
+                    v_proj: init(hidden_dim * kv_dim, idx as f32 + 2.0),
+                    o_proj: init(q_dim * hidden_dim, idx as f32 + 3.0),
+                    input_norm: vec![1.0; hidden_dim],
+                    post_attn_norm: vec![1.0; hidden_dim],
+                    q_norm: vec![],
+                    k_norm: vec![],
+                    head_dim,
+                    q_dim,
+                    kv_dim,
+                },
+                ffn: Gemma4FfnWeights::Dense {
+                    gate_proj: init(hidden_dim * intermediate_dim, idx as f32 + 4.0),
+                    up_proj: init(hidden_dim * intermediate_dim, idx as f32 + 5.0),
+                    down_proj: init(intermediate_dim * hidden_dim, idx as f32 + 6.0),
+                },
+                pre_ffn_norm: vec![1.0; hidden_dim],
+                post_ffn_norm: vec![1.0; hidden_dim],
+                layer_scalar: 1.0,
+                per_layer_input_gate: None,
+                per_layer_projection: None,
+                post_per_layer_input_norm: None,
+                rope_theta: 10000.0,
+                partial_rotary_factor: 1.0,
+                intermediate_dim,
+            })
+            .collect();
+
+        let model = MappedGemma4Model {
+            config,
+            embed_tokens: init(vocab_size * hidden_dim, 7.0),
+            layers,
+            final_norm: vec![1.0; hidden_dim],
+            lm_head: init(vocab_size * hidden_dim, 8.0),
+            quant_weights: None,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+        };
+        Gemma4Teacher::new(model)
+    }
+}
 
 #[cfg(test)]
 mod tests {
