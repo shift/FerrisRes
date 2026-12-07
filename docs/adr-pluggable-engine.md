@@ -1,6 +1,8 @@
 # ADR: pluggable inference backends
 
-Status: accepted, phase 1 in progress (`feat/engine-backends`).
+Status: accepted; phase 1 implemented on `feat/engine-backends`. Measured rows
+live in [`engine-scorecard.md`](engine-scorecard.md). No lossy backend is
+promoted to a default; `auto` stays dense.
 Context: FerrisRes should be able to outperform other inference engines on the
 workloads it targets (agentic loops, tool-heavy prompts, long context) without
 forking the decode path per idea.
@@ -193,6 +195,32 @@ tok/s, and output match vs standard greedy where the draft is exact.
 ### Prefill (`--prefill`)
 
 `full` vs `chunked`; measure TTFT and peak RSS at 2k/8k.
+
+## Phase 1 result (measured)
+
+`docs/engine-scorecard.md` is the row-per-candidate output of
+`examples/kv_cache_scorecard.rs` on MiniCPM5-1B (greedy, 8 decode tokens).
+Phase 1 conclusions:
+
+| candidate | classification | why |
+|---|---|---|
+| `dense` | exact drop-in, default | reference f32 layout; zero-copy `keys`/`values` |
+| `basic` | exact drop-in | separate f32 layout; logit diff vs dense is exactly `0.0` |
+| `turboquant` | approximate, selectable | 3-bit per-group; 8/8 greedy token match at 128/512 but max-abs logit divergence up to ~8.5, so it is not promoted and `auto` never picks it |
+| `recurrent` | approximate, selectable for generation | reuses the TurboQuant recent window; block summaries are not consumed by standard causal attention, so it is semantically different once eviction runs. Refuses `--prefix-cache` |
+| `hull` | not usable | `HullKVCache` stores projected 2-D hull points, not per-position K/V |
+| `two_phase` | not usable | `two_phase::KVCache` owns wgpu GPU buffers; no CPU K/V view |
+| `paged` | attention-layer building block | `BlockAllocator` stores block metadata, not K/V values |
+| `student` | student-path only | `student_kv_cache::ModelKVCache` carries block/visit state for the student model, not a teacher position-indexed KV store |
+
+Prefix cache: `dense`, `basic` and `turboquant` persist f32 snapshots and
+re-insert them through the selected backend. `recurrent`, `hull`, `two_phase`
+and `paged` refuse `--prefix-cache` at startup.
+
+Gaps recorded honestly: 2k/8k rows are **not** measured. A 2k dense prefill
+exceeded the 40-minute wall budget while another release build saturated the
+host, so only 128/512 rows exist. The scorecard must be rerun on an idle host
+before phase 4 derives any default.
 
 ## Phases
 
