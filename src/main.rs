@@ -4552,12 +4552,9 @@ async fn cmd_serve(
     let prefix_cache_session = if let Some(ref dir) = prefix_cache {
         match loaded_model.as_ref() {
             Some(model) if model.supports_kv_cache() => {
-                let artifacts: Vec<std::path::PathBuf> = model_path
-                    .iter()
-                    .map(std::path::PathBuf::from)
-                    .collect();
-                let refs: Vec<&std::path::Path> =
-                    artifacts.iter().map(|p| p.as_path()).collect();
+                let artifacts: Vec<std::path::PathBuf> =
+                    model_path.iter().map(std::path::PathBuf::from).collect();
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
                 let fingerprint =
                     ferrisres::inference::prefix_cache_wiring::artifact_fingerprint(&refs)
                         .map_err(|e| {
