@@ -22,7 +22,7 @@ use crate::compute::kernels::matmul::MatMulOp;
 use crate::device::profile::DeviceProfile;
 use crate::error::Result;
 
-use super::gemma_mapper::{Gemma4FfnWeights, MappedGemma4Model};
+use super::model_mapper::{FfnWeights, MappedModel};
 
 // ---------------------------------------------------------------------------
 // Persistent GPU weight cache (resident mode)
@@ -396,7 +396,7 @@ impl GpuMatmulAccelerator {
     /// Respects device limits — large tensors stay on CPU if they don't fit.
     /// Validate that the model can run on this GPU.
     /// Checks buffer size limits against model dimensions.
-    pub fn validate_model(&mut self, model: &MappedGemma4Model) -> Result<()> {
+    pub fn validate_model(&mut self, model: &MappedModel) -> Result<()> {
         let config = &model.config;
         let hd = config.hidden_dim;
         let id = config.intermediate_dim;
@@ -435,7 +435,7 @@ impl GpuMatmulAccelerator {
     /// Run full forward pass: token_ids → logits.
     /// Weights are uploaded just-in-time per matmul to avoid holding
     /// a duplicate copy in GPU VRAM. Upload cost is ~12ms/layer on PCIe 3.0.
-    pub fn forward(&self, model: &MappedGemma4Model, token_ids: &[u32]) -> Result<Vec<f32>> {
+    pub fn forward(&self, model: &MappedModel, token_ids: &[u32]) -> Result<Vec<f32>> {
         let config = &model.config;
         let hd = config.hidden_dim;
         let nh = config.num_heads;
@@ -480,8 +480,8 @@ impl GpuMatmulAccelerator {
             // RoPE (CPU)
             let mut q = q;
             let mut k = k;
-            super::gemma_mapper::apply_rope(&mut q, seq, nh, head_d, 0, 10000.0, 1.0);
-            super::gemma_mapper::apply_rope_gqa(&mut k, seq, nkv, head_d, 0, 10000.0, 1.0);
+            super::model_mapper::apply_rope(&mut q, seq, nh, head_d, 0, 10000.0, 1.0);
+            super::model_mapper::apply_rope_gqa(&mut k, seq, nkv, head_d, 0, 10000.0, 1.0);
 
             // Attention (CPU — causal + GQA)
             let attn_out = attention_gqa(&q, &k, &v, seq, nh, nkv, head_d, q_dim, kv_dim);
@@ -501,7 +501,7 @@ impl GpuMatmulAccelerator {
 
             // FFN (GPU matmuls)
             let (gate, up, down) = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -558,7 +558,7 @@ impl GpuMatmulAccelerator {
     ///
     /// This eliminates per-forward-pass upload overhead (~12ms/layer on PCIe 3.0).
     /// On T4 (15GB VRAM, 4.6GB model): expected speedup from 1.5 → 50-100 tok/s.
-    pub fn upload_weights_resident(&self, model: &MappedGemma4Model) -> Result<GpuWeightCache> {
+    pub fn upload_weights_resident(&self, model: &MappedModel) -> Result<GpuWeightCache> {
         let config = &model.config;
         let hd = config.hidden_dim;
         let nh = config.num_heads;
@@ -594,7 +594,7 @@ impl GpuMatmulAccelerator {
             let o_proj = upload(&layer.attn.o_proj, &format!("o_{}", i))?;
 
             let (gate_proj, up_proj, down_proj) = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -603,7 +603,7 @@ impl GpuMatmulAccelerator {
                     upload(up_proj, &format!("up_{}", i))?,
                     upload(down_proj, &format!("down_{}", i))?,
                 ),
-                Gemma4FfnWeights::Moe { .. } => {
+                FfnWeights::Moe { .. } => {
                     // MoE layers upload expert 0 as placeholder for resident mode
                     // (full MoE residency is a future optimization)
                     return Err(crate::error::FerrisResError::Shape(
@@ -666,7 +666,7 @@ impl GpuMatmulAccelerator {
     /// Use this when system RAM < model_weights * 2 (Colab T4 with 12.7GB RAM).
     pub fn upload_weights_resident_streaming(
         &self,
-        config: &crate::model::gemma_mapper::Gemma4Config,
+        config: &crate::model::model_mapper::ModelConfig,
         file_st: &mut crate::model::safetensors::FileSafetensors,
     ) -> Result<GpuWeightCache> {
         let hd = config.hidden_dim;
@@ -865,7 +865,7 @@ impl GpuMatmulAccelerator {
     pub fn forward_resident(
         &self,
         cache: &GpuWeightCache,
-        model: &MappedGemma4Model,
+        model: &MappedModel,
         token_ids: &[u32],
     ) -> Result<Vec<f32>> {
         let hd = cache.hidden_dim;
@@ -905,8 +905,8 @@ impl GpuMatmulAccelerator {
             // RoPE (CPU)
             let mut q = q;
             let mut k = k;
-            super::gemma_mapper::apply_rope(&mut q, seq, nh, head_d, 0, 10000.0, 1.0);
-            super::gemma_mapper::apply_rope_gqa(&mut k, seq, nkv, head_d, 0, 10000.0, 1.0);
+            super::model_mapper::apply_rope(&mut q, seq, nh, head_d, 0, 10000.0, 1.0);
+            super::model_mapper::apply_rope_gqa(&mut k, seq, nkv, head_d, 0, 10000.0, 1.0);
 
             // Attention (CPU — causal + GQA)
             let attn_out = attention_gqa(&q, &k, &v, seq, nh, nkv, head_d, q_dim, kv_dim);
@@ -963,7 +963,7 @@ impl GpuMatmulAccelerator {
     pub fn forward_resident_gpu(
         &self,
         cache: &GpuWeightCache,
-        model: &MappedGemma4Model,
+        model: &MappedModel,
         token_ids: &[u32],
     ) -> Result<Vec<f32>> {
         let pipeline = match &self.transformer_pipeline {

@@ -21,7 +21,7 @@ use ferrisres::model::cpu_block_attn_res::{
     BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing,
 };
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
-use ferrisres::model::gemma_mapper::gelu_tanh;
+use ferrisres::model::model_mapper::gelu_tanh;
 use ferrisres::model::ternary::{
     pack_ternary, ternary_matmul, ternary_matmul_packed_parallel, ternary_matmul_parallel,
 };

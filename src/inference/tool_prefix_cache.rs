@@ -45,8 +45,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::inference::gemma_prefix_cache::GemmaPrefixSession;
-use crate::model::gemma_mapper::{Gemma4KvCache, Gemma4Teacher};
+use crate::inference::model_prefix_cache::ModelPrefixSession;
+use crate::model::model_mapper::{DenseKvCache, ModelTeacher};
 
 /// On-disk file magic. Changes only with an incompatible format.
 const DISK_MAGIC: &[u8; 8] = b"FRTPKC01";
@@ -178,7 +178,7 @@ pub struct ToolPromptPrefill {
     /// Next-token logits for the last prompt position.
     pub logits: Vec<f32>,
     /// KV cache covering the whole prompt. `len` is `token_ids.len()`.
-    pub cache: Gemma4KvCache,
+    pub cache: DenseKvCache,
     /// Prompt tokens supplied by a cached prefix or snapshot.
     pub cached_tokens: usize,
     /// Prompt tokens that actually ran through the model.
@@ -282,12 +282,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn restore(
-        &self,
-        teacher: &Gemma4Teacher,
-        capacity: usize,
-        len: usize,
-    ) -> Option<Gemma4KvCache> {
+    fn restore(&self, teacher: &ModelTeacher, capacity: usize, len: usize) -> Option<DenseKvCache> {
         let model = teacher.model();
         if self.k.len() != model.layers.len()
             || self.v.len() != self.k.len()
@@ -311,7 +306,7 @@ impl Snapshot {
             k.push(kb);
             v.push(vb);
         }
-        Some(Gemma4KvCache::from_layer_kv(k, v, capacity, len))
+        Some(DenseKvCache::from_layer_kv(k, v, capacity, len))
     }
 
     fn memory_bytes(&self) -> usize {
@@ -334,7 +329,7 @@ pub struct ToolPrefixSession {
     config: ToolPrefixConfig,
     /// Generic per-token prefix cache. Used when a request has no tools and
     /// for exact prompt reuse when its prefix is longer than the tool block.
-    inner: GemmaPrefixSession,
+    inner: ModelPrefixSession,
     snapshots: HashMap<[u8; 32], Snapshot>,
     clock: u64,
     write_counter: u64,
@@ -356,7 +351,7 @@ impl ToolPrefixSession {
         // Fold the template into the inner cache's tokenizer identity as well,
         // so the generic tier is not reused across renderers either.
         let inner_tokenizer = format!("{}\0template={}", tokenizer_version, template);
-        let inner = GemmaPrefixSession::open(
+        let inner = ModelPrefixSession::open(
             disk_dir,
             byte_budget,
             model_fingerprint.clone(),
@@ -393,12 +388,12 @@ impl ToolPrefixSession {
     }
 
     /// The generic per-token cache owned by this session.
-    pub fn inner(&self) -> &GemmaPrefixSession {
+    pub fn inner(&self) -> &ModelPrefixSession {
         &self.inner
     }
 
     /// Mutable access to the generic per-token cache.
-    pub fn inner_mut(&mut self) -> &mut GemmaPrefixSession {
+    pub fn inner_mut(&mut self) -> &mut ModelPrefixSession {
         &mut self.inner
     }
 
@@ -448,7 +443,7 @@ impl ToolPrefixSession {
     /// plus generated tokens plus headroom).
     pub fn prefill(
         &mut self,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         token_ids: &[u32],
         capacity: usize,
         system: Option<&str>,
@@ -652,9 +647,9 @@ impl ToolPrefixSession {
     /// per-token tier. Used after decoding.
     pub fn persist(
         &mut self,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         token_ids: &[u32],
-        cache: &Gemma4KvCache,
+        cache: &DenseKvCache,
     ) -> Result<(), crate::inference::prefix_kv_cache::PrefixKvError> {
         self.inner.persist(teacher, token_ids, cache)
     }
@@ -723,11 +718,11 @@ impl ToolPrefixSession {
 
     fn insert_snapshot(
         &mut self,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         key: [u8; 32],
         boundary_index: usize,
         prefix_ids: &[u32],
-        cache: &Gemma4KvCache,
+        cache: &DenseKvCache,
     ) {
         if prefix_ids.len() < 2 || cache.len != prefix_ids.len() {
             return;
@@ -1127,7 +1122,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::gemma_mapper::test_support::tiny_llama_teacher;
+    use crate::model::model_mapper::test_support::tiny_llama_teacher;
     use crate::training::{ChatTemplate, Message, TrainingExample};
     use std::sync::atomic::{AtomicU64, Ordering};
 

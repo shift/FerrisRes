@@ -556,7 +556,7 @@ pub enum FfnActivation {
 
 /// Gemma 4 model configuration parameters.
 #[derive(Debug, Clone)]
-pub struct Gemma4Config {
+pub struct ModelConfig {
     pub hidden_dim: usize,
     pub num_layers: usize,
     pub num_heads: usize,
@@ -617,7 +617,7 @@ pub struct Gemma4Config {
     pub num_kv_shared_layers: usize,
 }
 
-impl Gemma4Config {
+impl ModelConfig {
     /// Load config from a Gemma 4 config.json file.
     /// This is the preferred way to create a config — it reads all per-layer
     /// parameters instead of relying on hardcoded presets.
@@ -791,7 +791,7 @@ impl Gemma4Config {
     }
 }
 
-impl Gemma4Config {
+impl ModelConfig {
     /// Gemma 4 E2B (efficient 2B) — for testing and development.
     ///
     /// Small enough to fit in ~4 GB VRAM. Ideal for verifying
@@ -1298,12 +1298,12 @@ impl Gemma4Config {
 // ---------------------------------------------------------------------------
 
 /// Maps Gemma 4 weights into the Block AttnRes format.
-pub struct Gemma4WeightMapper {
-    pub config: Gemma4Config,
+pub struct WeightMapper {
+    pub config: ModelConfig,
 }
 
-impl Gemma4WeightMapper {
-    pub fn new(config: Gemma4Config) -> Self {
+impl WeightMapper {
+    pub fn new(config: ModelConfig) -> Self {
         Self { config }
     }
 
@@ -1830,7 +1830,7 @@ impl Gemma4MmTensorNames {
 
 /// Per-layer attention weights, loaded from safetensors.
 #[derive(Clone)]
-pub struct Gemma4AttnWeights {
+pub struct AttnWeights {
     pub q_proj: Vec<f32>,
     pub k_proj: Vec<f32>,
     pub v_proj: Vec<f32>,
@@ -1851,7 +1851,7 @@ pub struct Gemma4AttnWeights {
 
 /// Per-layer FFN weights (either dense or MoE).
 #[derive(Clone)]
-pub enum Gemma4FfnWeights {
+pub enum FfnWeights {
     Dense {
         gate_proj: Vec<f32>,
         up_proj: Vec<f32>,
@@ -1867,9 +1867,9 @@ pub enum Gemma4FfnWeights {
 
 /// All weights for a single Gemma 4 layer.
 #[derive(Clone)]
-pub struct Gemma4LayerWeights {
-    pub attn: Gemma4AttnWeights,
-    pub ffn: Gemma4FfnWeights,
+pub struct LayerWeights {
+    pub attn: AttnWeights,
+    pub ffn: FfnWeights,
     /// Norm before FFN.
     pub pre_ffn_norm: Vec<f32>,
     /// Norm after FFN.
@@ -2022,10 +2022,10 @@ impl LoraSidecar {
 
 /// Full Gemma 4 model weights loaded and organized.
 #[derive(Clone)]
-pub struct MappedGemma4Model {
-    pub config: Gemma4Config,
+pub struct MappedModel {
+    pub config: ModelConfig,
     pub embed_tokens: Vec<f32>, // [vocab_size × hidden_dim]
-    pub layers: Vec<Gemma4LayerWeights>,
+    pub layers: Vec<LayerWeights>,
     pub final_norm: Vec<f32>,
     pub lm_head: Vec<f32>, // [vocab_size × hidden_dim] (may be tied)
     /// Memory-mapped quantised weights used by the LLaMA decode path.
@@ -2042,7 +2042,7 @@ pub struct MappedGemma4Model {
     pub embed_tokens_per_layer: Option<Vec<f32>>,
 }
 
-impl MappedGemma4Model {
+impl MappedModel {
     /// Attach a reversible LoRA sidecar to the LLaMA/quantised decode path.
     /// Base weights are not modified.
     pub fn attach_lora_sidecar(&mut self, sidecar: LoraSidecar) {
@@ -2116,7 +2116,7 @@ impl MappedGemma4Model {
     /// Auto-detects naming convention: checks for `model.language_model.embed_tokens.weight`
     /// (multimodal/Gemma 4 IT) vs `model.embed_tokens.weight` (standard HuggingFace).
     pub fn from_mmap(
-        config: Gemma4Config,
+        config: ModelConfig,
         mmaped: &crate::model::safetensors::MmapedSafetensors,
     ) -> Result<Self, String> {
         // Probe for multimodal naming convention
@@ -2135,7 +2135,7 @@ impl MappedGemma4Model {
     /// Load from a mmap'd safetensors file using multimodal naming convention
     /// (model.language_model.layers.N.*).
     pub fn from_mmap_mm(
-        config: Gemma4Config,
+        config: ModelConfig,
         mmaped: &crate::model::safetensors::MmapedSafetensors,
     ) -> Result<Self, String> {
         let get = |name: &str| -> Option<Vec<f32>> { mmaped.get_tensor_f32(name).ok() };
@@ -2147,7 +2147,7 @@ impl MappedGemma4Model {
     /// Projection weights (q/k/v/o/gate/up/down) are empty Vecs — they'll live on GPU.
     /// Saves ~3.3GB RAM vs full model. Use when system RAM is tight.
     pub fn from_mmap_mm_skeleton(
-        config: Gemma4Config,
+        config: ModelConfig,
         mmaped: &crate::model::safetensors::MmapedSafetensors,
     ) -> Result<Self, String> {
         let get = |name: &str| -> Option<Vec<f32>> { mmaped.get_tensor_f32(name).ok() };
@@ -2157,7 +2157,7 @@ impl MappedGemma4Model {
 
     /// Skeleton model from file-backed reader (no mmap page faults).
     pub fn from_file_skeleton(
-        config: Gemma4Config,
+        config: ModelConfig,
         file_st: &mut crate::model::safetensors::FileSafetensors,
     ) -> Result<Self, String> {
         let embed_tokens = file_st
@@ -2179,7 +2179,7 @@ impl MappedGemma4Model {
                 .get_tensor_f32(&Gemma4MmTensorNames::post_attn_norm(layer_idx))
                 .map_err(|e| format!("post_attn_norm {}: {:?}", layer_idx, e))?;
 
-            let attn = Gemma4AttnWeights {
+            let attn = AttnWeights {
                 q_proj: Vec::new(),
                 k_proj: Vec::new(),
                 v_proj: Vec::new(),
@@ -2192,12 +2192,12 @@ impl MappedGemma4Model {
                 q_dim: config.num_heads * config.head_dim,
                 kv_dim: config.num_kv_heads * config.head_dim,
             };
-            let ffn = Gemma4FfnWeights::Dense {
+            let ffn = FfnWeights::Dense {
                 gate_proj: Vec::new(),
                 up_proj: Vec::new(),
                 down_proj: Vec::new(),
             };
-            layers.push(Gemma4LayerWeights {
+            layers.push(LayerWeights {
                 attn,
                 ffn,
                 pre_ffn_norm: vec![1.0f32; config.hidden_dim],
@@ -2227,7 +2227,7 @@ impl MappedGemma4Model {
     }
 
     fn build_skeleton_mm<F: Fn(&str) -> Option<Vec<f32>>>(
-        config: Gemma4Config,
+        config: ModelConfig,
         get: F,
     ) -> Result<Self, String> {
         let embed_tokens = get(Gemma4MmTensorNames::embed_tokens())
@@ -2244,7 +2244,7 @@ impl MappedGemma4Model {
             let pnorm = get(&Gemma4MmTensorNames::post_attn_norm(layer_idx))
                 .ok_or_else(|| format!("Missing post_attn_norm for layer {}", layer_idx))?;
 
-            let attn = Gemma4AttnWeights {
+            let attn = AttnWeights {
                 q_proj: Vec::new(), // Empty — GPU has these
                 k_proj: Vec::new(),
                 v_proj: Vec::new(),
@@ -2258,13 +2258,13 @@ impl MappedGemma4Model {
                 kv_dim: config.num_kv_heads * config.head_dim,
             };
 
-            let ffn = Gemma4FfnWeights::Dense {
+            let ffn = FfnWeights::Dense {
                 gate_proj: Vec::new(),
                 up_proj: Vec::new(),
                 down_proj: Vec::new(),
             };
 
-            layers.push(Gemma4LayerWeights {
+            layers.push(LayerWeights {
                 attn,
                 ffn,
                 pre_ffn_norm: vec![1.0f32; config.hidden_dim],
@@ -2296,7 +2296,7 @@ impl MappedGemma4Model {
     /// Load from a safetensors LoadedWeights object.
     /// Uses E2B/E4B/12B/27B config to know the naming convention.
     pub fn from_loaded_weights(
-        config: Gemma4Config,
+        config: ModelConfig,
         weights: &crate::model::safetensors::LoadedWeights,
     ) -> Result<Self, String> {
         let get = |name: &str| -> Option<Vec<f32>> { weights.get(name).map(|t| t.data.clone()) };
@@ -2308,7 +2308,7 @@ impl MappedGemma4Model {
     /// The getter is called once per tensor, so only one tensor is in RAM at a time
     /// when backed by mmap.
     fn build_from_getter<F: Fn(&str) -> Option<Vec<f32>>>(
-        config: Gemma4Config,
+        config: ModelConfig,
         get: F,
     ) -> Result<Self, String> {
         let hd = config.hidden_dim;
@@ -2364,7 +2364,7 @@ impl MappedGemma4Model {
             let pnorm = get(&Gemma4TensorNames::post_attn_norm(layer_idx))
                 .ok_or_else(|| format!("Missing post_attn_norm for layer {}", layer_idx))?;
 
-            let attn = Gemma4AttnWeights {
+            let attn = AttnWeights {
                 q_proj: q,
                 k_proj: k,
                 v_proj: v,
@@ -2416,7 +2416,7 @@ impl MappedGemma4Model {
                     expert_downs.push(d);
                 }
 
-                Gemma4FfnWeights::Moe {
+                FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
@@ -2443,14 +2443,14 @@ impl MappedGemma4Model {
                     idim,
                 );
 
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj: gate,
                     up_proj: up,
                     down_proj: down,
                 }
             };
 
-            layers.push(Gemma4LayerWeights {
+            layers.push(LayerWeights {
                 attn,
                 ffn,
                 pre_ffn_norm: vec![1.0f32; config.hidden_dim],
@@ -2483,7 +2483,7 @@ impl MappedGemma4Model {
     /// Infers per-layer head_dim and intermediate_dim from actual tensor shapes,
     /// so it works correctly with any Gemma 4 variant.
     fn build_from_getter_mm<F: Fn(&str) -> Option<Vec<f32>>>(
-        config: Gemma4Config,
+        config: ModelConfig,
         get: F,
     ) -> Result<Self, String> {
         let hd = config.hidden_dim;
@@ -2595,7 +2595,7 @@ impl MappedGemma4Model {
             let k_norm = get(&Gemma4MmTensorNames::k_norm(layer_idx))
                 .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
 
-            let attn = Gemma4AttnWeights {
+            let attn = AttnWeights {
                 q_proj: q,
                 k_proj: k,
                 v_proj: v,
@@ -2623,7 +2623,7 @@ impl MappedGemma4Model {
                 layer_inter_dim,
             );
 
-            let ffn = Gemma4FfnWeights::Dense {
+            let ffn = FfnWeights::Dense {
                 gate_proj: gate,
                 up_proj: up,
                 down_proj: down,
@@ -2695,7 +2695,7 @@ impl MappedGemma4Model {
                 None
             };
 
-            layers.push(Gemma4LayerWeights {
+            layers.push(LayerWeights {
                 attn,
                 ffn,
                 pre_ffn_norm,
@@ -3006,7 +3006,7 @@ pub fn apply_rope_gqa_configured(
 /// Gemma 4 teacher model for distillation.
 /// Full CPU forward pass producing logits.
 /// Result of Gemma 4 forward pass. Contains logits always, and optionally per-layer hidden states.
-struct Gemma4ForwardResult {
+struct ForwardResult {
     logits: Vec<f32>,
     layer_states: Vec<Vec<f32>>,
 }
@@ -3016,7 +3016,7 @@ struct Gemma4ForwardResult {
 /// One contiguous buffer per layer, laid out `[capacity × kv_dim]`. Only the
 /// simple LLaMA-style path uses it; Gemma's sandwich norms, PLE and shared-KV
 /// layers fall back to the full `forward()` path.
-pub struct Gemma4KvCache {
+pub struct DenseKvCache {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
     capacity: usize,
@@ -3024,7 +3024,7 @@ pub struct Gemma4KvCache {
     pub len: usize,
 }
 
-impl Gemma4KvCache {
+impl DenseKvCache {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -3057,17 +3057,17 @@ impl Gemma4KvCache {
     }
 }
 
-pub struct Gemma4Teacher {
-    pub model: MappedGemma4Model,
+pub struct ModelTeacher {
+    pub model: MappedModel,
 }
 
-impl Gemma4Teacher {
-    pub fn new(model: MappedGemma4Model) -> Self {
+impl ModelTeacher {
+    pub fn new(model: MappedModel) -> Self {
         Self { model }
     }
 
     /// Access the underlying model.
-    pub fn model(&self) -> &MappedGemma4Model {
+    pub fn model(&self) -> &MappedModel {
         &self.model
     }
 
@@ -3098,11 +3098,11 @@ impl Gemma4Teacher {
                 .model
                 .layers
                 .iter()
-                .all(|l| matches!(l.ffn, Gemma4FfnWeights::Dense { .. }))
+                .all(|l| matches!(l.ffn, FfnWeights::Dense { .. }))
     }
 
     /// Allocate a KV cache sized for `capacity` positions.
-    pub fn new_kv_cache(&self, capacity: usize) -> Gemma4KvCache {
+    pub fn new_kv_cache(&self, capacity: usize) -> DenseKvCache {
         let kv_dims: Vec<usize> = self.model.layers.iter().map(|l| l.attn.kv_dim).collect();
         let k = kv_dims
             .iter()
@@ -3112,7 +3112,7 @@ impl Gemma4Teacher {
             .iter()
             .map(|&d| vec![0.0f32; capacity * d])
             .collect();
-        Gemma4KvCache {
+        DenseKvCache {
             k,
             v,
             capacity,
@@ -3126,7 +3126,7 @@ impl Gemma4Teacher {
     /// On the first call this is the prefill; later calls pass a single token
     /// and only compute one position, so attention is O(cache_len) instead of
     /// recomputing the whole prefix.
-    pub fn forward_cached(&self, token_ids: &[u32], cache: &mut Gemma4KvCache) -> Vec<f32> {
+    pub fn forward_cached(&self, token_ids: &[u32], cache: &mut DenseKvCache) -> Vec<f32> {
         if token_ids.is_empty() {
             return Vec::new();
         }
@@ -3150,10 +3150,10 @@ impl Gemma4Teacher {
     fn run_llama_tokens(
         &self,
         token_ids: &[u32],
-        cache: &mut Gemma4KvCache,
+        cache: &mut DenseKvCache,
         collect_states: bool,
         all_logits: bool,
-    ) -> Gemma4ForwardResult {
+    ) -> ForwardResult {
         let config = &self.model.config;
         let hd = config.hidden_dim;
         let nh = config.num_heads;
@@ -3308,7 +3308,7 @@ impl Gemma4Teacher {
             let residual2 = std::mem::take(&mut hidden);
             let normed2 = rms_norm(&residual2, &layer.attn.post_attn_norm, hd, 1e-6);
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -3353,8 +3353,8 @@ impl Gemma4Teacher {
                         .add_lora_delta(layer_idx, "down_proj", &combined, n_new, &mut down);
                     down
                 }
-                Gemma4FfnWeights::Moe { .. } => {
-                    return Gemma4ForwardResult {
+                FfnWeights::Moe { .. } => {
+                    return ForwardResult {
                         logits: self.forward(token_ids),
                         layer_states,
                     };
@@ -3401,7 +3401,7 @@ impl Gemma4Teacher {
                 *l = (*l / cap).tanh() * cap;
             }
         }
-        Gemma4ForwardResult {
+        ForwardResult {
             logits,
             layer_states,
         }
@@ -3409,7 +3409,7 @@ impl Gemma4Teacher {
 
     /// Unified forward implementation shared by forward() and forward_with_hidden_states().
     /// Single source of truth for the entire Gemma 4 transformer.
-    fn forward_impl(&self, token_ids: &[u32], collect_states: bool) -> Gemma4ForwardResult {
+    fn forward_impl(&self, token_ids: &[u32], collect_states: bool) -> ForwardResult {
         // Memory-mapped quantised models have empty f32 projection matrices;
         // run the shared LLaMA path for the full prompt so all positions (and
         // optional per-layer states) are available.
@@ -3694,7 +3694,7 @@ impl Gemma4Teacher {
 
             // Dense FFN activation: GeGLU for Gemma, SwiGLU for LLaMA.
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -3711,7 +3711,7 @@ impl Gemma4Teacher {
                         self.dense_ffn(&normed2, gate_proj, up_proj, down_proj, hd, layer_inter_dim)
                     }
                 },
-                Gemma4FfnWeights::Moe {
+                FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
@@ -3961,7 +3961,7 @@ impl Gemma4Teacher {
         let logits = logits;
 
         // Return both logits and collected states
-        Gemma4ForwardResult {
+        ForwardResult {
             logits,
             layer_states,
         }
@@ -3994,7 +3994,7 @@ impl Gemma4Teacher {
     fn attention_forward_collect_kv(
         &self,
         input: &[f32],
-        attn: &Gemma4AttnWeights,
+        attn: &AttnWeights,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -4004,7 +4004,7 @@ impl Gemma4Teacher {
         hidden_dim: usize,
         rope_theta: f64,
         partial_rotary_factor: f32,
-        config: &Gemma4Config,
+        config: &ModelConfig,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut q = matmul(input, &attn.q_proj, seq_len, hidden_dim, q_dim);
         let mut k = matmul(input, &attn.k_proj, seq_len, hidden_dim, kv_dim);
@@ -4089,7 +4089,7 @@ impl Gemma4Teacher {
     fn attention_forward_with_shared_kv(
         &self,
         input: &[f32],
-        attn: &Gemma4AttnWeights,
+        attn: &AttnWeights,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -4100,7 +4100,7 @@ impl Gemma4Teacher {
         partial_rotary_factor: f32,
         shared_k: &[f32],
         shared_v: &[f32],
-        config: &Gemma4Config,
+        config: &ModelConfig,
     ) -> Vec<f32> {
         let mut q = matmul(input, &attn.q_proj, seq_len, hidden_dim, q_dim);
         if config.qk_norm {
@@ -4163,7 +4163,7 @@ impl Gemma4Teacher {
     fn attention_forward(
         &self,
         input: &[f32],
-        attn: &Gemma4AttnWeights,
+        attn: &AttnWeights,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -4173,7 +4173,7 @@ impl Gemma4Teacher {
         hidden_dim: usize,
         rope_theta: f64,
         partial_rotary_factor: f32,
-        config: &Gemma4Config,
+        config: &ModelConfig,
     ) -> Vec<f32> {
         // Q projection: [seq × hd] × [hd × q_dim] → [seq × q_dim]
         let mut q = matmul(input, &attn.q_proj, seq_len, hidden_dim, q_dim);
@@ -4520,15 +4520,15 @@ pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 // ---------------------------------------------------------------------------
 
 /// Gemma 4 student model with Block Summary layers.
-pub struct Gemma4Student {
-    pub model: MappedGemma4Model,
+pub struct DistilledStudent {
+    pub model: MappedModel,
     pub block_summaries: Vec<BlockSummaryLayer>,
     pub distill_config: DistillationConfig,
 }
 
-impl Gemma4Student {
+impl DistilledStudent {
     pub fn new(
-        model: MappedGemma4Model,
+        model: MappedModel,
         block_summaries: Vec<BlockSummaryLayer>,
         distill_config: DistillationConfig,
     ) -> Self {
@@ -4614,7 +4614,7 @@ impl Gemma4Student {
             let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
 
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -4626,7 +4626,7 @@ impl Gemma4Student {
                     hd,
                     config.intermediate_dim,
                 ),
-                Gemma4FfnWeights::Moe {
+                FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
@@ -4725,7 +4725,7 @@ impl Gemma4Student {
             let residual2 = hidden.clone();
             let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
             let ffn_out = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -4737,7 +4737,7 @@ impl Gemma4Student {
                     hd,
                     config.intermediate_dim,
                 ),
-                Gemma4FfnWeights::Moe {
+                FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
@@ -4828,7 +4828,7 @@ impl Gemma4Student {
                 let residual2 = hidden.clone();
                 let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
                 let ffn_out = match &layer.ffn {
-                    Gemma4FfnWeights::Dense {
+                    FfnWeights::Dense {
                         gate_proj,
                         up_proj,
                         down_proj,
@@ -4840,7 +4840,7 @@ impl Gemma4Student {
                         hd,
                         config.intermediate_dim,
                     ),
-                    Gemma4FfnWeights::Moe {
+                    FfnWeights::Moe {
                         router,
                         expert_gates,
                         expert_ups,
@@ -4892,7 +4892,7 @@ impl Gemma4Student {
                 let residual2 = hidden.clone();
                 let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
                 let ffn_out = match &layer.ffn {
-                    Gemma4FfnWeights::Dense {
+                    FfnWeights::Dense {
                         gate_proj,
                         up_proj,
                         down_proj,
@@ -4904,7 +4904,7 @@ impl Gemma4Student {
                         hd,
                         config.intermediate_dim,
                     ),
-                    Gemma4FfnWeights::Moe {
+                    FfnWeights::Moe {
                         router,
                         expert_gates,
                         expert_ups,
@@ -5074,7 +5074,7 @@ impl Gemma4Student {
         pipeline: Option<&crate::compute::kernels::gpu_transformer::GpuTransformerPipeline>,
         gpu: Option<&crate::model::gpu_forward::GpuMatmulAccelerator>,
         hidden: &[f32],
-        layer: &Gemma4LayerWeights,
+        layer: &LayerWeights,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -5168,7 +5168,7 @@ impl Gemma4Student {
         let normed2 = rms_norm(&hidden, &layer.attn.post_attn_norm, hd, 1e-6);
 
         let ffn_out = match &layer.ffn {
-            Gemma4FfnWeights::Dense {
+            FfnWeights::Dense {
                 gate_proj,
                 up_proj,
                 down_proj,
@@ -5183,7 +5183,7 @@ impl Gemma4Student {
                 }
                 gpu_mm(&combined, down_proj, seq, intermediate_dim, hd)
             }
-            Gemma4FfnWeights::Moe {
+            FfnWeights::Moe {
                 router,
                 expert_gates,
                 expert_ups,
@@ -5290,7 +5290,7 @@ impl Gemma4Student {
     fn student_attention(
         &self,
         input: &[f32],
-        attn: &Gemma4AttnWeights,
+        attn: &AttnWeights,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -5820,8 +5820,8 @@ pub fn layer_cosine_similarities(
 /// Run the distillation loop.
 /// Returns per-step losses.
 pub fn run_distillation(
-    teacher: &Gemma4Teacher,
-    student: &mut Gemma4Student,
+    teacher: &ModelTeacher,
+    student: &mut DistilledStudent,
     token_ids: &[u32],
     seq_len: usize,
 ) -> Vec<DistillationStepResult> {
@@ -6210,7 +6210,7 @@ impl DistillationCheckpoint {
 
     /// Create checkpoint from current student + optimizer state.
     pub fn from_student(
-        student: &Gemma4Student,
+        student: &DistilledStudent,
         optimizers: &[BlockSummaryAdam],
         global_step: usize,
     ) -> Self {
@@ -6277,7 +6277,7 @@ impl DistillationCheckpoint {
     }
 
     /// Apply checkpoint to restore student state + reconstruct optimizers.
-    pub fn apply(&self, student: &mut Gemma4Student) -> Vec<BlockSummaryAdam> {
+    pub fn apply(&self, student: &mut DistilledStudent) -> Vec<BlockSummaryAdam> {
         let lr = student.distill_config.learning_rate;
         let mut optimizers = Vec::with_capacity(self.layer_checkpoints.len());
 
@@ -6965,11 +6965,8 @@ impl TextDataset {
 /// 1. Opens the safetensors file
 /// 2. Verifies all expected tensors are present
 /// 3. Validates tensor shapes against the config
-/// 4. Returns a ready-to-use MappedGemma4Model
-pub fn load_gemma4_model(
-    path: &std::path::Path,
-    config: Gemma4Config,
-) -> Result<MappedGemma4Model, String> {
+/// 4. Returns a ready-to-use MappedModel
+pub fn load_model(path: &std::path::Path, config: ModelConfig) -> Result<MappedModel, String> {
     // Load safetensors
     let weights = crate::model::safetensors::load_safetensors(path)
         .map_err(|e| format!("Failed to load safetensors: {:?}", e))?;
@@ -7020,17 +7017,14 @@ pub fn load_gemma4_model(
     }
 
     // Build the model
-    MappedGemma4Model::from_loaded_weights(config, &weights)
+    MappedModel::from_loaded_weights(config, &weights)
 }
 
 /// Load a Gemma 4 model from safetensors using memory mapping (memory-efficient).
 /// Uses mmap to avoid loading the entire file into RAM. Only converts tensors
 /// to f32 on demand, keeping peak memory proportional to the largest tensor
 /// rather than the entire model.
-pub fn load_gemma4_model_mmap(
-    path: &std::path::Path,
-    config: Gemma4Config,
-) -> Result<MappedGemma4Model, String> {
+pub fn load_mmap_model(path: &std::path::Path, config: ModelConfig) -> Result<MappedModel, String> {
     use crate::model::safetensors::MmapedSafetensors;
 
     let mmaped = MmapedSafetensors::open(path)
@@ -7088,9 +7082,9 @@ pub fn load_gemma4_model_mmap(
         "Streaming tensors from mmap (one at a time)..."
     );
     if uses_mm_naming {
-        MappedGemma4Model::from_mmap_mm(config, &mmaped)
+        MappedModel::from_mmap_mm(config, &mmaped)
     } else {
-        MappedGemma4Model::from_mmap(config, &mmaped)
+        MappedModel::from_mmap(config, &mmaped)
     }
 }
 
@@ -7098,7 +7092,7 @@ pub fn load_gemma4_model_mmap(
 ///
 /// It implements the simple LLaMA stack (no sandwich norms, no Q/K/V norm,
 /// no PLE, no shared KV, dense FFN). Everything else keeps the f32 path.
-fn quant_path_supported(config: &Gemma4Config) -> bool {
+fn quant_path_supported(config: &ModelConfig) -> bool {
     !config.sandwich_post_attn_norm
         && !config.qk_norm
         && !config.v_norm
@@ -7134,11 +7128,11 @@ fn gguf_quant_tensor(
 ///
 /// The file is mmap'd once; every matrix is a [`QuantTensor`] view into it.
 /// Only the small norm vectors are decompressed to f32.
-fn load_gemma4_model_gguf_quant(
+fn load_gguf_model_quant(
     path: &std::path::Path,
     gguf: &crate::model::gguf::GgufFile,
-    config: Gemma4Config,
-) -> Result<MappedGemma4Model, String> {
+    config: ModelConfig,
+) -> Result<MappedModel, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open GGUF: {}", e))?;
     // SAFETY: the file is immutable for the lifetime of the mapping; the
     // mapping is kept alive by every QuantTensor (Arc<Mmap>).
@@ -7193,8 +7187,8 @@ fn load_gemma4_model_gguf_quant(
             .and_then(|v| v.first().copied())
             .unwrap_or(1.0f32);
 
-        layers.push(Gemma4LayerWeights {
-            attn: Gemma4AttnWeights {
+        layers.push(LayerWeights {
+            attn: AttnWeights {
                 q_proj: Vec::new(),
                 k_proj: Vec::new(),
                 v_proj: Vec::new(),
@@ -7207,7 +7201,7 @@ fn load_gemma4_model_gguf_quant(
                 q_dim: layer_q_dim,
                 kv_dim: layer_kv_dim,
             },
-            ffn: Gemma4FfnWeights::Dense {
+            ffn: FfnWeights::Dense {
                 gate_proj: Vec::new(),
                 up_proj: Vec::new(),
                 down_proj: Vec::new(),
@@ -7240,7 +7234,7 @@ fn load_gemma4_model_gguf_quant(
         "Using mmap'd quantised weights (no f32 materialisation)"
     );
 
-    Ok(MappedGemma4Model {
+    Ok(MappedModel {
         config,
         embed_tokens: Vec::new(),
         layers,
@@ -7263,10 +7257,7 @@ fn load_gemma4_model_gguf_quant(
 /// By default quantised projection weights are memory-mapped and consumed
 /// directly (see [`crate::model::quant_gemv`]). Set `FERRISRES_F32_WEIGHTS=1`
 /// to force the legacy full dequantisation to f32.
-pub fn load_gemma4_model_gguf(
-    path: &std::path::Path,
-    config: Gemma4Config,
-) -> Result<MappedGemma4Model, String> {
+pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<MappedModel, String> {
     let gguf =
         crate::model::gguf::load_gguf(path).map_err(|e| format!("Failed to load GGUF: {:?}", e))?;
 
@@ -7293,7 +7284,7 @@ pub fn load_gemma4_model_gguf(
 
     let force_f32 = std::env::var("FERRISRES_F32_WEIGHTS").as_deref() == Ok("1");
     if !force_f32 && quant_path_supported(&config) {
-        match load_gemma4_model_gguf_quant(path, &gguf, config.clone()) {
+        match load_gguf_model_quant(path, &gguf, config.clone()) {
             Ok(model) => return Ok(model),
             Err(e) => tracing::warn!(
                 event = "gguf_quant_fallback",
@@ -7327,7 +7318,7 @@ pub fn load_gemma4_model_gguf(
     let fake_weights = RawWeights {
         tensors: raw_tensors,
     };
-    MappedGemma4Model::from_raw_weights(config, fake_weights)
+    MappedModel::from_raw_weights(config, fake_weights)
 }
 
 /// Simple wrapper around a HashMap for weight loading.
@@ -7347,11 +7338,11 @@ impl RawWeights {
 
 use std::collections::HashMap;
 
-impl MappedGemma4Model {
+impl MappedModel {
     /// Build model from a raw weight map (used by GGUF and LLaMA loaders).
     /// Infers per-layer dimensions from actual tensor shapes so it works
     /// correctly with any Gemma 4 variant (mixed sliding/full attention).
-    pub fn from_raw_weights(config: Gemma4Config, mut weights: RawWeights) -> Result<Self, String> {
+    pub fn from_raw_weights(config: ModelConfig, mut weights: RawWeights) -> Result<Self, String> {
         let mut get = |name: &str| -> Option<Vec<f32>> { weights.take(name) };
 
         let hd = config.hidden_dim;
@@ -7464,7 +7455,7 @@ impl MappedGemma4Model {
             let v = transpose(&v, layer_kv_dim, hd);
             let o = transpose(&o, hd, layer_q_dim);
 
-            let attn = Gemma4AttnWeights {
+            let attn = AttnWeights {
                 q_proj: q,
                 k_proj: k,
                 v_proj: v,
@@ -7526,7 +7517,7 @@ impl MappedGemma4Model {
                     expert_downs.push(d);
                 }
 
-                Gemma4FfnWeights::Moe {
+                FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
@@ -7546,7 +7537,7 @@ impl MappedGemma4Model {
                 let up = transpose(&up_raw, layer_inter_dim, hd);
                 let down = transpose(&down_raw, hd, layer_inter_dim);
 
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj: gate,
                     up_proj: up,
                     down_proj: down,
@@ -7620,7 +7611,7 @@ impl MappedGemma4Model {
                 None
             };
 
-            layers.push(Gemma4LayerWeights {
+            layers.push(LayerWeights {
                 attn,
                 ffn,
                 pre_ffn_norm,
@@ -7674,7 +7665,7 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    pub(crate) fn tiny_llama_teacher() -> Gemma4Teacher {
+    pub(crate) fn tiny_llama_teacher() -> ModelTeacher {
         let hidden_dim = 32;
         let num_layers = 2;
         let num_heads = 4;
@@ -7684,7 +7675,7 @@ pub(crate) mod test_support {
         let kv_dim = num_kv_heads * head_dim;
         let intermediate_dim = 64;
         let vocab_size = 128;
-        let config = Gemma4Config {
+        let config = ModelConfig {
             hidden_dim,
             num_layers,
             num_heads,
@@ -7715,8 +7706,8 @@ pub(crate) mod test_support {
         };
 
         let layers = (0..num_layers)
-            .map(|idx| Gemma4LayerWeights {
-                attn: Gemma4AttnWeights {
+            .map(|idx| LayerWeights {
+                attn: AttnWeights {
                     q_proj: init(hidden_dim * q_dim, idx as f32),
                     k_proj: init(hidden_dim * kv_dim, idx as f32 + 1.0),
                     v_proj: init(hidden_dim * kv_dim, idx as f32 + 2.0),
@@ -7729,7 +7720,7 @@ pub(crate) mod test_support {
                     q_dim,
                     kv_dim,
                 },
-                ffn: Gemma4FfnWeights::Dense {
+                ffn: FfnWeights::Dense {
                     gate_proj: init(hidden_dim * intermediate_dim, idx as f32 + 4.0),
                     up_proj: init(hidden_dim * intermediate_dim, idx as f32 + 5.0),
                     down_proj: init(intermediate_dim * hidden_dim, idx as f32 + 6.0),
@@ -7746,7 +7737,7 @@ pub(crate) mod test_support {
             })
             .collect();
 
-        let model = MappedGemma4Model {
+        let model = MappedModel {
             config,
             embed_tokens: init(vocab_size * hidden_dim, 7.0),
             layers,
@@ -7758,7 +7749,7 @@ pub(crate) mod test_support {
             embed_tokens_per_layer: None,
             lora_sidecar: None,
         };
-        Gemma4Teacher::new(model)
+        ModelTeacher::new(model)
     }
 }
 
@@ -7862,7 +7853,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_e2b_config() {
-        let config = Gemma4Config::gemma4_e2b();
+        let config = ModelConfig::gemma4_e2b();
         // Verified against google/gemma-4-e2b-it config.json
         assert_eq!(config.hidden_dim, 1536);
         assert_eq!(config.num_layers, 35);
@@ -7880,7 +7871,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_e4b_config() {
-        let config = Gemma4Config::gemma4_e4b();
+        let config = ModelConfig::gemma4_e4b();
         // Verified against google/gemma-4-e4b-it config.json
         assert_eq!(config.hidden_dim, 2560);
         assert_eq!(config.num_layers, 42);
@@ -7897,7 +7888,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_26b_a4b_config() {
-        let config = Gemma4Config::gemma4_26b_a4b();
+        let config = ModelConfig::gemma4_26b_a4b();
         // Verified against google/gemma-4-26b-a4b-it config.json
         assert_eq!(config.hidden_dim, 2816);
         assert_eq!(config.num_layers, 30);
@@ -7915,7 +7906,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_31b_config() {
-        let config = Gemma4Config::gemma4_31b();
+        let config = ModelConfig::gemma4_31b();
         // Verified against google/gemma-4-31b-it config.json
         assert_eq!(config.hidden_dim, 5376);
         assert_eq!(config.num_layers, 60);
@@ -7936,7 +7927,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_e2b_to_block_attnres() {
-        let gemma = Gemma4Config::gemma4_e2b();
+        let gemma = ModelConfig::gemma4_e2b();
         let bar = gemma.to_block_attnres_config();
         assert_eq!(bar.hidden_dim, 1536);
         assert_eq!(bar.num_experts, 1);
@@ -7945,7 +7936,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_e4b_to_block_attnres() {
-        let gemma = Gemma4Config::gemma4_e4b();
+        let gemma = ModelConfig::gemma4_e4b();
         let bar = gemma.to_block_attnres_config();
         assert_eq!(bar.hidden_dim, 2560);
         assert!(!bar.use_moe); // Dense (E4B is NOT MoE)
@@ -7953,8 +7944,8 @@ mod tests {
 
     #[test]
     fn test_e2b_weight_mapper() {
-        let config = Gemma4Config::gemma4_e2b();
-        let mapper = Gemma4WeightMapper::new(config);
+        let config = ModelConfig::gemma4_e2b();
+        let mapper = WeightMapper::new(config);
         let hd = 1536;
         let q_heads = 8;
         let kv_heads = 1;
@@ -7970,8 +7961,8 @@ mod tests {
 
     #[test]
     fn test_e2b_block_summary_creation() {
-        let config = Gemma4Config::gemma4_e2b();
-        let mapper = Gemma4WeightMapper::new(config);
+        let config = ModelConfig::gemma4_e2b();
+        let mapper = WeightMapper::new(config);
         let _summaries = mapper.create_block_summary_layers();
         // E2B has Block Summary injection at full_attention layers
         let bs = BlockSummaryLayer::new_identity(1536, 512);
@@ -7982,11 +7973,11 @@ mod tests {
     #[test]
     fn test_e4b_moe_weight_mapping() {
         // E4B is dense on HuggingFace, but test MoE mapping with synthetic config
-        let mut config = Gemma4Config::gemma4_e4b();
+        let mut config = ModelConfig::gemma4_e4b();
         config.num_experts = 4;
         config.hidden_dim = 64;
         config.intermediate_dim = 128;
-        let mapper = Gemma4WeightMapper::new(config);
+        let mapper = WeightMapper::new(config);
         let hd = 64;
         let id = 128;
         let ne = 4;
@@ -8073,7 +8064,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_12b_config() {
-        let config = Gemma4Config::gemma4_12b();
+        let config = ModelConfig::gemma4_12b();
         // UNVERIFIED: placeholder config
         assert_eq!(config.hidden_dim, 4096);
         assert_eq!(config.num_layers, 48);
@@ -8085,15 +8076,15 @@ mod tests {
 
     #[test]
     fn test_gemma4_27b_config() {
-        let config = Gemma4Config::gemma4_27b();
+        let config = ModelConfig::gemma4_27b();
         // UNVERIFIED: placeholder config
         assert_eq!(config.hidden_dim, 4608);
         assert_eq!(config.num_layers, 60);
     }
 
     #[test]
-    fn test_gemma4_to_block_attnres_config() {
-        let gemma = Gemma4Config::gemma4_12b();
+    fn test_mapped_model_to_block_attnres_config() {
+        let gemma = ModelConfig::gemma4_12b();
         let bar_config = gemma.to_block_attnres_config();
         assert_eq!(bar_config.hidden_dim, 4096);
         assert_eq!(bar_config.num_experts, 128);
@@ -8103,7 +8094,7 @@ mod tests {
 
     #[test]
     fn test_gemma4_injection_points() {
-        let config = Gemma4Config::gemma4_12b();
+        let config = ModelConfig::gemma4_12b();
         let points = config.block_summary_injection_points();
         assert!(!points.is_empty());
         // Should be every other layer starting from 1
@@ -8113,8 +8104,8 @@ mod tests {
 
     #[test]
     fn test_weight_mapper_attention() {
-        let config = Gemma4Config::gemma4_12b();
-        let mapper = Gemma4WeightMapper::new(config);
+        let config = ModelConfig::gemma4_12b();
+        let mapper = WeightMapper::new(config);
         let q = vec![0.1f32; 4096 * 4096];
         let k = vec![0.1f32; 4096 * 4096];
         let v = vec![0.1f32; 4096 * 4096];
@@ -8128,11 +8119,11 @@ mod tests {
     #[test]
     fn test_weight_mapper_moe() {
         // Custom small config for test
-        let mut config = Gemma4Config::gemma4_e4b();
+        let mut config = ModelConfig::gemma4_e4b();
         config.num_experts = 4;
         config.intermediate_dim = 128;
         config.hidden_dim = 64;
-        let mapper = Gemma4WeightMapper::new(config);
+        let mapper = WeightMapper::new(config);
         let hd = 64;
         let id = 128;
         let ne = 4;
@@ -8149,8 +8140,8 @@ mod tests {
 
     #[test]
     fn test_weight_mapper_block_summary() {
-        let config = Gemma4Config::gemma4_12b();
-        let mapper = Gemma4WeightMapper::new(config);
+        let config = ModelConfig::gemma4_12b();
+        let mapper = WeightMapper::new(config);
         let summaries = mapper.create_block_summary_layers();
         assert!(!summaries.is_empty());
         for s in &summaries {
@@ -8327,7 +8318,7 @@ mod tests {
 
     #[test]
     fn test_mapped_gemma4_attn_weights() {
-        let aw = Gemma4AttnWeights {
+        let aw = AttnWeights {
             q_proj: vec![0.1; 64],
             k_proj: vec![0.1; 64],
             v_proj: vec![0.1; 64],
@@ -8528,8 +8519,8 @@ mod tests {
     }
 
     /// Create a tiny synthetic Gemma model config for smoke testing.
-    fn tiny_gemma_config() -> Gemma4Config {
-        Gemma4Config {
+    fn tiny_gemma_config() -> ModelConfig {
+        ModelConfig {
             hidden_dim: 32,
             num_layers: 2,
             num_heads: 4,
@@ -8561,7 +8552,7 @@ mod tests {
     }
 
     /// Build all tensors for a tiny synthetic model.
-    fn build_tiny_model_tensors(config: &Gemma4Config) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+    fn build_tiny_model_tensors(config: &ModelConfig) -> Vec<(String, Vec<usize>, Vec<f32>)> {
         let hd = config.hidden_dim;
         let vs = config.vocab_size;
         let id = config.intermediate_dim;
@@ -8681,12 +8672,8 @@ mod tests {
         write_synthetic_safetensors(&path, &flat).unwrap();
 
         // Load through the full pipeline
-        let result = load_gemma4_model(&path, config.clone());
-        assert!(
-            result.is_ok(),
-            "load_gemma4_model failed: {:?}",
-            result.err()
-        );
+        let result = load_model(&path, config.clone());
+        assert!(result.is_ok(), "load_model failed: {:?}", result.err());
         let model = result.unwrap();
         assert_eq!(model.layers.len(), 2);
         assert_eq!(
@@ -8711,8 +8698,8 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let model = load_gemma4_model(&path, config.clone()).unwrap();
-        let teacher = Gemma4Teacher::new(model);
+        let model = load_model(&path, config.clone()).unwrap();
+        let teacher = ModelTeacher::new(model);
 
         // Forward pass with 4 tokens
         let token_ids: &[u32] = &[1, 2, 3, 4];
@@ -8734,7 +8721,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    fn tiny_llama_config() -> Gemma4Config {
+    fn tiny_llama_config() -> ModelConfig {
         let mut c = tiny_gemma_config();
         c.embedding_scale = 1.0;
         c.sandwich_post_attn_norm = false;
@@ -8816,15 +8803,15 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let model = load_gemma4_model(&path, llama_cfg.clone()).unwrap();
-        let teacher = Gemma4Teacher::new(model);
+        let model = load_model(&path, llama_cfg.clone()).unwrap();
+        let teacher = ModelTeacher::new(model);
         let logits = teacher.forward(&[1, 2, 3, 4]);
         assert_eq!(logits.len(), 4 * llama_cfg.vocab_size);
         assert!(logits.iter().all(|l| l.is_finite()));
 
         // The architecture switches must change the computation.
-        let model_g = load_gemma4_model(&path, gemma_cfg.clone()).unwrap();
-        let teacher_g = Gemma4Teacher::new(model_g);
+        let model_g = load_model(&path, gemma_cfg.clone()).unwrap();
+        let teacher_g = ModelTeacher::new(model_g);
         let logits_g = teacher_g.forward(&[1, 2, 3, 4]);
         let max_delta = logits
             .iter()
@@ -8853,7 +8840,7 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let teacher = Gemma4Teacher::new(load_gemma4_model(&path, config.clone()).unwrap());
+        let teacher = ModelTeacher::new(load_model(&path, config.clone()).unwrap());
         assert!(teacher.supports_kv_cache());
 
         let full = teacher.forward(&[1, 2, 3, 4]);
@@ -8920,8 +8907,8 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let model_f32 = load_gemma4_model(&path, config.clone()).unwrap();
-        let teacher_f32 = Gemma4Teacher::new(model_f32.clone());
+        let model_f32 = load_model(&path, config.clone()).unwrap();
+        let teacher_f32 = ModelTeacher::new(model_f32.clone());
 
         let mut model_q = model_f32.clone();
         let hd = config.hidden_dim;
@@ -8930,7 +8917,7 @@ mod tests {
         for layer in &model_f32.layers {
             let attn = &layer.attn;
             let (gate, up, down) = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -8952,7 +8939,7 @@ mod tests {
             lm_head: f16_from_matmul(&model_f32.lm_head, vs, hd),
             layers: qlayers,
         });
-        let teacher_q = Gemma4Teacher::new(model_q);
+        let teacher_q = ModelTeacher::new(model_q);
 
         // Full-prefix forward (all positions) matches within f16 round-off.
         let full_f = teacher_f32.forward(&[1, 2, 3, 4]);
@@ -9056,14 +9043,14 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let model_f32 = load_gemma4_model(&path, config.clone()).unwrap();
+        let model_f32 = load_model(&path, config.clone()).unwrap();
         let hd = config.hidden_dim;
         let vs = config.vocab_size;
         let mut qlayers = Vec::new();
         for layer in &model_f32.layers {
             let attn = &layer.attn;
             let (gate, up, down) = match &layer.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
@@ -9101,7 +9088,7 @@ mod tests {
         });
 
         let tokens = [1u32, 2, 3, 4];
-        let base = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        let base = ModelTeacher::new(model_q.clone()).forward(&tokens);
 
         // Identity adapter: rank 2, A arbitrary, B = 0.
         let q_dim = config.num_heads * config.head_dim;
@@ -9111,7 +9098,7 @@ mod tests {
         let identity = lora_bin_one(0, "q_proj", rank, hd as u32, q_dim as u32, 1.0, &a, &b0);
         model_q.attach_lora_sidecar(LoraSidecar::from_bytes(&identity).unwrap());
         assert!(model_q.lora_enabled());
-        let identity_logits = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        let identity_logits = ModelTeacher::new(model_q.clone()).forward(&tokens);
         let max_delta = base
             .iter()
             .zip(identity_logits.iter())
@@ -9129,7 +9116,7 @@ mod tests {
             .collect();
         let non_zero = lora_bin_one(0, "q_proj", rank, hd as u32, q_dim as u32, 1.0, &a, &b1);
         model_q.attach_lora_sidecar(LoraSidecar::from_bytes(&non_zero).unwrap());
-        let changed = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        let changed = ModelTeacher::new(model_q.clone()).forward(&tokens);
         let max_change = base
             .iter()
             .zip(changed.iter())
@@ -9139,7 +9126,7 @@ mod tests {
 
         // Disable: the base forward must be bit-identical to before the trial.
         assert!(model_q.set_lora_enabled(false));
-        let after = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        let after = ModelTeacher::new(model_q.clone()).forward(&tokens);
         assert_eq!(base, after, "base logits changed after disabling sidecar");
 
         let _ = std::fs::remove_file(&path);
@@ -9171,12 +9158,11 @@ mod tests {
             prompt.remove(0);
         }
         let model =
-            load_gemma4_model_gguf(std::path::Path::new(&gguf), Gemma4Config::minicpm5_1b())
-                .unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
         // The GGUF loader must select interleaved (permuted) RoPE for `llama`.
         assert!(model.config.rope_interleaved);
 
-        let teacher = Gemma4Teacher::new(model);
+        let teacher = ModelTeacher::new(model);
         let logits = teacher.forward(&prompt);
         let vs = teacher.model().config.vocab_size;
         let last = &logits[(prompt.len() - 1) * vs..prompt.len() * vs];
@@ -9208,13 +9194,13 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let model = load_gemma4_model(&path, config.clone()).unwrap();
+        let model = load_model(&path, config.clone()).unwrap();
         let block_summaries = vec![BlockSummaryLayer::new_identity(
             config.hidden_dim,
             config.sliding_window,
         )];
         let distill_config = DistillationConfig::default();
-        let student = Gemma4Student::new(model, block_summaries, distill_config);
+        let student = DistilledStudent::new(model, block_summaries, distill_config);
 
         let token_ids: &[u32] = &[1, 2, 3, 4];
         let logits = student.forward(token_ids);
@@ -9243,10 +9229,10 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let model1 = load_gemma4_model(&path, config.clone()).unwrap();
-        let teacher = Gemma4Teacher::new(model1);
+        let model1 = load_model(&path, config.clone()).unwrap();
+        let teacher = ModelTeacher::new(model1);
 
-        let model2 = load_gemma4_model(&path, config.clone()).unwrap();
+        let model2 = load_model(&path, config.clone()).unwrap();
         let block_summaries = vec![BlockSummaryLayer::new_identity(
             config.hidden_dim,
             config.sliding_window,
@@ -9255,7 +9241,7 @@ mod tests {
         distill_config.num_steps = 3; // Just 3 steps for smoke test
         distill_config.learning_rate = 0.01;
 
-        let mut student = Gemma4Student::new(model2, block_summaries, distill_config.clone());
+        let mut student = DistilledStudent::new(model2, block_summaries, distill_config.clone());
 
         // Use synthetic token IDs
         let token_ids: Vec<u32> = (0..32).collect();
@@ -9283,7 +9269,7 @@ mod tests {
     fn llama3_presets_use_llama3_rope_theta() {
         // Llama 3.x uses a 500000 RoPE base for every layer; the old 10000
         // preset silently truncated long-context positions.
-        for cfg in [Gemma4Config::llama3_8b(), Gemma4Config::llama3_70b()] {
+        for cfg in [ModelConfig::llama3_8b(), ModelConfig::llama3_70b()] {
             assert_eq!(cfg.rope_theta_sliding, 500_000.0);
             assert_eq!(cfg.rope_theta_full, 500_000.0);
             assert_eq!(cfg.layer_rope_theta(0), 500_000.0);
@@ -9303,7 +9289,7 @@ mod tests {
             .collect();
         write_synthetic_safetensors(&path, &flat).unwrap();
 
-        let teacher = Gemma4Teacher::new(load_gemma4_model(&path, config.clone()).unwrap());
+        let teacher = ModelTeacher::new(load_model(&path, config.clone()).unwrap());
         let mut cache = teacher.new_kv_cache(4);
         assert!(teacher.forward_cached(&[], &mut cache).is_empty());
         assert_eq!(cache.len, 0);

@@ -4,8 +4,8 @@
 //! Memory: ~seq × hidden_dim × 2 per layer for norms + expert intermediates.
 
 use crate::model::cpu_block_attn_res::{CpuBlockAttnResModel, ExpertActivation, LayerActivations};
-use crate::model::gemma_mapper;
-use crate::model::gemma_mapper::{apply_rope, apply_rope_gqa};
+use crate::model::model_mapper;
+use crate::model::model_mapper::{apply_rope, apply_rope_gqa};
 
 /// Output of the training forward pass — logits + everything needed for backward.
 pub struct TrainForwardOutput {
@@ -121,7 +121,7 @@ impl CpuBlockAttnResModel {
                     }
                 }
             }
-            q = gemma_mapper::per_head_rms_norm(&q, layer.q_norm.weight(), seq, nh, head_d);
+            q = model_mapper::per_head_rms_norm(&q, layer.q_norm.weight(), seq, nh, head_d);
             apply_rope(
                 &mut q,
                 seq,
@@ -152,14 +152,14 @@ impl CpuBlockAttnResModel {
                             }
                         }
                     }
-                    k = gemma_mapper::per_head_rms_norm(
+                    k = model_mapper::per_head_rms_norm(
                         &k,
                         layer.k_norm.weight(),
                         seq,
                         nkv,
                         head_d,
                     );
-                    let v = gemma_mapper::per_head_rms_norm_no_scale(&v_raw, seq, nkv, head_d);
+                    let v = model_mapper::per_head_rms_norm_no_scale(&v_raw, seq, nkv, head_d);
                     apply_rope_gqa(
                         &mut k,
                         seq,
@@ -202,7 +202,7 @@ impl CpuBlockAttnResModel {
                 let ne = moe.num_experts;
                 let tk = moe.top_k;
                 let gate_logits =
-                    gemma_mapper::matmul(&pre_ffn_normed, &moe.gate_weights, seq, hd, ne);
+                    model_mapper::matmul(&pre_ffn_normed, &moe.gate_weights, seq, hd, ne);
                 let (selected, weights, gate_probs) =
                     moe.top_k_select_with_probs(&gate_logits, seq);
 
@@ -271,7 +271,7 @@ impl CpuBlockAttnResModel {
                     let gate_out = gate.forward(&hidden, seq);
                     let gate_gelu: Vec<f32> = gate_out
                         .iter()
-                        .map(|&x| gemma_mapper::gelu_tanh(x))
+                        .map(|&x| model_mapper::gelu_tanh(x))
                         .collect();
                     let mut gated = vec![0.0f32; seq * ple_dim];
                     for i in 0..seq * ple_dim {
@@ -325,9 +325,9 @@ impl CpuBlockAttnResModel {
         }
 
         // 4. Final norm + LM head
-        hidden = gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        hidden = model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let final_hidden = hidden.clone();
-        let mut logits = gemma_mapper::matmul(&hidden, &self.lm_head, seq, hd, vs);
+        let mut logits = model_mapper::matmul(&hidden, &self.lm_head, seq, hd, vs);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;

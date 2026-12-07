@@ -27,7 +27,7 @@ the skip line is absent.
 
 ## Also fixed (commit `7d8ede0`, and the attention change beside it)
 
-- `gemma_mapper::dispatch_backward` dispatched `nq + bs` threads for a shader
+- `model_mapper::dispatch_backward` dispatched `nq + bs` threads for a shader
   covering `(nq + bs) * hd` elements — **1/768 of every gradient row** was
   written. Now folded over a 2D grid.
 - `optimizer_scale` dispatched 98,304 groups in one dimension at 32k × 768, over

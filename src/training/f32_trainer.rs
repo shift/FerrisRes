@@ -686,7 +686,7 @@ impl F32Model {
         for t in 0..seq {
             let pos = t as f64;
             for i in 0..half {
-                // Same convention as model::gemma_mapper::apply_rope.
+                // Same convention as model::model_mapper::apply_rope.
                 let freq = 1.0
                     / (self.config.rope_theta as f64)
                         .powf((2 * i) as f64 / self.config.head_dim as f64);
@@ -3460,7 +3460,7 @@ mod tests {
         );
     }
 
-    /// Reference RMSNorm with the same formula as `gemma_mapper::rms_norm`,
+    /// Reference RMSNorm with the same formula as `model_mapper::rms_norm`,
     /// written independently so the score test does not reuse the code under
     /// test.
     fn ref_rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {

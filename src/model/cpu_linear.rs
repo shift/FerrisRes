@@ -276,7 +276,7 @@ impl CpuRmsNorm {
     }
 
     pub fn forward(&self, input: &[f32]) -> Vec<f32> {
-        crate::model::gemma_mapper::rms_norm(input, &self.weight, self.hidden_dim, self.eps)
+        crate::model::model_mapper::rms_norm(input, &self.weight, self.hidden_dim, self.eps)
     }
 
     /// RMS norm for a single token (avoids unnecessary allocation).

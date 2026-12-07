@@ -1,8 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp};
-use ferrisres::model::gemma_mapper::{
-    self, load_gemma4_model_gguf, load_gemma4_model_mmap, DistillationCheckpoint, Gemma4Config,
-    Gemma4Teacher,
+use ferrisres::model::model_mapper::{
+    self, load_gguf_model, load_mmap_model, DistillationCheckpoint, ModelConfig, ModelTeacher,
 };
 use ferrisres::model::tokenizer::HfTokenizer;
 use ferrisres::training::dataset::{load_dataset_with, ChatTemplate, DataFormat, DatasetOptions};
@@ -2088,7 +2087,7 @@ async fn cmd_infer(
 
         let gemma_config = if let Some(ref cp) = config_path {
             info!(event = "loading_config", "Loading config from {}", cp);
-            gemma_mapper::Gemma4Config::from_config_file(std::path::Path::new(cp))
+            model_mapper::ModelConfig::from_config_file(std::path::Path::new(cp))
                 .map_err(|e| anyhow::anyhow!("Config load failed: {}", e))?
         } else {
             resolve_model_config(&config_name)?
@@ -2097,14 +2096,14 @@ async fn cmd_infer(
         let loaded_model = match model_format.as_str() {
             "gguf" => {
                 info!(event = "loading_gguf", path = %model_path.display(), "Loading GGUF model");
-                gemma_mapper::load_gemma4_model_gguf(model_path, gemma_config)
+                model_mapper::load_gguf_model(model_path, gemma_config)
                     .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
             }
             "safetensors" => {
                 info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
                 let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(model_path)
                     .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
-                gemma_mapper::MappedGemma4Model::from_mmap(gemma_config, &mmaped)
+                model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
                     .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
             }
             other => anyhow::bail!(
@@ -2130,7 +2129,7 @@ async fn cmd_infer(
             );
 
             let mut student_model =
-                ferrisres::model::cpu_block_attn_res::gemma4_to_block_attnres(&loaded_model);
+                ferrisres::model::cpu_block_attn_res::mapped_model_to_block_attnres(&loaded_model);
             info!(
                 event = "student_created",
                 layers = student_model.layers.len(),
@@ -2341,7 +2340,7 @@ async fn cmd_infer(
         // Standard teacher inference path
         // ========================================================================
         // Wrap in teacher for forward() access
-        let teacher = Gemma4Teacher::new(loaded_model);
+        let teacher = ModelTeacher::new(loaded_model);
 
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
@@ -2349,7 +2348,7 @@ async fn cmd_infer(
         // Prefix reuse on the dense-LLaMA GGUF path. Only this stack has the
         // incremental `forward_cached`; sandwich/PLE/shared-KV/MoE keep the
         // full-recompute path and the old warning.
-        let mut gemma_prefix_session = if prefix_cache.is_some() {
+        let mut prefix_session = if prefix_cache.is_some() {
             if teacher.supports_kv_cache() {
                 let mut artifacts: Vec<std::path::PathBuf> = vec![model_path.to_path_buf()];
                 if let Some(ref cp) = config_path {
@@ -2395,7 +2394,7 @@ async fn cmd_infer(
             },
             None,
             &stop_token_sequences,
-            gemma_prefix_session.as_mut(),
+            prefix_session.as_mut(),
             tool_system,
             canonical_tool_defs.as_deref(),
             &*encode_text,
@@ -2933,65 +2932,65 @@ async fn cmd_benchmark(
     Ok(())
 }
 
-/// Resolve a model config name to a Gemma4Config.
-fn resolve_model_config(config_name: &str) -> anyhow::Result<gemma_mapper::Gemma4Config> {
-    use ferrisres::model::gemma_mapper::Gemma4Config;
+/// Resolve a model config name to a ModelConfig.
+fn resolve_model_config(config_name: &str) -> anyhow::Result<model_mapper::ModelConfig> {
+    use ferrisres::model::model_mapper::ModelConfig;
     match config_name {
         "e2b" => {
             info!(event = "model_config_selected", config = "e2b", "Using Gemma 4 E2B config");
-            Ok(Gemma4Config::gemma4_e2b())
+            Ok(ModelConfig::gemma4_e2b())
         }
         "e4b" => {
             info!(event = "model_config_selected", config = "e4b", "Using Gemma 4 E4B config");
-            Ok(Gemma4Config::gemma4_e4b())
+            Ok(ModelConfig::gemma4_e4b())
         }
         "12b" => {
             info!(event = "model_config_selected", config = "12b", "Using Gemma 4 12B config");
-            Ok(Gemma4Config::gemma4_12b())
+            Ok(ModelConfig::gemma4_12b())
         }
         "27b" => {
             info!(event = "model_config_selected", config = "27b", "Using Gemma 4 27B config");
-            Ok(Gemma4Config::gemma4_27b())
+            Ok(ModelConfig::gemma4_27b())
         }
         "27b-mm" => {
             info!(event = "model_config_selected", config = "27b-mm", "Using Gemma 4 27B Multimodal config");
-            Ok(Gemma4Config::gemma4_27b_mm())
+            Ok(ModelConfig::gemma4_27b_mm())
         }
         "26b-a4b" => {
             info!(event = "model_config_selected", config = "26b-a4b", "Using Gemma 4 26B A4B config");
-            Ok(Gemma4Config::gemma4_26b_a4b())
+            Ok(ModelConfig::gemma4_26b_a4b())
         }
         "31b" => {
             info!(event = "model_config_selected", config = "31b", "Using Gemma 4 31B config");
-            Ok(Gemma4Config::gemma4_31b())
+            Ok(ModelConfig::gemma4_31b())
         }
         "llama3-8b" => {
             info!(event = "model_config_selected", config = "llama3-8b", "Using LLaMA 3.1 8B config");
-            Ok(Gemma4Config::llama3_8b())
+            Ok(ModelConfig::llama3_8b())
         }
         "llama3-70b" => {
             info!(event = "model_config_selected", config = "llama3-70b", "Using LLaMA 3.1 70B config");
-            Ok(Gemma4Config::llama3_70b())
+            Ok(ModelConfig::llama3_70b())
         }
         "mistral-7b" => {
             info!(event = "model_config_selected", config = "mistral-7b", "Using Mistral 7B config");
-            Ok(Gemma4Config::mistral_7b())
+            Ok(ModelConfig::mistral_7b())
         }
         "mixtral-8x7b" => {
             info!(event = "model_config_selected", config = "mixtral-8x7b", "Using Mixtral 8x7B config");
-            Ok(Gemma4Config::mixtral_8x7b())
+            Ok(ModelConfig::mixtral_8x7b())
         }
         "phi3-mini" => {
             info!(event = "model_config_selected", config = "phi3-mini", "Using Phi-3 Mini config");
-            Ok(Gemma4Config::phi3_mini())
+            Ok(ModelConfig::phi3_mini())
         }
         "qwen2-7b" => {
             info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config");
-            Ok(Gemma4Config::qwen2_7b())
+            Ok(ModelConfig::qwen2_7b())
         }
         "minicpm5-1b" => {
             info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config");
-            Ok(Gemma4Config::minicpm5_1b())
+            Ok(ModelConfig::minicpm5_1b())
         }
         other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
     }
@@ -3025,33 +3024,33 @@ async fn cmd_distill(
 
     // Parse config
     let config = match config_name.as_str() {
-        "e2b" => { info!(event = "model_config_selected", config = "e2b", "Using Gemma 4 E2B config (dense, ~4 GB)"); Gemma4Config::gemma4_e2b() }
+        "e2b" => { info!(event = "model_config_selected", config = "e2b", "Using Gemma 4 E2B config (dense, ~4 GB)"); ModelConfig::gemma4_e2b() }
 
-        "e4b" => { info!(event = "model_config_selected", config = "e4b", "Using Gemma 4 E4B config (MoE-16, ~8 GB)"); Gemma4Config::gemma4_e4b() }
+        "e4b" => { info!(event = "model_config_selected", config = "e4b", "Using Gemma 4 E4B config (MoE-16, ~8 GB)"); ModelConfig::gemma4_e4b() }
 
-        "12b" => { info!(event = "model_config_selected", config = "12b", "Using Gemma 4 12B config (MoE-128, ~24 GB)"); Gemma4Config::gemma4_12b() }
+        "12b" => { info!(event = "model_config_selected", config = "12b", "Using Gemma 4 12B config (MoE-128, ~24 GB)"); ModelConfig::gemma4_12b() }
 
-        "27b" => { info!(event = "model_config_selected", config = "27b", "Using Gemma 4 27B config (MoE-128, ~54 GB)"); Gemma4Config::gemma4_27b() }
+        "27b" => { info!(event = "model_config_selected", config = "27b", "Using Gemma 4 27B config (MoE-128, ~54 GB)"); ModelConfig::gemma4_27b() }
 
-        "27b-mm" => { info!(event = "model_config_selected", config = "27b-mm", "Using Gemma 4 27B Multimodal IT config (dense, 35 layers, ~10 GB)"); Gemma4Config::gemma4_27b_mm() }
+        "27b-mm" => { info!(event = "model_config_selected", config = "27b-mm", "Using Gemma 4 27B Multimodal IT config (dense, 35 layers, ~10 GB)"); ModelConfig::gemma4_27b_mm() }
 
-        "26b-a4b" => { info!(event = "model_config_selected", config = "26b-a4b", "Using Gemma 4 26B A4B config (MoE-128, 30 layers)"); Gemma4Config::gemma4_26b_a4b() }
+        "26b-a4b" => { info!(event = "model_config_selected", config = "26b-a4b", "Using Gemma 4 26B A4B config (MoE-128, 30 layers)"); ModelConfig::gemma4_26b_a4b() }
 
-        "31b" => { info!(event = "model_config_selected", config = "31b", "Using Gemma 4 31B config (dense, 60 layers, ~62 GB)"); Gemma4Config::gemma4_31b() }
+        "31b" => { info!(event = "model_config_selected", config = "31b", "Using Gemma 4 31B config (dense, 60 layers, ~62 GB)"); ModelConfig::gemma4_31b() }
 
-        "llama3-8b" => { info!(event = "model_config_selected", config = "llama3-8b", "Using LLaMA 3.1 8B config"); Gemma4Config::llama3_8b() }
+        "llama3-8b" => { info!(event = "model_config_selected", config = "llama3-8b", "Using LLaMA 3.1 8B config"); ModelConfig::llama3_8b() }
 
-        "llama3-70b" => { info!(event = "model_config_selected", config = "llama3-70b", "Using LLaMA 3.1 70B config"); Gemma4Config::llama3_70b() }
+        "llama3-70b" => { info!(event = "model_config_selected", config = "llama3-70b", "Using LLaMA 3.1 70B config"); ModelConfig::llama3_70b() }
 
-        "mistral-7b" => { info!(event = "model_config_selected", config = "mistral-7b", "Using Mistral 7B config"); Gemma4Config::mistral_7b() }
+        "mistral-7b" => { info!(event = "model_config_selected", config = "mistral-7b", "Using Mistral 7B config"); ModelConfig::mistral_7b() }
 
-        "mixtral-8x7b" => { info!(event = "model_config_selected", config = "mixtral-8x7b", "Using Mixtral 8x7B config"); Gemma4Config::mixtral_8x7b() }
+        "mixtral-8x7b" => { info!(event = "model_config_selected", config = "mixtral-8x7b", "Using Mixtral 8x7B config"); ModelConfig::mixtral_8x7b() }
 
-        "phi3-mini" => { info!(event = "model_config_selected", config = "phi3-mini", "Using Phi-3 Mini config"); Gemma4Config::phi3_mini() }
+        "phi3-mini" => { info!(event = "model_config_selected", config = "phi3-mini", "Using Phi-3 Mini config"); ModelConfig::phi3_mini() }
 
-        "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config"); Gemma4Config::qwen2_7b() }
+        "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config"); ModelConfig::qwen2_7b() }
 
-        "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); Gemma4Config::minicpm5_1b() }
+        "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); ModelConfig::minicpm5_1b() }
 
         other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
     };
@@ -3091,13 +3090,13 @@ async fn cmd_distill(
         );
         let mut file_st = ferrisres::model::safetensors::FileSafetensors::open(path)
             .map_err(|e| anyhow::anyhow!("Failed to open model file: {}", e))?;
-        gemma_mapper::MappedGemma4Model::from_file_skeleton(config.clone(), &mut file_st)
+        model_mapper::MappedModel::from_file_skeleton(config.clone(), &mut file_st)
             .map_err(|e| anyhow::anyhow!("Failed to load skeleton model: {}", e))?
     } else {
-        let load_model = |p: &std::path::Path| -> Result<gemma_mapper::MappedGemma4Model, String> {
+        let load_model = |p: &std::path::Path| -> Result<model_mapper::MappedModel, String> {
             match model_format.as_str() {
-                "gguf" => load_gemma4_model_gguf(p, config.clone()),
-                _ => load_gemma4_model_mmap(p, config.clone()),
+                "gguf" => load_gguf_model(p, config.clone()),
+                _ => load_mmap_model(p, config.clone()),
             }
         };
         load_model(path).map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?
@@ -3113,12 +3112,12 @@ async fn cmd_distill(
                     + l.attn.v_proj.len()
                     + l.attn.o_proj.len();
                 let ffn = match &l.ffn {
-                    gemma_mapper::Gemma4FfnWeights::Dense {
+                    model_mapper::FfnWeights::Dense {
                         gate_proj,
                         up_proj,
                         down_proj,
                     } => gate_proj.len() + up_proj.len() + down_proj.len(),
-                    gemma_mapper::Gemma4FfnWeights::Moe {
+                    model_mapper::FfnWeights::Moe {
                         router,
                         expert_gates,
                         expert_ups,
@@ -3144,7 +3143,7 @@ async fn cmd_distill(
     );
 
     // Create teacher (frozen) — compute logits, then free weights
-    let teacher = Gemma4Teacher::new(model1);
+    let teacher = ModelTeacher::new(model1);
     info!(
         event = "teacher_model_created_frozen",
         "Teacher model created (frozen)"
@@ -3480,10 +3479,10 @@ async fn cmd_distill(
     // Re-load model for student (single copy in memory now)
     // Always load full model — teacher was dropped, RAM is available.
     // Skeleton model is only for the teacher (pre-compute) phase.
-    let load_model_full = |p: &std::path::Path| -> Result<gemma_mapper::MappedGemma4Model, String> {
+    let load_model_full = |p: &std::path::Path| -> Result<model_mapper::MappedModel, String> {
         match model_format.as_str() {
-            "gguf" => load_gemma4_model_gguf(p, config.clone()),
-            _ => load_gemma4_model_mmap(p, config.clone()),
+            "gguf" => load_gguf_model(p, config.clone()),
+            _ => load_mmap_model(p, config.clone()),
         }
     };
     let model2 = load_model_full(path)
@@ -3494,8 +3493,8 @@ async fn cmd_distill(
     );
 
     // Convert teacher weights to CpuBlockAttnResModel (proper FerrisRes architecture)
-    // This replaces the broken Gemma4Student with the correct BlockAttnRes student.
-    let mut student = ferrisres::model::cpu_block_attn_res::gemma4_to_block_attnres(&model2);
+    // This replaces the broken DistilledStudent with the correct BlockAttnRes student.
+    let mut student = ferrisres::model::cpu_block_attn_res::mapped_model_to_block_attnres(&model2);
     info!(
         event = "student_ready",
         layers = student.layers.len(),
@@ -3749,7 +3748,7 @@ async fn cmd_distill(
                       dispatch: &ferrisres::device::DispatchPlan|
      -> Vec<f32> {
         match dispatch.should_gpu_matmul(m as u64, k as u64, n as u64) {
-            ferrisres::device::OpTarget::Cpu => gemma_mapper::matmul(a, b, m, k, n),
+            ferrisres::device::OpTarget::Cpu => model_mapper::matmul(a, b, m, k, n),
             ferrisres::device::OpTarget::Gpu => {
                 if let Some(ref gpu) = gpu_accel {
                     match gpu.gpu_matmul_cpu_b(a, b, m, k, n) {
@@ -3759,7 +3758,7 @@ async fn cmd_distill(
                         }
                     }
                 }
-                gemma_mapper::matmul(a, b, m, k, n)
+                model_mapper::matmul(a, b, m, k, n)
             }
             ferrisres::device::OpTarget::GpuTiled => {
                 // B is too large for a single GPU buffer. Chunk it.
@@ -3773,7 +3772,7 @@ async fn cmd_distill(
                             Ok(result) => return result,
                             Err(e) => {
                                 tracing::warn!(event = "gpu_matmul_fallback", error = ?e, "GPU tiled matmul fallback");
-                                return gemma_mapper::matmul(a, b, m, k, n);
+                                return model_mapper::matmul(a, b, m, k, n);
                             }
                         }
                     }
@@ -3802,13 +3801,13 @@ async fn cmd_distill(
                             }
                             Err(e) => {
                                 tracing::warn!(event = "gpu_tile_fallback", tile = tile_idx, error = ?e, "GPU tile failed, falling entire matmul to CPU");
-                                return gemma_mapper::matmul(a, b, m, k, n);
+                                return model_mapper::matmul(a, b, m, k, n);
                             }
                         }
                     }
                     return result;
                 }
-                gemma_mapper::matmul(a, b, m, k, n)
+                model_mapper::matmul(a, b, m, k, n)
             }
         }
     };
@@ -3828,7 +3827,7 @@ async fn cmd_distill(
     );
 
     // Run distillation using pre-computed teacher logits
-    let mut results: Vec<gemma_mapper::DistillationStepResult> = Vec::new();
+    let mut results: Vec<model_mapper::DistillationStepResult> = Vec::new();
 
     let train_start = std::time::Instant::now();
     let mut prev_loss = f32::NAN;
@@ -3861,7 +3860,7 @@ async fn cmd_distill(
         let _final_hidden = train_output.final_hidden;
 
         // KL divergence loss
-        let kl_loss = gemma_mapper::kl_divergence_loss(
+        let kl_loss = model_mapper::kl_divergence_loss(
             teacher_logits,
             &student_logits,
             temperature as f32,
@@ -4352,7 +4351,7 @@ async fn cmd_distill(
             loss - prev_loss
         };
 
-        results.push(gemma_mapper::DistillationStepResult {
+        results.push(model_mapper::DistillationStepResult {
             step: global_step,
             kl_loss: kl_loss,
             bridge_weight: hidden_mse_loss,
@@ -4564,14 +4563,14 @@ async fn cmd_serve(
         let model = match model_format.as_str() {
             "gguf" => {
                 info!(event = "loading_gguf", path = %model_path.display(), "Loading GGUF model");
-                gemma_mapper::load_gemma4_model_gguf(model_path, gemma_config)
+                model_mapper::load_gguf_model(model_path, gemma_config)
                     .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
             }
             "safetensors" => {
                 info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
                 let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(model_path)
                     .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
-                gemma_mapper::MappedGemma4Model::from_mmap(gemma_config, &mmaped)
+                model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
                     .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
             }
             other => anyhow::bail!(
@@ -4584,7 +4583,7 @@ async fn cmd_serve(
             "Model loaded: {} layers",
             model.layers.len()
         );
-        Some(Gemma4Teacher::new(model))
+        Some(ModelTeacher::new(model))
     } else {
         info!(
             event = "no_model",
@@ -4781,7 +4780,7 @@ struct FerrisResApiHandler {
     model_name: String,
     /// Used for BOTH prompt encoding and output decoding.
     tokenizer: ferrisres::server::PromptTokenizer,
-    loaded_model: Option<Gemma4Teacher>,
+    loaded_model: Option<ModelTeacher>,
     _armor: bool,
     /// Stop sequences resolved from `--stop-sequences` at startup.
     stop_token_sequences: Vec<Vec<u32>>,
@@ -5079,12 +5078,12 @@ fn parse_tools_arg(arg: &str) -> anyhow::Result<serde_json::Value> {
     Ok(value)
 }
 
-/// Autoregressive generation on CPU using a loaded MappedGemma4Model.
+/// Autoregressive generation on CPU using a loaded MappedModel.
 ///
 /// Runs the model's `forward()` in a loop, sampling one token at a time.
 /// Returns the generated token IDs (excluding the prompt tokens).
 fn generate_cpu(
-    model: &Gemma4Teacher,
+    model: &ModelTeacher,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
     logit: &ferrisres::inference::LogitProcessorConfig,
@@ -5116,7 +5115,7 @@ fn generate_cpu(
 /// token survives the EOS/stop checks, so an SSE handler can decode and send a
 /// delta without waiting for the whole completion.
 fn generate_cpu_streaming(
-    model: &Gemma4Teacher,
+    model: &ModelTeacher,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
     logit: &ferrisres::inference::LogitProcessorConfig,
@@ -5205,7 +5204,7 @@ fn generate_cpu_streaming(
         }
 
         // Diagnostic: dump top-5 logits on first 3 steps
-        if step <= 2 && ferrisres::model::gemma_mapper::infer_diag_enabled() {
+        if step <= 2 && ferrisres::model::model_mapper::infer_diag_enabled() {
             let mut indexed: Vec<(usize, f32)> = last_logits
                 .iter()
                 .enumerate()
@@ -5752,7 +5751,7 @@ async fn cmd_trial(
     use ferrisres::inference::trial::{ProbeSet, RealTrialEvaluator, TrialEvaluator};
 
     let config = if let Some(ref cp) = config_path {
-        Gemma4Config::from_config_file(std::path::Path::new(cp))
+        ModelConfig::from_config_file(std::path::Path::new(cp))
             .map_err(|e| anyhow::anyhow!("Config load failed: {}", e))?
     } else {
         resolve_model_config(&config_name)?
@@ -5760,12 +5759,12 @@ async fn cmd_trial(
 
     let path = std::path::Path::new(&model_path);
     let mut model = match model_format.as_str() {
-        "gguf" => load_gemma4_model_gguf(path, config.clone())
+        "gguf" => load_gguf_model(path, config.clone())
             .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?,
         "safetensors" => {
             let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(path)
                 .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
-            gemma_mapper::MappedGemma4Model::from_mmap(config.clone(), &mmaped)
+            model_mapper::MappedModel::from_mmap(config.clone(), &mmaped)
                 .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
         }
         other => anyhow::bail!("unknown model format '{}'; use gguf or safetensors", other),
@@ -5802,7 +5801,7 @@ async fn cmd_trial(
     // forward was not perturbed.
     let first_probe = probes.probes()[0].clone();
     model.set_lora_enabled(false);
-    let base_before = Gemma4Teacher::new(model.clone()).forward(&first_probe);
+    let base_before = ModelTeacher::new(model.clone()).forward(&first_probe);
 
     let evaluator =
         RealTrialEvaluator::new(model.clone(), probes).with_min_improvement(min_improvement);
@@ -5811,7 +5810,7 @@ async fn cmd_trial(
         .map_err(|e| anyhow::anyhow!("trial failed: {}", e))?;
 
     model.set_lora_enabled(false);
-    let base_after = Gemma4Teacher::new(model.clone()).forward(&first_probe);
+    let base_after = ModelTeacher::new(model.clone()).forward(&first_probe);
     let base_unchanged = base_before == base_after;
 
     if json {
@@ -5879,19 +5878,19 @@ async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> 
     );
 
     let config = match config_name.as_str() {
-        "e2b" => Gemma4Config::gemma4_e2b(),
-        "e4b" => Gemma4Config::gemma4_e4b(),
-        "27b-mm" => Gemma4Config::gemma4_27b_mm(),
-        "26b-a4b" => Gemma4Config::gemma4_26b_a4b(),
-        "31b" => Gemma4Config::gemma4_31b(),
+        "e2b" => ModelConfig::gemma4_e2b(),
+        "e4b" => ModelConfig::gemma4_e4b(),
+        "27b-mm" => ModelConfig::gemma4_27b_mm(),
+        "26b-a4b" => ModelConfig::gemma4_26b_a4b(),
+        "31b" => ModelConfig::gemma4_31b(),
         _ => anyhow::bail!("Use e2b, e4b, 27b-mm, 26b-a4b, or 31b for evaluation"),
     };
 
     let path = std::path::Path::new(&model_path);
-    let model = load_gemma4_model_mmap(path, config.clone())
+    let model = load_mmap_model(path, config.clone())
         .map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?;
 
-    let teacher = Gemma4Teacher::new(model);
+    let teacher = ModelTeacher::new(model);
 
     // Tokenize
     let token_ids: Vec<u32> = text.bytes().map(|b| b as u32).collect();

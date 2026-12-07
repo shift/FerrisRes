@@ -623,15 +623,15 @@ steps. You'll see `event="converged"` in the structured logs. Set
 The distilled model can be loaded for O(n) inference:
 
 ```rust
-use ferrisres::model::gemma_mapper::{
-    load_gemma4_model, Gemma4Config, Gemma4Student,
+use ferrisres::model::model_mapper::{
+    load_model, ModelConfig, DistilledStudent,
     BlockSummaryLayer, DistillationConfig,
     DistillationCheckpoint,
 };
 
 // Load model
-let config = Gemma4Config::gemma4_e2b();
-let model = load_gemma4_model(path, config)?;
+let config = ModelConfig::gemma4_e2b();
+let model = load_model(path, config)?;
 
 // Load checkpoint to restore Block Summary params
 let ckpt = DistillationCheckpoint::load("distilled_model.checkpoint.bin")?;
@@ -645,7 +645,7 @@ write_safetensors(
 )?;
 
 // Run inference — O(n) instead of O(n²)
-let student = Gemma4Student::new(model, block_summaries, config);
+let student = DistilledStudent::new(model, block_summaries, config);
 let logits = student.forward(&token_ids);
 ```
 
@@ -789,7 +789,7 @@ compatible with both safetensors and GGUF loading.
 
 | File | Purpose |
 |:-----|:--------|
-| `src/model/gemma_mapper.rs` | Core distillation logic (~3500 LOC) |
+| `src/model/model_mapper.rs` | Core distillation logic (~3500 LOC) |
 | `src/model/safetensors.rs` | Weight loading + **safetensors writer** |
 | `src/model/gguf.rs` | GGUF weight loading + dequantization |
 | `src/model/tokenizer.rs` | SimpleTokenizer, BpeTokenizer, **HfTokenizer** |

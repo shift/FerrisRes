@@ -248,7 +248,7 @@ impl QuantTensor {
         out
     }
 
-    /// `out[m, rows] = A[m, cols] · Wᵀ`, matching [`crate::model::gemma_mapper::matmul`].
+    /// `out[m, rows] = A[m, cols] · Wᵀ`, matching [`crate::model::model_mapper::matmul`].
     ///
     /// Prefill may use this row-parallel quantised matmul; decode uses
     /// [`Self::gemv`], which has no per-token output allocation.
@@ -865,7 +865,7 @@ mod tests {
         assert!(GgmlType::Q4K.supports_dequant());
         assert!(!GgmlType::Q3K.supports_dequant());
         // The mmap path must refuse Q3_K rather than decoding it as zeros, so
-        // `load_gemma4_model_gguf` falls back to the loud f32 loader.
+        // `load_gguf_model` falls back to the loud f32 loader.
         let err = QuantTensor::from_owned(vec![0u8; 110], GgmlType::Q3K, 1, 256)
             .expect_err("Q3_K must be rejected");
         assert!(err.contains("unsupported"), "unexpected error: {}", err);

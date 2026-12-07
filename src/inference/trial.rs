@@ -425,13 +425,13 @@ impl<M: TrialModel + Send + Sync> RealTrialEvaluator<M> {
 }
 
 /// The GGUF/quantised path exposes its LoRA sidecar through this trait.
-impl TrialModel for crate::model::gemma_mapper::MappedGemma4Model {
+impl TrialModel for crate::model::model_mapper::MappedModel {
     fn vocab_size(&self) -> usize {
         self.config.vocab_size
     }
 
     fn logits(&self, tokens: &[u32]) -> Vec<f32> {
-        crate::model::gemma_mapper::Gemma4Teacher::new(self.clone()).forward(tokens)
+        crate::model::model_mapper::ModelTeacher::new(self.clone()).forward(tokens)
     }
 
     fn set_candidate_enabled(&self, enabled: bool) {

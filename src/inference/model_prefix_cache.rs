@@ -2,14 +2,14 @@
 //!
 //! The native/student prefix cache in [`crate::inference::prefix_kv_cache`]
 //! stores a [`ModelKVCache`]. The GGUF teacher path keeps its K/V in a
-//! [`Gemma4KvCache`], and its decode loop needs next-token logits even for an
+//! [`DenseKvCache`], and its decode loop needs next-token logits even for an
 //! exact prompt match, so this module has its own snapshot format. It uses the
 //! same identity, longest-token-prefix rule, LRU budget, atomic disk writes and
 //! checksum validation as the native cache.
 //!
 //! # Scope
 //!
-//! Only [`Gemma4Teacher::supports_kv_cache`] models use this. That is the
+//! Only [`ModelTeacher::supports_kv_cache`] models use this. That is the
 //! simple LLaMA stack: no sandwich norms, no Q/K/V norm, no PLE, no shared KV
 //! and only dense FFNs. Gemma sandwich/PLE/shared-KV/MoE models keep their full
 //! recompute path and the caller keeps the old unsupported warning.
@@ -56,7 +56,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::inference::prefix_kv_cache::{PrefixKvConfig, PrefixKvError, PrefixKvStats};
-use crate::model::gemma_mapper::{Gemma4KvCache, Gemma4Teacher};
+use crate::model::model_mapper::{DenseKvCache, ModelTeacher};
 
 /// On-disk file magic. Changes only with an incompatible format.
 const DISK_MAGIC: &[u8; 8] = b"FRGKVKC1";
@@ -67,11 +67,11 @@ const FORMAT_VERSION: u32 = 1;
 const KEY_DOMAIN: &[u8] = b"ferrisres/prefix-kv/v1";
 
 /// One prompt's prefill result, ready for the decode loop.
-pub struct GemmaPromptPrefill {
+pub struct PromptPrefill {
     /// Next-token logits for the last prompt position.
     pub logits: Vec<f32>,
     /// KV cache covering the whole prompt. `len` is `token_ids.len()`.
-    pub cache: Gemma4KvCache,
+    pub cache: DenseKvCache,
     /// Prompt tokens that were already in the cache.
     pub covered_len: usize,
     /// Prompt tokens that actually went through the model.
@@ -93,12 +93,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn restore(
-        &self,
-        teacher: &Gemma4Teacher,
-        capacity: usize,
-        len: usize,
-    ) -> Option<Gemma4KvCache> {
+    fn restore(&self, teacher: &ModelTeacher, capacity: usize, len: usize) -> Option<DenseKvCache> {
         let model = teacher.model();
         if self.k.len() != model.layers.len()
             || self.v.len() != self.k.len()
@@ -122,7 +117,7 @@ impl Entry {
             k.push(kb);
             v.push(vb);
         }
-        Some(Gemma4KvCache::from_layer_kv(k, v, capacity, len))
+        Some(DenseKvCache::from_layer_kv(k, v, capacity, len))
     }
 
     fn memory_bytes(&self) -> usize {
@@ -142,7 +137,7 @@ struct Hit {
 }
 
 /// A bounded, optionally persistent prefix KV store for the GGUF teacher.
-pub struct GemmaPrefixSession {
+pub struct ModelPrefixSession {
     config: PrefixKvConfig,
     scope: Option<String>,
     entries: HashMap<[u8; 32], Entry>,
@@ -151,7 +146,7 @@ pub struct GemmaPrefixSession {
     disk_counter: u64,
 }
 
-impl GemmaPrefixSession {
+impl ModelPrefixSession {
     /// Open a session. `byte_budget` bounds the in-memory tier; `disk_dir` is
     /// the persistent tier. A different scope never sees another scope's
     /// entries.
@@ -215,12 +210,12 @@ impl GemmaPrefixSession {
     /// plus generated tokens plus headroom).
     pub fn prefill(
         &mut self,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         token_ids: &[u32],
         capacity: usize,
-    ) -> GemmaPromptPrefill {
+    ) -> PromptPrefill {
         if token_ids.is_empty() {
-            return GemmaPromptPrefill {
+            return PromptPrefill {
                 logits: Vec::new(),
                 cache: teacher.new_kv_cache(1),
                 covered_len: 0,
@@ -230,7 +225,7 @@ impl GemmaPrefixSession {
         if !teacher.supports_kv_cache() {
             let mut cache = teacher.new_kv_cache(capacity.max(token_ids.len()).max(1));
             let logits = teacher.forward_cached(token_ids, &mut cache);
-            return GemmaPromptPrefill {
+            return PromptPrefill {
                 logits,
                 cache,
                 covered_len: 0,
@@ -277,7 +272,7 @@ impl GemmaPrefixSession {
         // persist failure is counted in the stats and must not fail generation.
         let _ = self.insert(teacher, token_ids, &cache, Some(&logits));
 
-        GemmaPromptPrefill {
+        PromptPrefill {
             logits,
             cache,
             covered_len,
@@ -291,18 +286,18 @@ impl GemmaPrefixSession {
     /// reused if a later turn repeats it.
     pub fn persist(
         &mut self,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         token_ids: &[u32],
-        cache: &Gemma4KvCache,
+        cache: &DenseKvCache,
     ) -> Result<(), PrefixKvError> {
         self.insert(teacher, token_ids, cache, None)
     }
 
     fn insert(
         &mut self,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         token_ids: &[u32],
-        cache: &Gemma4KvCache,
+        cache: &DenseKvCache,
         logits: Option<&[f32]>,
     ) -> Result<(), PrefixKvError> {
         if token_ids.is_empty() {
@@ -819,7 +814,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::gemma_mapper::test_support::tiny_llama_teacher;
+    use crate::model::model_mapper::test_support::tiny_llama_teacher;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -850,8 +845,8 @@ mod tests {
         }
     }
 
-    fn session(dir: &Path, budget: usize, prefix: &str) -> GemmaPrefixSession {
-        GemmaPrefixSession::open(
+    fn session(dir: &Path, budget: usize, prefix: &str) -> ModelPrefixSession {
+        ModelPrefixSession::open(
             dir,
             budget,
             format!("tiny-llama-{prefix}"),
@@ -949,7 +944,7 @@ mod tests {
         let mut probe = ids.clone();
         probe.push(5);
 
-        let mut other_model = GemmaPrefixSession::open(
+        let mut other_model = ModelPrefixSession::open(
             dir.path(),
             16 * 1024 * 1024,
             "tiny-llama-other".into(),
@@ -960,7 +955,7 @@ mod tests {
         let out = other_model.prefill(&teacher, &probe, 64);
         assert_eq!(out.covered_len, 0);
 
-        let mut other_tok = GemmaPrefixSession::open(
+        let mut other_tok = ModelPrefixSession::open(
             dir.path(),
             16 * 1024 * 1024,
             "tiny-llama-base".into(),
@@ -971,7 +966,7 @@ mod tests {
         let out = other_tok.prefill(&teacher, &probe, 64);
         assert_eq!(out.covered_len, 0);
 
-        let mut other_principal = GemmaPrefixSession::open(
+        let mut other_principal = ModelPrefixSession::open(
             dir.path(),
             16 * 1024 * 1024,
             "tiny-llama-base".into(),
@@ -1019,9 +1014,9 @@ mod tests {
 
     fn write_one_entry(
         dir: &Path,
-        teacher: &Gemma4Teacher,
+        teacher: &ModelTeacher,
         ids: &[u32],
-    ) -> (GemmaPrefixSession, PathBuf) {
+    ) -> (ModelPrefixSession, PathBuf) {
         let mut sess = session(dir, 16 * 1024 * 1024, "corrupt");
         sess.prefill(teacher, ids, 64);
         let digest = sess.digest_for(ids, Some("alice"));
