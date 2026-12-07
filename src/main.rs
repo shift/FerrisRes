@@ -396,6 +396,43 @@ enum Commands {
         local_window: usize,
     },
 
+    /// Real, reversible mid-session A/B trial of a LoRA adapter.
+    ///
+    /// Loads a frozen base model, attaches a `.lora.bin` sidecar, and measures
+    /// teacher-forced cross-entropy on a probe set with the adapter disabled
+    /// and enabled. Base weights are never mutated; disabling the sidecar
+    /// restores the base forward bit-for-bit. A pass is evidence for a
+    /// candidate, not permission to ship — see docs/weight-trial.md.
+    Trial {
+        /// Path to the frozen base model (GGUF or safetensors).
+        #[arg(long)]
+        model_path: String,
+        /// Model config preset (e.g. minicpm5-1b).
+        #[arg(long, default_value = "minicpm5-1b")]
+        config: String,
+        /// HuggingFace config.json; overrides --config.
+        #[arg(long)]
+        config_path: Option<String>,
+        /// Model file format: gguf or safetensors.
+        #[arg(long, default_value = "gguf")]
+        model_format: String,
+        /// HuggingFace tokenizer.json used to tokenise `{"text": ...}` probes.
+        #[arg(long)]
+        tokenizer: Option<String>,
+        /// Candidate LoRA adapter (.lora.bin).
+        #[arg(long)]
+        adapter: String,
+        /// JSONL probe set: `{"text": ...}` or `{"tokens": [...]}` per line.
+        #[arg(long)]
+        probes: String,
+        /// Minimum cross-entropy reduction required for a pass (0 = any win).
+        #[arg(long, default_value_t = 0.0)]
+        min_improvement: f32,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// GPU microbenchmark: matmul, RMSNorm, softmax and elementwise kernels.
     ///
     /// GPU-only. This subcommand never runs the CPU ternary model, so the
@@ -782,6 +819,30 @@ async fn main() -> anyhow::Result<()> {
                 kv_sharing,
                 local_window,
                 stop_sequences,
+            )
+            .await
+        }
+        Commands::Trial {
+            model_path,
+            config,
+            config_path,
+            model_format,
+            tokenizer,
+            adapter,
+            probes,
+            min_improvement,
+            json,
+        } => {
+            cmd_trial(
+                model_path,
+                config,
+                config_path,
+                model_format,
+                tokenizer,
+                adapter,
+                probes,
+                min_improvement,
+                json,
             )
             .await
         }
@@ -5223,6 +5284,142 @@ fn chrono_hash(s: &str) -> String {
     let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// Real, reversible A/B trial: frozen base vs LoRA sidecar on a probe set.
+#[allow(clippy::too_many_arguments)]
+async fn cmd_trial(
+    model_path: String,
+    config_name: String,
+    config_path: Option<String>,
+    model_format: String,
+    tokenizer_path: Option<String>,
+    adapter: String,
+    probes_path: String,
+    min_improvement: f32,
+    json: bool,
+) -> anyhow::Result<()> {
+    use ferrisres::inference::trial::{ProbeSet, RealTrialEvaluator, TrialEvaluator};
+
+    let config = if let Some(ref cp) = config_path {
+        Gemma4Config::from_config_file(std::path::Path::new(cp))
+            .map_err(|e| anyhow::anyhow!("Config load failed: {}", e))?
+    } else {
+        resolve_model_config(&config_name)?
+    };
+
+    let path = std::path::Path::new(&model_path);
+    let mut model = match model_format.as_str() {
+        "gguf" => load_gemma4_model_gguf(path, config.clone())
+            .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?,
+        "safetensors" => {
+            let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(path)
+                .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
+            gemma_mapper::MappedGemma4Model::from_mmap(config.clone(), &mmaped)
+                .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
+        }
+        other => anyhow::bail!("unknown model format '{}'; use gguf or safetensors", other),
+    };
+
+    model
+        .load_lora_sidecar(std::path::Path::new(&adapter))
+        .map_err(|e| anyhow::anyhow!("LoRA sidecar load failed: {}", e))?;
+    let sidecar = model
+        .lora_sidecar
+        .as_ref()
+        .expect("load_lora_sidecar attaches a sidecar");
+    let adapter_summary = serde_json::json!({
+        "path": adapter,
+        "adapters": sidecar.num_adapters(),
+        "params": sidecar.total_params(),
+        "target_modules": sidecar.target_modules(),
+    });
+
+    let probes = match tokenizer_path {
+        Some(tp) => {
+            let tokenizer = HfTokenizer::from_tokenizer_json(std::path::Path::new(&tp))
+                .map_err(|e| anyhow::anyhow!("tokenizer load failed: {}", e))?;
+            ProbeSet::from_jsonl_with(std::path::Path::new(&probes_path), |text| {
+                tokenizer.encode(text)
+            })
+        }
+        None => ProbeSet::from_jsonl(std::path::Path::new(&probes_path)),
+    }
+    .map_err(|e| anyhow::anyhow!("probe set: {}", e))?;
+
+    // Fingerprint the frozen base *before* any trial, then again after the
+    // evaluator has restored the disabled state. Equal vectors prove the base
+    // forward was not perturbed.
+    let first_probe = probes.probes()[0].clone();
+    model.set_lora_enabled(false);
+    let base_before = Gemma4Teacher::new(model.clone()).forward(&first_probe);
+
+    let evaluator =
+        RealTrialEvaluator::new(model.clone(), probes).with_min_improvement(min_improvement);
+    let report = evaluator
+        .evaluate()
+        .map_err(|e| anyhow::anyhow!("trial failed: {}", e))?;
+
+    model.set_lora_enabled(false);
+    let base_after = Gemma4Teacher::new(model.clone()).forward(&first_probe);
+    let base_unchanged = base_before == base_after;
+
+    if json {
+        let out = serde_json::json!({
+            "adapter": adapter_summary,
+            "report": report,
+            "base_unchanged": base_unchanged,
+            "base_logits_compared": base_before.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("=== FerrisRes weight trial ===");
+    println!("adapter: {}", adapter);
+    println!(
+        "  {} adapter(s), {} params, targets {:?}",
+        sidecar.num_adapters(),
+        sidecar.total_params(),
+        sidecar.target_modules()
+    );
+    println!(
+        "probes: {} ({} scored token predictions)",
+        report.samples, report.tokens_evaluated
+    );
+    println!(
+        "baseline: loss {:.6}  perplexity {:.4}",
+        report.baseline_loss,
+        report.baseline_perplexity()
+    );
+    println!(
+        "trial:    loss {:.6}  perplexity {:.4}",
+        report.trial_loss,
+        report.trial_perplexity()
+    );
+    println!(
+        "delta:    {:+.6}  (negative = lower loss / better quality)",
+        report.delta
+    );
+    println!("verdict:  {}", report.verdict);
+    for p in &report.per_probe {
+        println!(
+            "  probe {:>3}: baseline {:.6}  trial {:.6}  delta {:+.6}  ({} tok)",
+            p.index, p.baseline_loss, p.trial_loss, p.delta, p.tokens
+        );
+    }
+    println!(
+        "base unchanged after trial: {} ({} logits compared bit-for-bit)",
+        base_unchanged,
+        base_before.len()
+    );
+    if report.passed {
+        println!(
+            "NOTE: a pass is evidence for the candidate. To ship, merge it into \
+             the base, re-quantise, and re-evaluate the merged artefact."
+        );
+    }
+    Ok(())
 }
 
 async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {

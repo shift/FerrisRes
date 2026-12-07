@@ -120,6 +120,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `token-economics.md` | AST tools, tokens per verified change |
 | `tokenizer.md` | the 32k code-aware BPE |
 | `tool-generalization.md` | tool discovery and cross-harness claims |
+| `weight-trial.md` | reversible A/B before a merge: sidecar, probes, shipping rule |
 | `training-runbook.md` | corpus → run → resume → export → eval |
 | `troubleshooting.md` | symptom → cause → fix |
 
