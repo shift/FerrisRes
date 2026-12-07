@@ -1,38 +1,52 @@
 # FerrisRes
 
-FerrisRes implements a **110.7M-parameter language model** with ternary weights, 8 stored
-layers arranged as 2 looped blocks (2–4 passes at inference), 2 routed experts with top-1
-selection, and a 32k context window extended with YaRN. A single Rust binary handles training
-over packed shards, export and inference on [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan,
-Metal, DX12, WebGPU) with no Python or PyTorch in the loop.
+FerrisRes is a pure-Rust inference and training engine for small language models, built on
+[wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12, WebGPU). It runs GGUF checkpoints
+from other ecosystems, trains its own native model, and exposes an agentic tool loop and an
+OpenAI-style server. There is no Python or PyTorch in the runtime path.
 
-Kernels include barrier-free tiled attention (a 64-key tile, one lane per key's dot, replacing
-a barrier per key) and a blocked GEMM for the tied output head, which was previously one
-invocation per logit. A packed 2-bit ternary matmul, which removes the multiplies entirely,
-is in progress and not yet on the training path.
+## Status (2026-12)
 
-> ⚠️ **Status: experimental. No validated checkpoint exists.**
-> The most recent training run produced a checkpoint at step 500 with training loss 0.98, but
-> that run's data sampler advanced one window per step while averaging four, so it saw ~0.5M
-> unique tokens replayed 4× from a single highly templated slice. Its **held-out perplexity was
-> 57,495 against a uniform baseline of 32,768** — better than chance only at memorising that
-> slice. The sampler was fixed on 2026-12-01 and validation loss is now measured during
-> training, so the next run will report both numbers. Until then, treat every loss figure in
-> this repository as training loss on a corpus with 11% distinct 32-token shingles in the
-> region that was actually trained.
+| path | state |
+|---|---|
+| **External GGUF inference** — MiniCPM5-1B | **works**: readable output, **10.09 tok/s decode** on an i5-6500T (llama.cpp: 3.5), load 0.06–0.13 s, RSS ~665 MB. mmap + fused Q4_K/Q5_K/Q6_K/Q8_0 GEMV. |
+| **Native 111M training** | **gate run complete**: 977 steps, loss 7.87→3.50, 460 tok/s on a T4, GPU parity 5/5, MTP+RiRoPE, FRTRAIN1 v6 resume. **No validated shipping checkpoint yet** — the gate corpus is ~1.7M unique tokens; a real run needs a larger/mixed shard. |
+| **Qwen4-35B-A3B (`qwen4exp`)** | **in progress**: quant types (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS) and lazy-PLE / hyper-connection primitives landed on branches; the SSM/QSA/MoE forward and the `qwen4` tokenizer are not finished. |
+| **OpenAI server** | demo-grade today; rewrite in flight (tool calls, HF decode, true SSE, concurrency). |
+
+### Try it now
+
+```bash
+nix develop
+cargo build --release -p ferrisres
+
+target/release/ferrisres infer \
+  --model-path /tmp/minicpm5_full.gguf --model-format gguf \
+  --config minicpm5-1b --tokenizer /tmp/tok_openbmb_MiniCPM5-1B.json \
+  --prompt "The capital of France is" --max-tokens 32 --temperature 0
+```
 
 ### What is implemented, and what is not
 
 | area | state |
 |---|---|
-| training (CPU f32 reference, GPU wgpu) | works; 34 tok/s measured on a T4 for this shape |
-| looped 3:1 hybrid linear attention | **CPU forward/backward only**; GPU, decode and export **refuse it by name** |
-| ternary export | writes **f32** today (445–483 MB); packed ~21 MiB export is not built |
-| inference | CPU generator for the looped shape; GPU decode is correct only at `visits = 1` |
-| attention | quadratic in the default configuration; the linear-time claim this README used to make was false |
-| context | 32k via YaRN; 128k is a documented ladder, not a delivered feature |
-| multimodal, vision, audio, cognitive layers | modules exist and are tested; none are exercised by training or served |
+| GGUF inference | dense-Llama path (MiniCPM5) validated; Gemma/PLE/MoE fall back to f32 recompute |
+| GGUF quant types | F32, BF16, Q4_0, Q4_K, Q5_K, Q6_K; IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS on feature branches |
+| agentic loop | 33 special tokens, `ChatTemplate::Agentic`, vocab-native `<tool_call>` parsing, `--stop-sequences`, Cactus vision tool |
+| training | GPU wgpu with MTP + RiRoPE; both are fresh-run-only, and v6 checkpoints resume across sessions |
+| tokenizer | `frs-tokenizer-32k/0.2.0` (33 specials, reproducible) |
+| attention | single-pass forward + score-reuse backward on the training path; T4 A/B pending |
+| native model | 110.7M tied, 8 stored layers (`--visits 2`); no shipping checkpoint |
+| multimodal / audio / vision heads | modules exist and are tested; not on the served path |
 | weights | personal use; not distributed |
+
+### Recent milestones (2026-12)
+
+- Agentic-loop control tokens, `ChatTemplate::Agentic`, vocab-native tool markers, stop sequences.
+- MiniCPM5-1B architecture fix (Gemma→Llama), Q6_K dequant fix, mmap/fused GEMV.
+- 111M gate: MTP+RiRoPE on GPU, 977 steps, 460 tok/s, v6 cross-session resume.
+- Qwen4 quant coverage + disk-lazy PLE / hyper-connection port (branches).
+- OpenAI server rewrite, prefix-cache wiring, and reversible mid-session weight trial (in flight).
 
 ---
 
@@ -201,14 +215,15 @@ FerrisRes includes a full cognitive architecture for self-improving AI:
 
 ### Tokenizers
 
-- **BPE tokenizer** — byte-pair encoding with DomainVocabulary for specialized tokens
+- **BPE tokenizer** — byte-pair encoding with DomainVocabulary; the shipped `frs-tokenizer-32k/0.2.0` has 33 frozen specials and is reproducible
+- **Agentic template** — `ChatTemplate::Agentic` renders `<plan>/<step>/<reasoning>/<done>/<tool_call>/<tool_result>/<quarantine>/<concept>`
 - **QA-Token** — quality-aware tokenization with confidence-weighted vocabulary
 - **BLT tokenizer** — Byte Latent Transformer: raw UTF-8 bytes, entropy-based dynamic patching, cross-patch attention
 
 ### Model Loading
 
 - **Safetensors** — F32/F16/BF16, multi-shard, architecture detection
-- **GGUF** — v2/v3, Q8_0/Q4_0/Q4_K/Q5_K/Q6_K dequantization, name mapping
+- **GGUF** — v2/v3; F32/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K dequantization (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS on feature branches); dense-Llama/MiniCPM5 name maps; Qwen4 `qwen4exp` in progress
 - **Standard transformer** — O(n²) compatibility mode for LLaMA/Mistral/Gemma
 - **Architecture dispatcher** — auto-detect model type from weights, `AnyModel` unified interface
 
@@ -281,21 +296,22 @@ Auto-detects at startup. Override via `FERRIS_DEVICE_PROFILE=integrated cargo ru
 # Skeleton model (random weights, for testing)
 cargo run -- infer --prompt "Explain transformers" --template chatml --max-tokens 128
 
-# Real model from GGUF (CPU inference)
-cargo run -- infer \
-  --model-path gemma-4-E2B-it-Q4_K_M.gguf \
-  --model-format gguf \
-  --config e2b \
-  --prompt "Explain transformers"
+# MiniCPM5-1B GGUF (validated; fast CPU decode)
+cargo run --release -- infer \
+  --model-path /tmp/minicpm5_full.gguf --model-format gguf \
+  --config minicpm5-1b --tokenizer /tmp/tok_openbmb_MiniCPM5-1B.json \
+  --prompt "The capital of France is" --max-tokens 32 --temperature 0
+# Add to the command above for the agentic loop:
+#   --chat-template agentic --stop-sequences "<done>"
 
-# Multimodal
+# Multimodal (Gemma multimodal path, not MiniCPM5)
 cargo run -- infer --prompt "Describe this image" --image photo.jpg
 
 # Extended context
 cargo run -- infer --prompt "Long document..." --yarn-scale 4.0
 
-# Training with LoRA
-cargo run -- train --epochs 3 --lora-rank 8 --data training.txt
+# LoRA training through the CLI is not supported by the f32 reference trainer yet;
+# `--lora-path` merges an existing adapter on the student path.
 
 # Benchmark
 cargo run -- benchmark --iterations 100 --hidden-dim 512
@@ -330,7 +346,7 @@ Add FerrisRes to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferrisres = { git = "https://github.com/shift/FerrisRes", tag = "v0.2.1" }
+ferrisres = { git = "https://github.com/shift/FerrisRes", tag = "v0.2.12" }
 ```
 
 ### Minimal inference example
@@ -438,8 +454,11 @@ Endpoints:
 - `GET /v1/models` — list models
 - `GET /health` — health check
 
-Supports SSE streaming, CORS for browser integration, and works with any
-OpenAI-compatible client (Open WebUI, curl, etc.).
+Current limits: the SSE response is a single chunk, generated ids are decoded with a
+byte tokenizer instead of the loaded HF tokenizer, and there is no tool calling. An
+OpenAI-compatible rewrite (serde/axum, `tools`/`tool_calls`, true delta streaming,
+concurrency, optional auth) is in progress; until it lands, use `infer` for real
+MiniCPM5 output and do not expose `serve` to agentic-loop.
 
 ## Distillation
 
@@ -534,7 +553,7 @@ FerrisRes requires a working Vulkan driver. On Linux the recommended path is thr
 ```bash
 nix develop          # enters the dev shell with Rust + Vulkan layers
 cargo build
-cargo test            # 1574 tests
+cargo test            # ~1900 tests (1880 lib + integration)
 cargo bench
 ```
 
@@ -704,7 +723,7 @@ src/
 | 26 | 📝 Planned | Elastic Inference: dynamic E2B/E4B path switching per DeviceProfile |
 | 27 | 📝 Planned | GPU BlockAttnResLayer: all 10 Gemma 4 features on GPU, LoRA backward, matmul/RoPE/softmax/RMSNorm backward kernels |
 
-**1574 tests passing. 484 tasks done, 0 in progress, 1 planned (blocked on external dependency).**
+**~1900 tests passing at `main` (1880 lib + integration, PR #105).** The roadmap phases below predate the 2026-12 model work; see the status table at the top for the current MiniCPM5 / Qwen4 / 111M state.
 
 See [ROADMAP.md](ROADMAP.md) for full technical details.
 
