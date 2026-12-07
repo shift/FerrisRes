@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use memmap2::{Mmap, MmapOptions};
 
@@ -203,6 +204,29 @@ pub struct Qwen4ExpModel {
     n_past: usize,
 }
 
+/// Install the persistent worker pool used by the fused GEMV kernels. Safe to
+/// call once; a pool that was already initialised keeps its size.
+pub fn init_threads(threads: usize) {
+    let threads = threads.max(1);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("ferris-qwen4-{i}"))
+        .build_global();
+}
+
+/// Phase timings for one `forward_tokens` call, printed only when
+/// `FERRISRES_QWEN4_PROFILE` is set.
+const PROF_EMBED: usize = 0;
+const PROF_PLE_LOOKUP: usize = 1;
+const PROF_PLE_LAYER: usize = 2;
+const PROF_HC_MIX: usize = 3;
+const PROF_ATTN: usize = 4;
+const PROF_SSM: usize = 5;
+const PROF_MOE: usize = 6;
+const PROF_HC_COMBINE: usize = 7;
+const PROF_HEAD: usize = 8;
+const PROF_N: usize = 9;
+
 impl Qwen4ExpModel {
     pub fn load(path: &Path) -> Result<Self> {
         let loader = Loader::new(path)?;
@@ -396,6 +420,10 @@ impl Qwen4ExpModel {
         }
         let t = tokens.len();
         let n_embd = self.cfg.n_embd;
+        let prof_on = std::env::var_os("FERRISRES_QWEN4_PROFILE").is_some();
+        let mut prof = [0.0f64; PROF_N];
+        let total_start = Instant::now();
+        let mut phase = Instant::now();
 
         // Token embedding.
         let mut embedding = vec![0.0f32; t * n_embd];
@@ -409,6 +437,10 @@ impl Qwen4ExpModel {
             }
             self.token_embd
                 .row_f32_into(row, &mut embedding[j * n_embd..(j + 1) * n_embd]);
+        }
+        if prof_on {
+            prof[PROF_EMBED] += phase.elapsed().as_secs_f64();
+            phase = Instant::now();
         }
 
         let positions: Vec<MRopePosition> = (0..t)
@@ -438,12 +470,17 @@ impl Qwen4ExpModel {
         } else {
             None
         };
+        if prof_on {
+            prof[PROF_PLE_LOOKUP] += phase.elapsed().as_secs_f64();
+            phase = Instant::now();
+        }
 
         let mut res = init_streams(&embedding, n_embd, self.cfg.hc_mult, t)?;
 
         for il in 0..self.cfg.n_layer {
             let layer = &self.layers[il];
             let cache = &mut self.caches[il];
+            phase = Instant::now();
 
             if let (Some(ple_w), Some(ple_cfg), Some(ple_emb), Some(state)) = (
                 layer.ple.as_ref(),
@@ -461,6 +498,10 @@ impl Qwen4ExpModel {
                 };
                 res = qwen4_ple_layer::forward(ple_cfg, &weights, ple_emb, &res, state)?;
             }
+            if prof_on {
+                prof[PROF_PLE_LAYER] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
 
             let attn_mix = hyper_connection::mix_mat(
                 self.hc,
@@ -471,7 +512,12 @@ impl Qwen4ExpModel {
                 t,
                 self.cfg.norm_rms_eps,
             )?;
+            if prof_on {
+                prof[PROF_HC_MIX] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
 
+            let is_ssm = layer.ssm.is_some();
             let token_out = if let Some(ssm_w) = &layer.ssm {
                 let weights = SsmWeights {
                     wqkv_gate: Qwen4Matrix::Quant(&ssm_w.wqkv),
@@ -542,6 +588,11 @@ impl Qwen4ExpModel {
                     &positions,
                 )?
             };
+            if prof_on {
+                let bucket = if is_ssm { PROF_SSM } else { PROF_ATTN };
+                prof[bucket] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
 
             let after_attn = hyper_connection::combine(
                 &res,
@@ -551,6 +602,10 @@ impl Qwen4ExpModel {
                 self.cfg.hc_mult,
                 t,
             )?;
+            if prof_on {
+                prof[PROF_HC_COMBINE] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
 
             let ffn_mix = hyper_connection::mix_mat(
                 self.hc,
@@ -561,6 +616,10 @@ impl Qwen4ExpModel {
                 t,
                 self.cfg.norm_rms_eps,
             )?;
+            if prof_on {
+                prof[PROF_HC_MIX] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
 
             let moe_w = &layer.moe;
             let moe_weights = MoeWeights {
@@ -589,6 +648,10 @@ impl Qwen4ExpModel {
                 down_shexp: Qwen4Matrix::Quant(&moe_w.down_shexp),
             };
             let ffn_out = qwen4_moe::forward(&self.moe_cfg, &moe_weights, &ffn_mix.mixed)?;
+            if prof_on {
+                prof[PROF_MOE] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
 
             res = hyper_connection::combine(
                 &after_attn,
@@ -598,6 +661,10 @@ impl Qwen4ExpModel {
                 self.cfg.hc_mult,
                 t,
             )?;
+            if prof_on {
+                prof[PROF_HC_COMBINE] += phase.elapsed().as_secs_f64();
+                phase = Instant::now();
+            }
         }
 
         // Final HC head mixer is the output norm.
@@ -611,6 +678,11 @@ impl Qwen4ExpModel {
             self.cfg.norm_rms_eps,
         )?;
 
+        if prof_on {
+            prof[PROF_HC_MIX] += phase.elapsed().as_secs_f64();
+            phase = Instant::now();
+        }
+
         let last = &normed[(t - 1) * n_embd..t * n_embd];
         let mut logits = vec![0.0f32; self.output.rows];
         self.output.gemv_into(last, &mut logits);
@@ -618,6 +690,31 @@ impl Qwen4ExpModel {
             return Err(FerrisResError::Shape(
                 "qwen4exp produced non-finite logits".into(),
             ));
+        }
+        if prof_on {
+            prof[PROF_HEAD] += phase.elapsed().as_secs_f64();
+            let names = [
+                "embedding",
+                "ple_lookup",
+                "ple_layer",
+                "hc_mix",
+                "attn",
+                "ssm",
+                "moe",
+                "hc_combine",
+                "head",
+            ];
+            let total = total_start.elapsed().as_secs_f64();
+            let mut line = format!("qwen4 profile: tokens={} total={:.3}s", t, total);
+            for (i, name) in names.iter().enumerate() {
+                line.push_str(&format!(
+                    " {}={:.3}s({:.0}%)",
+                    name,
+                    prof[i],
+                    if total > 0.0 { 100.0 * prof[i] / total } else { 0.0 }
+                ));
+            }
+            eprintln!("{}", line);
         }
 
         self.token_history.extend_from_slice(tokens);

@@ -444,6 +444,9 @@ enum Commands {
         /// visits: the ring is per layer, not per visit.
         #[arg(long, default_value_t = 0)]
         local_window: usize,
+        /// Worker threads for the CPU inference kernels. 0 = all available cores.
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
     },
 
     /// Real, reversible mid-session A/B trial of a LoRA adapter.
@@ -974,6 +977,7 @@ async fn main() -> anyhow::Result<()> {
             visits,
             kv_sharing,
             local_window,
+            threads,
         } => {
             cmd_infer(
                 model_path,
@@ -1019,6 +1023,7 @@ async fn main() -> anyhow::Result<()> {
                 kv_sharing,
                 local_window,
                 stop_sequences,
+                threads,
             )
             .await
         }
@@ -1971,9 +1976,19 @@ async fn run_qwen4_infer(
     temperature: f64,
     sampling: &SamplingArgs,
     stop_sequences: &[String],
+    threads: usize,
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::time::Instant;
+
+    let n_threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
+    ferrisres::model::qwen4_model::init_threads(n_threads);
 
     let load_start = Instant::now();
     let mut model =
@@ -2115,6 +2130,7 @@ async fn cmd_infer(
     kv_sharing: KvSharingArg,
     local_window: usize,
     stop_sequences: Vec<String>,
+    threads: usize,
 ) -> anyhow::Result<()> {
     info!(
         event = "initializing_inference_pipeline",
@@ -2158,6 +2174,7 @@ async fn cmd_infer(
                 temperature,
                 &sampling,
                 &stop_sequences,
+                threads,
             )
             .await;
         }

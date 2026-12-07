@@ -917,7 +917,7 @@ fn dequantize_iq2_s(raw: &[u8], n_elements: usize) -> Vec<f32> {
 // dequantiser reads them with `to_le_bytes()`.
 
 #[rustfmt::skip]
-const IQ3XXS_GRID: [u32; 256] = [
+pub(crate) const IQ3XXS_GRID: [u32; 256] = [
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
