@@ -1050,8 +1050,8 @@ impl Gemma4Config {
             rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
             layer_types: vec![],
             global_head_dim: 256,
-            rope_theta_sliding: 10000.0,
-            rope_theta_full: 1000000.0,
+            rope_theta_sliding: 500000.0,
+            rope_theta_full: 500000.0,
             partial_rotary_factor_full: 0.25,
             num_kv_shared_layers: 0,
         }
@@ -1083,8 +1083,8 @@ impl Gemma4Config {
             rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
             layer_types: vec![],
             global_head_dim: 256,
-            rope_theta_sliding: 10000.0,
-            rope_theta_full: 1000000.0,
+            rope_theta_sliding: 500000.0,
+            rope_theta_full: 500000.0,
             partial_rotary_factor_full: 0.25,
             num_kv_shared_layers: 0,
         }
@@ -2922,7 +2922,10 @@ impl Gemma4Teacher {
     /// and only compute one position, so attention is O(cache_len) instead of
     /// recomputing the whole prefix.
     pub fn forward_cached(&self, token_ids: &[u32], cache: &mut Gemma4KvCache) -> Vec<f32> {
-        if !self.supports_kv_cache() || token_ids.is_empty() {
+        if token_ids.is_empty() {
+            return Vec::new();
+        }
+        if !self.supports_kv_cache() {
             let logits = self.forward(token_ids);
             let vs = self.model.config.vocab_size;
             let seq = token_ids.len().max(1);
@@ -7042,6 +7045,16 @@ pub fn load_gemma4_model_gguf(
         _ => {}
     }
 
+    // The GGUF carries the checkpoint's actual RoPE base (e.g. Llama 3.x is
+    // 500000, not the 10000 of Llama 2). Prefer it over preset defaults.
+    let rope_key = format!("{}.rope.freq_base", gguf.architecture());
+    if let Some(theta) = gguf.metadata_f64(&rope_key) {
+        if theta.is_finite() && theta > 0.0 {
+            config.rope_theta_sliding = theta;
+            config.rope_theta_full = theta;
+        }
+    }
+
     let force_f32 = std::env::var("FERRISRES_F32_WEIGHTS").as_deref() == Ok("1");
     if !force_f32 && quant_path_supported(&config) {
         match load_gemma4_model_gguf_quant(path, &gguf, config.clone()) {
@@ -8773,6 +8786,37 @@ mod tests {
             assert!(last.step > 0);
         }
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn llama3_presets_use_llama3_rope_theta() {
+        // Llama 3.x uses a 500000 RoPE base for every layer; the old 10000
+        // preset silently truncated long-context positions.
+        for cfg in [Gemma4Config::llama3_8b(), Gemma4Config::llama3_70b()] {
+            assert_eq!(cfg.rope_theta_sliding, 500_000.0);
+            assert_eq!(cfg.rope_theta_full, 500_000.0);
+            assert_eq!(cfg.layer_rope_theta(0), 500_000.0);
+        }
+    }
+
+    #[test]
+    fn forward_cached_empty_tokens_returns_empty() {
+        let dir = std::env::temp_dir().join("ferrisres_forward_cached_empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_empty.safetensors");
+        let config = tiny_gemma_config();
+        let tensors = build_tiny_model_tensors(&config);
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+            .collect();
+        write_synthetic_safetensors(&path, &flat).unwrap();
+
+        let teacher = Gemma4Teacher::new(load_gemma4_model(&path, config.clone()).unwrap());
+        let mut cache = teacher.new_kv_cache(4);
+        assert!(teacher.forward_cached(&[], &mut cache).is_empty());
+        assert_eq!(cache.len, 0);
         let _ = std::fs::remove_file(&path);
     }
 }

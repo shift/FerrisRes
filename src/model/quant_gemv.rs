@@ -92,6 +92,12 @@ impl QuantTensor {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if !self.ggml_type.supports_dequant() {
+            return Err(format!(
+                "unsupported GGML type {:?} for quantised mmap path",
+                self.ggml_type
+            ));
+        }
         if self.cols == 0 || self.rows == 0 {
             return Err("quant tensor has a zero dimension".into());
         }
@@ -127,20 +133,6 @@ impl QuantTensor {
         &self.storage.as_slice()[start..start + rb]
     }
 
-    /// Whether this view uses one of the fused (no-temporary) row kernels.
-    pub fn has_fused_kernel(&self) -> bool {
-        matches!(
-            self.ggml_type,
-            GgmlType::Q4K
-                | GgmlType::Q5K
-                | GgmlType::Q6K
-                | GgmlType::Q8_0
-                | GgmlType::F32
-                | GgmlType::F16
-                | GgmlType::Bf16
-        )
-    }
-
     /// Fully dequantise this tensor to row-major f32 `[rows, cols]`.
     pub fn dequantize(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.rows * self.cols);
@@ -157,8 +149,11 @@ impl QuantTensor {
         let raw = self.row_raw(row);
         match self.ggml_type {
             GgmlType::F32 => {
-                let vals = bytemuck::cast_slice::<u8, f32>(&raw[..self.cols * 4]);
-                out[..self.cols].copy_from_slice(vals);
+                // Avoid `bytemuck::cast_slice`: the mmap offset is only
+                // byte-aligned, so an f32-alignment cast can panic.
+                for (o, c) in out[..self.cols].iter_mut().zip(raw.chunks_exact(4)) {
+                    *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
             }
             GgmlType::F16 => {
                 for (o, c) in out[..self.cols]
@@ -177,13 +172,12 @@ impl QuantTensor {
                 }
             }
             ty => {
-                // Reuse the audited dequantiser for the whole row. This is the
-                // scalar reference used by Q5_K and the tests.
-                if let Ok(v) = crate::model::gguf::dequantize(raw, ty, self.cols) {
-                    out[..self.cols].copy_from_slice(&v);
-                } else {
-                    out[..self.cols].fill(0.0);
-                }
+                // Reuse the audited dequantiser for the whole row. The tensor
+                // constructor rejects unsupported types, so this must succeed;
+                // never silently substitute zeros.
+                let v = crate::model::gguf::dequantize(raw, ty, self.cols)
+                    .unwrap_or_else(|e| panic!("dequantize {:?} row failed: {}", ty, e));
+                out[..self.cols].copy_from_slice(&v);
             }
         }
     }
@@ -197,8 +191,11 @@ impl QuantTensor {
             GgmlType::Q5K => dot_q5_k(raw, x, self.cols),
             GgmlType::Q8_0 => dot_q8_0(raw, x, self.cols),
             GgmlType::F32 => {
-                let vals = bytemuck::cast_slice::<u8, f32>(&raw[..self.cols * 4]);
-                dot_f32(vals, x, self.cols)
+                let mut acc = 0.0f32;
+                for (c, &xv) in raw.chunks_exact(4).zip(x.iter()).take(self.cols) {
+                    acc += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * xv;
+                }
+                acc
             }
             GgmlType::F16 => {
                 let mut acc = 0.0f32;
@@ -376,9 +373,9 @@ fn dot_q5_k(raw: &[u8], x: &[f32], cols: usize) -> f32 {
         let d = f16_at(raw, bs);
         let dmin = f16_at(raw, bs + 2);
         let scales = &raw[bs + 4..bs + 16];
-        // The high-bit lookup intentionally mirrors gguf::dequantize_q5_k,
-        // whose group offsets overlap into `qs`; match it bit-for-bit.
-        let qh = &raw[bs + 16..];
+        // qh is a fixed 32-byte window re-read for every 64-element group; only
+        // the masks advance (see gguf::dequantize_q5_k).
+        let qh = &raw[bs + 16..bs + 48];
         let qs = &raw[bs + 48..bs + 176];
         let xb = &x[b * BS..(b + 1) * BS];
 
@@ -393,7 +390,6 @@ fn dot_q5_k(raw: &[u8], x: &[f32], cols: usize) -> f32 {
             let u1 = 1u8 << (2 * g);
             let u2 = 2u8 << (2 * g);
             let qb = g * 32;
-            let hb = g * 8;
             let x0 = &xb[g * 64..g * 64 + 32];
             let x1 = &xb[g * 64 + 32..g * 64 + 64];
             let mut s1 = 0.0f32;
@@ -402,7 +398,7 @@ fn dot_q5_k(raw: &[u8], x: &[f32], cols: usize) -> f32 {
             let mut sx2 = 0.0f32;
             for l in 0..32 {
                 let q = qs[qb + l];
-                let hv = qh[hb + l];
+                let hv = qh[l];
                 let lo0 = (q & 0x0F) + if hv & u1 != 0 { 16 } else { 0 };
                 let lo1 = (q >> 4) + if hv & u2 != 0 { 16 } else { 0 };
                 let xv0 = x0[l];
@@ -654,10 +650,9 @@ fn dot_q6_k_dispatch(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 
 /// Scalar reference path: dequantise the row, then dot.
 fn dot_via_dequant(raw: &[u8], x: &[f32], cols: usize, ty: GgmlType) -> f32 {
-    match crate::model::gguf::dequantize(raw, ty, cols) {
-        Ok(v) => dot_f32(&v, x, cols),
-        Err(_) => 0.0,
-    }
+    let v = crate::model::gguf::dequantize(raw, ty, cols)
+        .unwrap_or_else(|e| panic!("dequantize {:?} row failed: {}", ty, e));
+    dot_f32(&v, x, cols)
 }
 
 #[cfg(test)]
@@ -756,17 +751,124 @@ mod tests {
         assert!(rel(got, want) <= 1e-5, "got={} want={}", got, want);
     }
 
-    #[test]
-    fn fused_q5_k_matches_dequantised_dot() {
-        let mut rng = Rng(0x0badf00d12345678);
+    /// Hand-built Q5_K block with known dequantised values (independent of
+    /// `dequantize_q5_k`). Layout: d(2) dmin(2) scales(12) qh(32) qs(128).
+    ///
+    /// `d` is the super-block scale; the low/high nibbles and `qh` bits are
+    /// chosen so each 64-element group exercises a different mask. The `qh`
+    /// window is intentionally read at a fixed offset for every group: bits 2,
+    /// 6 and 7 are set in `qh[0]`, while `qh[8..]` stay zero, so an
+    /// implementation that advances the `qh` base per group fails.
+    fn golden_q5_k_block(d: f32) -> Vec<u8> {
         let mut raw = vec![0u8; 176];
-        rng.fill(&mut raw[4..]);
-        raw[0..2].copy_from_slice(&D_BITS);
-        raw[2..4].copy_from_slice(&DMIN_BITS);
-        let x: Vec<f32> = (0..256).map(|_| rng.f32()).collect();
+        raw[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        raw[2..4].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+
+        // scales[0..8] = low 6-bit scales for j=0..3 and minima for j=0..3.
+        // scales[8..12] = scales for j=4..7 (low nibble), minima high nibble 0.
+        raw[4] = 1; // j=0 sc
+        raw[5] = 2; // j=1 sc
+        raw[6] = 3; // j=2 sc
+        raw[7] = 4; // j=3 sc
+        raw[8..12].fill(0); // minima for j<4
+        raw[12] = 5; // j=4 sc
+        raw[13] = 6; // j=5 sc
+        raw[14] = 7; // j=6 sc
+        raw[15] = 8; // j=7 sc
+
+        // bit2 = u1 of group 1, bit6 = u1 of group 3, bit7 = u2 of group 3.
+        raw[16] = 0b1100_0100;
+
+        // First quant byte of each group: g0..g3.
+        raw[48] = 0x35; // low 5, high 3
+        raw[80] = 0x42; // low 2, high 4
+        raw[112] = 0x21; // low 1, high 2
+        raw[144] = 0x13; // low 3, high 1
+        raw
+    }
+
+    /// Non-zero expected values for `golden_q5_k_block(1.0)`, by index.
+    const Q5_K_GOLDEN: [(usize, f32); 8] = [
+        (0, 5.0),     // d1 * (5 + 0)
+        (32, 6.0),    // d2 * (3 + 0)
+        (64, 54.0),   // d1 * (2 + 16)   high bit via qh[0] & 4
+        (96, 16.0),   // d2 * (4 + 0)
+        (128, 5.0),   // d1 * (1 + 0)
+        (160, 12.0),  // d2 * (2 + 0)
+        (192, 133.0), // d1 * (3 + 16)   high bit via qh[0] & 64
+        (224, 136.0), // d2 * (1 + 16)   high bit via qh[0] & 128
+    ];
+
+    #[test]
+    fn q5_k_golden_vector_matches_spec() {
+        let raw = golden_q5_k_block(1.0);
+        let vals = dequantize(&raw, GgmlType::Q5K, 256).expect("golden Q5_K dequantises");
+        assert_eq!(vals.len(), 256);
+        for (idx, want) in Q5_K_GOLDEN {
+            assert!(
+                (vals[idx] - want).abs() <= 1e-4,
+                "dequant[{}] = {}, want {}",
+                idx,
+                vals[idx],
+                want
+            );
+        }
+        for (i, &v) in vals.iter().enumerate() {
+            if !Q5_K_GOLDEN.iter().any(|(j, _)| *j == i) {
+                assert_eq!(v, 0.0, "unexpected value at index {}", i);
+            }
+        }
+
+        let mut x = vec![0.0f32; 256];
+        for (idx, _) in Q5_K_GOLDEN {
+            x[idx] = 1.0;
+        }
+        // 5 + 6 + 54 + 16 + 5 + 12 + 133 + 136
         let got = dot_q5_k(&raw, &x, 256);
-        let want = ref_dot(&raw, GgmlType::Q5K, &x);
-        assert!(rel(got, want) <= 1e-3, "got={} want={}", got, want);
+        assert!(
+            (got - 367.0).abs() <= 1e-3,
+            "golden dot = {}, want 367",
+            got
+        );
+    }
+
+    #[test]
+    fn q5_k_multi_block_row_stride() {
+        // Three consecutive blocks with d = 1, 2, 3. A row-stride bug reads the
+        // wrong block for rows 1 and 2; each row's dot must scale with its own d.
+        let factors = [1.0f32, 2.0, 3.0];
+        let mut data = Vec::new();
+        for f in factors {
+            data.extend(golden_q5_k_block(f));
+        }
+        let t = QuantTensor::from_owned(data, GgmlType::Q5K, factors.len(), 256).unwrap();
+        let mut x = vec![0.0f32; 256];
+        for (idx, _) in Q5_K_GOLDEN {
+            x[idx] = 1.0;
+        }
+        let got = t.gemv(&x);
+        for (r, f) in factors.iter().enumerate() {
+            let want = 367.0 * f;
+            assert!(
+                (got[r] - want).abs() <= 1e-3,
+                "row {}: got {}, want {} (d={})",
+                r,
+                got[r],
+                want,
+                f
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_ggml_type() {
+        assert!(GgmlType::Q4K.supports_dequant());
+        assert!(!GgmlType::Q3K.supports_dequant());
+        // The mmap path must refuse Q3_K rather than decoding it as zeros, so
+        // `load_gemma4_model_gguf` falls back to the loud f32 loader.
+        let err = QuantTensor::from_owned(vec![0u8; 110], GgmlType::Q3K, 1, 256)
+            .expect_err("Q3_K must be rejected");
+        assert!(err.contains("unsupported"), "unexpected error: {}", err);
     }
 
     #[cfg(target_arch = "x86_64")]

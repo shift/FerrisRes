@@ -176,6 +176,24 @@ impl GgmlType {
         }
     }
 
+    /// Whether [`dequantize`] (and therefore the mmap'd quantised path) can
+    /// decode this type. Unsupported types must fail loudly instead of being
+    /// silently treated as zeros.
+    pub fn supports_dequant(&self) -> bool {
+        matches!(
+            self,
+            Self::F32
+                | Self::F16
+                | Self::Bf16
+                | Self::Q8_0
+                | Self::Q4_0
+                | Self::Q2K
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+        )
+    }
+
     /// Whether this is a quantized type requiring dequantization.
     pub fn is_quantized(&self) -> bool {
         matches!(
@@ -578,7 +596,10 @@ fn dequantize_q5_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
             is += 2;
 
             let ql_base = qs_start + (j / 2);
-            let qh_base = qh_start + (j / 8); // 1 bit per element, but packed differently
+            // `qh` is a fixed 32-byte window re-read for every 64-element
+            // group; only the bit masks (u1/u2) advance. Advancing the base
+            // reads into `qs` and corrupts the high bit of later groups.
+            let qh_base = qh_start;
 
             for l in 0..32 {
                 let low4 = raw[ql_base + l] & 0x0F;
@@ -727,7 +748,11 @@ pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> 
                     raw.len()
                 )));
             }
-            Ok(bytemuck::cast_slice(raw).to_vec())
+            Ok(raw
+                .chunks_exact(4)
+                .take(n_elements)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
         }
         GgmlType::F16 => {
             if raw.len() < n_elements * 2 {
@@ -873,6 +898,19 @@ impl GgufFile {
         self.metadata.get(key).and_then(|v| match v {
             GgufValue::UInt32(n) => Some(*n),
             GgufValue::Int32(n) => Some(*n as u32),
+            _ => None,
+        })
+    }
+
+    /// Get a metadata value as f64 (floats and integer scalars).
+    pub fn metadata_f64(&self, key: &str) -> Option<f64> {
+        self.metadata.get(key).and_then(|v| match v {
+            GgufValue::Float32(n) => Some(*n as f64),
+            GgufValue::Float64(n) => Some(*n),
+            GgufValue::UInt32(n) => Some(*n as f64),
+            GgufValue::Int32(n) => Some(*n as f64),
+            GgufValue::UInt64(n) => Some(*n as f64),
+            GgufValue::Int64(n) => Some(*n as f64),
             _ => None,
         })
     }
