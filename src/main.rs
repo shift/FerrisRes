@@ -292,7 +292,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -482,7 +482,7 @@ enum Commands {
         /// Path to Gemma 4 safetensors file.
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -572,7 +572,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -2985,14 +2985,82 @@ fn resolve_model_config(config_name: &str) -> anyhow::Result<model_mapper::Model
             Ok(ModelConfig::phi3_mini())
         }
         "qwen2-7b" => {
-            info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config");
+            info!(event = "model_config_selected", config = "qwen2-7b", "Using legacy Qwen 2 7B config");
             Ok(ModelConfig::qwen2_7b())
+        }
+        "qwen2-5-0.5b" | "qwen2-5-0_5b" => {
+            info!(event = "model_config_selected", config = "qwen2-5-0.5b", "Using Qwen 2.5 0.5B config");
+            Ok(ModelConfig::qwen2_5_0_5b())
+        }
+        "qwen2-5-1.5b" | "qwen2-5-1_5b" => {
+            info!(event = "model_config_selected", config = "qwen2-5-1.5b", "Using Qwen 2.5 1.5B config");
+            Ok(ModelConfig::qwen2_5_1_5b())
+        }
+        "qwen2-5-3b" => {
+            info!(event = "model_config_selected", config = "qwen2-5-3b", "Using Qwen 2.5 3B config");
+            Ok(ModelConfig::qwen2_5_3b())
+        }
+        "qwen2-5-7b" => {
+            info!(event = "model_config_selected", config = "qwen2-5-7b", "Using Qwen 2.5 7B config");
+            Ok(ModelConfig::qwen2_5_7b())
+        }
+        "qwen2-5-14b" => {
+            info!(event = "model_config_selected", config = "qwen2-5-14b", "Using Qwen 2.5 14B config");
+            Ok(ModelConfig::qwen2_5_14b())
+        }
+        "qwen2-5-32b" => {
+            info!(event = "model_config_selected", config = "qwen2-5-32b", "Using Qwen 2.5 32B config");
+            Ok(ModelConfig::qwen2_5_32b())
         }
         "minicpm5-1b" => {
             info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config");
             Ok(ModelConfig::minicpm5_1b())
         }
-        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
+        "minicpm5-2b" => {
+            info!(event = "model_config_selected", config = "minicpm5-2b", "Using MiniCPM5 2B config");
+            Ok(ModelConfig::minicpm5_2b())
+        }
+        "llama3-2-1b" => {
+            info!(event = "model_config_selected", config = "llama3-2-1b", "Using LLaMA 3.2 1B config (implemented-unverified)");
+            Ok(ModelConfig::llama3_2_1b())
+        }
+        "llama3-2-3b" => {
+            info!(event = "model_config_selected", config = "llama3-2-3b", "Using LLaMA 3.2 3B config (implemented-unverified)");
+            Ok(ModelConfig::llama3_2_3b())
+        }
+        "mistral-7b-v03" => {
+            info!(event = "model_config_selected", config = "mistral-7b-v03", "Using Mistral 7B v0.3 config (implemented-unverified)");
+            Ok(ModelConfig::mistral_7b_v03())
+        }
+        "mistral-nemo-12b" => {
+            info!(event = "model_config_selected", config = "mistral-nemo-12b", "Using Mistral Nemo 12B config (implemented-unverified)");
+            Ok(ModelConfig::mistral_nemo_12b())
+        }
+        "ministral-8b" => {
+            info!(event = "model_config_selected", config = "ministral-8b", "Using Ministral 8B config (implemented-unverified)");
+            Ok(ModelConfig::ministral_8b())
+        }
+        "smollm2-135m" => {
+            info!(event = "model_config_selected", config = "smollm2-135m", "Using SmolLM2 135M config (implemented-unverified)");
+            Ok(ModelConfig::smollm2_135m())
+        }
+        "smollm2-360m" => {
+            info!(event = "model_config_selected", config = "smollm2-360m", "Using SmolLM2 360M config (implemented-unverified)");
+            Ok(ModelConfig::smollm2_360m())
+        }
+        "smollm2-1.7b" | "smollm2-1_7b" => {
+            info!(event = "model_config_selected", config = "smollm2-1.7b", "Using SmolLM2 1.7B config (implemented-unverified)");
+            Ok(ModelConfig::smollm2_1_7b())
+        }
+        "olmo2-1b" => {
+            info!(event = "model_config_selected", config = "olmo2-1b", "Using OLMo-2 1B config (implemented-unverified)");
+            Ok(ModelConfig::olmo2_1b())
+        }
+        "olmo2-7b" => {
+            info!(event = "model_config_selected", config = "olmo2-7b", "Using OLMo-2 7B config (implemented-unverified)");
+            Ok(ModelConfig::olmo2_7b())
+        }
+        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
     }
 }
 
@@ -3048,11 +3116,45 @@ async fn cmd_distill(
 
         "phi3-mini" => { info!(event = "model_config_selected", config = "phi3-mini", "Using Phi-3 Mini config"); ModelConfig::phi3_mini() }
 
-        "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config"); ModelConfig::qwen2_7b() }
+        "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using legacy Qwen 2 7B config"); ModelConfig::qwen2_7b() }
+
+        "qwen2-5-0.5b" | "qwen2-5-0_5b" => { info!(event = "model_config_selected", config = "qwen2-5-0.5b", "Using Qwen 2.5 0.5B config"); ModelConfig::qwen2_5_0_5b() }
+
+        "qwen2-5-1.5b" | "qwen2-5-1_5b" => { info!(event = "model_config_selected", config = "qwen2-5-1.5b", "Using Qwen 2.5 1.5B config"); ModelConfig::qwen2_5_1_5b() }
+
+        "qwen2-5-3b" => { info!(event = "model_config_selected", config = "qwen2-5-3b", "Using Qwen 2.5 3B config"); ModelConfig::qwen2_5_3b() }
+
+        "qwen2-5-7b" => { info!(event = "model_config_selected", config = "qwen2-5-7b", "Using Qwen 2.5 7B config"); ModelConfig::qwen2_5_7b() }
+
+        "qwen2-5-14b" => { info!(event = "model_config_selected", config = "qwen2-5-14b", "Using Qwen 2.5 14B config"); ModelConfig::qwen2_5_14b() }
+
+        "qwen2-5-32b" => { info!(event = "model_config_selected", config = "qwen2-5-32b", "Using Qwen 2.5 32B config"); ModelConfig::qwen2_5_32b() }
 
         "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); ModelConfig::minicpm5_1b() }
 
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
+        "minicpm5-2b" => { info!(event = "model_config_selected", config = "minicpm5-2b", "Using MiniCPM5 2B config"); ModelConfig::minicpm5_2b() }
+
+        "llama3-2-1b" => { info!(event = "model_config_selected", config = "llama3-2-1b", "Using LLaMA 3.2 1B config (implemented-unverified)"); ModelConfig::llama3_2_1b() }
+
+        "llama3-2-3b" => { info!(event = "model_config_selected", config = "llama3-2-3b", "Using LLaMA 3.2 3B config (implemented-unverified)"); ModelConfig::llama3_2_3b() }
+
+        "mistral-7b-v03" => { info!(event = "model_config_selected", config = "mistral-7b-v03", "Using Mistral 7B v0.3 config (implemented-unverified)"); ModelConfig::mistral_7b_v03() }
+
+        "mistral-nemo-12b" => { info!(event = "model_config_selected", config = "mistral-nemo-12b", "Using Mistral Nemo 12B config (implemented-unverified)"); ModelConfig::mistral_nemo_12b() }
+
+        "ministral-8b" => { info!(event = "model_config_selected", config = "ministral-8b", "Using Ministral 8B config (implemented-unverified)"); ModelConfig::ministral_8b() }
+
+        "smollm2-135m" => { info!(event = "model_config_selected", config = "smollm2-135m", "Using SmolLM2 135M config (implemented-unverified)"); ModelConfig::smollm2_135m() }
+
+        "smollm2-360m" => { info!(event = "model_config_selected", config = "smollm2-360m", "Using SmolLM2 360M config (implemented-unverified)"); ModelConfig::smollm2_360m() }
+
+        "smollm2-1.7b" | "smollm2-1_7b" => { info!(event = "model_config_selected", config = "smollm2-1.7b", "Using SmolLM2 1.7B config (implemented-unverified)"); ModelConfig::smollm2_1_7b() }
+
+        "olmo2-1b" => { info!(event = "model_config_selected", config = "olmo2-1b", "Using OLMo-2 1B config (implemented-unverified)"); ModelConfig::olmo2_1b() }
+
+        "olmo2-7b" => { info!(event = "model_config_selected", config = "olmo2-7b", "Using OLMo-2 7B config (implemented-unverified)"); ModelConfig::olmo2_7b() }
+
+        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
     };
 
     info!(

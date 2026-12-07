@@ -1223,6 +1223,207 @@ impl ModelConfig {
         }
     }
 
+    /// Shared Qwen 2.5 dense-family config.
+    ///
+    /// Qwen2/2.5 use GQA, SwiGLU, RMSNorm, RoPE theta 1e6, and **Q/K/V
+    /// projection biases** (loaded separately into `AttnWeights`). They have
+    /// no QK norm, no embedding scale, no softcap and no sandwich norms.
+    fn qwen2_5_dense(
+        hidden_dim: usize,
+        num_layers: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        intermediate_dim: usize,
+        vocab_size: usize,
+        max_position_embeddings: usize,
+        sliding_window: usize,
+    ) -> Self {
+        Self {
+            hidden_dim,
+            num_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            intermediate_dim,
+            num_experts: 1,
+            top_k: 1,
+            vocab_size,
+            max_position_embeddings,
+            sliding_window,
+            moe_layers: vec![],
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            rope_interleaved: false, // GGUF loader enables interleaved RoPE
+            layer_types: vec![],
+            global_head_dim: head_dim,
+            rope_theta_sliding: 1_000_000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        }
+    }
+
+    /// Qwen 2.5 0.5B dense config (GQA 14Q/2KV, head_dim 64).
+    pub fn qwen2_5_0_5b() -> Self {
+        Self::qwen2_5_dense(896, 24, 14, 2, 64, 4864, 151936, 32768, 32768)
+    }
+
+    /// Qwen 2.5 1.5B dense config (GQA 12Q/2KV).
+    pub fn qwen2_5_1_5b() -> Self {
+        Self::qwen2_5_dense(1536, 28, 12, 2, 128, 8960, 151936, 32768, 32768)
+    }
+
+    /// Qwen 2.5 3B dense config (GQA 16Q/2KV).
+    pub fn qwen2_5_3b() -> Self {
+        Self::qwen2_5_dense(2048, 36, 16, 2, 128, 11008, 151936, 32768, 32768)
+    }
+
+    /// Qwen 2.5 7B dense config (GQA 28Q/4KV), including Coder 7B.
+    /// Dimensions confirmed against the Q6_K GGUF header:
+    /// 28 layers, hidden 3584, 28/4 heads, head_dim 128, FFN 18944,
+    /// vocab 152064, context 32768, rope theta 1e6.
+    pub fn qwen2_5_7b() -> Self {
+        Self::qwen2_5_dense(3584, 28, 28, 4, 128, 18944, 152064, 32768, 32768)
+    }
+
+    /// Qwen 2.5 14B dense config (GQA 40Q/8KV).
+    pub fn qwen2_5_14b() -> Self {
+        Self::qwen2_5_dense(5120, 48, 40, 8, 128, 13824, 152064, 131072, 32768)
+    }
+
+    /// Qwen 2.5 32B dense config (GQA 40Q/8KV).
+    pub fn qwen2_5_32b() -> Self {
+        Self::qwen2_5_dense(5120, 64, 40, 8, 128, 27648, 152064, 131072, 32768)
+    }
+
+    /// Shared LLaMA-style dense config for the presets below.
+    ///
+    /// These are **implemented-unverified**: no checkpoint is available in
+    /// this environment, so the dimensions come from published configs and
+    /// are exercised only by synthetic tests.
+    fn llama_dense(
+        hidden_dim: usize,
+        num_layers: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        intermediate_dim: usize,
+        vocab_size: usize,
+        max_position_embeddings: usize,
+        sliding_window: usize,
+        rope_theta: f64,
+    ) -> Self {
+        Self {
+            hidden_dim,
+            num_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            intermediate_dim,
+            num_experts: 1,
+            top_k: 1,
+            vocab_size,
+            max_position_embeddings,
+            sliding_window,
+            moe_layers: vec![],
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            rope_interleaved: false, // GGUF loader enables interleaved RoPE
+            layer_types: vec![],
+            global_head_dim: head_dim,
+            rope_theta_sliding: rope_theta,
+            rope_theta_full: rope_theta,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        }
+    }
+
+    /// LLaMA 3.2 1B config (implemented-unverified).
+    pub fn llama3_2_1b() -> Self {
+        Self::llama_dense(2048, 16, 32, 8, 64, 8192, 128256, 131072, 0, 500_000.0)
+    }
+
+    /// LLaMA 3.2 3B config (implemented-unverified).
+    pub fn llama3_2_3b() -> Self {
+        Self::llama_dense(3072, 28, 24, 8, 128, 8192, 128256, 131072, 0, 500_000.0)
+    }
+
+    /// Mistral 7B v0.3 config (implemented-unverified): GQA 32Q/8KV,
+    /// sliding window 4096, RoPE theta 1e6.
+    pub fn mistral_7b_v03() -> Self {
+        Self::llama_dense(4096, 32, 32, 8, 128, 14336, 32768, 32768, 4096, 1_000_000.0)
+    }
+
+    /// Mistral Nemo 12B config (implemented-unverified).
+    pub fn mistral_nemo_12b() -> Self {
+        Self::llama_dense(
+            5120,
+            40,
+            32,
+            8,
+            128,
+            14336,
+            131072,
+            131072,
+            1024,
+            1_000_000.0,
+        )
+    }
+
+    /// Ministral 8B config (implemented-unverified).
+    pub fn ministral_8b() -> Self {
+        Self::llama_dense(
+            4096,
+            36,
+            32,
+            8,
+            128,
+            14336,
+            131072,
+            131072,
+            4096,
+            1_000_000.0,
+        )
+    }
+
+    /// SmolLM2 135M config (implemented-unverified, tied embeddings).
+    pub fn smollm2_135m() -> Self {
+        Self::llama_dense(576, 30, 9, 3, 64, 1536, 49152, 8192, 0, 100_000.0)
+    }
+
+    /// SmolLM2 360M config (implemented-unverified, tied embeddings).
+    pub fn smollm2_360m() -> Self {
+        Self::llama_dense(960, 32, 15, 5, 64, 2560, 49152, 8192, 0, 100_000.0)
+    }
+
+    /// SmolLM2 1.7B config (implemented-unverified, tied embeddings).
+    pub fn smollm2_1_7b() -> Self {
+        Self::llama_dense(2048, 24, 32, 32, 64, 8192, 49152, 8192, 0, 100_000.0)
+    }
+
+    /// OLMo-2 1B config (implemented-unverified).
+    pub fn olmo2_1b() -> Self {
+        Self::llama_dense(2048, 16, 16, 16, 128, 8192, 100352, 4096, 0, 500_000.0)
+    }
+
+    /// OLMo-2 7B config (implemented-unverified).
+    pub fn olmo2_7b() -> Self {
+        Self::llama_dense(4096, 32, 32, 8, 128, 11008, 100352, 4096, 0, 500_000.0)
+    }
+
     /// MiniCPM5-1B config (from GGUF metadata).
     ///
     /// General: llama architecture, 24 layers, 1536 hidden, 16 heads, 2 kv heads (8:1 GQA),
@@ -1253,6 +1454,43 @@ impl ModelConfig {
             attn_scale: 1.0 / (128f32).sqrt(),
             rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
             layer_types: vec!["full_attention".to_string(); 24],
+            global_head_dim: 128,
+            rope_theta_sliding: 5000000.0,
+            rope_theta_full: 5000000.0,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        }
+    }
+
+    /// MiniCPM5-2B config (from the Q4_K_M GGUF header on gw).
+    ///
+    /// Same LLaMA-style MiniCPM5 family path as 1B: 42 layers, hidden 2048,
+    /// 16 heads, 2 kv heads (8:1 GQA), head_dim 128, intermediate 6144,
+    /// vocab 130560, context 131072, rope theta 5M, no biases.
+    pub fn minicpm5_2b() -> Self {
+        Self {
+            hidden_dim: 2048,
+            num_layers: 42,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 128,
+            intermediate_dim: 6144,
+            num_experts: 1,
+            top_k: 1,
+            vocab_size: 130560,
+            max_position_embeddings: 131072,
+            sliding_window: 0,
+            moe_layers: vec![],
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (128f32).sqrt(),
+            rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
+            layer_types: vec!["full_attention".to_string(); 42],
             global_head_dim: 128,
             rope_theta_sliding: 5000000.0,
             rope_theta_full: 5000000.0,
@@ -1676,8 +1914,16 @@ impl Gemma4TensorNames {
         format!("model.layers.{}.self_attn.o_proj.weight", layer)
     }
     /// Attention Q projection bias (Gemma 4 doesn't use these, but included for safety).
-    pub fn q_bias(_layer: usize) -> String {
-        format!("model.layers.{}.self_attn.q_proj.bias", _layer)
+    pub fn q_bias(layer: usize) -> String {
+        format!("model.layers.{}.self_attn.q_proj.bias", layer)
+    }
+    /// Attention K projection bias for layer N.
+    pub fn k_bias(layer: usize) -> String {
+        format!("model.layers.{}.self_attn.k_proj.bias", layer)
+    }
+    /// Attention V projection bias for layer N.
+    pub fn v_bias(layer: usize) -> String {
+        format!("model.layers.{}.self_attn.v_proj.bias", layer)
     }
     /// Input layer norm (RMSNorm) weight for layer N.
     pub fn input_norm(layer: usize) -> String {
@@ -1768,6 +2014,24 @@ impl Gemma4MmTensorNames {
             layer
         )
     }
+    pub fn q_bias(layer: usize) -> String {
+        format!(
+            "model.language_model.layers.{}.self_attn.q_proj.bias",
+            layer
+        )
+    }
+    pub fn k_bias(layer: usize) -> String {
+        format!(
+            "model.language_model.layers.{}.self_attn.k_proj.bias",
+            layer
+        )
+    }
+    pub fn v_bias(layer: usize) -> String {
+        format!(
+            "model.language_model.layers.{}.self_attn.v_proj.bias",
+            layer
+        )
+    }
     pub fn input_norm(layer: usize) -> String {
         format!(
             "model.language_model.layers.{}.input_layernorm.weight",
@@ -1837,6 +2101,11 @@ pub struct AttnWeights {
     pub o_proj: Vec<f32>,
     pub input_norm: Vec<f32>,
     pub post_attn_norm: Vec<f32>,
+    /// Optional projection biases (Qwen2/2.5 style). `None` for LLaMA/Gemma,
+    /// so architectures without biases are bit-identical to before.
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
     /// Per-head RMSNorm on Q (head_dim elements).
     pub q_norm: Vec<f32>,
     /// Per-head RMSNorm on K (head_dim elements).
@@ -1901,6 +2170,10 @@ pub struct QuantLayerWeights {
     pub gate_proj: QuantTensor,
     pub up_proj: QuantTensor,
     pub down_proj: QuantTensor,
+    /// Optional Q/K/V projection biases, decompressed to f32 (Qwen2/2.5).
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
 }
 
 /// Optional memory-mapped quantised weights. When present, the LLaMA decode
@@ -2186,6 +2459,9 @@ impl MappedModel {
                 o_proj: Vec::new(),
                 input_norm: inorm,
                 post_attn_norm: pnorm,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
                 q_norm: vec![1.0f32; config.head_dim],
                 k_norm: vec![1.0f32; config.head_dim],
                 head_dim: config.head_dim,
@@ -2251,6 +2527,9 @@ impl MappedModel {
                 o_proj: Vec::new(),
                 input_norm: inorm,
                 post_attn_norm: pnorm,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
                 q_norm: vec![1.0f32; config.head_dim],
                 k_norm: vec![1.0f32; config.head_dim],
                 head_dim: config.head_dim,
@@ -2363,6 +2642,9 @@ impl MappedModel {
                 .ok_or_else(|| format!("Missing input_norm for layer {}", layer_idx))?;
             let pnorm = get(&Gemma4TensorNames::post_attn_norm(layer_idx))
                 .ok_or_else(|| format!("Missing post_attn_norm for layer {}", layer_idx))?;
+            let q_bias = get(&Gemma4TensorNames::q_bias(layer_idx));
+            let k_bias = get(&Gemma4TensorNames::k_bias(layer_idx));
+            let v_bias = get(&Gemma4TensorNames::v_bias(layer_idx));
 
             let attn = AttnWeights {
                 q_proj: q,
@@ -2371,6 +2653,9 @@ impl MappedModel {
                 o_proj: o,
                 input_norm: inorm,
                 post_attn_norm: pnorm,
+                q_bias,
+                k_bias,
+                v_bias,
                 q_norm: vec![1.0f32; config.head_dim],
                 k_norm: vec![1.0f32; config.head_dim],
                 head_dim: config.head_dim,
@@ -2594,6 +2879,9 @@ impl MappedModel {
                 .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
             let k_norm = get(&Gemma4MmTensorNames::k_norm(layer_idx))
                 .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
+            let q_bias = get(&Gemma4MmTensorNames::q_bias(layer_idx));
+            let k_bias = get(&Gemma4MmTensorNames::k_bias(layer_idx));
+            let v_bias = get(&Gemma4MmTensorNames::v_bias(layer_idx));
 
             let attn = AttnWeights {
                 q_proj: q,
@@ -2602,6 +2890,9 @@ impl MappedModel {
                 o_proj: o,
                 input_norm: inorm,
                 post_attn_norm: pnorm,
+                q_bias,
+                k_bias,
+                v_bias,
                 q_norm,
                 k_norm,
                 head_dim: layer_head_dim,
@@ -2812,6 +3103,22 @@ pub fn per_head_rms_norm_no_scale(
         }
     }
     output
+}
+
+/// Add a per-output-column bias to a `[seq × dim]` activation block.
+///
+/// This is the Qwen2/2.5 projection bias. Doing nothing when the bias is
+/// absent keeps LLaMA/Gemma output bit-identical.
+pub fn add_row_bias(data: &mut [f32], bias: Option<&[f32]>, dim: usize) {
+    let Some(bias) = bias else { return };
+    if bias.len() < dim {
+        return;
+    }
+    for row in data.chunks_mut(dim) {
+        for (d, value) in row.iter_mut().enumerate() {
+            *value += bias[d];
+        }
+    }
 }
 
 /// RMSNorm: x * weight / sqrt(mean(x^2) + eps).
@@ -3226,6 +3533,22 @@ impl ModelTeacher {
                 .add_lora_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
             self.model
                 .add_lora_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
+
+            // Qwen2/2.5 add a projection bias after the (possibly quantised)
+            // matmul. Biases are absent on LLaMA/Gemma, so this is a no-op
+            // there.
+            let q_bias = ql
+                .and_then(|w| w.q_bias.as_deref())
+                .or(layer.attn.q_bias.as_deref());
+            let k_bias = ql
+                .and_then(|w| w.k_bias.as_deref())
+                .or(layer.attn.k_bias.as_deref());
+            let v_bias = ql
+                .and_then(|w| w.v_bias.as_deref())
+                .or(layer.attn.v_bias.as_deref());
+            add_row_bias(&mut q, q_bias, layer_q_dim);
+            add_row_bias(&mut k, k_bias, layer_kv_dim);
+            add_row_bias(&mut v, v_bias, layer_kv_dim);
 
             apply_rope_configured(
                 &mut q,
@@ -4008,7 +4331,10 @@ impl ModelTeacher {
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut q = matmul(input, &attn.q_proj, seq_len, hidden_dim, q_dim);
         let mut k = matmul(input, &attn.k_proj, seq_len, hidden_dim, kv_dim);
-        let v_raw = matmul(input, &attn.v_proj, seq_len, hidden_dim, kv_dim);
+        let mut v_raw = matmul(input, &attn.v_proj, seq_len, hidden_dim, kv_dim);
+        add_row_bias(&mut q, attn.q_bias.as_deref(), q_dim);
+        add_row_bias(&mut k, attn.k_bias.as_deref(), kv_dim);
+        add_row_bias(&mut v_raw, attn.v_bias.as_deref(), kv_dim);
 
         if config.qk_norm {
             q = per_head_rms_norm(&q, &attn.q_norm, seq_len, num_heads, head_dim);
@@ -4103,6 +4429,7 @@ impl ModelTeacher {
         config: &ModelConfig,
     ) -> Vec<f32> {
         let mut q = matmul(input, &attn.q_proj, seq_len, hidden_dim, q_dim);
+        add_row_bias(&mut q, attn.q_bias.as_deref(), q_dim);
         if config.qk_norm {
             q = per_head_rms_norm(&q, &attn.q_norm, seq_len, num_heads, head_dim);
         }
@@ -4180,7 +4507,10 @@ impl ModelTeacher {
         // K projection: [seq × hd] × [hd × kv_dim] → [seq × kv_dim]
         let mut k = matmul(input, &attn.k_proj, seq_len, hidden_dim, kv_dim);
         // V projection: [seq × hd] × [hd × kv_dim] → [seq × kv_dim]
-        let v_raw = matmul(input, &attn.v_proj, seq_len, hidden_dim, kv_dim);
+        let mut v_raw = matmul(input, &attn.v_proj, seq_len, hidden_dim, kv_dim);
+        add_row_bias(&mut q, attn.q_bias.as_deref(), q_dim);
+        add_row_bias(&mut k, attn.k_bias.as_deref(), kv_dim);
+        add_row_bias(&mut v_raw, attn.v_bias.as_deref(), kv_dim);
 
         if config.qk_norm {
             // Gemma 4: per-head RMSNorm on Q and K (AFTER projection, BEFORE RoPE)
@@ -7155,6 +7485,8 @@ fn load_gguf_model_quant(
             .map(|t| t.data)
             .map_err(|e| format!("{}: {:?}", name, e))
     };
+    let optional_f32_tensor =
+        |name: &str| -> Option<Vec<f32>> { gguf.load_tensor(name).ok().map(|t| t.data) };
 
     let embed_tokens = tensor("token_embd.weight")?;
     let lm_head = match tensor("output.weight") {
@@ -7187,6 +7519,12 @@ fn load_gguf_model_quant(
             .and_then(|v| v.first().copied())
             .unwrap_or(1.0f32);
 
+        // Qwen2/2.5 carry Q/K/V projection biases. They stay f32 even when
+        // the projection matrices are quantised.
+        let q_bias = optional_f32_tensor(&format!("{}attn_q.bias", p));
+        let k_bias = optional_f32_tensor(&format!("{}attn_k.bias", p));
+        let v_bias = optional_f32_tensor(&format!("{}attn_v.bias", p));
+
         layers.push(LayerWeights {
             attn: AttnWeights {
                 q_proj: Vec::new(),
@@ -7195,6 +7533,9 @@ fn load_gguf_model_quant(
                 o_proj: Vec::new(),
                 input_norm,
                 post_attn_norm,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
                 q_norm: vec![1.0f32; layer_head_dim],
                 k_norm: vec![1.0f32; layer_head_dim],
                 head_dim: layer_head_dim,
@@ -7224,6 +7565,9 @@ fn load_gguf_model_quant(
             gate_proj,
             up_proj,
             down_proj,
+            q_bias,
+            k_bias,
+            v_bias,
         });
     }
 
@@ -7447,6 +7791,15 @@ impl MappedModel {
             .or_else(|| get(&format!("layers.{}.k_norm.weight", layer_idx)))
             .unwrap_or_else(|| vec![1.0f32; layer_head_dim]);
 
+            // Optional Q/K/V projection biases (Qwen2/2.5). Absent for
+            // LLaMA-family checkpoints, which stay bias-free.
+            let q_bias = get(&format!("model.layers.{}.self_attn.q_proj.bias", layer_idx))
+                .or_else(|| get(&format!("layers.{}.q_proj.bias", layer_idx)));
+            let k_bias = get(&format!("model.layers.{}.self_attn.k_proj.bias", layer_idx))
+                .or_else(|| get(&format!("layers.{}.k_proj.bias", layer_idx)));
+            let v_bias = get(&format!("model.layers.{}.self_attn.v_proj.bias", layer_idx))
+                .or_else(|| get(&format!("layers.{}.v_proj.bias", layer_idx)));
+
             // Transpose attention weights from [out, in] to [in, out]
             // GGUF stores weights as [out_features, in_features] row-major,
             // same as safetensors. Our matmul expects [in_features, out_features].
@@ -7462,6 +7815,9 @@ impl MappedModel {
                 o_proj: o,
                 input_norm: inorm,
                 post_attn_norm: pnorm,
+                q_bias,
+                k_bias,
+                v_bias,
                 q_norm,
                 k_norm,
                 head_dim: layer_head_dim,
@@ -7714,6 +8070,9 @@ pub(crate) mod test_support {
                     o_proj: init(q_dim * hidden_dim, idx as f32 + 3.0),
                     input_norm: vec![1.0; hidden_dim],
                     post_attn_norm: vec![1.0; hidden_dim],
+                    q_bias: None,
+                    k_bias: None,
+                    v_bias: None,
                     q_norm: vec![],
                     k_norm: vec![],
                     head_dim,
@@ -8325,6 +8684,9 @@ mod tests {
             o_proj: vec![0.1; 64],
             input_norm: vec![1.0; 8],
             post_attn_norm: vec![1.0; 8],
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
             q_norm: vec![1.0; 8],
             k_norm: vec![1.0; 8],
             head_dim: 8,
@@ -8827,6 +9189,112 @@ mod tests {
     }
 
     #[test]
+    fn test_add_row_bias_is_noop_without_bias_and_adds_per_column() {
+        let mut data = vec![1.0, 2.0, 3.0, 4.0];
+        add_row_bias(&mut data, None, 2);
+        assert_eq!(data, vec![1.0, 2.0, 3.0, 4.0]);
+
+        let bias = [0.5f32, -1.0];
+        add_row_bias(&mut data, Some(&bias), 2);
+        assert_eq!(data, vec![1.5, 1.0, 3.5, 3.0]);
+    }
+
+    /// Build the tiny LLaMA tensors with zero Q/K/V projection biases so the
+    /// safetensors loader sees the Qwen-style naming.
+    fn build_tiny_model_tensors_with_qkv_bias(
+        config: &ModelConfig,
+    ) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+        let mut tensors = build_tiny_model_tensors(config);
+        let hd = config.hidden_dim;
+        for layer in 0..config.num_layers {
+            for proj in ["q_proj", "k_proj", "v_proj"] {
+                tensors.push((
+                    format!("model.layers.{}.self_attn.{}.bias", layer, proj),
+                    vec![hd],
+                    vec![0.0f32; hd],
+                ));
+            }
+        }
+        tensors
+    }
+
+    #[test]
+    fn test_qwen_qkv_bias_loads_and_changes_only_when_nonzero() {
+        let dir = std::env::temp_dir().join("ferrisres_qkv_bias_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_qwen_bias.safetensors");
+
+        let config = tiny_llama_config();
+        let tensors = build_tiny_model_tensors_with_qkv_bias(&config);
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+            .collect();
+        write_synthetic_safetensors(&path, &flat).unwrap();
+
+        let model = load_model(&path, config.clone()).unwrap();
+        let hd = config.hidden_dim;
+        for layer in &model.layers {
+            assert_eq!(layer.attn.q_bias.as_ref().map(Vec::len), Some(hd));
+            assert_eq!(layer.attn.k_bias.as_ref().map(Vec::len), Some(hd));
+            assert_eq!(layer.attn.v_bias.as_ref().map(Vec::len), Some(hd));
+        }
+
+        let ids = [1u32, 2, 3, 4];
+        let vs = config.vocab_size;
+        let teacher = ModelTeacher::new(model.clone());
+        let logits_zero = teacher.forward(&ids);
+
+        // Zero bias must reproduce the bias-free model bit-for-bit.
+        let mut no_bias = model.clone();
+        for layer in &mut no_bias.layers {
+            layer.attn.q_bias = None;
+            layer.attn.k_bias = None;
+            layer.attn.v_bias = None;
+        }
+        let no_bias_teacher = ModelTeacher::new(no_bias);
+        assert_eq!(logits_zero, no_bias_teacher.forward(&ids));
+
+        // Both the full and incremental paths apply the same bias.
+        let mut biased = model.clone();
+        for (i, layer) in biased.layers.iter_mut().enumerate() {
+            let delta = 0.05 * (i as f32 + 1.0);
+            layer.attn.q_bias = Some(vec![delta; hd]);
+            layer.attn.k_bias = Some(vec![delta; hd]);
+            layer.attn.v_bias = Some(vec![delta; hd]);
+        }
+        let biased_teacher = ModelTeacher::new(biased);
+        let logits_biased = biased_teacher.forward(&ids);
+        let max_delta = logits_zero
+            .iter()
+            .zip(logits_biased.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1e-5,
+            "nonzero Q/K/V bias did not change the logits"
+        );
+
+        let mut cache = biased_teacher.new_kv_cache(16);
+        let _ = biased_teacher.forward_cached(&[1, 2], &mut cache);
+        let _ = biased_teacher.forward_cached(&[3], &mut cache);
+        let inc = biased_teacher.forward_cached(&[4], &mut cache);
+        let full_last = &logits_biased[3 * vs..4 * vs];
+        let max_delta = inc
+            .iter()
+            .zip(full_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-3,
+            "biased cached decode diverged from full forward: max_delta={}",
+            max_delta
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_kv_cached_decode_matches_full_forward() {
         let dir = std::env::temp_dir().join("ferrisres_kv_cache_test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -8932,6 +9400,9 @@ mod tests {
                 gate_proj: f16_from_matmul(gate, layer.intermediate_dim, hd),
                 up_proj: f16_from_matmul(up, layer.intermediate_dim, hd),
                 down_proj: f16_from_matmul(down, hd, layer.intermediate_dim),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
             });
         }
         model_q.quant_weights = Some(QuantWeights {
@@ -8976,6 +9447,78 @@ mod tests {
             max_delta
         );
         assert_eq!(cache_f.len, cache_q.len);
+
+        // Same parity when Qwen-style Q/K/V biases are present: biases stay
+        // f32 while the projection matrices remain quantised.
+        let mut model_f32_b = model_f32.clone();
+        for (i, layer) in model_f32_b.layers.iter_mut().enumerate() {
+            let delta = 0.03 * (i as f32 + 1.0);
+            layer.attn.q_bias = Some(vec![delta; hd]);
+            layer.attn.k_bias = Some(vec![delta; hd]);
+            layer.attn.v_bias = Some(vec![delta; hd]);
+        }
+        let mut qlayers_b = Vec::new();
+        for layer in &model_f32_b.layers {
+            let attn = &layer.attn;
+            let (gate, up, down) = match &layer.ffn {
+                FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => (gate_proj, up_proj, down_proj),
+                _ => panic!("expected dense ffn"),
+            };
+            qlayers_b.push(QuantLayerWeights {
+                q_proj: f16_from_matmul(&attn.q_proj, attn.q_dim, hd),
+                k_proj: f16_from_matmul(&attn.k_proj, attn.kv_dim, hd),
+                v_proj: f16_from_matmul(&attn.v_proj, attn.kv_dim, hd),
+                o_proj: f16_from_matmul(&attn.o_proj, hd, attn.q_dim),
+                gate_proj: f16_from_matmul(gate, layer.intermediate_dim, hd),
+                up_proj: f16_from_matmul(up, layer.intermediate_dim, hd),
+                down_proj: f16_from_matmul(down, hd, layer.intermediate_dim),
+                q_bias: attn.q_bias.clone(),
+                k_bias: attn.k_bias.clone(),
+                v_bias: attn.v_bias.clone(),
+            });
+        }
+        let mut model_q_b = model_f32_b.clone();
+        model_q_b.quant_weights = Some(QuantWeights {
+            embed_tokens: f16_native(&model_f32_b.embed_tokens, vs, hd),
+            lm_head: f16_from_matmul(&model_f32_b.lm_head, vs, hd),
+            layers: qlayers_b,
+        });
+        let teacher_f32_b = ModelTeacher::new(model_f32_b);
+        let teacher_q_b = ModelTeacher::new(model_q_b);
+        let full_fb = teacher_f32_b.forward(&[1, 2, 3, 4]);
+        let full_qb = teacher_q_b.forward(&[1, 2, 3, 4]);
+        let max_delta = full_fb
+            .iter()
+            .zip(full_qb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-2,
+            "quantised forward with bias diverged: max_delta={}",
+            max_delta
+        );
+        let mut cache_fb = teacher_f32_b.new_kv_cache(16);
+        let mut cache_qb = teacher_q_b.new_kv_cache(16);
+        let _ = teacher_f32_b.forward_cached(&[1, 2], &mut cache_fb);
+        let _ = teacher_q_b.forward_cached(&[1, 2], &mut cache_qb);
+        let _ = teacher_f32_b.forward_cached(&[3], &mut cache_fb);
+        let _ = teacher_q_b.forward_cached(&[3], &mut cache_qb);
+        let inc_fb = teacher_f32_b.forward_cached(&[4], &mut cache_fb);
+        let inc_qb = teacher_q_b.forward_cached(&[4], &mut cache_qb);
+        let max_delta = inc_fb
+            .iter()
+            .zip(inc_qb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-2,
+            "quantised cached decode with bias diverged: max_delta={}",
+            max_delta
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -9065,6 +9608,9 @@ mod tests {
                 gate_proj: f16_mat(gate, layer.intermediate_dim, hd),
                 up_proj: f16_mat(up, layer.intermediate_dim, hd),
                 down_proj: f16_mat(down, hd, layer.intermediate_dim),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
             });
         }
         let mut model_q = model_f32.clone();
@@ -9263,6 +9809,87 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unverified_presets_are_internally_consistent() {
+        // Implemented-unverified: no checkpoint was run. These assertions only
+        // guard the GQA/MHA shape contract and RoPE settings.
+        let presets: [(&str, ModelConfig); 10] = [
+            ("llama3.2-1b", ModelConfig::llama3_2_1b()),
+            ("llama3.2-3b", ModelConfig::llama3_2_3b()),
+            ("mistral-7b-v0.3", ModelConfig::mistral_7b_v03()),
+            ("mistral-nemo-12b", ModelConfig::mistral_nemo_12b()),
+            ("ministral-8b", ModelConfig::ministral_8b()),
+            ("smollm2-135m", ModelConfig::smollm2_135m()),
+            ("smollm2-360m", ModelConfig::smollm2_360m()),
+            ("smollm2-1.7b", ModelConfig::smollm2_1_7b()),
+            ("olmo2-1b", ModelConfig::olmo2_1b()),
+            ("olmo2-7b", ModelConfig::olmo2_7b()),
+        ];
+        for (name, c) in presets {
+            // Qwen/LLaMA usually have q_dim == hidden_dim, but e.g. Mistral
+            // Nemo has hidden 5120 with 32 heads × head_dim 128 (q_dim 4096),
+            // so only require a well-formed head shape here.
+            assert!(c.head_dim > 0, "{name}: zero head_dim");
+            assert_eq!(
+                c.hidden_dim % c.head_dim,
+                0,
+                "{name}: hidden_dim must be a multiple of head_dim"
+            );
+            assert_eq!(
+                c.num_heads % c.num_kv_heads,
+                0,
+                "{name}: num_heads must be divisible by num_kv_heads"
+            );
+            assert!(c.rope_theta_sliding > 0.0, "{name}: invalid RoPE theta");
+            assert!(
+                c.attn_scale.is_finite() && c.attn_scale > 0.0,
+                "{name}: invalid attention scale"
+            );
+            assert_eq!(c.num_experts, 1, "{name}: expected a dense FFN");
+        }
+    }
+
+    #[test]
+    fn qwen2_5_and_minicpm5_presets_match_verified_gguf_headers() {
+        // Qwen2.5-Coder-7B-Instruct Q6_K: 28 layers, hidden 3584, 28/4 heads,
+        // head_dim 128, FFN 18944, vocab 152064, context 32768, theta 1e6.
+        let q = ModelConfig::qwen2_5_7b();
+        assert_eq!(
+            (
+                q.num_layers,
+                q.hidden_dim,
+                q.num_heads,
+                q.num_kv_heads,
+                q.head_dim,
+                q.intermediate_dim,
+                q.vocab_size,
+                q.max_position_embeddings
+            ),
+            (28, 3584, 28, 4, 128, 18944, 152064, 32768)
+        );
+        assert_eq!(q.rope_theta_sliding, 1_000_000.0);
+        assert_eq!(q.rope_theta_full, 1_000_000.0);
+        assert!(!q.qk_norm && !q.v_norm && q.embedding_scale == 1.0);
+
+        // MiniCPM5-2B Q4_K_M: 42 layers, hidden 2048, 16/2 heads, FFN 6144,
+        // vocab 130560, context 131072, theta 5e6.
+        let m = ModelConfig::minicpm5_2b();
+        assert_eq!(
+            (
+                m.num_layers,
+                m.hidden_dim,
+                m.num_heads,
+                m.num_kv_heads,
+                m.head_dim,
+                m.intermediate_dim,
+                m.vocab_size,
+                m.max_position_embeddings
+            ),
+            (42, 2048, 16, 2, 128, 6144, 130560, 131072)
+        );
+        assert_eq!(m.rope_theta_sliding, 5_000_000.0);
     }
 
     #[test]
