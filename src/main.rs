@@ -545,7 +545,10 @@ enum Commands {
         stop_sequences: Vec<String>,
         /// Chat template used to render /v1/chat/completions requests:
         /// agentic, gemma, qwen, lfm or plain.
-        #[arg(long, default_value = "agentic")]
+        /// Defaults to `qwen` (ChatML), which is correct for external models
+        /// such as MiniCPM5; use `agentic` only for models trained with the
+        /// Ferris agentic template.
+        #[arg(long, default_value = "qwen")]
         chat_template: String,
         /// Optional Bearer token required by /v1/* endpoints.
         #[arg(long)]

@@ -11,9 +11,13 @@ ferrisres serve \
   --model-path /models/model.gguf --model-format gguf \
   --config minicpm5-1b --tokenizer tokenizer.json \
   --host 127.0.0.1 --port 8080 \
-  --chat-template agentic \
+  --chat-template qwen \
   --stop-sequences '<done>'
 ```
+
+The default is `qwen` (ChatML), which is correct for external models such as
+MiniCPM5-1B. Use `--chat-template agentic` only for models trained with the
+Ferris agentic template.
 
 Add `--api-key secret` to require `Authorization: Bearer secret` on `/v1/*`
 endpoints. `/health` stays unauthenticated.
@@ -65,8 +69,10 @@ All errors use:
 
 ### Chat template
 
-The default `--chat-template agentic` uses the same renderer as training
-(`src/training/dataset.rs`):
+The default `--chat-template qwen` renders ChatML (`<|im_start|>...<|im_end|>`),
+which is correct for external models such as MiniCPM5-1B. Use
+`--chat-template agentic` only for models trained with the Ferris agentic
+template; it uses the same renderer as training (`src/training/dataset.rs`):
 
 - first system message → `<plan>...</plan>`
 - each tool definition → `<tool>{...}</tool>`
