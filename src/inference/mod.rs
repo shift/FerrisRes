@@ -60,6 +60,10 @@ pub mod vision_tool;
 pub mod vla;
 pub mod wasm_sandbox;
 
+pub use cached_kv::{
+    build_uniform, candidate_matrix, ensure_prefix_supported, CachedKv, EngineConfig, EnginePreset,
+    KvCacheError, KvCacheKind, KvCacheStatus, STUDENT_PATH_ONLY,
+};
 pub use cpu_generator::{CpuGenerateConfig, CpuLayerKVCache, CpuModelKVCache, CpuTokenGenerator};
 
 pub use cognitive_pipeline::{
@@ -100,6 +104,7 @@ pub use tool_search::{
 pub use two_phase::{GenerationState, KVCache, Sampler, TwoPhaseConfig, TwoPhaseInference};
 pub mod adaptive_blocks;
 pub mod buddy_moe;
+pub mod cached_kv;
 pub mod compressed_kv;
 pub mod covo;
 pub mod elastic_expert;
