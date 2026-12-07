@@ -15,6 +15,7 @@
 //! `x[(t * hc + s) * n_embd + c]`.
 
 use crate::error::{FerrisResError, Result};
+use crate::model::qwen4_matrix::Qwen4Matrix;
 
 /// Dimensions shared by every hyper-connection module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,22 +91,6 @@ pub fn grouped_rms_norm(
     Ok(out)
 }
 
-/// Token-major matrix product `[T, n_in] -> [T, n_out]` with a ggml-layout
-/// weight `w[o * n_in + i]` (GGUF stores `ne[0] = n_in`, `ne[1] = n_out`).
-fn matmul(w: &[f32], x: &[f32], n_in: usize, n_out: usize, n_tokens: usize, out: &mut [f32]) {
-    for t in 0..n_tokens {
-        for o in 0..n_out {
-            let wrow = &w[o * n_in..(o + 1) * n_in];
-            let xrow = &x[t * n_in..(t + 1) * n_in];
-            let mut acc = 0.0f32;
-            for i in 0..n_in {
-                acc += wrow[i] * xrow[i];
-            }
-            out[t * n_out + o] = acc;
-        }
-    }
-}
-
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -138,6 +123,27 @@ pub fn mix(
     n_tokens: usize,
     eps: f32,
 ) -> Result<HcMix> {
+    check_len(
+        "hc mix down_inject",
+        down_inject.len(),
+        hc.down_inject_rows() * hc.hc_dim(),
+    )?;
+    check_len("hc mix up", up.len(), hc.hc_dim() * hc.low_rank)?;
+    let down = Qwen4Matrix::f32(down_inject, hc.down_inject_rows(), hc.hc_dim());
+    let up = Qwen4Matrix::f32(up, hc.hc_dim(), hc.low_rank);
+    mix_mat(hc, x, norm_gamma, &down, &up, n_tokens, eps)
+}
+
+/// Matrix-backed variant of [`mix`] used by the quantised model.
+pub fn mix_mat(
+    hc: HyperConnection,
+    x: &[f32],
+    norm_gamma: &[f32],
+    down_inject: &Qwen4Matrix<'_>,
+    up: &Qwen4Matrix<'_>,
+    n_tokens: usize,
+    eps: f32,
+) -> Result<HcMix> {
     let n_embd = hc.n_embd;
     let streams = hc.hc;
     let hc_dim = hc.hc_dim();
@@ -145,28 +151,36 @@ pub fn mix(
     let down_rows = hc.down_inject_rows();
 
     check_len("hc mix input", x.len(), hc_dim * n_tokens)?;
-    check_len("hc mix down_inject", down_inject.len(), hc_dim * down_rows)?;
-    check_len("hc mix up", up.len(), low_rank * hc_dim)?;
+    check_len("hc mix gamma", norm_gamma.len(), hc_dim)?;
+    if !down_inject.validate(down_rows, hc_dim) {
+        return Err(FerrisResError::Shape(format!(
+            "hc down_inject has shape {}x{}, expected {}x{}",
+            down_inject.rows(),
+            down_inject.cols(),
+            down_rows,
+            hc_dim
+        )));
+    }
+    if !up.validate(hc_dim, low_rank) {
+        return Err(FerrisResError::Shape(format!(
+            "hc up has shape {}x{}, expected {}x{}",
+            up.rows(),
+            up.cols(),
+            hc_dim,
+            low_rank
+        )));
+    }
 
     let xn = grouped_rms_norm(x, norm_gamma, n_embd, streams, n_tokens, eps)?;
 
-    let mut lo_inject = vec![0.0f32; down_rows * n_tokens];
-    matmul(
-        down_inject,
-        &xn,
-        hc_dim,
-        down_rows,
-        n_tokens,
-        &mut lo_inject,
-    );
-
-    // Both the low-rank branch and the inject rows use 1/hc.
-    let scale = 1.0 / streams as f32;
     let mut lo = vec![0.0f32; low_rank * n_tokens];
     let mut inject = vec![0.0f32; streams * n_tokens];
+    let scale = 1.0 / streams as f32;
+    let mut lo_inject = vec![0.0f32; down_rows];
     for t in 0..n_tokens {
+        down_inject.gemv_into(&xn[t * hc_dim..(t + 1) * hc_dim], &mut lo_inject);
         for o in 0..down_rows {
-            let v = lo_inject[t * down_rows + o] * scale;
+            let v = lo_inject[o] * scale;
             if o < low_rank {
                 lo[t * low_rank + o] = v;
             } else {
@@ -179,7 +193,12 @@ pub fn mix(
     }
 
     let mut gate = vec![0.0f32; hc_dim * n_tokens];
-    matmul(up, &lo, low_rank, hc_dim, n_tokens, &mut gate);
+    for t in 0..n_tokens {
+        up.gemv_into(
+            &lo[t * low_rank..(t + 1) * low_rank],
+            &mut gate[t * hc_dim..(t + 1) * hc_dim],
+        );
+    }
 
     let mut mixed = vec![0.0f32; n_embd * n_tokens];
     for t in 0..n_tokens {
@@ -208,26 +227,68 @@ pub fn mix_final(
     n_tokens: usize,
     eps: f32,
 ) -> Result<Vec<f32>> {
+    check_len("hc final down", down.len(), hc.low_rank * hc.hc_dim())?;
+    check_len("hc final up", up.len(), hc.hc_dim() * hc.low_rank)?;
+    let down = Qwen4Matrix::f32(down, hc.low_rank, hc.hc_dim());
+    let up = Qwen4Matrix::f32(up, hc.hc_dim(), hc.low_rank);
+    mix_final_mat(hc, x, norm_gamma, &down, &up, n_tokens, eps)
+}
+
+/// Matrix-backed variant of [`mix_final`] used by the quantised model.
+pub fn mix_final_mat(
+    hc: HyperConnection,
+    x: &[f32],
+    norm_gamma: &[f32],
+    down: &Qwen4Matrix<'_>,
+    up: &Qwen4Matrix<'_>,
+    n_tokens: usize,
+    eps: f32,
+) -> Result<Vec<f32>> {
     let n_embd = hc.n_embd;
     let streams = hc.hc;
     let hc_dim = hc.hc_dim();
     let low_rank = hc.low_rank;
 
     check_len("hc final input", x.len(), hc_dim * n_tokens)?;
-    check_len("hc final down", down.len(), low_rank * hc_dim)?;
-    check_len("hc final up", up.len(), low_rank * hc_dim)?;
+    check_len("hc final gamma", norm_gamma.len(), hc_dim)?;
+    if !down.validate(low_rank, hc_dim) {
+        return Err(FerrisResError::Shape(format!(
+            "hc head down has shape {}x{}, expected {}x{}",
+            down.rows(),
+            down.cols(),
+            low_rank,
+            hc_dim
+        )));
+    }
+    if !up.validate(hc_dim, low_rank) {
+        return Err(FerrisResError::Shape(format!(
+            "hc head up has shape {}x{}, expected {}x{}",
+            up.rows(),
+            up.cols(),
+            hc_dim,
+            low_rank
+        )));
+    }
 
     let xn = grouped_rms_norm(x, norm_gamma, n_embd, streams, n_tokens, eps)?;
 
     let mut lo = vec![0.0f32; low_rank * n_tokens];
-    matmul(down, &xn, hc_dim, low_rank, n_tokens, &mut lo);
     let scale = 1.0 / streams as f32;
-    for v in &mut lo {
-        *v = silu(*v * scale);
+    let mut lo_row = vec![0.0f32; low_rank];
+    for t in 0..n_tokens {
+        down.gemv_into(&xn[t * hc_dim..(t + 1) * hc_dim], &mut lo_row);
+        for o in 0..low_rank {
+            lo[t * low_rank + o] = silu(lo_row[o] * scale);
+        }
     }
 
     let mut gate = vec![0.0f32; hc_dim * n_tokens];
-    matmul(up, &lo, low_rank, hc_dim, n_tokens, &mut gate);
+    for t in 0..n_tokens {
+        up.gemv_into(
+            &lo[t * low_rank..(t + 1) * low_rank],
+            &mut gate[t * hc_dim..(t + 1) * hc_dim],
+        );
+    }
 
     let mut mixed = vec![0.0f32; n_embd * n_tokens];
     for t in 0..n_tokens {

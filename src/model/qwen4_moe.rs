@@ -18,6 +18,7 @@
 //! [`forward_residual`] is provided for standalone use and tests.
 
 use crate::error::{FerrisResError, Result};
+use crate::model::qwen4_matrix::{Qwen4ExpertMatrix, Qwen4Matrix};
 
 /// Routed/shared FFN shape and gating constants.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,54 +92,70 @@ impl MoeConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct MoeWeights<'a> {
     /// `ffn_gate_inp.weight`, `[n_expert, n_embd]`.
-    pub router: &'a [f32],
+    pub router: Qwen4Matrix<'a>,
     /// `ffn_gate_exps.weight`, `[n_expert, n_ff_exp, n_embd]`.
-    pub gate_exps: &'a [f32],
+    pub gate_exps: Qwen4ExpertMatrix<'a>,
     /// `ffn_up_exps.weight`, `[n_expert, n_ff_exp, n_embd]`.
-    pub up_exps: &'a [f32],
+    pub up_exps: Qwen4ExpertMatrix<'a>,
     /// `ffn_down_exps.weight`, `[n_expert, n_embd, n_ff_exp]`.
-    pub down_exps: &'a [f32],
-    /// `ffn_gate_inp_shexp.weight`, `[n_embd]`.
-    pub gate_inp_shexp: &'a [f32],
+    pub down_exps: Qwen4ExpertMatrix<'a>,
+    /// `ffn_gate_inp_shexp.weight`, `[1, n_embd]`.
+    pub gate_inp_shexp: Qwen4Matrix<'a>,
     /// `ffn_gate_shexp.weight`, `[n_ff_shexp, n_embd]`.
-    pub gate_shexp: &'a [f32],
+    pub gate_shexp: Qwen4Matrix<'a>,
     /// `ffn_up_shexp.weight`, `[n_ff_shexp, n_embd]`.
-    pub up_shexp: &'a [f32],
+    pub up_shexp: Qwen4Matrix<'a>,
     /// `ffn_down_shexp.weight`, `[n_embd, n_ff_shexp]`.
-    pub down_shexp: &'a [f32],
+    pub down_shexp: Qwen4Matrix<'a>,
 }
 
 impl<'a> MoeWeights<'a> {
     pub fn validate(&self, cfg: &MoeConfig) -> Result<()> {
-        let per_gate = cfg.n_expert * cfg.n_ff_exp * cfg.n_embd;
-        let per_down = cfg.n_expert * cfg.n_embd * cfg.n_ff_exp;
-        let checks = [
-            ("ffn_gate_inp", self.router.len(), cfg.n_expert * cfg.n_embd),
-            ("ffn_gate_exps", self.gate_exps.len(), per_gate),
-            ("ffn_up_exps", self.up_exps.len(), per_gate),
-            ("ffn_down_exps", self.down_exps.len(), per_down),
-            ("ffn_gate_inp_shexp", self.gate_inp_shexp.len(), cfg.n_embd),
+        let mats = [
+            ("ffn_gate_inp", &self.router, cfg.n_expert, cfg.n_embd),
+            ("ffn_gate_inp_shexp", &self.gate_inp_shexp, 1, cfg.n_embd),
             (
                 "ffn_gate_shexp",
-                self.gate_shexp.len(),
-                cfg.n_ff_shexp * cfg.n_embd,
+                &self.gate_shexp,
+                cfg.n_ff_shexp,
+                cfg.n_embd,
             ),
-            (
-                "ffn_up_shexp",
-                self.up_shexp.len(),
-                cfg.n_ff_shexp * cfg.n_embd,
-            ),
+            ("ffn_up_shexp", &self.up_shexp, cfg.n_ff_shexp, cfg.n_embd),
             (
                 "ffn_down_shexp",
-                self.down_shexp.len(),
-                cfg.n_embd * cfg.n_ff_shexp,
+                &self.down_shexp,
+                cfg.n_embd,
+                cfg.n_ff_shexp,
             ),
         ];
-        for (name, got, want) in checks {
-            if got != want {
+        for (name, m, rows, cols) in mats {
+            if !m.validate(rows, cols) {
                 return Err(FerrisResError::Shape(format!(
-                    "{} has {} values, expected {}",
-                    name, got, want
+                    "{} has shape {}x{}, expected {}x{}",
+                    name,
+                    m.rows(),
+                    m.cols(),
+                    rows,
+                    cols
+                )));
+            }
+        }
+        let experts = [
+            ("ffn_gate_exps", &self.gate_exps, cfg.n_ff_exp, cfg.n_embd),
+            ("ffn_up_exps", &self.up_exps, cfg.n_ff_exp, cfg.n_embd),
+            ("ffn_down_exps", &self.down_exps, cfg.n_embd, cfg.n_ff_exp),
+        ];
+        for (name, m, rows, cols) in experts {
+            if !m.validate(rows, cols, cfg.n_expert) {
+                return Err(FerrisResError::Shape(format!(
+                    "{} has shape {}x{}x{}, expected {}x{}x{}",
+                    name,
+                    m.rows(),
+                    m.cols(),
+                    m.n_expert(),
+                    rows,
+                    cols,
+                    cfg.n_expert
                 )));
             }
         }
@@ -166,17 +183,6 @@ fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-fn matvec(w: &[f32], x: &[f32], n_in: usize, n_out: usize, out: &mut [f32]) {
-    for o in 0..n_out {
-        let row = &w[o * n_in..(o + 1) * n_in];
-        let mut acc = 0.0f32;
-        for i in 0..n_in {
-            acc += row[i] * x[i];
-        }
-        out[o] = acc;
-    }
-}
-
 fn softmax_in_place(x: &mut [f32]) {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
@@ -192,7 +198,7 @@ fn softmax_in_place(x: &mut [f32]) {
 
 fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRouting> {
     let mut logits = vec![0.0f32; cfg.n_expert];
-    matvec(w.router, x, cfg.n_embd, cfg.n_expert, &mut logits);
+    w.router.gemv_into(x, &mut logits);
     let mut probs = logits.clone();
     softmax_in_place(&mut probs);
 
@@ -218,11 +224,9 @@ fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRout
         *wt = (*wt / sum) * scale;
     }
 
-    let mut shared_gate = 0.0f32;
-    for i in 0..cfg.n_embd {
-        shared_gate += w.gate_inp_shexp[i] * x[i];
-    }
-    shared_gate = sigmoid(shared_gate);
+    let mut shared_gate_buf = [0.0f32; 1];
+    w.gate_inp_shexp.gemv_into(x, &mut shared_gate_buf);
+    let shared_gate = sigmoid(shared_gate_buf[0]);
 
     Ok(MoeRouting {
         logits,
@@ -247,8 +251,6 @@ pub fn forward(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<Vec<f32
     let n_tokens = x.len() / cfg.n_embd;
     let mut out = vec![0.0f32; x.len()];
 
-    let exp_stride = cfg.n_ff_exp * cfg.n_embd;
-    let down_stride = cfg.n_embd * cfg.n_ff_exp;
     let mut gate = vec![0.0f32; cfg.n_ff_exp];
     let mut up = vec![0.0f32; cfg.n_ff_exp];
     let mut act = vec![0.0f32; cfg.n_ff_exp];
@@ -266,16 +268,12 @@ pub fn forward(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<Vec<f32
         yt.fill(0.0);
 
         for (j, &e) in route.experts.iter().enumerate() {
-            let ge = &w.gate_exps[e * exp_stride..(e + 1) * exp_stride];
-            let ue = &w.up_exps[e * exp_stride..(e + 1) * exp_stride];
-            let de = &w.down_exps[e * down_stride..(e + 1) * down_stride];
-
-            matvec(ge, xt, cfg.n_embd, cfg.n_ff_exp, &mut gate);
-            matvec(ue, xt, cfg.n_embd, cfg.n_ff_exp, &mut up);
+            w.gate_exps.gemv_expert_into(e, xt, &mut gate);
+            w.up_exps.gemv_expert_into(e, xt, &mut up);
             for i in 0..cfg.n_ff_exp {
                 act[i] = silu(gate[i]) * up[i];
             }
-            matvec(de, &act, cfg.n_ff_exp, cfg.n_embd, &mut down);
+            w.down_exps.gemv_expert_into(e, &act, &mut down);
             let wt = route.weights[j];
             for i in 0..cfg.n_embd {
                 yt[i] += wt * down[i];
@@ -283,18 +281,12 @@ pub fn forward(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<Vec<f32
         }
 
         // Shared expert: its own SwiGLU output, gated by a per-token scalar.
-        matvec(w.gate_shexp, xt, cfg.n_embd, cfg.n_ff_shexp, &mut s_gate);
-        matvec(w.up_shexp, xt, cfg.n_embd, cfg.n_ff_shexp, &mut s_up);
+        w.gate_shexp.gemv_into(xt, &mut s_gate);
+        w.up_shexp.gemv_into(xt, &mut s_up);
         for i in 0..cfg.n_ff_shexp {
             s_act[i] = silu(s_gate[i]) * s_up[i];
         }
-        matvec(
-            w.down_shexp,
-            &s_act,
-            cfg.n_ff_shexp,
-            cfg.n_embd,
-            &mut s_down,
-        );
+        w.down_shexp.gemv_into(&s_act, &mut s_down);
         for i in 0..cfg.n_embd {
             yt[i] += route.shared_gate * s_down[i];
         }
@@ -380,14 +372,14 @@ mod tests {
 
     fn weights_struct(w: &W) -> MoeWeights<'_> {
         MoeWeights {
-            router: &w.router,
-            gate_exps: &w.gate,
-            up_exps: &w.up,
-            down_exps: &w.down,
-            gate_inp_shexp: &w.gate_inp_shexp,
-            gate_shexp: &w.gate_shexp,
-            up_shexp: &w.up_shexp,
-            down_shexp: &w.down_shexp,
+            router: Qwen4Matrix::f32(&w.router, 3, 3),
+            gate_exps: Qwen4ExpertMatrix::f32(&w.gate, 2, 3, 3),
+            up_exps: Qwen4ExpertMatrix::f32(&w.up, 2, 3, 3),
+            down_exps: Qwen4ExpertMatrix::f32(&w.down, 3, 2, 3),
+            gate_inp_shexp: Qwen4Matrix::f32(&w.gate_inp_shexp, 1, 3),
+            gate_shexp: Qwen4Matrix::f32(&w.gate_shexp, 2, 3),
+            up_shexp: Qwen4Matrix::f32(&w.up_shexp, 2, 3),
+            down_shexp: Qwen4Matrix::f32(&w.down_shexp, 3, 2),
         }
     }
 
@@ -494,7 +486,7 @@ mod tests {
         assert!(bad.validate().is_err());
 
         let mut bad_w = ws;
-        bad_w.router = &w.router[..2];
+        bad_w.router = Qwen4Matrix::f32(&w.router[..2], 1, 2);
         assert!(bad_w.validate(&c).is_err());
     }
 

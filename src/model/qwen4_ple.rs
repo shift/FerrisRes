@@ -990,7 +990,7 @@ mod tests {
 
         let cols = 32usize;
         let rows = 8u64;
-        let row_bytes = cols / 32 * 18;
+        let _row_bytes = cols / 32 * 18;
         let mut body = vec![0u8; 4]; // data_offset padding
         for r in 0..rows {
             body.extend_from_slice(&q4_0_row(r, cols));

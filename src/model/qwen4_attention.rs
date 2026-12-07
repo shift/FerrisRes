@@ -18,6 +18,7 @@
 
 use crate::error::{FerrisResError, Result};
 use crate::model::qwen4_exp::Qwen4ExpConfig;
+use crate::model::qwen4_matrix::Qwen4Matrix;
 use crate::model::qwen4_qsa::rms_norm_in_place;
 use crate::model::qwen4_rope::{apply as apply_rope, MRopeConfig, MRopePosition};
 
@@ -126,13 +127,13 @@ impl FullAttentionConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct FullAttentionWeights<'a> {
     /// `attn_q.weight`, `[2 * n_head * head_dim, n_embd]`, interleaved per head.
-    pub wq: &'a [f32],
+    pub wq: Qwen4Matrix<'a>,
     /// `attn_k.weight`, `[n_head_kv * head_dim, n_embd]`.
-    pub wk: &'a [f32],
+    pub wk: Qwen4Matrix<'a>,
     /// `attn_v.weight`, `[n_head_kv * head_dim, n_embd]`.
-    pub wv: &'a [f32],
+    pub wv: Qwen4Matrix<'a>,
     /// `attn_output.weight`, `[n_embd, n_head * head_dim]`.
-    pub wo: &'a [f32],
+    pub wo: Qwen4Matrix<'a>,
     /// `attn_q_norm.weight`, `[head_dim]`.
     pub q_norm: &'a [f32],
     /// `attn_k_norm.weight`, `[head_dim]`.
@@ -141,21 +142,37 @@ pub struct FullAttentionWeights<'a> {
 
 impl<'a> FullAttentionWeights<'a> {
     pub fn validate(&self, cfg: &FullAttentionConfig) -> Result<()> {
-        let checks = [
-            ("attn_q", self.wq.len(), cfg.q_gate_width() * cfg.n_embd),
-            ("attn_k", self.wk.len(), cfg.kv_width() * cfg.n_embd),
-            ("attn_v", self.wv.len(), cfg.kv_width() * cfg.n_embd),
-            ("attn_output", self.wo.len(), cfg.n_embd * cfg.q_width()),
-            ("attn_q_norm", self.q_norm.len(), cfg.head_dim),
-            ("attn_k_norm", self.k_norm.len(), cfg.head_dim),
+        let mats = [
+            ("attn_q", &self.wq, cfg.q_gate_width(), cfg.n_embd),
+            ("attn_k", &self.wk, cfg.kv_width(), cfg.n_embd),
+            ("attn_v", &self.wv, cfg.kv_width(), cfg.n_embd),
+            ("attn_output", &self.wo, cfg.n_embd, cfg.q_width()),
         ];
-        for (name, got, want) in checks {
-            if got != want {
+        for (name, m, rows, cols) in mats {
+            if !m.validate(rows, cols) {
                 return Err(FerrisResError::Shape(format!(
-                    "{} has {} values, expected {}",
-                    name, got, want
+                    "{} has shape {}x{}, expected {}x{}",
+                    name,
+                    m.rows(),
+                    m.cols(),
+                    rows,
+                    cols
                 )));
             }
+        }
+        if self.q_norm.len() != cfg.head_dim {
+            return Err(FerrisResError::Shape(format!(
+                "attn_q_norm has {} values, expected {}",
+                self.q_norm.len(),
+                cfg.head_dim
+            )));
+        }
+        if self.k_norm.len() != cfg.head_dim {
+            return Err(FerrisResError::Shape(format!(
+                "attn_k_norm has {} values, expected {}",
+                self.k_norm.len(),
+                cfg.head_dim
+            )));
         }
         Ok(())
     }
@@ -225,17 +242,6 @@ impl AttentionKvCache {
     }
 }
 
-fn matvec(w: &[f32], x: &[f32], n_in: usize, n_out: usize, out: &mut [f32]) {
-    for o in 0..n_out {
-        let row = &w[o * n_in..(o + 1) * n_in];
-        let mut acc = 0.0f32;
-        for i in 0..n_in {
-            acc += row[i] * x[i];
-        }
-        out[o] = acc;
-    }
-}
-
 /// Run full attention over `x` (`[n_tokens, n_embd]`, token-major).
 ///
 /// `masks[t]` is the dense QSA mask for token `t` over all cells in `cache`
@@ -290,9 +296,9 @@ pub fn forward(
 
     for t in 0..n_tokens {
         let xt = &x[t * cfg.n_embd..(t + 1) * cfg.n_embd];
-        matvec(w.wq, xt, cfg.n_embd, cfg.q_gate_width(), &mut qg);
-        matvec(w.wk, xt, cfg.n_embd, cfg.kv_width(), &mut k);
-        matvec(w.wv, xt, cfg.n_embd, cfg.kv_width(), &mut v);
+        w.wq.gemv_into(xt, &mut qg);
+        w.wk.gemv_into(xt, &mut k);
+        w.wv.gemv_into(xt, &mut v);
 
         for h in 0..cfg.n_head {
             let q_dst = t * cfg.q_width() + h * cfg.head_dim;
@@ -421,11 +427,8 @@ pub fn forward(
 
     let mut out = vec![0.0f32; n_tokens * cfg.n_embd];
     for t in 0..n_tokens {
-        matvec(
-            w.wo,
+        w.wo.gemv_into(
             &ctx[t * cfg.q_width()..(t + 1) * cfg.q_width()],
-            cfg.q_width(),
-            cfg.n_embd,
             &mut out[t * cfg.n_embd..(t + 1) * cfg.n_embd],
         );
     }
@@ -549,10 +552,10 @@ mod tests {
 
     fn weights_struct(w: &W) -> FullAttentionWeights<'_> {
         FullAttentionWeights {
-            wq: &w.wq,
-            wk: &w.wk,
-            wv: &w.wv,
-            wo: &w.wo,
+            wq: Qwen4Matrix::f32(&w.wq, 32, 3),
+            wk: Qwen4Matrix::f32(&w.wk, 8, 3),
+            wv: Qwen4Matrix::f32(&w.wv, 8, 3),
+            wo: Qwen4Matrix::f32(&w.wo, 3, 16),
             q_norm: &w.q_norm,
             k_norm: &w.k_norm,
         }

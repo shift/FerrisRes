@@ -23,6 +23,7 @@
 //! the reference layout and make each delta row contiguous.
 
 use crate::error::{FerrisResError, Result};
+use crate::model::qwen4_matrix::Qwen4Matrix;
 
 /// Shape and numeric constants of one recurrent layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,9 +128,9 @@ impl Default for SsmConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct SsmWeights<'a> {
     /// `attn_qkv_gate.weight`, `[conv_dim + d_inner, n_embd]`.
-    pub wqkv_gate: &'a [f32],
+    pub wqkv_gate: Qwen4Matrix<'a>,
     /// `ssm_beta_alpha.weight`, `[2 * n_v_heads, n_embd]`; beta rows first.
-    pub w_beta_alpha: &'a [f32],
+    pub w_beta_alpha: Qwen4Matrix<'a>,
     /// `ssm_dt.bias`, `[n_v_heads]`.
     pub dt: &'a [f32],
     /// `ssm_a`, `[n_v_heads]` (normally `-A_log.exp()`).
@@ -139,29 +140,56 @@ pub struct SsmWeights<'a> {
     /// `ssm_norm.weight`, `[d_state]`.
     pub norm: &'a [f32],
     /// `ssm_out.weight`, `[n_embd, d_inner]`.
-    pub w_out: &'a [f32],
+    pub w_out: Qwen4Matrix<'a>,
 }
 
 impl<'a> SsmWeights<'a> {
     pub fn validate(&self, cfg: &SsmConfig) -> Result<()> {
-        let checks = [
+        let mut checks: Vec<(&str, bool, usize, usize)> = vec![
             (
                 "attn_qkv_gate",
-                self.wqkv_gate.len(),
-                cfg.qkv_rows() * cfg.n_embd,
+                self.wqkv_gate.validate(cfg.qkv_rows(), cfg.n_embd),
+                self.wqkv_gate.rows(),
+                self.wqkv_gate.cols(),
             ),
             (
                 "ssm_beta_alpha",
-                self.w_beta_alpha.len(),
-                cfg.beta_alpha_rows() * cfg.n_embd,
+                self.w_beta_alpha
+                    .validate(cfg.beta_alpha_rows(), cfg.n_embd),
+                self.w_beta_alpha.rows(),
+                self.w_beta_alpha.cols(),
             ),
+            ("ssm_dt.bias", true, self.dt.len(), cfg.n_v_heads),
+            ("ssm_a", true, self.a.len(), cfg.n_v_heads),
+            (
+                "ssm_conv1d",
+                true,
+                self.conv1d.len(),
+                cfg.conv_dim() * cfg.d_conv,
+            ),
+            ("ssm_norm", true, self.norm.len(), cfg.d_state),
+            (
+                "ssm_out",
+                self.w_out.validate(cfg.n_embd, cfg.d_inner),
+                self.w_out.rows(),
+                self.w_out.cols(),
+            ),
+        ];
+        checks.retain(|(_, ok, _, _)| !*ok);
+        for (name, _, got, want) in checks {
+            return Err(FerrisResError::Shape(format!(
+                "{} has shape {}/{}, expected {}",
+                name, got, want, want
+            )));
+        }
+        // Non-matrix vectors still need exact lengths.
+        let vec_checks = [
             ("ssm_dt.bias", self.dt.len(), cfg.n_v_heads),
             ("ssm_a", self.a.len(), cfg.n_v_heads),
             ("ssm_conv1d", self.conv1d.len(), cfg.conv_dim() * cfg.d_conv),
             ("ssm_norm", self.norm.len(), cfg.d_state),
-            ("ssm_out", self.w_out.len(), cfg.n_embd * cfg.d_inner),
         ];
-        for (name, got, want) in checks {
+        for (name, got, want) in vec_checks {
             if got != want {
                 return Err(FerrisResError::Shape(format!(
                     "{} has {} values, expected {}",
@@ -214,17 +242,6 @@ fn softplus(x: f32) -> f32 {
         x
     } else {
         x.exp().ln_1p()
-    }
-}
-
-fn matvec(w: &[f32], x: &[f32], n_in: usize, n_out: usize, out: &mut [f32]) {
-    for o in 0..n_out {
-        let row = &w[o * n_in..(o + 1) * n_in];
-        let mut acc = 0.0f32;
-        for i in 0..n_in {
-            acc += row[i] * x[i];
-        }
-        out[o] = acc;
     }
 }
 
@@ -303,14 +320,8 @@ pub fn forward(
     for t in 0..n_tokens {
         let xt = &x[t * n_embd..(t + 1) * n_embd];
 
-        matvec(w.wqkv_gate, xt, n_embd, cfg.qkv_rows(), &mut qkvz);
-        matvec(
-            w.w_beta_alpha,
-            xt,
-            n_embd,
-            cfg.beta_alpha_rows(),
-            &mut beta_alpha,
-        );
+        w.wqkv_gate.gemv_into(xt, &mut qkvz);
+        w.w_beta_alpha.gemv_into(xt, &mut beta_alpha);
 
         for h in 0..n_v {
             let beta = sigmoid(beta_alpha[h]);
@@ -381,13 +392,8 @@ pub fn forward(
                 normed[j] *= sigmoid(z[j]);
             }
         }
-        matvec(
-            w.w_out,
-            &normed,
-            cfg.d_inner,
-            n_embd,
-            &mut out[t * n_embd..(t + 1) * n_embd],
-        );
+        w.w_out
+            .gemv_into(&normed, &mut out[t * n_embd..(t + 1) * n_embd]);
 
         // Commit the current pre-conv row to the history.
         if hist_rows > 0 {
@@ -453,13 +459,13 @@ mod tests {
         ),
     ) -> SsmWeights<'a> {
         SsmWeights {
-            wqkv_gate: &v.0,
-            w_beta_alpha: &v.1,
+            wqkv_gate: Qwen4Matrix::f32(&v.0, 8, 2),
+            w_beta_alpha: Qwen4Matrix::f32(&v.1, 2, 2),
             dt: &v.2,
             a: &v.3,
             conv1d: &v.4,
             norm: &v.5,
-            w_out: &v.6,
+            w_out: Qwen4Matrix::f32(&v.6, 2, 2),
         }
     }
 
