@@ -11,6 +11,7 @@ skip.
 - Peak RSS is the process `VmHWM` at the end of the row (monotonic across rows).
 - KV bytes/token is `memory_bytes() / len` from the backend.
 - 2k/8k rows are not part of this run: a 2k dense prefill exceeded the 40-minute wall budget on the loaded host. Rerun with `--include-2k` on an idle host.
+- This run does **not** yet implement every ADR scorecard control: threads are not pinned, there is no discarded warmup run, rows are a single run rather than a median of 3, and only the neutral repeated-text family is measured (the tool-heavy agentic family is not). Treat these rows as provisional order-of-magnitude evidence, not a promotion gate.
 
 | backend | prompt | prefill tok/s | decode tok/s | peak RSS MiB | max-abs logit diff | token match | KV B/token | status |
 |---|---|---|---|---|---|---|---|---|

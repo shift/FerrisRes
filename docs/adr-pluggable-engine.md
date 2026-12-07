@@ -219,8 +219,10 @@ and `paged` refuse `--prefix-cache` at startup.
 
 Gaps recorded honestly: 2k/8k rows are **not** measured. A 2k dense prefill
 exceeded the 40-minute wall budget while another release build saturated the
-host, so only 128/512 rows exist. The scorecard must be rerun on an idle host
-before phase 4 derives any default.
+host, so only 128/512 rows exist. The harness also does not yet pin threads,
+run a discarded warmup, take a median of 3, or measure the tool-heavy prompt
+family required by the controls above. The scorecard must be rerun on an idle
+host with those controls before phase 4 derives any default.
 
 ## Phases
 

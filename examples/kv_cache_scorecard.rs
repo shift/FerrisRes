@@ -279,7 +279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
          skip.\n\n",
     );
     md.push_str(&format!(
-        "- Host: `{}`\n- Caveat: a release build was running in another worktree on the same host, so tok/s numbers are noisy and should be treated as order-of-magnitude only.\n- Peak RSS is the process `VmHWM` at the end of the row (monotonic across rows).\n- KV bytes/token is `memory_bytes() / len` from the backend.\n- 2k/8k rows are not part of this run: a 2k dense prefill exceeded the wall budget on the loaded host. Rerun with `--include-2k` on an idle host.\n\n",
+        "- Host: `{}`\n- Caveat: a release build was running in another worktree on the same host, so tok/s numbers are noisy and should be treated as order-of-magnitude only.\n- Peak RSS is the process `VmHWM` at the end of the row (monotonic across rows).\n- KV bytes/token is `memory_bytes() / len` from the backend.\n- 2k/8k rows are not part of this run: a 2k dense prefill exceeded the wall budget on the loaded host. Rerun with `--include-2k` on an idle host.\n- Provisional: threads are not pinned, there is no discarded warmup, rows are a single run (not a median of 3), and only the neutral repeated-text family is measured. Treat these rows as order-of-magnitude evidence, not a promotion gate.\n\n",
         std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into())
     ));
     md.push_str(
