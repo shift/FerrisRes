@@ -137,14 +137,26 @@ ferrisres train \
   --hidden-dim 768 --num-blocks 8 --block-size 1 \
   --heads 16 --kv-heads 1 --head-dim 48 --intermediate 2048 \
   --visits 2 --experts 2 --tie-embeddings \
-  --precision f32 --seq-len 4096 --batch-size 32 \
+  --precision f32 --mtp-loss-weight 0.5 --rirope-block-size 8 \
+  --seq-len 4096 --batch-size 32 \
   --learning-rate 0.0003 --tokens 200000000 --seed 42 \
   --device gpu --checkpoint-every 200 --log-every 10 \
   --target-params 111000000 \
   --output runs/20261207-frs-s-agentic-gate/ckpt
 ```
 
-`--val-data` is omitted because it must be a packed `u16` shard, not the
-JSONL `val.jsonl`. Add `--val-data <packed.bin> --val-every 250
---val-windows 32` once that shard is produced. MTP and RiRoPE are omitted
-because the GPU path refuses both; see `docs/research/111m-first-run-plan.md`.
+MTP and RiRoPE are **supported on the GPU path now** (PRs #103/#104, merged on
+main at `fc1357f`); they remain fresh-run-only and MTP requires `--precision
+f32`. The flags above enable both, and RiRoPE block 8 is the default reference.
+
+`--val-data` is omitted here because it must be a packed `u16` shard, not the
+JSONL `val.jsonl`. Pack the val split with the 0.2.0 tokenizer through the corpus
+builder, then add `--val-data
+runs/frs-s-agentic-32k/val-packed/shards/val-00000.bin --val-every 250
+--val-windows 32`; the exact plan and caveats are in
+`docs/research/111m-first-run-plan.md` §3.1.
+
+**Corpus reality:** the generator writes about 6.7 MB (~1.7M unique tokens) from
+this checkout. A 200M-token schedule repeats it roughly 120×, so it is a gate,
+not the shipping pretrain; expand the corpus or use the packed 208M-token shard
+with `--data-format tokens` for real training.

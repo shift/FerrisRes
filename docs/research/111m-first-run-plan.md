@@ -34,7 +34,8 @@ not a config choice, so it cannot be the first run.
 ## 2. Recommendation
 
 **Tie embeddings and head; 8 stored layers, FFN 2048, 2 experts, visits 2.**
-Allocate the 1.18M MTP head in the budget but leave it off in run 1 (see §3).
+Allocate the 1.18M MTP head in the budget and enable it from step 0 (see §3):
+MTP and RiRoPE are supported on GPU now.
 
 Why: tied is the only implemented layout that lands on 111M, it matches the
 model card, and it is the shape the parameter test pins. Untied wastes 25.17M
@@ -47,11 +48,17 @@ gradients, and NF4 quantisation applies to both roles. These are acceptable for
 a 111M model whose head already dominates; revisit factorisation only after
 run 2 shows a head-bound loss.
 
-**MTP/RiRoPE decision:** both are fresh-run-only, and both are refused by name
-on `--device gpu` (`docs/handover-2026-12-06-pretraining.md`). The gate run is a
-GPU run, so it omits them; it is **not** the shipping checkpoint. A later fresh
-run must re-start from step 0 with `--mtp-loss-weight` and `--rirope-block-size`
-(or wait for the GPU kernels). Budget the extra 1.18M and f32 cost then.
+**MTP/RiRoPE decision:** both are **supported on `--device gpu` now**. PRs
+#103 (MTP) and #104 (RiRoPE) are merged on main at `fc1357f`, and a T4 smoke ran
+`--device gpu --precision f32 --mtp-loss-weight 0.5 --rirope-block-size 8`
+successfully: parity 5/5 including the MTP and RiRoPE cases, loss 10.53 → 8.21,
+and a checkpoint was written. They remain **fresh-run-only** (neither can be
+combined with `--resume`) and MTP requires `--precision f32`
+(`src/training/gpu_train_loop.rs:32-50`). The shipping Small should include them
+from step 0 if wanted; budget **+1,181,184 params** for the MTP head
+(111,910,664 total tied+MTP). Keep **RiRoPE block 8** as the default reference.
+The gate run in §3 enables both; it is still a gate, not the shipping
+checkpoint.
 
 ## 3. Exact first-run config
 
@@ -65,18 +72,21 @@ ferrisres train \
   --hidden-dim 768 --num-blocks 8 --block-size 1 \
   --heads 16 --kv-heads 1 --head-dim 48 --intermediate 2048 \
   --visits 2 --experts 2 --tie-embeddings \
-  --precision f32 --seq-len 4096 --batch-size 32 \
+  --precision f32 --mtp-loss-weight 0.5 --rirope-block-size 8 \
+  --seq-len 4096 --batch-size 32 \
   --learning-rate 0.0003 --tokens 200000000 --seed 42 \
   --device gpu --checkpoint-every 200 --log-every 10 \
-  --val-data runs/frs-s-agentic-32k/val-00000.bin \
+  --val-data runs/frs-s-agentic-32k/val-packed/shards/val-00000.bin \
   --val-every 250 --val-windows 32 \
   --target-params 111000000 \
   --output runs/20261207-frs-s-agentic-gate/ckpt
 ```
 
-Every omitted flag is deliberate: `--mtp-loss-weight` omitted (GPU refuses it;
-do not pass `0`), `--rirope-block-size` omitted, `--experts` 2, `--visits` 2
-(fixed `visits` is all the trainer supports, `train_loop.rs:571`).
+Every omitted flag is deliberate: `--experts` 2, `--visits` 2 (fixed `visits`
+is all the trainer supports, `train_loop.rs:571`). MTP and RiRoPE are **not**
+omitted: both are supported on the GPU path and the run is fresh, so the flags
+above are the intended gate configuration. Do not pass `--resume` with either
+(`gpu_train_loop.rs:32-50`).
 
 - **Tokenizer:** `frs-tokenizer-32k`, version **0.2.0**. The committed
   `artifacts/frs-tokenizer-32k/0.1.0/tokenizer.json` has only **18** added
@@ -93,7 +103,62 @@ do not pass `0`), `--rirope-block-size` omitted, `--experts` 2, `--visits` 2
   32768` and drop `--tokenizer` (refused with tokens, `main.rs:1129`). The shape
   is identical.
 - **Validation:** `--val-data` must be a packed u16 shard and must not be the
-  training shard (`main.rs:1210`).
+  training shard (`main.rs:1210`). `val.jsonl` is **not** accepted; pack the val
+  split first with the recipe below.
+
+### 3.1 Corpus size, the 200M schedule, and the val shard
+
+**Corpus reality [M]:** `scripts/agentic_corpus/generate.py` writes
+`runs/frs-s-agentic-32k/` (about **6.7 MB**, 543 records from this checkout,
+roughly **1.7M unique tokens** with 0.2.0). A `--tokens 200000000` schedule
+therefore passes over it about **120×** (`200M / 1.7M ≈ 118`). That is a
+**gate** run — it proves the stack, parity, loss trend and checkpointing — not a
+shipping pretrain. For real training, either expand the corpus (more licensed
+sources, not repetition) or train on the packed **208M-token shard** with
+`--data-format tokens --vocab 32768` and no `--tokenizer` (`main.rs:1138-1173`).
+The conservative Kaggle gate kernel in `scripts/kaggle/frs_s_gate/` runs
+2M tokens at seq 512 / batch 4 (about one epoch) for the same reason.
+
+**Pack the val split with 0.2.0.** `ferrisres corpus build` selects the tokenizer
+from a JSON plan and writes `shards/*.bin` — the same u16 LE format `--val-data`
+reads. The builder splits documents by SHA-256, so set `val` just below 1.0
+(`1.0` is rejected because it leaves no training documents) and `seq_len` 1 so
+no short record is dropped as a partial window:
+
+```bash
+cat > runs/frs-s-agentic-32k/val-plan.json <<'JSON'
+{
+  "name": "frs-s-agentic-val",
+  "version": "0.2.0",
+  "seq_len": 1,
+  "seed": 20261207,
+  "tokenizer": {
+    "kind": "bpe",
+    "path": "artifacts/frs-tokenizer-32k/0.2.0/tokenizer.json"
+  },
+  "sources": [{
+    "id": "frs-s-agentic-val",
+    "kind": "local",
+    "path": "runs/frs-s-agentic-32k/val.jsonl",
+    "licence": "AGPL-3.0-or-later",
+    "revision": "0.2.0",
+    "weight": 1.0
+  }],
+  "split": {"val": 0.999999, "heldout": 0.0}
+}
+JSON
+target/release/ferrisres corpus build \
+  --plan runs/frs-s-agentic-32k/val-plan.json \
+  --out runs/frs-s-agentic-32k/val-packed
+# -> runs/frs-s-agentic-32k/val-packed/shards/val-00000.bin
+```
+
+Caveats, verified from `src/corpus/{plan,build}.rs`: the builder reads the
+`text` field from JSONL, so the one messages-only val record is dropped
+(`jsonl_missing_text`) — render mixed-shape records to text first if every val
+record must be scored; and `val: 0.999999` drops a negligible hash fraction. The
+trainer reads its own `--seq-len` windows from the packed stream, so a plan
+`seq_len` of 1 keeps all tokens without forcing 1-token training windows.
 
 ## 4. Agentic data plan
 
@@ -126,9 +191,12 @@ Score val NLL plus structural rates: `<done>` termination, valid tool JSON,
 - **Loss must fall** (`initial_loss > final_loss`); a flat 500 steps or NaN is
   an abort (`docs/training-runbook.md`).
 - **MTP accounting:** the `--target-params` check compares the pre-MTP base
-  (110,729,480; `main.rs:1317`) while the report counts allocated tensors; with
-  MTP the report grows by exactly **1,181,184**. A missing growth means the head
-  did not attach.
+  (110,729,480; `main.rs:1317`). On the GPU path the summary's `parameter_count`
+  is also the base shape (`gpu_train_loop.rs:385`), so it does **not** grow by
+  1,181,184 when MTP is on; a missing growth is not an MTP failure. MTP is
+  proven by the parity case and by the trainer building the subgraph whenever
+  `--mtp-loss-weight != 0`. The allocated total with the head is **111,910,664**
+  (+1,181,184).
 - **Bit-identity when off:** with neither flag the path is the pre-change path;
   a smoke run with the same seed must reproduce the same loss. Any drift is a
   bug.
