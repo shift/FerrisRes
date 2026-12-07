@@ -1,26 +1,29 @@
 # 111M real run — data strategy, mixed-shard recipe, and what 5.5 h can buy
 
-Status: **decision, 2026-12-07.** Planning + scripts only; no training was run
-while writing this. Facts marked **[M]** are measured from this worktree or the
-gate log; **[E]** are estimates. Branch `plan/111m-real-run` is based on
-`integrate/agentic-vision-perf` @ `7b27fca`.
+Status: **decision, 2026-12-07; updated for FRTRAIN1 v6.** Planning + scripts
+only; no training was run while writing this. Facts marked **[M]** are measured
+from this worktree or the gate log; **[E]** are estimates. Branch
+`plan/111m-real-run` now pins `integrate/agentic-vision-perf` @
+`7cce05b11fba17374b49eb8869b5d608642be8f1`, which persists MTP and RiRoPE in
+the checkpoint (see §1.1).
 
 ## 0. TL;DR
 
-* **Recommendation: (a) one fresh run on a mixed packed shard** — 208M-token
-  general text plus a small, repeated agentic control-token slice — with
-  `--mtp-loss-weight 0.5 --rirope-block-size 8` from step 0.
+* **Recommendation: (a) one mixed packed shard** — 208M-token general text
+  plus a small, repeated agentic control-token slice — with
+  `--mtp-loss-weight 0.5 --rirope-block-size 8` from step 0. The run is now
+  **resumable across sessions** because the pinned v6 checkpoint stores MTP and
+  RiRoPE; see §1.1 and §5.1.
 * The 5.5 h left this week is **≈ 8.1M tokens after overhead** at the measured
   460 tok/s (9.1M gross). That is **a first real checkpoint and a proven mixed
-  pipeline, not a shipping model** (0.08 tokens/param).
-* **New hard finding [M]:** a checkpoint written with MTP **cannot currently be
-  resumed at all** — `F32Model::tensors()` includes `mtp.norm`/`mtp.proj`
-  (`src/training/f32_trainer.rs:568`) but `load_checkpoint` rebuilds the model
-  with `mtp = None` (`src/training/train_loop.rs:940`) and refuses the tensor
-  count. RiRoPE is not stored either, so a resume would silently train with
-  absolute RoPE. Until the checkpoint header persists MTP presence/weight and
-  the RiRoPE spec, a mixed MTP+RiRoPE run is **one session only**. That is the
-  single biggest blocker to completing even 208M tokens.
+  pipeline, not a shipping model** (0.08 tokens/param); later sessions resume
+  it and add tokens.
+* **Resolved in `7cce05b` [M]:** FRTRAIN1 version 6 writes the MTP loss weight
+  and the full RiRoPE spec (kind, block size, anchor stride). `load_checkpoint`
+  rebuilds the MTP module before reading `mtp.norm`/`mtp.proj` and calls
+  `set_rope_reindex` before training. A resume inherits both specs; passing the
+  same `--mtp-loss-weight 0.5 --rirope-block-size 8` is accepted, and a
+  mismatch is refused by name (`src/training/train_loop.rs:723-790`).
 * `ferrisres corpus build` **can** list multiple sources, but it cannot ingest
   the pre-packed 208M `train-*.bin`; per-source `weight` is stored and never
   used; packing is `no_cross_document`; and a JSONL file with any line missing
@@ -48,21 +51,33 @@ general language. The 208M shard supplies language; the agentic slice supplies
 `agentic` chat rendering from step 0, which is mandatory because MTP/RiRoPE
 cannot be added later.
 
-### 1.1 The fresh-run constraint is stronger than "cannot add at SFT"
+### 1.1 A v6 checkpoint carries the fresh-run-only features
 
-`--mtp-loss-weight` and `--rirope-block-size` are refused with `--resume`
-(`src/training/train_loop.rs:149` and `:207`; same in
-`src/training/gpu_train_loop.rs:32-50`). Even without those flags:
+`--mtp-loss-weight` and `--rirope-block-size` still cannot be *added* to a
+checkpoint that was trained without them, but since FRTRAIN1 v6 they **survive
+`--resume`**:
 
-* MTP: the saved tensor list contains `mtp.norm` and `mtp.proj`; the loader
-  builds a model without MTP and compares tensor counts, so the checkpoint is
-  refused (`train_loop.rs:940-955`).
-* RiRoPE: `rope_reindex` is not written to the checkpoint header. A plain
-  resume restores weights but **not** the block-local reindexing.
+* Header: after the block config, v6 writes `mtp_present u32` (+ `loss_weight
+  f32` when present) and `rirope_present u32` (+ `kind u32`, `block_size u64`,
+  `anchor_present u32`, `anchor_stride u64` when present)
+  (`src/training/train_loop.rs:861-920`).
+* Loader: `load_checkpoint` reads that block, calls `model.set_mtp(...)` and
+  `model.set_rope_reindex(...)` **before** `tensors_mut()`, so the saved
+  `mtp.norm`/`mtp.proj` tensors have a home and the block-local phase geometry
+  is restored (`train_loop.rs:1040-1103`).
+* Reconcile: `ensure_checkpoint_features` (`train_loop.rs:723`) allows a
+  matching flag, allows omitting the flags (inherit the stored spec), and
+  refuses a mismatch or a request to enable a feature the checkpoint lacks.
+  Both CPU and GPU paths call it (`gpu_train_loop.rs:83`).
 
-So the shipping MTP+RiRoPE model must be trained in **one uninterrupted run**
-until the checkpoint format is extended. This is a code task, not a data task;
-it is listed in §9.
+So the shipping MTP+RiRoPE model can be trained in **multiple sessions**: start
+fresh once, then resume each week. The kernel omits the two feature flags on
+resume, which also handles a stored `anchor_stride` that the CLI's
+`--rirope-block-size` alone could not reproduce.
+
+An older version 1–5 checkpoint still loads with both features disabled; the
+kernel refuses to use such a file as a resume source for this run because that
+would silently drop MTP/RiRoPE.
 
 ## 2. Options
 
@@ -83,8 +98,8 @@ Pros:
 
 Cons:
 
-* Cannot be resumed today (§1.1), so progress is bounded by one session/quota
-  block.
+* Resumable across sessions via v6 checkpoints, so the 208M-token shard can be
+  completed over several quota weeks without restarting or losing MTP/RiRoPE.
 * Agentic data is repeated several times; watch overfitting on that slice.
 * The 208M general shard may have been tokenized with a different 32k build;
   the mix script must refuse a tokenizer hash mismatch (see §4).
@@ -97,9 +112,9 @@ Two separate fresh runs, two models:
    model);
 2. a *fresh* run on agentic data with MTP+RiRoPE.
 
-The second run cannot resume the first (fresh-only flags; and today an MTP
-checkpoint cannot resume at all), so the general weights are thrown away unless
-the SFT run is itself long and mixed. Cost is therefore **pretrain + SFT for one
+The second run cannot resume the first (fresh-only flags; and an MTP
+checkpoint cannot gain features it never had), so the general weights are
+thrown away unless the SFT run is itself long and mixed. Cost is therefore **pretrain + SFT for one
 shippable model**, and the SFT stage risks catastrophic forgetting of general
 language (the runbook's retention rule exists for this). It is strictly more
 compute than (a) for the same shipping artefact.
@@ -113,7 +128,7 @@ as the shipping plan.
 |---|---|
 | **(c1)** another gate on the 6.7 MB agentic corpus only | Reject: ~120× repetition, overfits, no general language. The existing gate already proved the stack. |
 | **(c2)** resume the existing 111M gate checkpoint for more steps | Reject: the gate model is agentic-only and cannot gain MTP/RiRoPE on resume. |
-| **(c3)** general pretrain with MTP+RiRoPE, then resume on mixed/agentic data | **Best medium-term path**, but blocked today by §1.1. If the checkpoint persisted MTP + RiRoPE, this curriculum would be better than (a): general first, agentic replay later, resumable across weeks. Requires a code change and a fresh baseline. |
+| **(c3)** general pretrain with MTP+RiRoPE, then resume on mixed/agentic data | **Best medium-term path**, now unblocked by v6: one fresh MTP+RiRoPE run, then `--resume` for later data stages. The kernel still recommends the mixed stream for the first run so control tokens are present from step 0. |
 | **(c4)** shrink the model to fit more tokens | Reject: violates the pinned 111M shipping shape. |
 | **(c5)** use CPU Kaggle sessions for data prep only | Do this regardless; CPU sessions have no weekly quota (`docs/kaggle-runbook.md`). |
 
@@ -138,7 +153,8 @@ Sensitivity to seq-4096 throughput (the 460 figure was measured at seq 512):
 | 300 | 5.3M | ~1.5× per-token cost from longer attention |
 | 200 | 3.5M | pessimistic; kernel should stop at the budget, not fail |
 
-The honest statement for this week: **a ~7.5–8M-token fresh mixed run**, i.e.
+The honest statement for this week: **a ~7.5–8M-token mixed run** (a first
+session, or the next resumed slice), i.e.
 0.07 tokens/param, with a falling train loss, a val curve on held-out general +
 agentic text, and a checkpoint that proves the mixed pipeline. It will not be a
 useful general assistant. The kernel defaults to `TRAIN_TOKENS=7,500,000` and a
@@ -261,21 +277,86 @@ or SHA-256.
 
 `scripts/kaggle/frs_s_pretrain/`:
 
-* pins `integrate/agentic-vision-perf` @ `7b27fca4c6c16922eb7c6d8a2dfe892007fb6aa8`;
+* pins `integrate/agentic-vision-perf` @
+  `7cce05b11fba17374b49eb8869b5d608642be8f1` (FRTRAIN1 v6) and keeps the strict
+  `rev-parse HEAD == EXPECTED_COMMIT` check;
 * attaches `sectionme/ferrisres-corpus-208m-32k`;
+* looks for a prior checkpoint under `FERRISRES_RESUME_CKPT` (or
+  `/kaggle/input/**/frs-s-pretrain*.ckpt`). If it is a v6 checkpoint with both
+  MTP and RiRoPE, the run passes `--resume <path>` and **omits**
+  `--mtp-loss-weight/--rirope-block-size`, so the trainer inherits the exact
+  stored specs. A pre-v6 or feature-less checkpoint is logged and ignored
+  (fresh path) rather than silently dropping the shipping features;
 * in-kernel, after the build and the 5/5 parity gate: regenerates the agentic
   corpus, filters to text, tokenizes it with 0.2.0 via `corpus build`, and mixes
-  it with the general shards (same algorithm as `mix_and_pack.py`);
-* trains `--device gpu --precision f32 --mtp-loss-weight 0.5
-  --rirope-block-size 8 --chat-template agentic`, `seq 4096`, balanced batch
-  probe 8→4→2→1, `--val-data` on the mixed val shard, checkpoint every 25 steps,
-  and a 5.5 h total budget;
-* writes `summary.json` and asserts finite loss that fell and a non-empty
-  checkpoint. It never passes `--resume`.
+  it with the general shards (same algorithm as `mix_and_pack.py`). The mix is
+  deterministic, so a resumed session trains on the same token stream;
+* trains `--device gpu --precision f32 --chat-template agentic` (fresh: adds
+  `--mtp-loss-weight 0.5 --rirope-block-size 8`; resume: inherits them), `seq
+  4096`, balanced batch probe 8→4→2→1, `--val-data` on the mixed val shard,
+  checkpoint every 25 steps, and a 5.5 h total budget;
+* writes `summary.json` with `resumed_from`, `resume_source`,
+  `checkpoint_path`, `effective_mtp_loss_weight`, `effective_rirope`, and
+  `v6_features_preserved`; asserts finite loss that fell and a non-empty
+  checkpoint whose header still carries both features when resuming;
+* best-effort publishes the final checkpoint as a new version of
+  `sectionme/ferrisres-frs-s-pretrain-ckpt` when Kaggle credentials and the
+  `kaggle` CLI are present; otherwise it logs the exact commands (see §5.1).
 
 A separate `frs_s_sft/` kernel is **not** part of the recommendation: option (b)
-is rejected and the shipping path never trains a second model. If an SFT
-ablation is wanted later, it needs the checkpoint-format fix first.
+is rejected and the shipping path never trains a second model.
+
+### 5.1 Checkpoint upload and cross-session restore
+
+The kernel never fails because an upload could not be attempted. At the end of
+a successful run it copies `frs-s-pretrain.ckpt` + the summary into
+`/kaggle/working/frs-s-ckpt-dataset/` with a `dataset-metadata.json`. If
+`KAGGLE_USERNAME` + `KAGGLE_KEY` (or `~/.kaggle/kaggle.json`) and the `kaggle`
+CLI exist, it tries `kaggle datasets version`; on the first run, a failed
+version falls back to `kaggle datasets create`.
+
+Exact commands (run locally after downloading the kernel output, or in a kernel
+with API credentials):
+
+```bash
+# one-time: create the private checkpoint dataset
+mkdir -p frs-s-ckpt-dataset
+cp frs-s-pretrain.ckpt frs-s-pretrain-summary.json frs-s-ckpt-dataset/
+cat > frs-s-ckpt-dataset/dataset-metadata.json <<'JSON'
+{
+  "title": "FerrisRes frs s pretrain checkpoint",
+  "id": "sectionme/ferrisres-frs-s-pretrain-ckpt",
+  "licenses": [{"name": "other"}]
+}
+JSON
+kaggle datasets create -p frs-s-ckpt-dataset --dir-mode zip
+
+# every later session: publish the newest checkpoint as a new version
+kaggle datasets version -p frs-s-ckpt-dataset \
+  -m "frs-s pretrain step <N>" --dir-mode zip
+```
+
+Restore for the next kernel session, in order of preference:
+
+1. Attach `sectionme/ferrisres-frs-s-pretrain-ckpt` to the kernel. The script
+   finds `/kaggle/input/**/frs-s-pretrain*.ckpt` automatically.
+2. Attach it under a custom mount and set
+   `FERRISRES_RESUME_CKPT=/kaggle/input/<dataset>/frs-s-pretrain.ckpt`.
+3. Download and upload the file into the kernel's working directory, then set
+   the same env var to that path.
+
+Restore/upload commands:
+
+```bash
+kaggle datasets download sectionme/ferrisres-frs-s-pretrain-ckpt \
+  -p frs-s-ckpt-restore --unzip
+export FERRISRES_RESUME_CKPT="$PWD/frs-s-ckpt-restore/frs-s-pretrain.ckpt"
+```
+
+The checkpoint dataset is deliberately **not** in `kernel-metadata.json`'s
+`dataset_sources`: it does not exist before the first run, and a missing source
+would block that run. Attach it when resuming.
+
 
 ## 6. Gates and risks
 
@@ -289,7 +370,7 @@ ablation is wanted later, it needs the checkpoint-format fix first.
 | checkpoint | `Checkpoint saved` line and file on disk | abort |
 | overfitting on repeated agentic | train loss on agentic slices vs val agentic windows | keep agentic fraction ≤ ~5%; it is control-token exposure, not language |
 | version lock | tokenizer SHA, model config, corpus manifest SHA recorded in summary | a changed tokenizer/config/corpus is a named refusal |
-| resumability | **known blocker**: MTP checkpoint cannot load; RiRoPE not persisted | do not attempt a second session until fixed |
+| resumability | resume source is FRTRAIN1 v6 with both MTP and RiRoPE; output header still has both and the summary records `resumed_from` | kernel ignores the source and starts fresh (logged) if it predates v6 or lacks a feature; aborts if a resumed output loses them |
 
 ## 7. Exact mixed-run command (as the kernel runs it)
 
@@ -311,8 +392,10 @@ ferrisres train \
 ```
 
 `--tokenizer` is deliberately absent: it is refused with `--data-format tokens`
-(`src/main.rs:1141`). `--resume` is deliberately absent: MTP/RiRoPE are
-fresh-run only and today an MTP checkpoint cannot be loaded.
+(`src/main.rs:1141`). A **fresh** run passes
+`--mtp-loss-weight 0.5 --rirope-block-size 8`. A **resumed** run replaces those
+two flags with `--resume <checkpoint>`; MTP and RiRoPE are inherited from the
+v6 header, which is what allows the 208M shard to be completed across sessions.
 
 ## 8. Determinism and licensing
 
@@ -326,14 +409,13 @@ fresh-run only and today an MTP checkpoint cannot be loaded.
 
 ## 9. Open questions / required code work
 
-1. **Persist MTP and RiRoPE in the checkpoint header** (tensor presence is
-   already there; the loader needs to rebuild `mtp` and restore
-   `rope_reindex`). Without this, no MTP+RiRoPE run can cross a session and the
-   208M shard cannot be completed at 5.5 h/week.
+1. **~~Persist MTP and RiRoPE in the checkpoint header~~ — done in `7cce05b`
+   (FRTRAIN1 v6).** The loader rebuilds `mtp` and restores `rope_reindex`; the
+   kernel resumes with the stored specs and asserts both survive.
 2. **Actual seq-4096 throughput on a T4.** 460 tok/s was measured at seq 512;
    the kernel must measure and report the real number.
 3. **Best agentic fraction.** 4% is a first estimate. Sweep {2%, 4%, 8%} on
-   short runs once resumability is fixed.
+   short runs; v6 makes the resumed lineage safe to extend.
 4. **MTP weight.** 0.5 is the gate sanity value; sweep {0.1, 0.2, 0.5}.
 5. **Tokenizer of the 208M shard.** Confirm it is the 0.2.0 BPE, not an earlier
    32k build. Ids are not interchangeable if the merges differ.

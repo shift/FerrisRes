@@ -9,24 +9,31 @@ features (MTP + RiRoPE) and the agentic control tokens are present from step 0.
 What it does, in order:
 
   1. Clones `integrate/agentic-vision-perf` and checks out the pinned commit
-     `7b27fca4c6c16922eb7c6d8a2dfe892007fb6aa8`.
+     `7cce05b11fba17374b49eb8869b5d608642be8f1` (FRTRAIN1 v6).
   2. Builds `ferrisres`, runs the 5/5 GPU parity gate and checks the flags.
-  3. Regenerates the agentic corpus, keeps its `{"text": ...}` records, and
+  3. Looks for a prior checkpoint (env `FERRISRES_RESUME_CKPT`, else the first
+     `/kaggle/input/**` `frs-s-pretrain*.ckpt`). If it is a v6 checkpoint that
+     stores both MTP and RiRoPE, passes `--resume <path>` and omits the
+     `--mtp-loss-weight/--rirope-block-size` flags so the trainer inherits the
+     exact stored specs. Without a usable checkpoint it starts fresh with those
+     flags. A pre-v6 or feature-less checkpoint is logged and ignored because
+     resuming it would silently drop the shipping features.
+  4. Regenerates the agentic corpus, keeps its `{"text": ...}` records, and
      tokenizes them with `frs-tokenizer-32k` 0.2.0 through `corpus build`.
-  4. Mixes the two packed u16 streams at the token level (general first,
+  5. Mixes the two packed u16 streams at the token level (general first,
      agentic appended for train; agentic first for val so the fixed val windows
      include both). Refuses a tokenizer hash mismatch and ids outside vocab.
-  5. Trains a fresh 111M f32 GPU run with `--mtp-loss-weight 0.5
-     --rirope-block-size 8` and `--chat-template agentic`, validating every 50
-     steps, checkpointing every 25 steps, and stopping cleanly at the 5.5 h
-     budget.
+  6. Trains a 111M f32 GPU run with MTP + RiRoPE and `--chat-template agentic`,
+     validating every 50 steps, checkpointing every 25 steps, and stopping
+     cleanly at the 5.5 h budget.
+  7. Best-effort upload of the final checkpoint as a new version of a private
+     Kaggle dataset when `KAGGLE_USERNAME`/`KAGGLE_KEY` are present; otherwise
+     it logs the exact upload/restore commands. The next session attaches that
+     dataset so step 3 can resume.
 
-MTP and RiRoPE are fresh-run only. This kernel never passes `--resume`, and
-(currently) an MTP checkpoint cannot be loaded by the trainer at all, so the run
-is intentionally scoped to one session. See docs/research/111m-real-run.md.
-
-No dataset is written back to Kaggle by this script; it prints and writes
-`/kaggle/working/frs-s-pretrain-summary.json`. Do not launch it from CI.
+See docs/research/111m-real-run.md for the upload/restore runbook. This script
+never fails the training run because an upload could not be attempted. Do not
+launch it from CI.
 """
 
 import array
@@ -46,7 +53,7 @@ from pathlib import Path
 REPO_URL = "https://github.com/shift/ferrisres.git"
 BRANCH = "integrate/agentic-vision-perf"
 PINNED_COMMIT = os.environ.get(
-    "FERRISRES_COMMIT", "7b27fca4c6c16922eb7c6d8a2dfe892007fb6aa8"
+    "FERRISRES_COMMIT", "7cce05b11fba17374b49eb8869b5d608642be8f1"
 )
 TOKENIZER_REL = "artifacts/frs-tokenizer-32k/0.2.0/tokenizer.json"
 EXPECTED_TOKENIZER_SHA = (
@@ -58,6 +65,9 @@ REPO = WORK / "ferrisres-src"
 LOG_DIR = WORK / "logs"
 SUMMARY = WORK / "frs-s-pretrain-summary.json"
 CKPT = WORK / "frs-s-pretrain.ckpt"
+CKPT_DATASET_SLUG = os.environ.get(
+    "KAGGLE_CKPT_DATASET", "sectionme/ferrisres-frs-s-pretrain-ckpt"
+)
 MIXED = WORK / "frs-s-mixed"
 AGENTIC = REPO / "runs" / "frs-s-agentic-32k"
 
@@ -136,6 +146,129 @@ def sha256_file(path):
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def read_checkpoint_header(path):
+    """Parse the FRTRAIN1 header far enough to see v6 MTP/RiRoPE features.
+
+    This mirrors the writer in `src/training/train_loop.rs` (version 6). It
+    stops before the tensor section, so it stays cheap even for a multi-GB
+    checkpoint. Any short/unknown file raises and is treated as unusable.
+    """
+    def take(handle, size):
+        data = handle.read(size)
+        if len(data) != size:
+            raise ValueError(f"short checkpoint header in {path}")
+        return data
+
+    with open(path, "rb") as handle:
+        if take(handle, 8) != b"FRTRAIN1":
+            raise ValueError(f"{path} is not an FRTRAIN1 checkpoint")
+        version = struct.unpack("<I", take(handle, 4))[0]
+        if version < 1:
+            raise ValueError(f"{path} has impossible checkpoint version {version}")
+        step = struct.unpack("<Q", take(handle, 8))[0]
+        precision_code = struct.unpack("<I", take(handle, 4))[0] if version >= 2 else 0
+        if version >= 3:
+            take(handle, 8 * 3)  # layers, visits, experts
+            take(handle, 4)      # tie_embeddings
+            if version >= 4:
+                take(handle, 4)  # attention pattern
+        take(handle, 8 * 8)      # config numbers
+        take(handle, 4 * 2)      # rope_theta, eps
+        if version >= 3:
+            take(handle, 8 * 2)  # duplicated visits, experts
+            take(handle, 4)      # duplicated tie_embeddings
+            if version >= 4:
+                take(handle, 4)  # duplicated attention pattern
+        num_blocks, layers_per_block, boundaries = struct.unpack("<QQQ", take(handle, 24))
+        take(handle, 8 * boundaries)
+        mtp_weight = None
+        rirope = None
+        if version >= 6:
+            mtp_present = struct.unpack("<I", take(handle, 4))[0]
+            if mtp_present:
+                mtp_weight = struct.unpack("<f", take(handle, 4))[0]
+            rirope_present = struct.unpack("<I", take(handle, 4))[0]
+            if rirope_present:
+                kind = struct.unpack("<I", take(handle, 4))[0]
+                block_size = struct.unpack("<Q", take(handle, 8))[0]
+                anchor_present = struct.unpack("<I", take(handle, 4))[0]
+                anchor_stride = struct.unpack("<Q", take(handle, 8))[0] if anchor_present else None
+                rirope = {"kind": kind, "block_size": block_size,
+                          "anchor_stride": anchor_stride}
+    return {
+        "version": version,
+        "step": step,
+        "precision_code": precision_code,
+        "num_blocks": num_blocks,
+        "layers_per_block": layers_per_block,
+        "mtp_loss_weight": mtp_weight,
+        "rirope": rirope,
+    }
+
+
+def find_resume_checkpoint():
+    """Return (path, candidates, source) for a prior session checkpoint."""
+    env_path = os.environ.get("FERRISRES_RESUME_CKPT") or os.environ.get("RESUME_CKPT")
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        return (candidate if candidate.is_file() else None, [str(candidate)],
+                "env:" + ("FERRISRES_RESUME_CKPT" if os.environ.get("FERRISRES_RESUME_CKPT")
+                          else "RESUME_CKPT"))
+    candidates = sorted(
+        p for p in glob.glob("/kaggle/input/**/frs-s-pretrain*.ckpt", recursive=True)
+        if Path(p).is_file()
+    )
+    # Sorted names are deterministic; when a dataset is versioned only one
+    # mount is visible, so this normally collapses to a single path.
+    return (Path(candidates[-1]) if candidates else None, candidates, "kaggle_input")
+
+
+RESUME_CANDIDATES = []
+RESUME_SOURCE = None
+RESUME = None
+RESUME_HEADER = None
+RESUME_SKIP_REASON = None
+candidate, RESUME_CANDIDATES, resume_origin = find_resume_checkpoint()
+if candidate is None:
+    log(f"no prior checkpoint found ({resume_origin}); starting a fresh run")
+else:
+    log(f"resume candidate {candidate} (origin={resume_origin})")
+    try:
+        RESUME_HEADER = read_checkpoint_header(candidate)
+    except Exception as exc:
+        RESUME_SKIP_REASON = f"cannot read checkpoint header: {exc}"
+    else:
+        if RESUME_HEADER["version"] < 6:
+            RESUME_SKIP_REASON = (
+                f"checkpoint version {RESUME_HEADER['version']} predates FRTRAIN1 v6, "
+                "so it cannot carry MTP/RiRoPE"
+            )
+        elif RESUME_HEADER["mtp_loss_weight"] is None or RESUME_HEADER["rirope"] is None:
+            RESUME_SKIP_REASON = (
+                "checkpoint v6 has no stored MTP and/or RiRoPE spec; resuming it "
+                "would silently train a different shipping architecture"
+            )
+        else:
+            RESUME = candidate
+            RESUME_SOURCE = str(candidate)
+    if RESUME is not None:
+        log(
+            f"resuming from step {RESUME_HEADER['step']} with stored "
+            f"mtp={RESUME_HEADER['mtp_loss_weight']} "
+            f"rirope={RESUME_HEADER['rirope']}"
+        )
+    else:
+        log(f"ignoring resume candidate: {RESUME_SKIP_REASON}; starting fresh")
+
+STATE["resume_lookup"] = {
+    "origin": resume_origin,
+    "candidates": RESUME_CANDIDATES,
+    "selected": RESUME_SOURCE,
+    "source_checkpoint_header": RESUME_HEADER,
+    "skipped_reason": RESUME_SKIP_REASON,
+}
 
 
 # --- host: NVIDIA Vulkan userspace + Rust + build --------------------------
@@ -255,7 +388,7 @@ log("parity 5/5")
 
 help_text = run([str(BIN), "train", "--help"], env=ENV).stdout
 for flag in ("--mtp-loss-weight", "--rirope-block-size", "--precision", "--device",
-             "--chat-template", "--val-data", "--tokens", "--data-format"):
+             "--chat-template", "--val-data", "--tokens", "--data-format", "--resume"):
     if flag not in help_text:
         fail("build", f"binary has no {flag} in `train --help`", help_text)
 
@@ -506,12 +639,14 @@ TIMING_RE = re.compile(
 LOSS_RE = re.compile(r"step (\d+)/(\d+) loss=([0-9.eE+-]+)")
 VAL_RE = re.compile(r"step (\d+)/(\d+) val_loss=([0-9.eE+-]+)")
 CKPT_RE = re.compile(r"Checkpoint saved: step=(\d+) path=(.+)$")
+RESUMED_RE = re.compile(r"Training summary: resumed_from=(\d+)")
 PARAMS_RE = re.compile(r"^parameters: (\d+) \(hidden")
 FIELDS = ["total", "fwd", "bwd", "acc", "adam", "reset", "refresh", "ckpt"]
 
 
-def train_cmd(batch_size, token_target, output, checkpoint_every, log_every):
-    return [
+def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
+              resume=None):
+    cmd = [
         str(BIN), "train",
         "--data", str(train_path),
         "--data-format", "tokens",
@@ -528,8 +663,6 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every):
         "--experts", "2",
         "--tie-embeddings",
         "--precision", "f32",
-        "--mtp-loss-weight", str(MTP_WEIGHT),
-        "--rirope-block-size", str(RIROPE_BLOCK),
         "--seq-len", str(SEQ_LEN),
         "--batch-size", str(batch_size),
         "--learning-rate", "3e-4",
@@ -544,6 +677,18 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every):
         "--val-windows", str(VAL_WINDOWS),
         "--target-params", "111000000",
     ]
+    if resume is None:
+        # Fresh run: this is the only way to create the shipping MTP+RiRoPE
+        # modules, because neither can be added to an existing checkpoint.
+        cmd += ["--mtp-loss-weight", str(MTP_WEIGHT),
+                "--rirope-block-size", str(RIROPE_BLOCK)]
+    else:
+        # v6 resume inherits MTP weight and the full RiRoPE spec (including
+        # anchor_stride) from the checkpoint. Passing only --rirope-block-size
+        # could mismatch a stored anchor stride, so omit both feature flags and
+        # let `ensure_checkpoint_features` restore the exact training spec.
+        cmd += ["--resume", str(resume)]
+    return cmd
 
 
 def summarise(losses, vals, timings, batch_size):
@@ -648,7 +793,7 @@ log(f"chosen batch size {chosen}")
 # --- long run -------------------------------------------------------------
 
 deadline = T0 + TOTAL_BUDGET_SEC - EXPORT_RESERVE_SEC
-cmd = train_cmd(chosen, TRAIN_TOKENS, CKPT, CHECKPOINT_EVERY, 10)
+cmd = train_cmd(chosen, TRAIN_TOKENS, CKPT, CHECKPOINT_EVERY, 10, resume=RESUME)
 STATE["train_command"] = cmd
 log("TRAIN " + " ".join(cmd))
 
@@ -656,6 +801,7 @@ losses, vals, timings = [], [], []
 checkpoints = []
 params = None
 last_step = 0
+resumed_from = 0
 stop_reason = None
 stop_deadline = None
 train_started = time.time()
@@ -671,6 +817,10 @@ with (LOG_DIR / "train.log").open("w") as lf:
         pm = PARAMS_RE.search(line)
         if pm:
             params = int(pm.group(1))
+        rm = RESUMED_RE.search(line)
+        if rm:
+            resumed_from = int(rm.group(1))
+            log(f"trainer resumed at step {resumed_from}")
         lm = LOSS_RE.search(line)
         if lm:
             last_step = int(lm.group(1))
@@ -728,17 +878,25 @@ if not checkpoints:
 
 header = {}
 try:
-    with open(CKPT, "rb") as handle:
-        head = handle.read(24)
-    if head[:8] != b"FRTRAIN1":
-        raise ValueError("not an FRTRAIN1 checkpoint")
-    header = {
-        "version": struct.unpack_from("<I", head, 8)[0],
-        "step": struct.unpack_from("<Q", head, 12)[0],
-        "precision_code": struct.unpack_from("<I", head, 20)[0],
-    }
+    header = read_checkpoint_header(CKPT)
 except Exception as exc:
     STATE["checkpoint_header_error"] = str(exc)
+
+v6_features_preserved = bool(
+    header.get("version", 0) >= 6
+    and header.get("mtp_loss_weight") is not None
+    and header.get("rirope") is not None
+)
+if RESUME is not None and not v6_features_preserved:
+    # The trainer itself refuses this combination; make the failure explicit
+    # rather than write a summary that claims a resumable v6 lineage.
+    fail("checkpoint", "resumed run did not preserve MTP + RiRoPE in the output header",
+         json.dumps(header, indent=2))
+
+if resumed_from == 0 and RESUME is not None and RESUME_HEADER:
+    # The success line is the source of truth, but a parse miss must not make
+    # the summary claim a resumed run trained all its steps from scratch.
+    resumed_from = int(RESUME_HEADER["step"])
 
 STATE.update({
     "status": "ok",
@@ -753,22 +911,113 @@ STATE.update({
     "val_first": vals[0] if vals else None,
     "val_last": vals[-1] if vals else None,
     "checkpoint": str(CKPT),
+    "checkpoint_path": str(CKPT),
     "checkpoint_bytes": CKPT.stat().st_size,
     "checkpoint_header": header,
     "checkpoints_this_session": checkpoints,
     "stop_reason": stop_reason or "completed",
-    "tokens_trained_this_session": max(0, last_step) * chosen * SEQ_LEN,
-    "target_tokens": TRAIN_TOKENS,
+    "tokens_trained_this_session": max(0, last_step - resumed_from) * chosen * SEQ_LEN,
+    "target_tokens_this_session": TRAIN_TOKENS,
     "training_only": True,
-    "resume_used": False,
+    "resume_used": RESUME is not None,
+    "resumed_from": resumed_from,
+    "resume_source": RESUME_SOURCE,
+    "source_checkpoint": RESUME_SOURCE,
+    "resume_lookup": {
+        **(STATE.get("resume_lookup") or {}),
+        "selected": RESUME_SOURCE,
+        "skipped_reason": RESUME_SKIP_REASON,
+    },
+    "feature_flags_passed": RESUME is None,
+    "effective_mtp_loss_weight": header.get("mtp_loss_weight"),
+    "effective_rirope": header.get("rirope"),
+    "v6_features_preserved": v6_features_preserved,
     "resume_note": (
-        "MTP/RiRoPE are fresh-run only; an MTP checkpoint currently cannot be "
-        "loaded by the trainer at all. This run is one session by design."
+        "Fresh run created MTP + RiRoPE at step 0."
+        if RESUME is None else
+        "Resumed from a FRTRAIN1 v6 checkpoint; MTP weight and RiRoPE spec "
+        "were inherited from the header (feature flags intentionally omitted) "
+        "and re-persisted in the output checkpoint."
     ),
     "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "wall_clock_seconds": round(time.time() - T0, 1),
 })
 write_state()
+
+
+def maybe_publish_checkpoint():
+    """Best-effort Kaggle dataset version so the next session can resume.
+
+    Never fails the run: missing CLI/credentials, a private dataset that does
+    not exist yet, or a network error all leave the checkpoint in
+    /kaggle/working and log the exact commands a human can run.
+    """
+    dataset_dir = WORK / "frs-s-ckpt-dataset"
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    published_ckpt = dataset_dir / "frs-s-pretrain.ckpt"
+    shutil.copy2(CKPT, published_ckpt)
+    shutil.copy2(SUMMARY, dataset_dir / "frs-s-pretrain-summary.json")
+    (dataset_dir / "dataset-metadata.json").write_text(json.dumps({
+        "title": "FerrisRes frs s pretrain checkpoint",
+        "id": CKPT_DATASET_SLUG,
+        "licenses": [{"name": "other"}],
+    }, indent=2, sort_keys=True) + "\n")
+    message = (
+        f"frs-s pretrain step {STATE.get('checkpoint_header', {}).get('step', '?')} "
+        f"resumed_from={STATE.get('resumed_from', 0)}"
+    )
+    version_cmd = (
+        f"kaggle datasets version -p {dataset_dir} -m \"{message}\" --dir-mode zip"
+    )
+    create_cmd = f"kaggle datasets create -p {dataset_dir} --dir-mode zip"
+    upload = {
+        "dataset": CKPT_DATASET_SLUG,
+        "directory": str(dataset_dir),
+        "checkpoint": str(published_ckpt),
+        "version_command": version_cmd,
+        "create_command": create_cmd,
+        "attempted": False,
+        "ok": False,
+    }
+    has_credentials = bool(
+        os.environ.get("KAGGLE_USERNAME") and os.environ.get("KAGGLE_KEY")
+    ) or (Path.home() / ".kaggle" / "kaggle.json").is_file()
+    kaggle_cli = shutil.which("kaggle")
+    if not has_credentials:
+        upload["reason"] = "no KAGGLE_USERNAME/KAGGLE_KEY and no ~/.kaggle/kaggle.json"
+    elif not kaggle_cli:
+        upload["reason"] = "kaggle CLI is not installed in this image"
+    else:
+        upload["attempted"] = True
+        r = run([kaggle_cli, "datasets", "version", "-p", str(dataset_dir),
+                 "-m", message, "--dir-mode", "zip"], env=ENV, timeout=1200)
+        upload["version_rc"] = r.returncode
+        upload["version_tail"] = (r.stdout + r.stderr)[-2000:]
+        if r.returncode == 0:
+            upload["ok"] = True
+        else:
+            # First run: the dataset does not exist yet. Create it, then a
+            # later session's version command is the normal path.
+            log("dataset version failed; trying `datasets create` for the first upload")
+            r = run([kaggle_cli, "datasets", "create", "-p", str(dataset_dir),
+                     "--dir-mode", "zip"], env=ENV, timeout=1200)
+            upload["create_rc"] = r.returncode
+            upload["create_tail"] = (r.stdout + r.stderr)[-2000:]
+            upload["ok"] = r.returncode == 0
+    if upload["ok"]:
+        log(f"checkpoint published to Kaggle dataset {CKPT_DATASET_SLUG}")
+    else:
+        if upload.get("reason"):
+            log(f"checkpoint not uploaded: {upload['reason']}")
+        log("restore next session: attach the checkpoint dataset, or set "
+            f"FERRISRES_RESUME_CKPT=/kaggle/input/<dataset>/frs-s-pretrain.ckpt")
+        log(f"manual upload: {version_cmd}")
+        log(f"first upload:  {create_cmd}")
+    STATE["checkpoint_upload"] = upload
+    write_state()
+
+
+maybe_publish_checkpoint()
 log("SUMMARY " + json.dumps({
     "chosen_batch_size": STATE.get("chosen_batch_size"),
     "tokens_per_s": STATE.get("train", {}).get("tokens_per_s"),
@@ -777,5 +1026,7 @@ log("SUMMARY " + json.dumps({
     "loss_last": STATE.get("loss_last"),
     "val_last": STATE.get("val_last"),
     "checkpoint": STATE.get("checkpoint"),
+    "resumed_from": STATE.get("resumed_from"),
+    "v6_features_preserved": STATE.get("v6_features_preserved"),
 }, indent=2))
 log("done")
