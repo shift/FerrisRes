@@ -22,7 +22,7 @@
 //! Reference: Dettmers et al. QLoRA + FerrisRes Block AttnRes design.
 
 use crate::model::config::BlockAttnResConfig;
-use crate::model::quant_gemv::QuantTensor;
+use crate::model::quant_gemv::{Q8Activations, QuantTensor};
 use crate::training::lora::{LoraConfig, LoraLayer, LoraManager};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5292,8 +5292,12 @@ fn dense_ffn_activated(
 }
 
 /// One-token dense FFN over quantised `[out, in]` views, with optional biases.
-fn quant_dense_token(
+///
+/// `act` optionally carries a Q8 quantisation of `x` made by the caller. Gate
+/// and up share it, and MoE callers share it across all selected experts.
+fn quant_dense_token_cached(
     x: &[f32],
+    act: Option<&Q8Activations>,
     gate: &QuantTensor,
     up: &QuantTensor,
     down: &QuantTensor,
@@ -5302,13 +5306,22 @@ fn quant_dense_token(
     down_bias: Option<&[f32]>,
     activation: FfnActivation,
 ) -> Vec<f32> {
-    let mut g = gate.gemv(x);
+    let gemv = |w: &QuantTensor, out: &mut Vec<f32>| {
+        out.resize(w.rows, 0.0);
+        match act {
+            Some(a) if w.q8_supported() => w.gemv_into_q8(a, out),
+            _ => w.gemv_into(x, out),
+        }
+    };
+    let mut g = Vec::new();
+    gemv(gate, &mut g);
     if let Some(b) = gate_bias {
         for (v, &b) in g.iter_mut().zip(b) {
             *v += b;
         }
     }
-    let mut u = up.gemv(x);
+    let mut u = Vec::new();
+    gemv(up, &mut u);
     if let Some(b) = up_bias {
         for (v, &b) in u.iter_mut().zip(b) {
             *v += b;
@@ -5322,7 +5335,15 @@ fn quant_dense_token(
         };
         combined[i] = act * u[i];
     }
-    let mut out = down.gemv(&combined);
+    // The down projection consumes a different vector, so it needs its own
+    // quantisation (still only one per expert, not one per row).
+    let mut out = vec![0.0f32; down.rows];
+    if down.q8_supported() {
+        let dact = QuantTensor::quantize_activations(&combined);
+        down.gemv_into_q8(&dact, &mut out);
+    } else {
+        down.gemv_into(&combined, &mut out);
+    }
     if let Some(b) = down_bias {
         for (v, &b) in out.iter_mut().zip(b) {
             *v += b;
@@ -5358,6 +5379,13 @@ pub(crate) fn quant_moe_forward(
 
     for t in 0..seq {
         let token = &input[t * hidden_dim..(t + 1) * hidden_dim];
+        // One Q8 quantisation for the whole token: shared by gate/up of every
+        // selected expert and by the shared expert.
+        let act = if moe.expert_gates.iter().any(|g| g.q8_supported()) {
+            Some(QuantTensor::quantize_activations(token))
+        } else {
+            None
+        };
         let mut logits = moe.router.gemv(token);
         if let Some(b) = &moe.router_bias {
             for (v, &b) in logits.iter_mut().zip(b) {
@@ -5394,7 +5422,17 @@ pub(crate) fn quant_moe_forward(
                 .as_ref()
                 .and_then(|b| b.get(expert_idx))
                 .map(Vec::as_slice);
-            let expert_out = quant_dense_token(token, gate, up, down, gb, ub, db, activation);
+            let expert_out = quant_dense_token_cached(
+                token,
+                act.as_ref(),
+                gate,
+                up,
+                down,
+                gb,
+                ub,
+                db,
+                activation,
+            );
             for (d, &v) in expert_out.iter().enumerate() {
                 output[t * hidden_dim + d] += weight * v;
             }
@@ -5408,8 +5446,9 @@ pub(crate) fn quant_moe_forward(
                 }
                 _ => 1.0,
             };
-            let sh_out = quant_dense_token(
+            let sh_out = quant_dense_token_cached(
                 token,
+                act.as_ref(),
                 &sh.gate_proj,
                 &sh.up_proj,
                 &sh.down_proj,
