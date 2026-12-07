@@ -1,14 +1,32 @@
 # Prefix KV cache on the GGUF (dense-Llama) path
 
-`infer --model-path <gguf> --model-format gguf --config minicpm5-1b
---prefix-cache <dir> [--cache-budget-bytes N]` reuses the attention K/V of an
-unchanged token prefix. It applies only to the simple dense-Llama stack
-(MiniCPM5): no sandwich norms, no Q/K/V norm, no PLE, no shared-KV layers and
-dense FFNs. Architectures that fall back to a full recompute keep the
-`prefix_cache_unsupported` warning.
+Both entry points accept the same cache:
+
+```sh
+# offline
+ferrisres infer --model-path <gguf> --model-format gguf --config minicpm5-1b \
+  --prefix-cache <dir> [--cache-budget-bytes N]
+
+# OpenAI server
+ferrisres serve --model-path <gguf> --model-format gguf --config minicpm5-1b \
+  --prefix-cache <dir> [--cache-budget-bytes N]
+```
+
+Either path reuses the attention K/V of an unchanged token prefix. It applies
+only to the simple dense-Llama stack (MiniCPM5): no sandwich norms, no Q/K/V
+norm, no PLE, no shared-KV layers and dense FFNs. Architectures that fall back
+to a full recompute keep the `prefix_cache_unsupported` warning.
 
 Without `--prefix-cache` nothing is allocated or read: the model still runs one
 full `forward_cached` prefill per invocation, exactly as before.
+
+In `serve`, the session lives in the API handler. Generation is already
+serialised behind the handler mutex and `spawn_blocking`, so no extra lock is
+introduced. The first request on a cold cache logs
+`event="prefix_cache" hit=false`, the repeated request logs
+`event="prefix_cache" hit=true covered_tokens=<prompt length>
+prefilled_tokens=0`, and `event="cpu_gen_perf" prefill_ms` drops accordingly.
+The same request key is used for streaming and non-streaming chat/completions.
 
 ## Identity / keying
 
