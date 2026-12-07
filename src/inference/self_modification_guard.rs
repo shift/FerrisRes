@@ -83,6 +83,11 @@ pub struct PreFlightReport {
 }
 
 /// Result of a sandboxed trial run.
+///
+/// When a real [`TrialEvaluator`](crate::inference::trial::TrialEvaluator) is
+/// attached, `baseline_loss`/`trial_loss` carry teacher-forced cross-entropy
+/// and the quality fields are derived from them. Without an evaluator the
+/// legacy simulation is used and the loss fields stay `None`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrialResult {
     pub baseline_quality: f32,
@@ -91,6 +96,33 @@ pub struct TrialResult {
     pub validation_samples: usize,
     pub passed: bool,
     pub ewc_penalty: f32,
+    /// Mean baseline CE loss, when measured by a real evaluator.
+    #[serde(default)]
+    pub baseline_loss: Option<f32>,
+    /// Mean candidate CE loss, when measured by a real evaluator.
+    #[serde(default)]
+    pub trial_loss: Option<f32>,
+}
+
+impl TrialResult {
+    /// Build a guard result from a measured trial report.
+    ///
+    /// Quality is a monotone map of loss, `1 / (1 + loss)`, so a lower loss is
+    /// a higher quality and the existing commit gates keep working.
+    pub fn from_report(report: &crate::inference::trial::TrialReport, ewc_penalty: f32) -> Self {
+        let baseline_quality = 1.0 / (1.0 + report.baseline_loss.max(0.0));
+        let trial_quality = 1.0 / (1.0 + report.trial_loss.max(0.0));
+        Self {
+            baseline_quality,
+            trial_quality,
+            quality_delta: trial_quality - baseline_quality,
+            validation_samples: report.samples,
+            passed: report.passed,
+            ewc_penalty,
+            baseline_loss: Some(report.baseline_loss),
+            trial_loss: Some(report.trial_loss),
+        }
+    }
 }
 
 /// Result of committing a modification.
@@ -232,6 +264,9 @@ pub struct SelfModificationGuard {
     last_committed_id: Option<u64>,
     /// Current session quality.
     current_quality: f32,
+    /// Optional real A/B evaluator. When present, `sandbox_trial` measures
+    /// teacher-forced loss instead of synthesising a delta.
+    trial_evaluator: Option<Box<dyn crate::inference::trial::TrialEvaluator>>,
 }
 
 impl SelfModificationGuard {
@@ -250,11 +285,31 @@ impl SelfModificationGuard {
             post_commit_deltas: Vec::new(),
             last_committed_id: None,
             current_quality: 0.5,
+            trial_evaluator: None,
         }
     }
 
     pub fn with_defaults() -> Self {
         Self::new(SelfModificationConfig::default())
+    }
+
+    /// Attach a real trial evaluator. Subsequent `sandbox_trial` calls measure
+    /// baseline vs candidate loss instead of using the simulation.
+    pub fn set_trial_evaluator(
+        &mut self,
+        evaluator: Box<dyn crate::inference::trial::TrialEvaluator>,
+    ) {
+        self.trial_evaluator = Some(evaluator);
+    }
+
+    /// Remove the real evaluator and fall back to the simulated trial.
+    pub fn clear_trial_evaluator(&mut self) {
+        self.trial_evaluator = None;
+    }
+
+    /// Whether a real evaluator is attached.
+    pub fn has_trial_evaluator(&self) -> bool {
+        self.trial_evaluator.is_some()
     }
 
     // -----------------------------------------------------------------------
@@ -386,28 +441,55 @@ impl SelfModificationGuard {
     // -----------------------------------------------------------------------
 
     /// Run a sandboxed trial of the modification.
-    /// In a real system, this would clone weights and test.
-    /// Here we simulate based on the request properties.
+    ///
+    /// With a real evaluator attached this is a measured, reversible A/B:
+    /// the candidate (LoRA sidecar) is enabled, teacher-forced cross-entropy
+    /// is measured on the probe set, then the candidate is disabled again.
+    /// Base weights are never mutated.
+    ///
+    /// Without an evaluator the legacy simulation is kept for unit tests and
+    /// callers that have no model loaded. It is explicitly labelled as such in
+    /// the returned result (`baseline_loss == None`).
     pub fn sandbox_trial(
         &self,
         request: &ModificationRequest,
         baseline_quality: f32,
     ) -> TrialResult {
-        // Simulate trial quality: baseline + estimated delta + noise
+        let ewc_penalty = self.cumulative_drift * request.learning_rate * 100.0;
+
+        if let Some(evaluator) = self.trial_evaluator.as_ref() {
+            match evaluator.evaluate() {
+                Ok(report) => return TrialResult::from_report(&report, ewc_penalty),
+                Err(e) => {
+                    // Fail closed: a trial that cannot measure must not pass.
+                    tracing::warn!(
+                        event = "sandbox_trial_measurement_failed",
+                        error = %e,
+                        "Real trial evaluator failed; trial does not pass"
+                    );
+                    return TrialResult {
+                        baseline_quality,
+                        trial_quality: baseline_quality,
+                        quality_delta: 0.0,
+                        validation_samples: 0,
+                        passed: false,
+                        ewc_penalty,
+                        baseline_loss: None,
+                        trial_loss: None,
+                    };
+                }
+            }
+        }
+
+        // ---- Simulated path (test-only / no model loaded) ----
         let estimated_delta = request.importance * request.learning_rate * 10.0;
-        // Add some noise proportional to drift
         let noise = if self.cumulative_drift > 0.05 {
             -0.02
         } else {
             0.01
         };
         let trial_quality = (baseline_quality + estimated_delta + noise).clamp(0.0, 1.0);
-
         let quality_delta = trial_quality - baseline_quality;
-
-        // EWC penalty: proportional to drift and learning rate
-        let ewc_penalty = self.cumulative_drift * request.learning_rate * 100.0;
-
         let passed = quality_delta >= self.config.sandbox_min_quality_delta;
 
         TrialResult {
@@ -417,6 +499,8 @@ impl SelfModificationGuard {
             validation_samples: self.config.sandbox_validation_samples,
             passed,
             ewc_penalty,
+            baseline_loss: None,
+            trial_loss: None,
         }
     }
 
@@ -894,6 +978,8 @@ mod tests {
             validation_samples: 5,
             passed: false,
             ewc_penalty: 0.1,
+            baseline_loss: Some(0.2),
+            trial_loss: Some(0.7),
         };
 
         let result = guard.commit(&req, &trial, &AutonomyLevel::FullyAutonomous, &[], 0.8);
