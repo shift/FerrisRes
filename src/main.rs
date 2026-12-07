@@ -1664,12 +1664,24 @@ async fn cmd_infer(
         // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
         // loads is identified by its bytes; the fallback simple tokenizer by a
         // fixed name.
-        let tokenizer_version = match tokenizer_path.as_deref() {
-            Some(p) => match std::fs::read(p) {
-                Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
-                Err(_) => "simple-tokenizer-v1".to_string(),
-            },
-            None => "simple-tokenizer-v1".to_string(),
+        let tokenizer_version = {
+            let base = match tokenizer_path.as_deref() {
+                Some(p) => match std::fs::read(p) {
+                    Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                    Err(_) => "simple-tokenizer-v1".to_string(),
+                },
+                None => "simple-tokenizer-v1".to_string(),
+            };
+            // A template changes the rendered prompt, and the stop set changes
+            // what generation may append; fold both into the cache identity so
+            // a changed renderer or stop set is a miss, not a stale hit.
+            let stops = stop_sequences.join("\u{1f}");
+            format!(
+                "{}\0template={}\0stops={}",
+                base,
+                template.as_deref().unwrap_or(""),
+                stops
+            )
         };
 
         // Build the opt-in prefix cache for one artefact. Off unless
@@ -2131,12 +2143,42 @@ async fn cmd_infer(
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
 
-        if prefix_cache.is_some() {
-            warn!(
-                event = "prefix_cache_unsupported",
-                "Prefix cache is not used on this path: the teacher model runs a full forward per step. Add --student or a native checkpoint to get the KV-cached path."
-            );
-        }
+        // Prefix reuse on the dense-LLaMA GGUF path. Only this stack has the
+        // incremental `forward_cached`; sandwich/PLE/shared-KV/MoE keep the
+        // full-recompute path and the old warning.
+        let mut gemma_prefix_session = if prefix_cache.is_some() {
+            if teacher.supports_kv_cache() {
+                let mut artifacts: Vec<std::path::PathBuf> = vec![model_path.to_path_buf()];
+                if let Some(ref cp) = config_path {
+                    artifacts.push(std::path::PathBuf::from(cp));
+                }
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
+                let dir = prefix_cache.as_deref().expect("checked above");
+                let fingerprint =
+                    ferrisres::inference::prefix_cache_wiring::artifact_fingerprint(&refs)
+                        .map_err(|e| {
+                            anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
+                        })?;
+                Some(
+                    ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession::open(
+                        std::path::Path::new(dir),
+                        cache_budget_bytes,
+                        fingerprint,
+                        tokenizer_version.clone(),
+                        ferrisres::inference::prefix_cache_wiring::principal_from_env(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
+                )
+            } else {
+                warn!(
+                    event = "prefix_cache_unsupported",
+                    "Prefix cache is not used on this architecture: only the dense-LLaMA stack (MiniCPM5) has an incremental KV path. Gemma sandwich/PLE/shared-KV/MoE models run a full forward per step; use --student or a native checkpoint."
+                );
+                None
+            }
+        } else {
+            None
+        };
 
         // Autoregressive generation on CPU
         let gen_tokens = generate_cpu(
@@ -2149,6 +2191,7 @@ async fn cmd_infer(
             },
             None,
             &stop_token_sequences,
+            gemma_prefix_session.as_mut(),
         );
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
@@ -4515,6 +4558,7 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                 &logit,
                 None,
                 stop_token_sequences,
+                None,
             );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
@@ -4600,6 +4644,7 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                 },
                 None,
                 stop_token_sequences,
+                None,
             );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
@@ -4669,6 +4714,7 @@ fn generate_cpu(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
+    mut prefix_cache: Option<&mut ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
 ) -> Vec<u32> {
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
     processor.record_prompt(prompt_tokens);
@@ -4678,8 +4724,11 @@ fn generate_cpu(
 
     // Incremental decode for architectures that support it: prefill the prompt
     // once, then feed one token per step instead of recomputing the prefix.
+    // The opt-in prefix session replaces the full prefill with a cached prefix
+    // plus a suffix-only run, but only on this same supported stack.
+    let kv_capacity = prompt_len + max_new_tokens + 16;
     let mut kv_cache = if model.supports_kv_cache() {
-        Some(model.new_kv_cache(prompt_len + max_new_tokens + 16))
+        Some(model.new_kv_cache(kv_capacity))
     } else {
         None
     };
@@ -4689,12 +4738,35 @@ fn generate_cpu(
 
     for step in 0..max_new_tokens {
         let last_logits: Vec<f32> = if let Some(ref mut cache) = kv_cache {
-            let out = model.forward_cached(&next_input, cache);
-            next_input = Vec::new();
             if step == 0 {
-                prefill_secs = gen_start.elapsed().as_secs_f64();
+                if let Some(session) = prefix_cache.as_deref_mut() {
+                    let out = session.prefill(model, prompt_tokens, kv_capacity);
+                    info!(
+                        event = "prefix_cache",
+                        hit = out.covered_len > 0,
+                        covered_tokens = out.covered_len,
+                        prefilled_tokens = out.prefilled_tokens,
+                        prompt_tokens = prompt_tokens.len(),
+                        "Prefix KV cache {}: {} of {} prompt tokens prefilled",
+                        if out.covered_len > 0 { "hit" } else { "miss" },
+                        out.prefilled_tokens,
+                        prompt_tokens.len(),
+                    );
+                    *cache = out.cache;
+                    next_input = Vec::new();
+                    prefill_secs = gen_start.elapsed().as_secs_f64();
+                    out.logits
+                } else {
+                    let out = model.forward_cached(&next_input, cache);
+                    next_input = Vec::new();
+                    prefill_secs = gen_start.elapsed().as_secs_f64();
+                    out
+                }
+            } else {
+                let out = model.forward_cached(&next_input, cache);
+                next_input = Vec::new();
+                out
             }
-            out
         } else {
             // Fallback: rerun the full prefix (Gemma sandwich/PLE/shared-KV).
             let logits = model.forward(&all_tokens);
@@ -4780,6 +4852,26 @@ fn generate_cpu(
                 tokens = all_tokens.len(),
                 "Generating..."
             );
+        }
+    }
+
+    // Persist the prompt plus every token whose K/V the cache actually holds.
+    // The last sampled token is not fed back when generation stops, so the
+    // cache can be one row shorter than `all_tokens`.
+    if let (Some(session), Some(cache)) = (prefix_cache.as_deref_mut(), kv_cache.as_ref()) {
+        if cache.len <= all_tokens.len() {
+            match session.persist(model, &all_tokens[..cache.len], cache) {
+                Ok(()) => info!(
+                    event = "prefix_cache_persisted",
+                    tokens = cache.len,
+                    "Persisted the extended KV prefix"
+                ),
+                Err(err) => warn!(
+                    event = "prefix_cache_persist_skipped",
+                    error = %err,
+                    "Extended KV prefix was not persisted"
+                ),
+            }
         }
     }
 
