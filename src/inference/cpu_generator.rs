@@ -364,10 +364,14 @@ impl CpuTokenGenerator {
         let mut output_tokens = vec![next_token];
 
         let stop_sequences: &[Vec<u32>] = config.stop_token_sequences.as_deref().unwrap_or(&[]);
-        if config.eos_token == Some(next_token)
-            || output_tokens.len() >= config.max_tokens
-            || hit_stop_sequence(&output_tokens, stop_sequences)
-        {
+        // A matched stop is stripped from the returned tokens, matching the GPU
+        // `TokenGenerator`. Otherwise the CLI default `<done>` stop would be
+        // decoded into the user-visible text.
+        if let Some(stop_len) = matched_stop_len(&output_tokens, stop_sequences) {
+            output_tokens.truncate(output_tokens.len() - stop_len);
+            return Ok(output_tokens);
+        }
+        if config.eos_token == Some(next_token) || output_tokens.len() >= config.max_tokens {
             return Ok(output_tokens);
         }
 
@@ -377,8 +381,11 @@ impl CpuTokenGenerator {
             logit_processor.record_token(token);
             output_tokens.push(token);
 
-            if config.eos_token == Some(token) || hit_stop_sequence(&output_tokens, stop_sequences)
-            {
+            if let Some(stop_len) = matched_stop_len(&output_tokens, stop_sequences) {
+                output_tokens.truncate(output_tokens.len() - stop_len);
+                break;
+            }
+            if config.eos_token == Some(token) {
                 break;
             }
             next_token = token;
@@ -1011,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn generate_stops_on_resolved_single_token_sequence() {
+    fn generate_strips_resolved_single_token_stop() {
         let prompt = vec![1u32, 2, 3];
         let base = CpuGenerateConfig {
             temperature: 0.0,
@@ -1036,7 +1043,123 @@ mod tests {
             ..base
         };
         let stopped = gen.generate(&prompt, &cfg).expect("generate");
-        assert_eq!(stopped, vec![stop_id], "single-token stop must end the run");
+        assert!(
+            stopped.is_empty(),
+            "the matched stop token must be stripped: {stopped:?}"
+        );
+    }
+
+    /// Reference truncation for tests: walk the greedy stream and stop at the
+    /// first tail that matches any stop, removing the longest matching stop.
+    fn expected_after_stops(tokens: &[u32], stops: &[Vec<u32>]) -> Vec<u32> {
+        for end in 1..=tokens.len() {
+            if let Some(len) = stops
+                .iter()
+                .filter(|stop| stop_tail_matches(&tokens[..end], stop))
+                .map(|stop| stop.len())
+                .max()
+            {
+                return tokens[..end - len].to_vec();
+            }
+        }
+        tokens.to_vec()
+    }
+
+    #[test]
+    fn generate_strips_multi_token_stop() {
+        let prompt = vec![1u32, 2, 3];
+        let base = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 8,
+            visits: 1,
+            ..Default::default()
+        };
+
+        // Probe the greedy stream, then stop on one of its later token pairs.
+        let mut probe = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let tokens = probe.generate(&prompt, &base).expect("generate");
+        assert!(
+            tokens.len() >= 3,
+            "expected at least three tokens: {tokens:?}"
+        );
+        let stop = vec![tokens[1], tokens[2]];
+        let expected = expected_after_stops(&tokens, std::slice::from_ref(&stop));
+
+        let mut gen = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let cfg = CpuGenerateConfig {
+            stop_token_sequences: Some(vec![stop.clone()]),
+            ..base
+        };
+        let stopped = gen.generate(&prompt, &cfg).expect("generate");
+        assert_eq!(stopped, expected, "multi-token stop must be stripped");
+        assert!(
+            !stopped.windows(stop.len()).any(|window| window == stop),
+            "returned output still contains the stop: {stopped:?}"
+        );
+    }
+
+    #[test]
+    fn generate_strips_longest_overlapping_stop() {
+        let prompt = vec![1u32, 2, 3];
+        let base = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 8,
+            visits: 1,
+            ..Default::default()
+        };
+
+        let mut probe = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let tokens = probe.generate(&prompt, &base).expect("generate");
+        assert!(
+            tokens.len() >= 3,
+            "expected at least three tokens: {tokens:?}"
+        );
+        // Both `[c]` and `[b, c]` match the tail; the longer one must win so
+        // `b` is stripped too.
+        let stops = vec![vec![tokens[2]], vec![tokens[1], tokens[2]]];
+        let expected = expected_after_stops(&tokens, &stops);
+
+        let mut gen = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let cfg = CpuGenerateConfig {
+            stop_token_sequences: Some(stops.clone()),
+            ..base
+        };
+        let stopped = gen.generate(&prompt, &cfg).expect("generate");
+        assert_eq!(
+            stopped, expected,
+            "the longest overlapping stop must be stripped"
+        );
+        for stop in &stops {
+            assert!(
+                !stopped.windows(stop.len()).any(|window| window == stop),
+                "returned output still contains stop {stop:?}: {stopped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_without_stops_is_unchanged() {
+        let prompt = vec![1u32, 2, 3];
+        let base = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 8,
+            visits: 1,
+            ..Default::default()
+        };
+
+        let mut probe = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let tokens = probe.generate(&prompt, &base).expect("generate");
+        assert!(!tokens.is_empty());
+
+        // No resolved stops: the full greedy continuation is returned, even
+        // when its tail happens to look like a stop.
+        let mut gen = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let cfg = CpuGenerateConfig {
+            stop_token_sequences: Some(Vec::new()),
+            ..base
+        };
+        let full = gen.generate(&prompt, &cfg).expect("generate");
+        assert_eq!(full, tokens, "no-stop path must not truncate anything");
     }
 
     #[test]

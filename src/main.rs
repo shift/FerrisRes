@@ -4718,11 +4718,14 @@ fn generate_cpu(
             next_input = vec![next_token];
         }
 
-        if ferrisres::inference::cpu_generator::hit_stop_sequence(
+        if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
             &all_tokens[prompt_len..],
             stop_token_sequences,
         ) {
             info!(event = "cpu_gen_stop", step = step, "Hit stop sequence");
+            // Strip the matched stop tokens so the decoded text does not
+            // contain the user-facing stop string (e.g. `<done>`).
+            all_tokens.truncate(all_tokens.len() - stop_len);
             break;
         }
 
@@ -4993,10 +4996,11 @@ fn generate_student(
     // Sample first token from prefill
     let first_token = sample_token(last_logits, temperature);
     all_tokens.push(first_token);
-    if ferrisres::inference::cpu_generator::hit_stop_sequence(
+    if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
         &all_tokens[prompt_tokens.len()..],
         stop_token_sequences,
     ) {
+        all_tokens.truncate(all_tokens.len() - stop_len);
         return all_tokens[prompt_tokens.len()..].to_vec();
     }
 
@@ -5120,11 +5124,14 @@ fn generate_student(
             }
         }
 
-        if ferrisres::inference::cpu_generator::hit_stop_sequence(
+        if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
             &all_tokens[prompt_tokens.len()..],
             stop_token_sequences,
         ) {
             info!(event = "student_gen_stop", step, "Hit stop sequence");
+            // Strip the matched stop tokens so the decoded text does not
+            // contain the user-facing stop string (e.g. `<done>`).
+            all_tokens.truncate(all_tokens.len() - stop_len);
             break;
         }
     }
