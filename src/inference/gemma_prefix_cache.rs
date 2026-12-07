@@ -198,6 +198,17 @@ impl GemmaPrefixSession {
         self.entries.len()
     }
 
+    /// Longest common token prefix between `token_ids` and any in-memory or
+    /// on-disk entry.
+    ///
+    /// This is a read-only probe for callers that want to know whether the
+    /// generic tier can cover more than a tool boundary. It updates LRU
+    /// recency and hit/miss counters exactly like a lookup.
+    pub fn matching_prefix_len(&mut self, token_ids: &[u32]) -> usize {
+        self.lookup(token_ids)
+            .map_or(0, |hit| hit.covered_len.min(token_ids.len()))
+    }
+
     /// Prefill `token_ids`, reusing the longest cached prefix when there is one.
     ///
     /// `capacity` is the maximum sequence length the caller will decode (prompt

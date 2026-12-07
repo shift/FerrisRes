@@ -24,9 +24,14 @@ In `serve`, the session lives in the API handler. Generation is already
 serialised behind the handler mutex and `spawn_blocking`, so no extra lock is
 introduced. The first request on a cold cache logs
 `event="prefix_cache" hit=false`, the repeated request logs
-`event="prefix_cache" hit=true covered_tokens=<prompt length>
-prefilled_tokens=0`, and `event="cpu_gen_perf" prefill_ms` drops accordingly.
+`event="prefix_cache" hit=true cached_tokens=<prompt length>
+prefill_tokens=0`, and `event="cpu_gen_perf" prefill_ms` drops accordingly.
 The same request key is used for streaming and non-streaming chat/completions.
+
+For agentic requests with changing tool definitions, the same session also
+reuses a canonical **leading tool prefix**. See
+[`tool-prefix-cache.md`](tool-prefix-cache.md) for the ordering contract,
+metrics and L1 limits.
 
 ## Identity / keying
 
