@@ -34,11 +34,20 @@ the dense path and correct on the compressed path.
 ```rust
 trait CachedKv {
     fn append(&mut self, layer: usize, k: &[f32], v: &[f32]);
-    /// Zero-copy slice when the backend stores f32 contiguously.
+    /// Zero-copy slice only when the backend stores f32 contiguously.
+    /// `None` means the caller must use the copying path.
     fn keys(&self, layer: usize) -> Option<&[f32]>;
     fn values(&self, layer: usize) -> Option<&[f32]>;
-    /// Dequantising fallback: [start, end) x kv_dim.
+    /// Allocating fallback: [start, end) x kv_dim. Prefer `copy_range_into`
+    /// in the hot loop.
     fn get_range(&self, layer: usize, start: usize, end: usize) -> (Vec<f32>, Vec<f32>);
+    /// Allocation-free fallback. Default impl writes through `get_range`;
+    /// compressed backends override to dequantise directly into the buffers.
+    fn copy_range_into(&self, layer: usize, start: usize, end: usize, k: &mut [f32], v: &mut [f32]) {
+        let (kk, vv) = self.get_range(layer, start, end);
+        k.copy_from_slice(&kk);
+        v.copy_from_slice(&vv);
+    }
     fn len(&self) -> usize;
     fn capacity(&self) -> usize;
     fn kv_dim(&self, layer: usize) -> usize;
@@ -46,6 +55,40 @@ trait CachedKv {
     fn memory_bytes(&self) -> usize;
 }
 ```
+
+Trait-boundary rule: `keys`/`values` are the **only** zero-copy fast path and
+are valid solely for contiguous per-layer f32 layouts. A paged or per-head
+strided backend returns `None`; the attention loop then uses
+`copy_range_into`, which the attention axis may specialise later. Phase 1 must
+not add paged block-addressing glue to `CachedKv`; block addressing belongs to
+`AttentionBackend` in phase 2, and `paged` stays classified (with a reason) in
+the matrix until then.
+
+## Numerical contract
+
+Every backend declares one of three classes, and tests enforce it:
+
+| class | meaning | test |
+|---|---|---|
+| **exact / bit-identical** | same f32 operations, same order | logits and sampled tokens equal bit-for-bit to `dense` |
+| **near-exact (reordered)** | different reduction order or layout, same mathematics | max-abs logit diff <= epsilon (start `1e-4` relative) and identical greedy tokens on the test prompts |
+| **lossy / semantic** | quantised KV, summaries, sparse/hull attention | report max-abs logit diff and token-match rate; never a silent default |
+
+`basic` must prove bit-identical (it is plain per-layer `Vec<f32>`); `fused`
+GEMV may be near-exact where reduction order changes and must state which
+tensor types fall in which class.
+
+## Compatibility matrix
+
+Invalid or gated combinations are rejected at startup with a named reason:
+
+| axis pair | rule |
+|---|---|
+| `recurrent`/`hull`/`two_phase` + `--prefix-cache` | refuse: no position semantics to restore |
+| `paged` KV + `--attention dense` | refuse until the attention axis lands |
+| `speculative`/`mtp` + lossy KV | allow but not under `--engine auto`; draft acceptance is measured |
+| `chunked` prefill + `recurrent` | refuse until recurrent state updates are defined at chunk boundaries |
+| any lossy backend under `--engine auto` | never selected; `auto` resolves to exact defaults only |
 
 Rules:
 - `dense` and `basic` are exact and must keep the current logits bit-identical.
@@ -86,6 +129,22 @@ multi-token prediction). Reports acceptance rate and tokens/verify.
 Run on an idle host, same model and prompt lengths, against the reference
 engine (llama.cpp) where applicable.
 
+### Controls (fixed so rows stay comparable across phases)
+
+- **Threads pinned** to a fixed count (record it; do not let the scheduler
+  choose). Record the CPU governor/load if available.
+- **Warmup**: one discarded run per backend, then the measured run; model load
+  excluded from prefill/decode timing.
+- **Sampling**: `temperature=0` greedy for all correctness rows; a separate
+  sampled row only where throughput depends on sampling.
+- **Workload shapes**: measure two prompt families, not one — (a) repeated
+  neutral text for the raw context curve and (b) a tool-heavy agentic prompt
+  (system + canonical tool block + history) so the result matches the target
+  workload. Report both.
+- **Concurrency**: single-stream primary; a multi-session row only once
+  `paged` lands.
+- **Repeat** each timed row 3x and report median + min/max.
+
 | metric | 128 | 512 | 2k | 8k |
 |---|---|---|---|---|
 | TTFT / prefill ms | | | | |
@@ -94,7 +153,8 @@ engine (llama.cpp) where applicable.
 | peak RSS | | | | |
 | KV bytes/token | | | | |
 
-Plus, per lossy backend: max-abs logit divergence vs dense at the same prompt.
+Plus, per lossy backend: max-abs logit divergence vs dense at the same prompt
+and the token-match rate.
 
 ## Evaluation matrix (evaluate every candidate, do not pre-pick a winner)
 
@@ -136,9 +196,12 @@ tok/s, and output match vs standard greedy where the draft is exact.
 
 ## Phases
 
-1. `CachedKv` trait + adapters for **every** KV candidate above, runtime
-   `--kv-cache`, `--engine` parsing, dense bit-identical, and a benchmark
-   harness that emits one scorecard row per candidate.
+1. `CachedKv` trait + adapters for every candidate that is genuinely a
+   position-indexed KV store (`dense`, `basic`, `turboquant`, `recurrent`,
+   `two_phase`); `hull`/`paged`/`student` are classified in the matrix with a
+   reason and get no transitional glue until the attention axis defines block
+   addressing. Runtime `--kv-cache`, `--engine` parsing, dense bit-identical,
+   and a benchmark harness that emits one scorecard row per candidate.
 2. `LinearBackend` fused vs dequant for every quant tensor type actually
    present, plus `--attention` and `--prefill` candidates.
 3. `DecodeStrategy` standard/speculative/mtp/block with acceptance telemetry.
