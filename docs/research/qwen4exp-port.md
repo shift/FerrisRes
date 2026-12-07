@@ -1,10 +1,10 @@
 # Qwen4-Exp (`qwen4exp`) → FerrisRes port
 
-Status: research + seven primitives landed (PLE lazy n-gram lookup,
+Status: research + eight primitives landed (PLE lazy n-gram lookup,
 hyper-connection mixing, `Qwen4ExpConfig`, partial M-RoPE, the recurrent
-Mamba-2/GDN layer, the QSA indexer/pool cache, and the routed + shared-expert
-MoE). This document is the implementation contract for the remaining forward
-pass.
+Mamba-2/GDN layer, the QSA indexer/pool cache, the routed + shared-expert MoE,
+and the full-attention layer). This document is the implementation contract for
+the remaining forward pass.
 
 Reference source: `/tmp/llama-b13016/` (llama.cpp b13016), primarily
 `src/models/qwen4exp.cpp`, `src/models/delta-net-base.cpp`,
@@ -531,6 +531,7 @@ Existing modules and what each contributes:
 | `src/model/qwen4_ssm.rs` (new, **done**) | Mamba-2/GDN recurrent layer: conv state, beta/alpha gates, L2 q/k, transposed DeltaNet state, gated output norm, `ssm_out`; prefill = stepped decode. |
 | `src/model/qwen4_qsa.rs` (new, **done**) | raw/pooled indexer cache, by-order pooling + k-norm + M-RoPE, persistent blocks, lightning-indexer scores, top-k, tail and dense cell mask. |
 | `src/model/qwen4_moe.rs` (new, **done**) | softmax router, top-k normalisation, SwiGLU experts, shared expert and scalar gate, optional residual. |
+| `src/model/qwen4_attention.rs` (new, **done**) | full-attention layer: interleaved Q+gate, Q/K RMS norms, partial M-RoPE, GQA over QSA masks, sigmoid output gate, `attn_output`; prefill/one-step KV cache. |
 | `src/model/quant_gemv.rs` | mmap `QuantTensor` GEMV for every trunk matrix; PLE should use its own row reader to avoid loading the table. |
 | `src/model/linear_attention.rs` | GDN/DeltaNet kernel and `LinearAttentionCache`; extend shapes/optional conv/gating to the qwen4exp Mamba-2 variant. |
 | `src/model/gemma_mapper.rs` | pattern reference for config structs and HF→internal weight mapping (not directly reusable). |
@@ -562,8 +563,10 @@ Suggested order (each step gated by the golden tests in §7):
    M-RoPE at the first member, persistent pooled rows, lightning-indexer scores
    (`Σ_h max(q_h·k,0)/sqrt(d)`), top-k blocks, tail retention and the dense cell
    mask. Prefill/one-step and multi-sequence tests included.
-7. **Full attention layer.** Q+gate interleaved `wq`, Q/K norms, M-RoPE,
-   QSA mask consumption, output gate and `wo`. (Next.)
+7. **Full attention layer (done).** `src/model/qwen4_attention.rs` implements
+   the interleaved Q+gate projection, per-head Q/K RMS norms, partial M-RoPE,
+   GQA (`head h → kv head h / group`), QSA mask consumption, sigmoid output
+   gate and `attn_output`, with an append-only KV cache for prefill and decode.
 8. **MoE + shared expert (done).** `src/model/qwen4_moe.rs` implements the
    softmax router, top-8 selection and normalisation, per-expert SwiGLU,
    `ffn_gate_inp_shexp` gate, shared SwiGLU branch and optional residual.
