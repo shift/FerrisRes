@@ -444,6 +444,9 @@ enum Commands {
         /// visits: the ring is per layer, not per visit.
         #[arg(long, default_value_t = 0)]
         local_window: usize,
+        /// Worker threads for the CPU inference kernels. 0 = all available cores.
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
     },
 
     /// Real, reversible mid-session A/B trial of a LoRA adapter.
@@ -974,6 +977,7 @@ async fn main() -> anyhow::Result<()> {
             visits,
             kv_sharing,
             local_window,
+            threads,
         } => {
             cmd_infer(
                 model_path,
@@ -1019,6 +1023,7 @@ async fn main() -> anyhow::Result<()> {
                 kv_sharing,
                 local_window,
                 stop_sequences,
+                threads,
             )
             .await
         }
@@ -1961,6 +1966,134 @@ fn resolve_engine(
     Ok(cfg)
 }
 
+/// Dedicated Qwen4-Exp inference path. Blocking CPU work is wrapped in
+/// `spawn_blocking` by the caller context being a single-threaded CLI command.
+async fn run_qwen4_infer(
+    model_path: &str,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f64,
+    sampling: &SamplingArgs,
+    stop_sequences: &[String],
+    threads: usize,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::time::Instant;
+
+    let n_threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
+    ferrisres::model::qwen4_model::init_threads(n_threads);
+
+    let load_start = Instant::now();
+    let mut model =
+        ferrisres::model::qwen4_model::Qwen4ExpModel::load(std::path::Path::new(model_path))?;
+    let tokenizer = ferrisres::model::qwen4_tokenizer::Qwen4Tokenizer::from_gguf(
+        std::path::Path::new(model_path),
+    )?;
+    tracing::info!(
+        event = "qwen4_loaded",
+        path = model_path,
+        vocab = tokenizer.vocab_size(),
+        load_s = load_start.elapsed().as_secs_f64(),
+        "Qwen4 model loaded"
+    );
+
+    let prompt_ids = tokenizer.encode(prompt);
+    if prompt_ids.is_empty() {
+        anyhow::bail!("tokenizer produced no tokens for the prompt");
+    }
+    eprintln!(
+        "qwen4: prompt_tokens={} load={:.2}s",
+        prompt_ids.len(),
+        load_start.elapsed().as_secs_f64()
+    );
+
+    let prefill_start = Instant::now();
+    let mut logits = model.prefill(&prompt_ids)?;
+    let prefill_s = prefill_start.elapsed().as_secs_f64();
+    eprintln!(
+        "qwen4: prefill {:.2}s ({:.2} tok/s)",
+        prefill_s,
+        prompt_ids.len() as f64 / prefill_s.max(1e-9)
+    );
+
+    let gen_start = Instant::now();
+    let mut generated: Vec<u32> = Vec::new();
+    let mut stop_hit = false;
+    for _ in 0..max_tokens {
+        let next = if temperature <= 0.0 || sampling.preset.as_deref() == Some("greedy") {
+            (ferrisres::inference::sampling::sample_argmax(&logits) as u32)
+        } else {
+            let mut l = logits.clone();
+            for v in &mut l {
+                *v /= temperature as f32;
+            }
+            if sampling.top_k > 0 {
+                (ferrisres::inference::sampling::sample_top_k(&mut l, sampling.top_k) as u32)
+            } else if sampling.top_p > 0.0 && sampling.top_p < 1.0 {
+                (ferrisres::inference::sampling::sample_top_p(&mut l, sampling.top_p) as u32)
+            } else {
+                (ferrisres::inference::sampling::sample_argmax(&l) as u32)
+            }
+        };
+        if tokenizer.is_eos(next) {
+            break;
+        }
+        generated.push(next);
+        let text = tokenizer.decode(&generated);
+        if stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .any(|s| text.contains(s.as_str()))
+        {
+            stop_hit = true;
+            break;
+        }
+        logits = model.step(next)?;
+    }
+    let gen_s = gen_start.elapsed().as_secs_f64();
+    let mut text = tokenizer.decode(&generated);
+    for stop in stop_sequences {
+        if !stop.is_empty() {
+            if let Some(pos) = text.find(stop) {
+                text.truncate(pos);
+                stop_hit = true;
+            }
+        }
+    }
+    print!("{}", text);
+    let _ = std::io::stdout().flush();
+    if !text.ends_with('\n') {
+        println!();
+    }
+
+    let rss_kb = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|v| v.to_string()))
+        })
+        .unwrap_or_else(|| "?".into());
+    eprintln!(
+        "qwen4: generated={} decode={:.2}s ({:.2} tok/s) peak_rss={} MiB stop={}",
+        generated.len(),
+        gen_s,
+        generated.len() as f64 / gen_s.max(1e-9),
+        rss_kb
+            .parse::<f64>()
+            .map(|kb| (kb / 1024.0).round())
+            .unwrap_or(0.0),
+        stop_hit
+    );
+    Ok(())
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -1996,6 +2129,7 @@ async fn cmd_infer(
     kv_sharing: KvSharingArg,
     local_window: usize,
     stop_sequences: Vec<String>,
+    threads: usize,
 ) -> anyhow::Result<()> {
     info!(
         event = "initializing_inference_pipeline",
@@ -2022,6 +2156,26 @@ async fn cmd_infer(
                 info!(event = "armor_redacted", "Input sanitized");
             }
             _ => {}
+        }
+    }
+
+    // Qwen4-Exp dedicated CPU path (GGUF). Kept separate from MiniCPM5 and
+    // the generic teacher path so those stay untouched.
+    if let Some(ref path) = model_path {
+        if config_name.eq_ignore_ascii_case("qwen4-35b-a3b")
+            || config_name.eq_ignore_ascii_case("qwen4exp")
+            || config_name.eq_ignore_ascii_case("qwen4")
+        {
+            return run_qwen4_infer(
+                path,
+                &prompt,
+                max_tokens,
+                temperature,
+                &sampling,
+                &stop_sequences,
+                threads,
+            )
+            .await;
         }
     }
 
@@ -2107,12 +2261,60 @@ async fn cmd_infer(
 
         // Tokenize — save the tokenizer for decoding later. Stop sequences are
         // resolved to token ids here, while the tokenizer is still owned.
-        let (tokens, decoder, stop_token_sequences, encode_text): (
+        //
+        // `--tokenizer gguf` (or `--tokenizer model.gguf`) uses the GGUF's own
+        // tokenizer metadata. With no --tokenizer and --model-format gguf, the
+        // tokenizer is read from the model file: this is the Qwen4 path.
+        let gguf_source =
+            gguf_tokenizer_source(tokenizer_path.as_deref(), Some(path), &model_format);
+        let (tokens, decoder, stop_token_sequences, encode_text, tokenizer_base): (
             Vec<u32>,
             Box<dyn Fn(&[u32]) -> String>,
             Vec<Vec<u32>>,
             Box<dyn Fn(&str) -> Vec<u32>>,
-        ) = if let Some(ref tok_path) = tokenizer_path {
+            String,
+        ) = if let Some(ref source) = gguf_source {
+            match ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(
+                source,
+            )) {
+                Ok(gguf_tok) => {
+                    info!(
+                        event = "gguf_tokenizer_loaded",
+                        pre = %gguf_tok.pre,
+                        vocab_size = gguf_tok.vocab_size(),
+                        ignore_merges = gguf_tok.ignore_merges,
+                        "Loaded GGUF tokenizer"
+                    );
+                    let base = format!(
+                        "gguf-tokenizer-v1:{}:{}",
+                        gguf_tok.pre,
+                        gguf_tok.vocab_size()
+                    );
+                    let enc = gguf_tok.encode(&formatted_prompt);
+                    let stops = resolve_stop_sequences_gguf(&gguf_tok, &stop_sequences);
+                    let gguf_tok = Arc::new(gguf_tok);
+                    let dec_tok = Arc::clone(&gguf_tok);
+                    let enc_tok = Arc::clone(&gguf_tok);
+                    let dec = Box::new(move |ids: &[u32]| -> String { dec_tok.decode(ids) });
+                    let encode = Box::new(move |text: &str| -> Vec<u32> { enc_tok.encode(text) });
+                    (enc, dec, stops, encode, base)
+                }
+                Err(e) => {
+                    warn!(
+                        event = "tokenizer_fallback",
+                        "Failed to load GGUF tokenizer {}: {}", source, e
+                    );
+                    let tok = SimpleTokenizer::new();
+                    let enc = tok.encode(&formatted_prompt);
+                    let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+                    let dec: Box<dyn Fn(&[u32]) -> String> =
+                        Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
+                    let encode: Box<dyn Fn(&str) -> Vec<u32>> =
+                        Box::new(|text: &str| SimpleTokenizer::new().encode(text));
+                    (enc, dec, stops, encode, "simple-tokenizer-v1".to_string())
+                }
+            }
+        } else if let Some(ref tok_path) = tokenizer_path {
             match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
                 std::path::Path::new(tok_path),
             ) {
@@ -2122,6 +2324,10 @@ async fn cmd_infer(
                         vocab_size = hf_tok.vocab_size(),
                         "Loaded HfTokenizer"
                     );
+                    let version = match std::fs::read(tok_path) {
+                        Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                        Err(_) => "simple-tokenizer-v1".to_string(),
+                    };
                     let enc = hf_tok.encode(&formatted_prompt);
                     let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
                     let hf_tok = Arc::new(hf_tok);
@@ -2129,7 +2335,7 @@ async fn cmd_infer(
                     let enc_tok = Arc::clone(&hf_tok);
                     let dec = Box::new(move |ids: &[u32]| -> String { dec_tok.decode(ids) });
                     let encode = Box::new(move |text: &str| -> Vec<u32> { enc_tok.encode(text) });
-                    (enc, dec, stops, encode)
+                    (enc, dec, stops, encode, version)
                 }
                 Err(e) => {
                     warn!(
@@ -2143,7 +2349,7 @@ async fn cmd_infer(
                         Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
                     let encode: Box<dyn Fn(&str) -> Vec<u32>> =
                         Box::new(|text: &str| SimpleTokenizer::new().encode(text));
-                    (enc, dec, stops, encode)
+                    (enc, dec, stops, encode, "simple-tokenizer-v1".to_string())
                 }
             }
         } else {
@@ -2158,7 +2364,7 @@ async fn cmd_infer(
                 Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
             let encode: Box<dyn Fn(&str) -> Vec<u32>> =
                 Box::new(|text: &str| SimpleTokenizer::new().encode(text));
-            (enc, dec, stops, encode)
+            (enc, dec, stops, encode, "simple-tokenizer-v1".to_string())
         };
         info!(
             event = "stop_sequences_resolved",
@@ -2168,23 +2374,19 @@ async fn cmd_infer(
         );
 
         // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
-        // loads is identified by its bytes; the fallback simple tokenizer by a
+        // loads is identified by its bytes, a GGUF tokenizer by its
+        // pre-tokenizer and vocab size, and the fallback simple tokenizer by a
         // fixed name.
         let tokenizer_version = {
-            let base = match tokenizer_path.as_deref() {
-                Some(p) => match std::fs::read(p) {
-                    Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
-                    Err(_) => "simple-tokenizer-v1".to_string(),
-                },
-                None => "simple-tokenizer-v1".to_string(),
-            };
             // A template changes the rendered prompt, and the stop set changes
             // what generation may append; fold both into the cache identity so
             // a changed renderer or stop set is a miss, not a stale hit.
             let stops = stop_sequences.join("\u{1f}");
-            format!("{}\0template={}\0stops={}", base, effective_template, stops)
+            format!(
+                "{}\0template={}\0stops={}",
+                tokenizer_base, effective_template, stops
+            )
         };
-
         // Build the opt-in prefix cache for one artefact. Off unless
         // --prefix-cache was given; when off, the prefill is the full prefill
         // and behaviour is exactly as before.
@@ -6020,6 +6222,47 @@ fn resolve_visits(requested: Option<usize>, checkpoint_visits: usize) -> anyhow:
             Ok(checkpoint_visits)
         }
     }
+}
+
+/// Which file supplies the GGUF tokenizer, if any.
+///
+/// `--tokenizer gguf` means "use --model-path"; an explicit `.gguf` path is
+/// used directly; and a `--model-format gguf` model auto-detects its own
+/// tokenizer when no `--tokenizer` was given.
+fn gguf_tokenizer_source(
+    tokenizer: Option<&str>,
+    model_path: Option<&str>,
+    model_format: &str,
+) -> Option<String> {
+    match tokenizer {
+        Some("gguf") | Some("GGUF") => model_path.map(str::to_string),
+        Some(path) if path.to_ascii_lowercase().ends_with(".gguf") => Some(path.to_string()),
+        Some(_) => None,
+        None if model_format.eq_ignore_ascii_case("gguf") => model_path.map(str::to_string),
+        None => None,
+    }
+}
+
+/// Resolve stop strings to token ids for a GGUF tokenizer.
+fn resolve_stop_sequences_gguf(
+    tokenizer: &ferrisres::model::gguf_tokenizer::GgufTokenizer,
+    stops: &[String],
+) -> Vec<Vec<u32>> {
+    stops
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .filter_map(|stop| match tokenizer.token_id(stop) {
+            Some(id) => Some(vec![id]),
+            None => {
+                let ids = tokenizer.encode_stop_sequence(stop);
+                if ids.is_empty() {
+                    None
+                } else {
+                    Some(ids)
+                }
+            }
+        })
+        .collect()
 }
 
 /// Resolve stop strings to token ids for a HuggingFace tokenizer.

@@ -99,6 +99,7 @@ impl ArchitectureDetector {
         let arch = gguf.architecture();
         match arch {
             "block-attn-res" | "block_attn_res" => DetectedArchitecture::BlockAttnRes,
+            "qwen4exp" => DetectedArchitecture::Qwen4Exp,
             "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" => {
                 DetectedArchitecture::Standard
             }
@@ -138,6 +139,7 @@ impl ArchitectureDetector {
 pub enum DetectedArchitecture {
     BlockAttnRes,
     Standard,
+    Qwen4Exp,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +209,9 @@ impl AnyModel {
                 let config = infer_standard_config(&weights);
                 Self::new_standard(device, queue, config)
             }
+            DetectedArchitecture::Qwen4Exp => Err(FerrisResError::Unsupported(
+                "qwen4exp is a GGUF architecture; load it from GGUF".into(),
+            )),
         }
     }
 
@@ -230,6 +235,14 @@ impl AnyModel {
             DetectedArchitecture::Standard => {
                 let config = infer_standard_config_gguf(&gguf);
                 Self::new_standard(device, queue, config)
+            }
+            DetectedArchitecture::Qwen4Exp => {
+                // Validate the metadata now so callers get a useful error rather
+                // than an opaque unsupported-architecture message.
+                let _ = crate::model::qwen4_exp::Qwen4ExpConfig::from_gguf(&gguf)?;
+                Err(FerrisResError::Unsupported(
+                    "qwen4exp model assembly is not implemented yet; use Qwen4ExpConfig".into(),
+                ))
             }
         }
     }
@@ -536,6 +549,34 @@ mod tests {
         let names = vec!["some_tensor.weight", "other.weight"];
         assert_eq!(
             ArchitectureDetector::detect_from_names(&names),
+            DetectedArchitecture::Standard
+        );
+    }
+
+    #[test]
+    fn test_detect_qwen4exp_arch() {
+        use crate::model::gguf::GgufValue;
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("qwen4exp".into()),
+        );
+        let gguf = GgufFile {
+            version: 3,
+            tensor_count: 0,
+            metadata,
+            tensor_infos: std::collections::HashMap::new(),
+            data_offset: 0,
+            alignment: 32,
+            path: std::path::PathBuf::from("/nonexistent"),
+        };
+        assert_eq!(
+            ArchitectureDetector::detect_from_gguf(&gguf, &ArchitectureHint::Auto),
+            DetectedArchitecture::Qwen4Exp
+        );
+        // An explicit unrelated hint still overrides the GGUF string.
+        assert_eq!(
+            ArchitectureDetector::detect_from_gguf(&gguf, &ArchitectureHint::Standard),
             DetectedArchitecture::Standard
         );
     }
