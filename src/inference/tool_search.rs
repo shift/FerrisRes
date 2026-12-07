@@ -521,6 +521,24 @@ impl ToolRegistry {
         self.tools.keys().map(|s| s.as_str()).collect()
     }
 
+    /// Return every registered tool as a [`SelectedTool`], ordered by name.
+    ///
+    /// Used by the cognitive pipeline, which advertises its full built-in
+    /// registry rather than keyword-searching a larger library.
+    pub fn all_selected(&self) -> Vec<SelectedTool> {
+        let mut tools: Vec<Tool> = self.tools.values().cloned().collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
+            .into_iter()
+            .enumerate()
+            .map(|(i, tool)| SelectedTool {
+                tool,
+                relevance_score: 1.0,
+                rank: i + 1,
+            })
+            .collect()
+    }
+
     /// List all categories.
     pub fn categories(&self) -> Vec<&str> {
         let mut cats: Vec<&str> = self.tools.values().map(|t| t.category.as_str()).collect();

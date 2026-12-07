@@ -319,7 +319,7 @@ pub fn create_lsp_check_tool() -> Tool {
     Tool::new("lsp_check", "Validates code using a Language Server (LSP). Returns compiler errors, warnings, and type information.")
         .with_parameters(r#"{"code": "string, the code to check", "language": "string: rust, python, typescript, c, go, java", "uri": "optional URI for the document"}"#)
         .with_category("development")
-        .with_example(r#"TOOL_CALL:lsp_check({"code": "fn main() { let x = 1; }", "language": "rust"})"#)
+        .with_example(r#"<tool_call>{"name": "lsp_check", "arguments": {"code": "fn main() { let x = 1; }", "language": "rust"}}</tool_call>"#)
 }
 
 /// Create the lsp_typecheck tool definition.

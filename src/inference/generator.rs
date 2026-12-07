@@ -429,7 +429,7 @@ impl TokenGenerator {
             if !output_tokens.is_empty() {
                 let tokenizer = SimpleTokenizer::new();
                 let output_text = tokenizer.decode(&output_tokens);
-                if output_text.contains("[tool_call]") {
+                if registry.parse_tool_call(&output_text).is_some() {
                     tracing::debug!(
                         event = "tool_call_detected_in_generate_output",
                         "Tool call detected in generate() output, tool registry has {} tools",
@@ -784,9 +784,11 @@ impl TokenGenerator {
     /// 1. Searches the tool registry for tools matching the prompt
     /// 2. Formats a tool-augmented system prompt listing available tools
     /// 3. Generates a response
-    /// 4. If the response contains `[tool_call]name(args)[/tool_call]`, parses the
-    ///    tool call, looks up the tool, creates a result, and continues generation
-    ///    with the result injected back into context
+    /// 4. If the response contains the vocab-native
+    ///    `<tool_call>{"name": ..., "arguments": ...}</tool_call>` form, parses
+    ///    it through [`ToolRegistry::parse_tool_call`], looks up the tool,
+    ///    creates a result, and continues generation with the result injected
+    ///    back into context.
     pub fn generate_with_tools(
         &self,
         prompt: &str,
@@ -802,7 +804,9 @@ impl TokenGenerator {
         } else {
             let tools_block = tool_registry.format_tools_prompt(&selected);
             format!(
-                "Available tools:\n{}\n\nQuery: {}\n\nIf you need to use a tool, respond with [tool_call]tool_name(arguments)[/tool_call]. Otherwise answer directly.",
+                "{}\nQuery: {}\n\nIf you need to use a tool, respond with \
+                 <tool_call>{{\"name\": \"<tool_name>\", \"arguments\": <json_arguments>}}</tool_call>. \
+                 Otherwise answer directly.",
                 tools_block, prompt
             )
         };
@@ -818,27 +822,12 @@ impl TokenGenerator {
         let tokens = tokenizer.encode(&tools_prompt);
         let mut output_tokens = self.generate(&tokens, config)?;
 
-        // Check if the output contains a tool call
+        // Check if the output contains a tool call. The same parser is used by
+        // the cognitive pipeline so every path accepts the vocab-native form.
         let output_text = tokenizer.decode(&output_tokens);
-        if let Some(start_marker) = output_text.find("[tool_call]") {
-            let content_start = start_marker + "[tool_call]".len();
-            let content_end = output_text
-                .find("[/tool_call]")
-                .unwrap_or(output_text.len());
-            let call_text = &output_text[content_start..content_end];
-
-            // Parse tool name and arguments
-            let (tool_name, args) = if let Some(paren) = call_text.find('(') {
-                (
-                    call_text[..paren].trim().to_string(),
-                    call_text[paren + 1..]
-                        .trim_end_matches(')')
-                        .trim()
-                        .to_string(),
-                )
-            } else {
-                (call_text.trim().to_string(), String::new())
-            };
+        if let Some(call) = tool_registry.parse_tool_call(&output_text) {
+            let tool_name = call.tool_name.as_str();
+            let args = call.arguments.as_str();
 
             tracing::info!(
                 event = "tool_call_detected_name_args",
@@ -848,11 +837,11 @@ impl TokenGenerator {
             );
 
             // Create tool result
-            let result = if tool_registry.get(&tool_name).is_some() {
+            let result = if tool_registry.get(tool_name).is_some() {
                 crate::inference::tool_search::ToolResult::success(
                     "call_1",
-                    &tool_name,
-                    &format!(
+                    tool_name,
+                    format!(
                         "Executed {}({}) — result from tool runtime",
                         tool_name, args
                     ),
@@ -860,7 +849,7 @@ impl TokenGenerator {
             } else {
                 crate::inference::tool_search::ToolResult::error(
                     "call_1",
-                    &tool_name,
+                    tool_name,
                     "Unknown tool",
                 )
             };
