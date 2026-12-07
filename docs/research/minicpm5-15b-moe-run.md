@@ -110,6 +110,46 @@ peak RSS 3,845,304 KB). llama.cpp b13016 on the same file emitted
 the quantisation/numeric difference flips a near-tie. The IQ3_XXS run is
 recorded as a second loadable quant, not as the exact-match reference run.
 
+## IQ3_S / IQ4_XS fused GEMV follow-up
+
+Status: **2026-12-07**, branch `feat/iq3-gemv` (base `origin/main` `b42414b`),
+same `gw` host and checkpoint.
+
+The IQ2_S file uses IQ3_S for `blk.{1..6}.ffn_up_exps.weight` and
+`blk.27.ffn_gate_exps.weight` (7 tensors), and IQ4_XS for
+`blk.{2..26}.attn_gate.weight` plus `blk.27.ffn_{up,down}_exps.weight`
+(27 tensors). Both previously fell through `QuantTensor::dot_row`'s
+dequantise-then-dot fallback, which allocates an f32 row per output row.
+
+`quant_gemv` now has scalar and AVX2 fused row dots for both layouts, plus
+`QuantTensor` dispatch through `dot_row` (so `gemv`, `gemv_rows_into`,
+`gemv_rows_into_serial`, and the multi-token `matmul` all use them). The AVX2
+IQ3_S kernel reuses the grid+sign-mask group expander; IQ4_XS uses a
+`vpshufb` non-linear lookup. Tests cover fused-vs-dequant for each block type,
+row-stride, expert row slices, activations longer than `cols`, and matmul at
+1/2/3 tokens.
+
+Exact same command as above (greedy, 8 tokens). Two runs after cooldown:
+
+| build | prefill tok/s | decode tok/s | peak RSS |
+|---|---|---|---|
+| `origin/main` (scalar fallback) | 1.24 / 2.03 | 1.03 / 1.16 | 3,098,028 KB |
+| `feat/iq3-gemv` (fused) | 2.04 / 2.09 | 2.25 / 2.25 | 3,097,060 KB |
+
+The first baseline run was the already-throttled window; the second is the
+best baseline window. Decode improves ~2x and prefill tracks the same
+per-token cost. Peak RSS is unchanged (still mmap-backed, ~2.95 GiB). Greedy
+output remains exactly **` Paris, which is also the largest city`** (token ids
+`8181, 33, 617, 357, 901, 285, ...`), matching llama.cpp.
+
+Remaining gap to llama.cpp (6.33 prefill / 6.11 decode): the row dots are no
+longer the IQ3_S/IQ4_XS bottleneck. What remains is the rest of the per-token
+MoE work — Q8_0/Q6_K/Q5_K dense projections, routing, and the 16 selected
+experts' gate/up/down chains — plus the 35 W package cliff on this CPU.
+`FERRISRES_Q8=1` (Q8_K-style activation kernels) was measured at
+2.02 prefill / 2.10 decode, i.e. no win in this power window, so the f32
+kernels stay the default.
+
 ## Tests
 
 - `iq3_s_metadata_and_dequant_layout` / `iq4_xs_metadata_and_dequant_layout`.
