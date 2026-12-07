@@ -1,0 +1,4 @@
+{"path":"corpus.json","sha256":"a03f91f615961464da6f65900091b16407c607e7262be0ba141662e93a415005","bytes":667,"licence":"AGPL-3.0-or-later"}
+{"path":"sample-manifest.jsonl","sha256":"6ceb734faf2a512b9b03d5e1b47732bae5e7a236450d4910ea3413b455671231","bytes":98402,"licence":"AGPL-3.0-or-later"}
+{"path":"train.jsonl","sha256":"8dab6c62ec0478d059a09f23d7ed2f67ef7b35657f7e582601c8360a69c3d3e9","bytes":6292042,"licence":"AGPL-3.0-or-later"}
+{"path":"val.jsonl","sha256":"80656634df9a110c702c6c3a88a3d63440220eb0860ec353cad54d88d79047f3","bytes":454448,"licence":"AGPL-3.0-or-later"}

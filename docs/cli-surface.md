@@ -62,6 +62,7 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `ferrisres infer` | release | prompt → tokens; teacher-mapped skeleton without a model path |
 | `--model-path`, `--model-format`, `--tokenizer`, `--config` | release | |
 | `--prompt`, `--max-tokens`, `--temperature`, `--template` | release | |
+| `--stop-sequences` | release | comma-separated or repeated; defaults to `<done>` (`infer` and `serve`) |
 | `--yarn-scale`, `--armor`, `--cognitive` | release | |
 | `--persist-kv`, `--kv-path` | release | prefix cache |
 

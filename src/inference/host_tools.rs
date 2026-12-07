@@ -7,6 +7,7 @@
 //! Tools use the Tool/ToolCall/ToolResult types from tool_search.rs.
 
 use crate::inference::tool_search::{Tool, ToolCall, ToolResult};
+use crate::inference::vision_tool::{backend_from_env, record_to_tool_result, VisionRequest};
 
 // ---------------------------------------------------------------------------
 // Tool definitions (for registration)
@@ -90,6 +91,20 @@ pub fn create_code_interpreter_tool() -> Tool {
     )
 }
 
+/// Create the vision_describe tool definition.
+/// Extracts scene, objects, OCR text and relations from a local image.
+pub fn create_vision_tool() -> Tool {
+    Tool::new(
+        "vision_describe",
+        "Extract the scene, objects, OCR text and relations from a local image.",
+    )
+    .with_parameters(
+        r#"{"image_path": "string, absolute path to the image", "sections": ["scene", "objects", "text", "relations"], "language": "string, OCR/description language (optional)", "max_objects": "integer, max objects to return (default 20)", "image_bbox": ["x0", "y0", "x1", "y1"]}"#,
+    )
+    .with_category("vision")
+    .with_example(r#"TOOL_CALL:vision_describe({"image_path": "/tmp/photo.jpg"})"#)
+}
+
 /// Create all built-in host tools.
 pub fn all_builtin_tools() -> Vec<Tool> {
     vec![
@@ -100,6 +115,7 @@ pub fn all_builtin_tools() -> Vec<Tool> {
         create_shell_exec_tool(),
         create_search_tool(),
         create_code_interpreter_tool(),
+        create_vision_tool(),
     ]
 }
 
@@ -359,6 +375,24 @@ pub fn execute_code_interpreter(call: &ToolCall) -> ToolResult {
     }
 }
 
+/// Describe a local image through the configured vision backend.
+pub fn execute_vision_describe(call: &ToolCall) -> ToolResult {
+    let request = match VisionRequest::from_tool_arguments(&call.arguments) {
+        Ok(req) => req,
+        Err(e) => return ToolResult::error(&call.call_id, "vision_describe", e),
+    };
+
+    let backend = match backend_from_env() {
+        Ok(backend) => backend,
+        Err(e) => return ToolResult::error(&call.call_id, "vision_describe", e),
+    };
+
+    match backend.describe(&request) {
+        Ok(record) => record_to_tool_result(&record, &call.call_id, "vision_describe"),
+        Err(e) => ToolResult::error(&call.call_id, "vision_describe", e),
+    }
+}
+
 /// Dispatch a tool call to the appropriate handler.
 pub fn dispatch_tool(call: &ToolCall) -> ToolResult {
     match call.tool_name.as_str() {
@@ -369,6 +403,7 @@ pub fn dispatch_tool(call: &ToolCall) -> ToolResult {
         "shell_exec" => execute_shell_exec(call),
         "search" => execute_search(call),
         "code_interpreter" => execute_code_interpreter(call),
+        "vision_describe" => execute_vision_describe(call),
         other => ToolResult::error(&call.call_id, other, format!("Unknown tool: {}", other)),
     }
 }
@@ -562,7 +597,7 @@ mod tests {
     #[test]
     fn test_all_builtin_tools_created() {
         let tools = all_builtin_tools();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"web_fetch"));
         assert!(names.contains(&"math_eval"));
@@ -571,6 +606,7 @@ mod tests {
         assert!(names.contains(&"shell_exec"));
         assert!(names.contains(&"search"));
         assert!(names.contains(&"code_interpreter"));
+        assert!(names.contains(&"vision_describe"));
     }
 
     #[test]

@@ -23,12 +23,18 @@ Three presets fill the defaults: `greedy` (temperature 0), `creative`
 
 `ferrisres infer` flags: `--temperature`, `--top-p`, `--top-k`,
 `--repetition-penalty`, `--frequency-penalty`, `--presence-penalty`,
-`--repetition-window`, `--sampling-preset`, `--seed`, `--max-tokens`,
-`--template`, `--yarn-scale`.
+`--repetition-window`, `--stop-sequences`, `--sampling-preset`, `--seed`,
+`--max-tokens`, `--template`, `--yarn-scale`.
 
 `ferrisres serve` (OpenAI-compatible) request fields: `temperature`, `top_p`,
 `top_k`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`, `seed`,
 `max_tokens`.
+
+`--stop-sequences` takes a comma-separated list or may be repeated, and defaults
+to `<done>` (the agentic-loop terminator). Each string is resolved to token ids
+through the tokenizer's special-token map when possible and to a BPE/byte
+encoding otherwise; generation stops on the token tail, so no output is decoded
+per step. Pass `--stop-sequences ''` to disable the default.
 
 `--sampling-preset` is applied first and any explicit flag overrides it. The
 template formats are `chatml`, `llama2`, `mistral`, `alpaca` and `raw`.
@@ -45,7 +51,6 @@ system. The unit tests `a_seeded_processor_replays_its_stream` and
 
 | item | effort | notes |
 |---|---|---|
-| Stop sequences | S | The server ignores `stop`. Check after each token, trim the output. |
 | Auto-detected chat template | S | `tokenizer.json` carries `chat_template`; we currently require `--template` by hand. |
 | `logprobs` / `n > 1` | M | Both need the sampler to return more than one token per step. |
 | Penalties on the `serve` path | S | The request fields are parsed, but the completion backend applies them only where it builds a logit config; the chat path still drops `top_k`. |
