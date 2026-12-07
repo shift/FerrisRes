@@ -217,6 +217,9 @@ pub enum ChatTemplate {
     Qwen,
     /// LFM2/LFM2.5: `<|startoftext|>` plus ChatML, LFM tool tokens.
     Lfm,
+    /// FerrisRes agentic loop: ChatML turns plus `<plan>`/`<step>`/`<done>` /
+    /// `<reasoning>` / `<concept>` / `<quarantine>` control tokens.
+    Agentic,
     /// `role: content` lines, for inspection and raw-text corpora.
     Plain,
 }
@@ -228,6 +231,7 @@ impl ChatTemplate {
             ChatTemplate::Gemma => "gemma",
             ChatTemplate::Qwen => "qwen",
             ChatTemplate::Lfm => "lfm",
+            ChatTemplate::Agentic => "agentic",
             ChatTemplate::Plain => "plain",
         }
     }
@@ -235,8 +239,9 @@ impl ChatTemplate {
     /// Whether this template has a channel for [`TrainingExample::Chat`]'s
     /// `reasoning` field.
     ///
-    /// Qwen and LFM render it as ` thinking...</think>`; Plain renders a
-    /// `reasoning:` line. Gemma 2/3 has no reasoning channel and drops it.
+    /// Qwen, LFM and Agentic render it as `<reasoning>...</reasoning>`;
+    /// Plain renders a `reasoning:` line. Gemma 2/3 has no reasoning channel
+    /// and drops it.
     pub fn renders_reasoning(self) -> bool {
         !matches!(self, ChatTemplate::Gemma)
     }
@@ -250,9 +255,10 @@ impl FromStr for ChatTemplate {
             "gemma" => Ok(ChatTemplate::Gemma),
             "qwen" => Ok(ChatTemplate::Qwen),
             "lfm" => Ok(ChatTemplate::Lfm),
+            "agentic" => Ok(ChatTemplate::Agentic),
             "plain" => Ok(ChatTemplate::Plain),
             other => Err(format!(
-                "unknown chat template `{}`; expected one of: gemma, qwen, lfm, plain",
+                "unknown chat template `{}`; expected one of: gemma, qwen, lfm, agentic, plain",
                 other
             )),
         }
@@ -890,6 +896,7 @@ fn render_chat(
             reasoning,
             ToolsStyle::Lfm,
         ),
+        ChatTemplate::Agentic => render_agentic(messages, tools, reasoning),
         ChatTemplate::Plain => render_plain(messages, tools, reasoning),
     }
 }
@@ -1078,6 +1085,73 @@ fn render_gemma(
     out
 }
 
+/// Render a chat example using the **FerrisRes agentic-loop** template.
+///
+/// This template uses only the frozen tokenizer specials, never LFM `<|...|>`
+/// markers: `<plan>`, `<step>`, `<reasoning>`, `<done>`, `<tool_call>`,
+/// `<tool_result>`, `<concept>` and `<quarantine>`. Every assistant turn is
+/// wrapped in a `<step>` block; the whole run starts with `<plan>` and ends with
+/// `<done>`. Optional `<reasoning>` and `<concept>` spans mark internal CoT /
+/// concept retrieval, and tool definitions/results are wrapped in `<tool>` and
+/// `<tool_result>` respectively. This is intended for training data so the model
+/// learns to emit these control tokens natively.
+fn render_agentic(
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    reasoning: Option<&str>,
+) -> String {
+    let mut out = String::new();
+
+    // Tool definitions: one vocab-native `<tool>...</tool>` block per definition.
+    if let Some(tools) = tools {
+        out.push_str(&agentic_tool_list(tools));
+        out.push('\n');
+    }
+
+    for message in messages.iter() {
+        match message.role.as_str() {
+            "system" => {
+                out.push_str("<plan>\n");
+                out.push_str(&message.content);
+                out.push_str("</plan>\n");
+            }
+            "user" => {
+                out.push_str("<user>\n");
+                out.push_str(&message.content);
+                out.push_str("</user>\n");
+                if let Some(reasoning) = reasoning {
+                    out.push_str("<reasoning>\n");
+                    out.push_str(reasoning);
+                    out.push_str("</reasoning>\n");
+                }
+            }
+            "assistant" => {
+                out.push_str("<step>\n");
+                if let Some(tool_calls) = message.tool_calls.as_ref() {
+                    render_tool_calls_chatml(&mut out, tool_calls, ToolsStyle::Qwen);
+                    out.push('\n');
+                }
+                out.push_str(&message.content);
+                out.push_str("</step>\n");
+            }
+            "tool" => {
+                out.push_str("<tool_result>\n");
+                out.push_str(&message.content);
+                out.push_str("</tool_result>\n");
+            }
+            other => {
+                out.push_str(other);
+                out.push_str(": ");
+                out.push_str(&message.content);
+                out.push('\n');
+            }
+        }
+    }
+
+    out.push_str("<done>\n");
+    out
+}
+
 fn render_plain(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
@@ -1160,6 +1234,20 @@ fn lfm_tool_list(tools: &serde_json::Value) -> String {
         }
         other => format!("List of tools: [{}]", compact_json(other)),
     }
+}
+
+/// Render tool definitions for the agentic template using the vocab-native
+/// `<tool>...</tool>` specials (never LFM `<|...|>` markers).
+fn agentic_tool_list(tools: &serde_json::Value) -> String {
+    let items: Vec<&serde_json::Value> = match tools {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    items
+        .into_iter()
+        .map(|tool| format!("<tool>{}</tool>", compact_json(tool)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn compact_json(value: &serde_json::Value) -> String {
@@ -1269,6 +1357,7 @@ mod tests {
             ChatTemplate::Gemma,
             ChatTemplate::Qwen,
             ChatTemplate::Lfm,
+            ChatTemplate::Agentic,
             ChatTemplate::Plain,
         ] {
             let rendered = example.render(template);
@@ -1384,6 +1473,48 @@ mod tests {
     }
 
     #[test]
+    fn agentic_renders_plan_step_done_and_reasoning() {
+        let example = chat_example();
+        let agentic = example.render(ChatTemplate::Agentic);
+
+        assert!(agentic.contains("<plan>"), "agentic: {agentic}");
+        assert!(
+            agentic.contains("Be terse."),
+            "system folded into plan: {agentic}"
+        );
+        assert!(
+            agentic.contains("<step>"),
+            "assistant turn wrapped: {agentic}"
+        );
+        assert!(agentic.contains("</step>"), "agentic: {agentic}");
+        assert!(agentic.contains("<done>"), "agentic: {agentic}");
+        assert!(
+            agentic.contains("<reasoning>"),
+            "reasoning channel rendered: {agentic}"
+        );
+        assert!(
+            agentic.contains("I should add the two numbers."),
+            "agentic: {agentic}"
+        );
+        assert!(
+            agentic.contains("<tool>"),
+            "tool definitions wrapped in <tool>: {agentic}"
+        );
+        assert!(
+            agentic.contains("<tool_call>"),
+            "tool calls use vocab-native marker: {agentic}"
+        );
+        assert!(
+            !agentic.contains("<|tool_call_start|>"),
+            "agentic path must not emit LFM markers: {agentic}"
+        );
+        assert!(
+            agentic.contains("<tool_result>"),
+            "tool results wrapped: {agentic}"
+        );
+    }
+
+    #[test]
     fn chat_jsonl_renders_with_each_template() {
         let dir = TempDir::new("jsonl_chat");
         let path = dir.file(
@@ -1413,6 +1544,7 @@ mod tests {
             .render(ChatTemplate::Lfm)
             .contains("<|startoftext|>"));
         assert!(examples[0].render(ChatTemplate::Plain).contains("user: Hi"));
+        assert!(examples[0].render(ChatTemplate::Agentic).contains("<plan>"));
     }
 
     #[test]

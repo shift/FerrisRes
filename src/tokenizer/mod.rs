@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 ///
 /// The order is part of the artefact: ids are assigned in this order, so
 /// changing it is a tokenizer major version.
-pub const SPECIAL_TOKENS: [&str; 18] = [
+pub const SPECIAL_TOKENS: [&str; 33] = [
     "<pad>",
     "<bos>",
     "<eos>",
@@ -37,6 +37,27 @@ pub const SPECIAL_TOKENS: [&str; 18] = [
     "<fim_prefix>",
     "<fim_suffix>",
     "<fim_middle>",
+    // FerrisRes-native agentic-loop control tokens — not present in
+    // other inference engines. Trained so the model can emit plan/execute
+    // /observe/correct/done cycles natively.
+    "<plan>",
+    "</plan>",
+    "<step>",
+    "</step>",
+    "<reasoning>",
+    "</reasoning>",
+    "<delegate>",
+    "</delegate>",
+    "<done>",
+    "<pause>",
+    // Armor security tokens: quarantine withheld tool/RAG/web content,
+    // suppress redacted output.
+    "<quarantine>",
+    "</quarantine>",
+    "<withhold>",
+    // Concept memory: retrieve/store boundary around stored facts.
+    "<concept>",
+    "</concept>",
 ];
 
 /// Lowercase hex SHA-256 of `bytes`.
