@@ -239,9 +239,9 @@ impl ChatTemplate {
     /// Whether this template has a channel for [`TrainingExample::Chat`]'s
     /// `reasoning` field.
     ///
-    /// Qwen, LFM and Agentic render it as `<reasoning>...</reasoning>`;
-    /// Plain renders a `reasoning:` line. Gemma 2/3 has no reasoning channel
-    /// and drops it.
+    /// Qwen and LFM render it as ` thinking...</think>`; Agentic uses
+    /// `<reasoning>...</reasoning>`. Plain renders a `reasoning:` line. Gemma
+    /// 2/3 has no reasoning channel and drops it.
     pub fn renders_reasoning(self) -> bool {
         !matches!(self, ChatTemplate::Gemma)
     }
@@ -1102,13 +1102,27 @@ fn render_agentic(
 ) -> String {
     let mut out = String::new();
 
+    let first_system = messages.iter().position(|m| m.role == "system");
+    let last_assistant = messages.iter().rposition(|m| m.role == "assistant");
+
+    // `<plan>` is the first span so a reader (or the model) sees the plan before
+    // any tool definitions. The first system message supplies it.
+    if let Some(i) = first_system {
+        out.push_str("<plan>\n");
+        out.push_str(&messages[i].content);
+        out.push_str("</plan>\n");
+    }
+
     // Tool definitions: one vocab-native `<tool>...</tool>` block per definition.
     if let Some(tools) = tools {
         out.push_str(&agentic_tool_list(tools));
         out.push('\n');
     }
 
-    for message in messages.iter() {
+    for (i, message) in messages.iter().enumerate() {
+        if Some(i) == first_system {
+            continue;
+        }
         match message.role.as_str() {
             "system" => {
                 out.push_str("<plan>\n");
@@ -1119,14 +1133,16 @@ fn render_agentic(
                 out.push_str("<user>\n");
                 out.push_str(&message.content);
                 out.push_str("</user>\n");
-                if let Some(reasoning) = reasoning {
-                    out.push_str("<reasoning>\n");
-                    out.push_str(reasoning);
-                    out.push_str("</reasoning>\n");
-                }
             }
             "assistant" => {
                 out.push_str("<step>\n");
+                if last_assistant == Some(i) {
+                    if let Some(reasoning) = reasoning {
+                        out.push_str("<reasoning>\n");
+                        out.push_str(reasoning);
+                        out.push_str("</reasoning>\n");
+                    }
+                }
                 if let Some(tool_calls) = message.tool_calls.as_ref() {
                     render_tool_calls_chatml(&mut out, tool_calls, ToolsStyle::Qwen);
                     out.push('\n');
@@ -1477,7 +1493,10 @@ mod tests {
         let example = chat_example();
         let agentic = example.render(ChatTemplate::Agentic);
 
-        assert!(agentic.contains("<plan>"), "agentic: {agentic}");
+        assert!(
+            agentic.starts_with("<plan>"),
+            "plan is the first span: {agentic}"
+        );
         assert!(
             agentic.contains("Be terse."),
             "system folded into plan: {agentic}"
@@ -1491,6 +1510,18 @@ mod tests {
         assert!(
             agentic.contains("<reasoning>"),
             "reasoning channel rendered: {agentic}"
+        );
+
+        // Reasoning belongs to the last assistant step, before its content,
+        // not to the preceding user turn.
+        let user_end = agentic.find("</user>").unwrap();
+        let step = agentic.find("<step>").unwrap();
+        let reasoning = agentic.find("<reasoning>").unwrap();
+        let answer = agentic.find("The answer is 4.").unwrap();
+        assert!(user_end < step, "step follows the user turn: {agentic}");
+        assert!(
+            step < reasoning && reasoning < answer,
+            "reasoning is inside the last <step> before content: {agentic}"
         );
         assert!(
             agentic.contains("I should add the two numbers."),
@@ -1512,6 +1543,61 @@ mod tests {
             agentic.contains("<tool_result>"),
             "tool results wrapped: {agentic}"
         );
+    }
+
+    #[test]
+    fn rendered_agentic_tool_call_parses_and_dispatches() {
+        use crate::inference::host_tools::{create_math_eval_tool, dispatch_tool};
+        use crate::inference::tool_search::{ToolRegistry, ToolSearchConfig};
+
+        let mut assistant = Message::new("assistant", "The result is 14.");
+        assistant.tool_calls = Some(serde_json::json!([
+            { "name": "math_eval", "arguments": { "expression": "2+3*4" } }
+        ]));
+        let example = TrainingExample::Chat {
+            messages: vec![
+                Message::new("system", "Use tools when helpful."),
+                Message::new("user", "What is 2+3*4?"),
+                assistant,
+            ],
+            tools: Some(serde_json::json!([
+                { "type": "function", "function": { "name": "math_eval" } }
+            ])),
+            reasoning: None,
+            source: None,
+            licence: None,
+            redacted: None,
+        };
+
+        let rendered = example.render(ChatTemplate::Agentic);
+        assert!(
+            rendered.contains("<tool_call>"),
+            "vocab-native marker: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#""name":"math_eval""#)
+                && rendered.contains(r#""expression":"2+3*4""#),
+            "tool call carries name and arguments: {rendered}"
+        );
+        assert!(
+            rendered.contains("</tool_call>"),
+            "vocab-native close marker: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[tool_call]") && !rendered.contains("TOOL_CALL:"),
+            "no legacy markers in agentic output: {rendered}"
+        );
+
+        let mut registry = ToolRegistry::new(ToolSearchConfig::default());
+        registry.register(create_math_eval_tool());
+        let call = registry
+            .parse_tool_call(&rendered)
+            .expect("rendered agentic tool call must parse");
+        assert_eq!(call.tool_name, "math_eval");
+
+        let result = dispatch_tool(&call);
+        assert!(result.success, "dispatch failed: {}", result.output);
+        assert!(result.output.contains("14"), "got: {}", result.output);
     }
 
     #[test]
