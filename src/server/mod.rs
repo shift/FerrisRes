@@ -41,6 +41,8 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: f32,
     /// Sampling RNG seed (null = from the operating system).
     pub seed: Option<u64>,
+    /// Stop strings; generation ends when one appears at the output tail.
+    pub stop: Option<Vec<String>>,
     /// Whether to stream.
     pub stream: bool,
 }
@@ -107,6 +109,8 @@ pub struct CompletionRequest {
     pub prompt: String,
     pub max_tokens: usize,
     pub temperature: f32,
+    /// Stop strings; generation ends when one appears at the output tail.
+    pub stop: Option<Vec<String>>,
     pub stream: bool,
 }
 
@@ -368,6 +372,7 @@ impl ApiServer {
             extract_json_number(body, "frequency_penalty").unwrap_or(0.0) as f32;
         let presence_penalty = extract_json_number(body, "presence_penalty").unwrap_or(0.0) as f32;
         let seed = extract_json_number(body, "seed").map(|s| s as u64);
+        let stop = extract_json_string_or_array(body, "stop");
         let stream = body.contains("\"stream\":true");
 
         // Parse messages array (simplified)
@@ -384,6 +389,7 @@ impl ApiServer {
             frequency_penalty,
             presence_penalty,
             seed,
+            stop,
             stream,
         })
     }
@@ -393,6 +399,7 @@ impl ApiServer {
         let prompt = extract_json_string(body, "prompt").unwrap_or_default();
         let max_tokens = extract_json_number(body, "max_tokens").unwrap_or(128.0) as usize;
         let temperature = extract_json_number(body, "temperature").unwrap_or(1.0) as f32;
+        let stop = extract_json_string_or_array(body, "stop");
         let stream = body.contains("\"stream\":true");
 
         Some(CompletionRequest {
@@ -400,6 +407,7 @@ impl ApiServer {
             prompt,
             max_tokens,
             temperature,
+            stop,
             stream,
         })
     }
@@ -478,6 +486,21 @@ fn after_pos(s: &str, pos: usize) -> &str {
         &s[pos..]
     } else {
         ""
+    }
+}
+
+/// OpenAI accepts `stop` as either a string or an array of strings.
+fn extract_json_string_or_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    match value.get(key)? {
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -597,6 +620,53 @@ mod tests {
         let json = r#"{"max_tokens":128,"temperature":0.7}"#;
         assert_eq!(extract_json_number(json, "max_tokens"), Some(128.0));
         assert!((extract_json_number(json, "temperature").unwrap() - 0.7).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_parse_stop_string_and_array() {
+        assert_eq!(
+            extract_json_string_or_array(r#"{"stop":"<done>"}"#, "stop"),
+            Some(vec!["<done>".to_string()])
+        );
+        assert_eq!(
+            extract_json_string_or_array(r#"{"stop":["</tool_call>","<done>"]}"#, "stop"),
+            Some(vec!["</tool_call>".to_string(), "<done>".to_string()])
+        );
+        assert_eq!(extract_json_string_or_array(r#"{"stop":42}"#, "stop"), None);
+        assert_eq!(
+            extract_json_string_or_array(r#"{"model":"x"}"#, "stop"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_chat_request_carries_stop() {
+        let server = ApiServer::new(ApiServerConfig::default(), Box::new(NoopHandler));
+        let req = server
+            .parse_chat_request(
+                r#"{"model":"m","stop":["<done>"],"messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .expect("request parses");
+        assert_eq!(req.stop, Some(vec!["<done>".to_string()]));
+
+        let completion = server
+            .parse_completion_request(r#"{"model":"m","prompt":"hi","stop":"<done>"}"#)
+            .expect("completion parses");
+        assert_eq!(completion.stop, Some(vec!["<done>".to_string()]));
+    }
+
+    struct NoopHandler;
+
+    impl ApiHandler for NoopHandler {
+        fn chat_completion(&mut self, _req: &ChatCompletionRequest) -> ChatCompletionResponse {
+            unreachable!()
+        }
+        fn completion(&mut self, _req: &CompletionRequest) -> ChatCompletionResponse {
+            unreachable!()
+        }
+        fn list_models(&self) -> Vec<ModelInfo> {
+            Vec::new()
+        }
     }
 
     #[test]

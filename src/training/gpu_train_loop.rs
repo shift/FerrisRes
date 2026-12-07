@@ -18,7 +18,8 @@ use crate::training::gpu_trainer::GpuModel;
 use crate::training::sampler::WindowSampler;
 use crate::training::ternary::{Precision, TernaryConfig};
 use crate::training::train_loop::{
-    load_checkpoint, save_checkpoint, total_steps, validate, TrainOptions, TrainReport,
+    ensure_checkpoint_features, load_checkpoint, save_checkpoint, total_steps, validate,
+    TrainOptions, TrainReport,
 };
 use crate::training::validation::{write_loss_csv, LossRow, ValidationData};
 
@@ -29,23 +30,10 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
-    if options.rirope_block_size.is_some() && options.resume.is_some() {
-        return Err(FerrisResError::Unsupported(
-            "--rirope-block-size cannot be combined with --resume: position\n\
-             reindexing must be native from the first training step; start a\n\
-             fresh run or continue the checkpoint as-is"
-                .to_string(),
-        ));
-    }
-    if options.mtp_loss_weight.is_some() && options.resume.is_some() {
-        return Err(FerrisResError::Unsupported(
-            "--mtp-loss-weight cannot be combined with --resume: the MTP module\n\
-             must be present from the first training step; add it to a fresh run\n\
-             or continue the checkpoint as-is"
-                .to_string(),
-        ));
-    }
-    if options.mtp_loss_weight.is_some() && options.precision != Precision::F32 {
+    if options.resume.is_none()
+        && options.mtp_loss_weight.is_some()
+        && options.precision != Precision::F32
+    {
         return Err(FerrisResError::Unsupported(
             "--mtp-loss-weight currently requires --precision f32".to_string(),
         ));
@@ -90,6 +78,14 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 return Err(FerrisResError::Unsupported(format!(
                     "checkpoint {} uses block boundaries; the GPU trainer is plain-only",
                     path.display()
+                )));
+            }
+            ensure_checkpoint_features(path, &cpu_model, options)?;
+            if cpu_model.mtp.is_some() && options.precision != Precision::F32 {
+                return Err(FerrisResError::Unsupported(format!(
+                    "checkpoint {} contains an MTP module, which currently requires --precision f32 (this run uses {})",
+                    path.display(),
+                    options.precision.as_str()
                 )));
             }
             let mut model = GpuModel::from_f32_model_with_precision(

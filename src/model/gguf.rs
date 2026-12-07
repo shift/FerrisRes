@@ -176,6 +176,24 @@ impl GgmlType {
         }
     }
 
+    /// Whether [`dequantize`] (and therefore the mmap'd quantised path) can
+    /// decode this type. Unsupported types must fail loudly instead of being
+    /// silently treated as zeros.
+    pub fn supports_dequant(&self) -> bool {
+        matches!(
+            self,
+            Self::F32
+                | Self::F16
+                | Self::Bf16
+                | Self::Q8_0
+                | Self::Q4_0
+                | Self::Q2K
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+        )
+    }
+
     /// Whether this is a quantized type requiring dequantization.
     pub fn is_quantized(&self) -> bool {
         matches!(
@@ -578,7 +596,10 @@ fn dequantize_q5_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
             is += 2;
 
             let ql_base = qs_start + (j / 2);
-            let qh_base = qh_start + (j / 8); // 1 bit per element, but packed differently
+            // `qh` is a fixed 32-byte window re-read for every 64-element
+            // group; only the bit masks (u1/u2) advance. Advancing the base
+            // reads into `qs` and corrupts the high bit of later groups.
+            let qh_base = qh_start;
 
             for l in 0..32 {
                 let low4 = raw[ql_base + l] & 0x0F;
@@ -601,23 +622,22 @@ fn dequantize_q5_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
 }
 
 /// Bit-accurate Q6_K dequantization.
-/// Block layout (210 bytes, 256 elements):
+/// Block layout (210 bytes, 256 elements), matching `block_q6_K` in
+/// llama.cpp/ggml:
 ///   ql[128]: lower 4 bits
 ///   qh[64]: upper 2 bits
 ///   scales[16]: int8 per-sub-block scales
-///   d: f16 super-block scale
+///   d[2]: f16 super-block scale (negative: quantiser uses max / -128)
 /// Reference: llama.cpp dequantize_row_q6_K()
 fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
     let block_size = 256usize;
     let bytes_per_block = 210usize;
     let n_blocks = (n_elements + block_size - 1) / block_size;
-    let mut out = Vec::with_capacity(n_elements);
+    let mut out = vec![0.0f32; n_elements];
 
     for b in 0..n_blocks {
         let bs = b * bytes_per_block;
         if bs + bytes_per_block > raw.len() {
-            let remaining = n_elements.saturating_sub(b * block_size);
-            out.extend(std::iter::repeat(0.0f32).take(remaining));
             continue;
         }
 
@@ -627,12 +647,13 @@ fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
         let qh_start = bs + 128;
         let sc_start = bs + 192;
 
-        let mut _y_off = 0usize;
         let mut ql_off = 0usize;
         let mut qh_off = 0usize;
         let mut sc_off = 0usize;
 
-        for _n in (0..block_size).step_by(128) {
+        for (g, _n) in (0..block_size).step_by(128).enumerate() {
+            let y = b * block_size + g * 128;
+            let sc = &raw[sc_start..sc_start + 16];
             for l in 0..32 {
                 let is_idx = l / 16;
 
@@ -649,25 +670,40 @@ fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
                     | (((raw[qh_start + qh_off + l] >> 6) & 3) as i32) << 4)
                     - 32;
 
-                let sc = &raw[sc_start..sc_start + 16];
-                out.push(d * sc[sc_off + is_idx + 0] as f32 * q1 as f32);
-                out.push(d * sc[sc_off + is_idx + 2] as f32 * q2 as f32);
-                out.push(d * sc[sc_off + is_idx + 4] as f32 * q3 as f32);
-                out.push(d * sc[sc_off + is_idx + 6] as f32 * q4 as f32);
+                // ggml writes four contiguous 32-value lanes, not interleaved:
+                // y[l], y[l+32], y[l+64], y[l+96].
+                let vals = [
+                    (l, d * (sc[sc_off + is_idx] as i8) as f32 * q1 as f32),
+                    (
+                        l + 32,
+                        d * (sc[sc_off + is_idx + 2] as i8) as f32 * q2 as f32,
+                    ),
+                    (
+                        l + 64,
+                        d * (sc[sc_off + is_idx + 4] as i8) as f32 * q3 as f32,
+                    ),
+                    (
+                        l + 96,
+                        d * (sc[sc_off + is_idx + 6] as i8) as f32 * q4 as f32,
+                    ),
+                ];
+                for (off, v) in vals {
+                    if y + off < n_elements {
+                        out[y + off] = v;
+                    }
+                }
             }
-            _y_off += 128;
             ql_off += 64;
             qh_off += 32;
             sc_off += 8;
         }
     }
 
-    out.truncate(n_elements);
     out
 }
 
 // Reuse the f16_to_f32 from safetensors.rs
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 1;
     let exp = (h >> 10) & 0x1F;
     let mant = h & 0x3FF;
@@ -702,7 +738,7 @@ fn bf16_to_f32(h: u16) -> f32 {
 }
 
 /// Dequantize raw tensor data to f32 based on GGML type.
-fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
+pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
     match ggml_type {
         GgmlType::F32 => {
             if raw.len() < n_elements * 4 {
@@ -712,7 +748,11 @@ fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<
                     raw.len()
                 )));
             }
-            Ok(bytemuck::cast_slice(raw).to_vec())
+            Ok(raw
+                .chunks_exact(4)
+                .take(n_elements)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
         }
         GgmlType::F16 => {
             if raw.len() < n_elements * 2 {
@@ -858,6 +898,19 @@ impl GgufFile {
         self.metadata.get(key).and_then(|v| match v {
             GgufValue::UInt32(n) => Some(*n),
             GgufValue::Int32(n) => Some(*n as u32),
+            _ => None,
+        })
+    }
+
+    /// Get a metadata value as f64 (floats and integer scalars).
+    pub fn metadata_f64(&self, key: &str) -> Option<f64> {
+        self.metadata.get(key).and_then(|v| match v {
+            GgufValue::Float32(n) => Some(*n as f64),
+            GgufValue::Float64(n) => Some(*n),
+            GgufValue::UInt32(n) => Some(*n as f64),
+            GgufValue::Int32(n) => Some(*n as f64),
+            GgufValue::UInt64(n) => Some(*n as f64),
+            GgufValue::Int64(n) => Some(*n as f64),
             _ => None,
         })
     }
@@ -1185,6 +1238,38 @@ mod tests {
         assert!((result[0] - 1.0).abs() < 0.01);
         // value 1: (8 - 8) * 1.0 = 0.0
         assert!((result[1] - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_dequantize_q6_k_block_layout() {
+        // block_q6_K: ql[128] at 0, qh[64] at 128, scales[16] at 192,
+        // d(f16) at 208. With d=1, qh=0, scales=1 and every ql byte 0x21
+        // (low nibble 1, high nibble 2):
+        //   y[l]    = 1 - 32 = -31
+        //   y[l+32] = 1 - 32 = -31
+        //   y[l+64] = 2 - 32 = -30
+        //   y[l+96] = 2 - 32 = -30
+        // This catches the four 32-wide lanes being interleaved incorrectly.
+        let mut raw = vec![0u8; 210];
+        let d = f32_to_f16(1.0);
+        raw[208] = d as u8;
+        raw[209] = (d >> 8) as u8;
+        for i in 0..128 {
+            raw[i] = 0x21;
+        }
+        for i in 0..16 {
+            raw[192 + i] = 1;
+        }
+        let out = dequantize_q6_k(&raw, 256);
+        assert_eq!(out.len(), 256);
+        for l in 0..32 {
+            assert!((out[l] - (-31.0)).abs() < 1e-5);
+            assert!((out[l + 32] - (-31.0)).abs() < 1e-5);
+            assert!((out[l + 64] - (-30.0)).abs() < 1e-5);
+            assert!((out[l + 96] - (-30.0)).abs() < 1e-5);
+            assert!((out[128 + l] - (-31.0)).abs() < 1e-5);
+            assert!((out[128 + l + 64] - (-30.0)).abs() < 1e-5);
+        }
     }
 
     #[test]

@@ -1,0 +1,16 @@
+{
+  "id": "sectionme/ferrisres-gpu-kernels-smoke-mtp-rirope",
+  "title": "FerrisRes GPU kernels smoke (MTP + RiRoPE)",
+  "code_file": "train_gpu_kernels_smoke.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "sectionme/ferrisres-pile-60k"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

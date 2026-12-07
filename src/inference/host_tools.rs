@@ -7,6 +7,9 @@
 //! Tools use the Tool/ToolCall/ToolResult types from tool_search.rs.
 
 use crate::inference::tool_search::{Tool, ToolCall, ToolResult};
+use crate::inference::vision_tool::{
+    cached_backend_from_env, record_to_tool_result, VisionRequest,
+};
 
 // ---------------------------------------------------------------------------
 // Tool definitions (for registration)
@@ -22,7 +25,7 @@ pub fn create_web_fetch_tool() -> Tool {
     .with_parameters(r#"{"url": "string", "selector": "optional CSS selector to extract"}"#)
     .with_category("research")
     .with_example(
-        r#"TOOL_CALL:web_fetch({"url": "https://news.ycombinator.com", "selector": ".titleline"})"#,
+        r#"<tool_call>{"name": "web_fetch", "arguments": {"url": "https://news.ycombinator.com", "selector": ".titleline"}}</tool_call>"#,
     )
 }
 
@@ -35,7 +38,9 @@ pub fn create_math_eval_tool() -> Tool {
     )
     .with_parameters(r#"{"expression": "string, e.g. '2+3*4' or 'sum(1..100)'"}"#)
     .with_category("computation")
-    .with_example(r#"TOOL_CALL:math_eval({"expression": "2+3*4"})"#)
+    .with_example(
+        r#"<tool_call>{"name": "math_eval", "arguments": {"expression": "2+3*4"}}</tool_call>"#,
+    )
 }
 
 /// Create the file_read tool definition.
@@ -43,7 +48,7 @@ pub fn create_file_read_tool() -> Tool {
     Tool::new("file_read", "Reads the contents of a file from disk.")
         .with_parameters(r#"{"path": "string, file path to read", "max_bytes": "optional max bytes to read (default 65536)"}"#)
         .with_category("filesystem")
-        .with_example(r#"TOOL_CALL:file_read({"path": "/tmp/data.txt"})"#)
+        .with_example(r#"<tool_call>{"name": "file_read", "arguments": {"path": "/tmp/data.txt"}}</tool_call>"#)
 }
 
 /// Create the file_write tool definition.
@@ -52,7 +57,7 @@ pub fn create_file_write_tool() -> Tool {
         .with_parameters(r#"{"path": "string, file path", "content": "string, content to write"}"#)
         .with_category("filesystem")
         .with_example(
-            r#"TOOL_CALL:file_write({"path": "/tmp/output.txt", "content": "Hello world"})"#,
+            r#"<tool_call>{"name": "file_write", "arguments": {"path": "/tmp/output.txt", "content": "Hello world"}}</tool_call>"#,
         )
 }
 
@@ -62,7 +67,7 @@ pub fn create_shell_exec_tool() -> Tool {
     Tool::new("shell_exec", "Executes a shell command and returns stdout/stderr. Use with caution.")
         .with_parameters(r#"{"command": "string, shell command to run", "timeout_secs": "optional timeout (default 30)"}"#)
         .with_category("system")
-        .with_example(r#"TOOL_CALL:shell_exec({"command": "ls -la /tmp", "timeout_secs": "10"})"#)
+        .with_example(r#"<tool_call>{"name": "shell_exec", "arguments": {"command": "ls -la /tmp", "timeout_secs": "10"}}</tool_call>"#)
 }
 
 /// Create the search tool definition.
@@ -71,7 +76,7 @@ pub fn create_search_tool() -> Tool {
     Tool::new("search", "Search the web for information. Returns top results with snippets.")
         .with_parameters(r#"{"query": "string, search query", "num_results": "optional number of results (default 5)"}"#)
         .with_category("research")
-        .with_example(r#"TOOL_CALL:search({"query": "Rust programming language latest features", "num_results": "3"})"#)
+        .with_example(r#"<tool_call>{"name": "search", "arguments": {"query": "Rust programming language latest features", "num_results": "3"}}</tool_call>"#)
 }
 
 /// Create the code_interpreter tool definition.
@@ -86,8 +91,22 @@ pub fn create_code_interpreter_tool() -> Tool {
     )
     .with_category("computation")
     .with_example(
-        r#"TOOL_CALL:code_interpreter({"code": "[x**2 for x in range(10)]", "language": "calc"})"#,
+        r#"<tool_call>{"name": "code_interpreter", "arguments": {"code": "[x**2 for x in range(10)]", "language": "calc"}}</tool_call>"#,
     )
+}
+
+/// Create the vision_describe tool definition.
+/// Extracts scene, objects, OCR text and relations from a local image.
+pub fn create_vision_tool() -> Tool {
+    Tool::new(
+        "vision_describe",
+        "Extract the scene, objects, OCR text and relations from a local image.",
+    )
+    .with_parameters(
+        r#"{"image_path": "string, absolute path to the image", "sections": ["scene", "objects", "text", "relations"], "language": "string, OCR/description language (optional)", "max_objects": "integer, max objects to return (default 20)", "image_bbox": ["x0", "y0", "x1", "y1"]}"#,
+    )
+    .with_category("vision")
+    .with_example(r#"<tool_call>{"name": "vision_describe", "arguments": {"image_path": "/tmp/photo.jpg"}}</tool_call>"#)
 }
 
 /// Create all built-in host tools.
@@ -100,6 +119,7 @@ pub fn all_builtin_tools() -> Vec<Tool> {
         create_shell_exec_tool(),
         create_search_tool(),
         create_code_interpreter_tool(),
+        create_vision_tool(),
     ]
 }
 
@@ -359,6 +379,26 @@ pub fn execute_code_interpreter(call: &ToolCall) -> ToolResult {
     }
 }
 
+/// Describe a local image through the configured vision backend.
+pub fn execute_vision_describe(call: &ToolCall) -> ToolResult {
+    let request = match VisionRequest::from_tool_arguments(&call.arguments) {
+        Ok(req) => req,
+        Err(e) => return ToolResult::error(&call.call_id, "vision_describe", e),
+    };
+
+    // The cached backend is an `Arc`, so repeated calls reuse the loaded
+    // weights/engine instead of re-reading and hashing them.
+    let backend = match cached_backend_from_env() {
+        Ok(backend) => backend,
+        Err(e) => return ToolResult::error(&call.call_id, "vision_describe", e),
+    };
+
+    match backend.describe(&request) {
+        Ok(record) => record_to_tool_result(&record, &call.call_id, "vision_describe"),
+        Err(e) => ToolResult::error(&call.call_id, "vision_describe", e),
+    }
+}
+
 /// Dispatch a tool call to the appropriate handler.
 pub fn dispatch_tool(call: &ToolCall) -> ToolResult {
     match call.tool_name.as_str() {
@@ -369,6 +409,7 @@ pub fn dispatch_tool(call: &ToolCall) -> ToolResult {
         "shell_exec" => execute_shell_exec(call),
         "search" => execute_search(call),
         "code_interpreter" => execute_code_interpreter(call),
+        "vision_describe" => execute_vision_describe(call),
         other => ToolResult::error(&call.call_id, other, format!("Unknown tool: {}", other)),
     }
 }
@@ -562,7 +603,7 @@ mod tests {
     #[test]
     fn test_all_builtin_tools_created() {
         let tools = all_builtin_tools();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"web_fetch"));
         assert!(names.contains(&"math_eval"));
@@ -571,6 +612,7 @@ mod tests {
         assert!(names.contains(&"shell_exec"));
         assert!(names.contains(&"search"));
         assert!(names.contains(&"code_interpreter"));
+        assert!(names.contains(&"vision_describe"));
     }
 
     #[test]

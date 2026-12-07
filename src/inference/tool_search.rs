@@ -385,6 +385,10 @@ impl ToolRegistry {
     }
 
     /// Format selected tools as a system prompt fragment.
+    ///
+    /// The closing instruction documents the vocab-native
+    /// `<tool_call>{"name": ..., "arguments": ...}</tool_call>` form (never LFM
+    /// `<|tool_call_start|>...<|tool_call_end|>` markers).
     pub fn format_tools_prompt(&self, tools: &[SelectedTool]) -> String {
         let mut prompt = String::from("Available tools:\n\n");
 
@@ -410,13 +414,34 @@ impl ToolRegistry {
             prompt.push('\n');
         }
 
-        prompt.push_str("To call a tool, respond with: TOOL_CALL:<tool_name>(<json_arguments>)\n");
+        prompt.push_str(
+            "To call a tool, respond with: <tool_call>{\"name\": \"<tool_name>\", \"arguments\": <json_arguments>}</tool_call>\n",
+        );
         prompt
     }
 
     /// Parse a tool call from model output.
+    ///
+    /// Primary form is the vocab-native
+    /// `<tool_call>{"name": ..., "arguments": ...}</tool_call>` emitted by
+    /// `ChatTemplate::Agentic` and `format_tools_prompt`. The legacy
+    /// `TOOL_CALL:<name>(<json_arguments>)` form is also accepted, and the
+    /// LFM `<|tool_call_start|>[...]<|tool_call_end|>` form is tolerated as a
+    /// fallback for older model output only (it is never emitted in prompts).
     pub fn parse_tool_call(&self, output: &str) -> Option<ToolCall> {
-        // Try TOOL_CALL:name(args) format
+        // Vocab-native form: <tool_call>...</tool_call>.
+        if let Some(call) = self.parse_json_tool_call(output, "<tool_call>", "</tool_call>") {
+            return Some(call);
+        }
+
+        // Tolerated fallback for LFM-era output.
+        if let Some(call) =
+            self.parse_json_tool_call(output, "<|tool_call_start|>", "<|tool_call_end|>")
+        {
+            return Some(call);
+        }
+
+        // Legacy TOOL_CALL:name(args) format
         if let Some(start) = output.find("TOOL_CALL:") {
             let rest = &output[start + "TOOL_CALL:".len()..];
             if let Some(paren_pos) = rest.find('(') {
@@ -432,6 +457,48 @@ impl ToolRegistry {
             }
         }
         None
+    }
+
+    /// Parse a JSON tool call delimited by `start`/`end` markers, returning the
+    /// first call. Accepts either a single object or an array of objects.
+    fn parse_json_tool_call(
+        &self,
+        output: &str,
+        start_marker: &str,
+        end_marker: &str,
+    ) -> Option<ToolCall> {
+        let start = output.find(start_marker)? + start_marker.len();
+        let end = match output[start..].find(end_marker) {
+            Some(offset) => start + offset,
+            None => output.len(),
+        };
+        let json_text = output[start..end].trim();
+        if json_text.is_empty() {
+            return None;
+        }
+
+        let value: serde_json::Value = serde_json::from_str(json_text).ok()?;
+        let first = match value {
+            serde_json::Value::Array(mut calls) => calls.drain(..).next()?,
+            other => other,
+        };
+
+        let obj = first.as_object()?;
+        let name = obj.get("name")?.as_str()?.to_string();
+        if !self.tools.contains_key(&name) {
+            return None;
+        }
+
+        let arguments = obj
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        let arguments = match arguments {
+            serde_json::Value::String(s) => s,
+            other => serde_json::to_string(&other).ok()?,
+        };
+
+        Some(ToolCall::new(name, arguments))
     }
 
     /// Format a tool result for inclusion in the conversation.
@@ -452,6 +519,24 @@ impl ToolRegistry {
     /// List all registered tool names.
     pub fn tool_names(&self) -> Vec<&str> {
         self.tools.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// Return every registered tool as a [`SelectedTool`], ordered by name.
+    ///
+    /// Used by the cognitive pipeline, which advertises its full built-in
+    /// registry rather than keyword-searching a larger library.
+    pub fn all_selected(&self) -> Vec<SelectedTool> {
+        let mut tools: Vec<Tool> = self.tools.values().cloned().collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
+            .into_iter()
+            .enumerate()
+            .map(|(i, tool)| SelectedTool {
+                tool,
+                relevance_score: 1.0,
+                rank: i + 1,
+            })
+            .collect()
     }
 
     /// List all categories.
@@ -591,7 +676,33 @@ mod tests {
         let prompt = registry.format_tools_prompt(&tools);
         assert!(prompt.contains("calc"));
         assert!(prompt.contains("Calculator"));
-        assert!(prompt.contains("TOOL_CALL"));
+        assert!(prompt.contains("<tool_call>"));
+        assert!(prompt.contains("</tool_call>"));
+        assert!(!prompt.contains("<|tool_call_start|>"));
+    }
+
+    #[test]
+    fn test_parse_tool_call_special() {
+        let mut registry = ToolRegistry::default_registry();
+        registry.register(Tool::new("calculator", "Math"));
+
+        let output = r#"I'll calculate that. <tool_call>{"name": "calculator", "arguments": {"a": 1, "b": 2}}</tool_call>"#;
+        let call = registry.parse_tool_call(output).unwrap();
+        assert_eq!(call.tool_name, "calculator");
+        assert!(call.arguments.contains("\"a\""));
+        assert!(call.arguments.contains("\"b\""));
+    }
+
+    #[test]
+    fn test_parse_tool_call_lfm_fallback() {
+        let mut registry = ToolRegistry::default_registry();
+        registry.register(Tool::new("calculator", "Math"));
+
+        let output = r#"I'll calculate that. <|tool_call_start|>[{"name": "calculator", "arguments": {"a": 1, "b": 2}}]<|tool_call_end|>"#;
+        let call = registry.parse_tool_call(output).unwrap();
+        assert_eq!(call.tool_name, "calculator");
+        assert!(call.arguments.contains("\"a\""));
+        assert!(call.arguments.contains("\"b\""));
     }
 
     #[test]

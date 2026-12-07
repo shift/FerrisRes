@@ -133,8 +133,9 @@ enum Commands {
         tie_embeddings: bool,
         /// RiRoPE (arXiv 2611.37952): block size for native block-local
         /// position reindexing during training. The model learns the
-        /// reindexed phase geometry it will use at inference; must be set
-        /// before training starts. Fresh runs only.
+        /// reindexed phase geometry it will use at inference; it must be
+        /// present from the first step. Stored in the checkpoint and reused
+        /// on --resume; a repeated flag must match the stored spec.
         #[arg(long)]
         rirope_block_size: Option<usize>,
         /// Anchor stride for RiRoPE block-local reindexing; tiles blocks
@@ -144,7 +145,9 @@ enum Commands {
         /// Enable the native MTP module (DMTP, arXiv 2611.37561) with this
         /// auxiliary-loss weight. The head trains alongside the target model
         /// and must be present from the first step; it cannot be added to a
-        /// finished checkpoint. F32 precision only, fresh runs only.
+        /// checkpoint that never had it. Stored in the checkpoint and reused
+        /// on --resume; a repeated flag must match the stored weight.
+        /// F32 precision only.
         #[arg(long)]
         mtp_loss_weight: Option<f32>,
         /// Use the 3:1 hybrid arrangement: three constant-state linear
@@ -275,7 +278,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -320,6 +323,11 @@ enum Commands {
         /// Recent-token window for the penalties (0 = full history).
         #[arg(long, default_value_t = 0)]
         repetition_window: usize,
+        /// Stop sequences that end generation. Comma-separated or repeat the
+        /// flag. Defaults to `<done>`, the agentic-loop terminator; pass an
+        /// empty string to disable.
+        #[arg(long, value_delimiter = ',', default_value = "<done>")]
+        stop_sequences: Vec<String>,
         /// Named sampler preset, applied first: `greedy`, `creative` or
         /// `precise`. Individual flags above override it.
         #[arg(long)]
@@ -327,9 +335,9 @@ enum Commands {
         /// Seed for the sampling RNG. A fixed seed reproduces a run exactly.
         #[arg(long)]
         seed: Option<u64>,
-        /// Documented but not yet available: stop sequences, seeded sampling,
-        /// min-p, logit bias, grammar-constrained decoding. See
-        /// docs/inference-sampling.md.
+        /// Chat template applied to the prompt: `chatml`, `llama2`, `mistral`,
+        /// `alpaca` or `raw`. Seeded sampling and min-p/logit-bias/grammar
+        /// decoding are documented in docs/inference-sampling.md.
         #[arg(long)]
         template: Option<String>,
         #[arg(long)]
@@ -413,7 +421,7 @@ enum Commands {
         /// Path to Gemma 4 safetensors file.
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -503,7 +511,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -530,6 +538,11 @@ enum Commands {
         /// Path to persist concept memory.
         #[arg(long)]
         concepts_path: Option<String>,
+        /// Stop sequences that end generation. Comma-separated or repeat the
+        /// flag. Defaults to `<done>`, the agentic-loop terminator; pass an
+        /// empty string to disable.
+        #[arg(long, value_delimiter = ',', default_value = "<done>")]
+        stop_sequences: Vec<String>,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -710,6 +723,7 @@ async fn main() -> anyhow::Result<()> {
             frequency_penalty,
             presence_penalty,
             repetition_window,
+            stop_sequences,
             sampling_preset,
             seed,
             template,
@@ -767,6 +781,7 @@ async fn main() -> anyhow::Result<()> {
                 visits,
                 kv_sharing,
                 local_window,
+                stop_sequences,
             )
             .await
         }
@@ -836,6 +851,7 @@ async fn main() -> anyhow::Result<()> {
             armor,
             cognitive,
             concepts_path,
+            stop_sequences,
         } => {
             cmd_serve(
                 model_path,
@@ -848,6 +864,7 @@ async fn main() -> anyhow::Result<()> {
                 armor,
                 cognitive,
                 concepts_path,
+                stop_sequences,
             )
             .await
         }
@@ -1524,6 +1541,7 @@ async fn cmd_infer(
     visits: Option<usize>,
     kv_sharing: KvSharingArg,
     local_window: usize,
+    stop_sequences: Vec<String>,
 ) -> anyhow::Result<()> {
     info!(
         event = "initializing_inference_pipeline",
@@ -1590,45 +1608,58 @@ async fn cmd_infer(
             prompt.clone()
         };
 
-        // Tokenize — save the tokenizer for decoding later
-        let (tokens, decoder): (Vec<u32>, Box<dyn Fn(&[u32]) -> String>) =
-            if let Some(ref tok_path) = tokenizer_path {
-                match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
-                    std::path::Path::new(tok_path),
-                ) {
-                    Ok(hf_tok) => {
-                        info!(
-                            event = "tokenizer_loaded",
-                            vocab_size = hf_tok.vocab_size(),
-                            "Loaded HfTokenizer"
-                        );
-                        let enc = hf_tok.encode(&formatted_prompt);
-                        let dec = Box::new(move |ids: &[u32]| -> String { hf_tok.decode(ids) });
-                        (enc, dec)
-                    }
-                    Err(e) => {
-                        warn!(
-                            event = "tokenizer_fallback",
-                            "Failed to load tokenizer: {}", e
-                        );
-                        let tok = SimpleTokenizer::new();
-                        let enc = tok.encode(&formatted_prompt);
-                        let dec: Box<dyn Fn(&[u32]) -> String> =
-                            Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
-                        (enc, dec)
-                    }
+        // Tokenize — save the tokenizer for decoding later. Stop sequences are
+        // resolved to token ids here, while the tokenizer is still owned.
+        let (tokens, decoder, stop_token_sequences): (
+            Vec<u32>,
+            Box<dyn Fn(&[u32]) -> String>,
+            Vec<Vec<u32>>,
+        ) = if let Some(ref tok_path) = tokenizer_path {
+            match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
+                std::path::Path::new(tok_path),
+            ) {
+                Ok(hf_tok) => {
+                    info!(
+                        event = "tokenizer_loaded",
+                        vocab_size = hf_tok.vocab_size(),
+                        "Loaded HfTokenizer"
+                    );
+                    let enc = hf_tok.encode(&formatted_prompt);
+                    let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
+                    let dec = Box::new(move |ids: &[u32]| -> String { hf_tok.decode(ids) });
+                    (enc, dec, stops)
                 }
-            } else {
-                info!(
-                    event = "using_simple_tokenizer",
-                    "No --tokenizer provided, using SimpleTokenizer"
-                );
-                let tok = SimpleTokenizer::new();
-                let enc = tok.encode(&formatted_prompt);
-                let dec: Box<dyn Fn(&[u32]) -> String> =
-                    Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
-                (enc, dec)
-            };
+                Err(e) => {
+                    warn!(
+                        event = "tokenizer_fallback",
+                        "Failed to load tokenizer: {}", e
+                    );
+                    let tok = SimpleTokenizer::new();
+                    let enc = tok.encode(&formatted_prompt);
+                    let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+                    let dec: Box<dyn Fn(&[u32]) -> String> =
+                        Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
+                    (enc, dec, stops)
+                }
+            }
+        } else {
+            info!(
+                event = "using_simple_tokenizer",
+                "No --tokenizer provided, using SimpleTokenizer"
+            );
+            let tok = SimpleTokenizer::new();
+            let enc = tok.encode(&formatted_prompt);
+            let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+            let dec: Box<dyn Fn(&[u32]) -> String> =
+                Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
+            (enc, dec, stops)
+        };
+        info!(
+            event = "stop_sequences_resolved",
+            requested = stop_sequences.len(),
+            resolved = stop_token_sequences.len(),
+            "Resolved stop sequences to token ids"
+        );
 
         // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
         // loads is identified by its bytes; the fallback simple tokenizer by a
@@ -1734,6 +1765,7 @@ async fn cmd_infer(
                     None,
                     None,
                     None,
+                    &stop_token_sequences,
                 );
                 let output_text = decoder(&gen_tokens);
                 let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1783,6 +1815,7 @@ async fn cmd_infer(
                     None,
                     None,
                     Some(session),
+                    &stop_token_sequences,
                 );
                 let output_text = decoder(&gen_tokens);
                 let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1816,6 +1849,8 @@ async fn cmd_infer(
                 &sampling,
                 temperature as f32,
                 effective_visits,
+                &stop_sequences,
+                &stop_token_sequences,
             )?;
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -2044,6 +2079,8 @@ async fn cmd_infer(
                     &sampling,
                     temperature as f32,
                     effective_visits,
+                    &stop_sequences,
+                    &stop_token_sequences,
                 )?
             } else {
                 if visits.is_some() {
@@ -2061,6 +2098,7 @@ async fn cmd_infer(
                     gpu_accel.as_ref(),
                     gpu_dispatch.as_ref(),
                     prefix_session.as_mut(),
+                    &stop_token_sequences,
                 )
             };
 
@@ -2110,6 +2148,7 @@ async fn cmd_infer(
                 ..Default::default()
             },
             None,
+            &stop_token_sequences,
         );
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
@@ -2384,6 +2423,12 @@ async fn cmd_infer(
     };
 
     let logit_config = sampling.to_logit_config(temperature as f32)?;
+
+    // This GPU skeleton path tokenizes with SimpleTokenizer, so resolve the
+    // CLI stop strings against that same tokenizer before generation.
+    let stop_token_sequences =
+        resolve_stop_sequences_simple(&SimpleTokenizer::new(), &stop_sequences);
+
     let gen_config = ferrisres::inference::generator::GenerateConfig {
         temperature: logit_config.temperature,
         top_k: logit_config.top_k,
@@ -2392,6 +2437,16 @@ async fn cmd_infer(
         frequency_penalty: logit_config.frequency_penalty,
         presence_penalty: logit_config.presence_penalty,
         repetition_window: logit_config.repetition_window,
+        stop_sequences: if stop_sequences.is_empty() {
+            None
+        } else {
+            Some(stop_sequences.clone())
+        },
+        stop_token_sequences: if stop_token_sequences.is_empty() {
+            None
+        } else {
+            Some(stop_token_sequences.clone())
+        },
         seed: logit_config.seed,
         max_tokens,
         context_extension: yarn_scale.map(|scale| {
@@ -2419,6 +2474,8 @@ async fn cmd_infer(
                     frequency_penalty: gen_config.frequency_penalty,
                     presence_penalty: gen_config.presence_penalty,
                     repetition_window: gen_config.repetition_window,
+                    stop_sequences: gen_config.stop_sequences.clone(),
+                    stop_token_sequences: gen_config.stop_token_sequences.clone(),
                     max_tokens,
                     ..Default::default()
                 },
@@ -2682,7 +2739,11 @@ fn resolve_model_config(config_name: &str) -> anyhow::Result<gemma_mapper::Gemma
             info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config");
             Ok(Gemma4Config::qwen2_7b())
         }
-        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b", other),
+        "minicpm5-1b" => {
+            info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config");
+            Ok(Gemma4Config::minicpm5_1b())
+        }
+        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
     }
 }
 
@@ -2740,7 +2801,9 @@ async fn cmd_distill(
 
         "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config"); Gemma4Config::qwen2_7b() }
 
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b", other),
+        "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); Gemma4Config::minicpm5_1b() }
+
+        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
     };
 
     info!(
@@ -4234,6 +4297,7 @@ async fn cmd_serve(
     armor: bool,
     cognitive: bool,
     concepts_path: Option<String>,
+    stop_sequences: Vec<String>,
 ) -> anyhow::Result<()> {
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
@@ -4276,31 +4340,42 @@ async fn cmd_serve(
     };
 
     // Build tokenizer
-    let tokenizer: Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>> =
-        if let Some(ref tok_path) = tokenizer_path {
-            match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
-                std::path::Path::new(tok_path),
-            ) {
-                Ok(hf_tok) => {
-                    info!(
-                        event = "tokenizer_loaded",
-                        "Loaded HfTokenizer from {}", tok_path
-                    );
-                    Arc::new(move |text: &str| hf_tok.encode(text))
-                }
-                Err(e) => {
-                    warn!(
-                        event = "tokenizer_fallback",
-                        "Failed to load tokenizer: {}, using SimpleTokenizer", e
-                    );
-                    let tok = SimpleTokenizer::new();
-                    Arc::new(move |text: &str| tok.encode(text))
-                }
+    let (tokenizer, stop_token_sequences): (
+        Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>>,
+        Vec<Vec<u32>>,
+    ) = if let Some(ref tok_path) = tokenizer_path {
+        match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(std::path::Path::new(
+            tok_path,
+        )) {
+            Ok(hf_tok) => {
+                info!(
+                    event = "tokenizer_loaded",
+                    "Loaded HfTokenizer from {}", tok_path
+                );
+                let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
+                (Arc::new(move |text: &str| hf_tok.encode(text)), stops)
             }
-        } else {
-            let tok = SimpleTokenizer::new();
-            Arc::new(move |text: &str| tok.encode(text))
-        };
+            Err(e) => {
+                warn!(
+                    event = "tokenizer_fallback",
+                    "Failed to load tokenizer: {}, using SimpleTokenizer", e
+                );
+                let tok = SimpleTokenizer::new();
+                let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+                (Arc::new(move |text: &str| tok.encode(text)), stops)
+            }
+        }
+    } else {
+        let tok = SimpleTokenizer::new();
+        let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+        (Arc::new(move |text: &str| tok.encode(text)), stops)
+    };
+    info!(
+        event = "stop_sequences_resolved",
+        requested = stop_sequences.len(),
+        resolved = stop_token_sequences.len(),
+        "Resolved stop sequences to token ids"
+    );
 
     // Build cognitive pipeline if requested
     let _cognitive_pipeline = if cognitive {
@@ -4339,6 +4414,7 @@ async fn cmd_serve(
         tokenizer,
         loaded_model,
         _armor: armor,
+        stop_token_sequences,
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -4369,6 +4445,8 @@ struct FerrisResApiHandler {
     tokenizer: Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>>,
     loaded_model: Option<Gemma4Teacher>,
     _armor: bool,
+    /// Stop sequences resolved from `--stop-sequences` at startup.
+    stop_token_sequences: Vec<Vec<u32>>,
 }
 
 impl ferrisres::server::ApiHandler for FerrisResApiHandler {
@@ -4387,6 +4465,22 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
             .join("\n");
 
         let tokens = (self.tokenizer)(&prompt);
+
+        // Per-request `stop` overrides the server-wide `--stop-sequences`.
+        let request_stop_tokens: Vec<Vec<u32>> = req
+            .stop
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|stop| !stop.is_empty())
+            .map(|stop| (self.tokenizer)(stop))
+            .filter(|ids| !ids.is_empty())
+            .collect();
+        let stop_token_sequences = if req.stop.is_some() {
+            request_stop_tokens.as_slice()
+        } else {
+            self.stop_token_sequences.as_slice()
+        };
 
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference, with the request's sampling settings.
@@ -4414,7 +4508,14 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                 repetition_penalty = logit.repetition_penalty,
                 "sampling settings for this request"
             );
-            let gen_tokens = generate_cpu(model, &tokens, req.max_tokens.max(1), &logit, None);
+            let gen_tokens = generate_cpu(
+                model,
+                &tokens,
+                req.max_tokens.max(1),
+                &logit,
+                None,
+                stop_token_sequences,
+            );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -4472,6 +4573,21 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         let tokens = (self.tokenizer)(&req.prompt);
 
+        let request_stop_tokens: Vec<Vec<u32>> = req
+            .stop
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|stop| !stop.is_empty())
+            .map(|stop| (self.tokenizer)(stop))
+            .filter(|ids| !ids.is_empty())
+            .collect();
+        let stop_token_sequences = if req.stop.is_some() {
+            request_stop_tokens.as_slice()
+        } else {
+            self.stop_token_sequences.as_slice()
+        };
+
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference
             let gen_tokens = generate_cpu(
@@ -4483,6 +4599,7 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                     ..Default::default()
                 },
                 None,
+                stop_token_sequences,
             );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
@@ -4551,6 +4668,7 @@ fn generate_cpu(
     max_new_tokens: usize,
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
+    stop_token_sequences: &[Vec<u32>],
 ) -> Vec<u32> {
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
     processor.record_prompt(prompt_tokens);
@@ -4558,16 +4676,38 @@ fn generate_cpu(
     let prompt_len = prompt_tokens.len();
     let vs = model.model().config.vocab_size;
 
-    for step in 0..max_new_tokens {
-        // Run full forward pass on all tokens so far
-        let logits = model.forward(&all_tokens);
+    // Incremental decode for architectures that support it: prefill the prompt
+    // once, then feed one token per step instead of recomputing the prefix.
+    let mut kv_cache = if model.supports_kv_cache() {
+        Some(model.new_kv_cache(prompt_len + max_new_tokens + 16))
+    } else {
+        None
+    };
+    let mut next_input: Vec<u32> = prompt_tokens.to_vec();
+    let gen_start = std::time::Instant::now();
+    let mut prefill_secs = 0.0f64;
 
-        // Take logits for the last token position
-        let last_offset = (all_tokens.len() - 1) * vs;
-        let last_logits = &logits[last_offset..last_offset + vs];
+    for step in 0..max_new_tokens {
+        let last_logits: Vec<f32> = if let Some(ref mut cache) = kv_cache {
+            let out = model.forward_cached(&next_input, cache);
+            next_input = Vec::new();
+            if step == 0 {
+                prefill_secs = gen_start.elapsed().as_secs_f64();
+            }
+            out
+        } else {
+            // Fallback: rerun the full prefix (Gemma sandwich/PLE/shared-KV).
+            let logits = model.forward(&all_tokens);
+            let last_offset = (all_tokens.len() - 1) * vs;
+            logits[last_offset..last_offset + vs].to_vec()
+        };
+
+        if step == 0 && prefill_secs == 0.0 {
+            prefill_secs = gen_start.elapsed().as_secs_f64();
+        }
 
         // Diagnostic: dump top-5 logits on first 3 steps
-        if step <= 2 {
+        if step <= 2 && ferrisres::model::gemma_mapper::infer_diag_enabled() {
             let mut indexed: Vec<(usize, f32)> = last_logits
                 .iter()
                 .enumerate()
@@ -4608,6 +4748,20 @@ fn generate_cpu(
         }
 
         all_tokens.push(next_token);
+        if kv_cache.is_some() {
+            next_input = vec![next_token];
+        }
+
+        if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
+            &all_tokens[prompt_len..],
+            stop_token_sequences,
+        ) {
+            info!(event = "cpu_gen_stop", step = step, "Hit stop sequence");
+            // Strip the matched stop tokens so the decoded text does not
+            // contain the user-facing stop string (e.g. `<done>`).
+            all_tokens.truncate(all_tokens.len() - stop_len);
+            break;
+        }
 
         // Log the chosen token
         if step <= 5 || step % 10 == 0 {
@@ -4629,6 +4783,19 @@ fn generate_cpu(
         }
     }
 
+    let total_secs = gen_start.elapsed().as_secs_f64();
+    let decode_secs = (total_secs - prefill_secs).max(1e-9);
+    let generated = all_tokens.len() - prompt_len;
+    info!(
+        event = "cpu_gen_perf",
+        prompt_len,
+        generated,
+        prefill_ms = (prefill_secs * 1000.0) as u64,
+        decode_ms = (decode_secs * 1000.0) as u64,
+        prompt_tok_s = prompt_len as f64 / prefill_secs.max(1e-9),
+        decode_tok_s = generated as f64 / decode_secs,
+        "CPU generation performance"
+    );
     info!(
         event = "cpu_gen_done",
         prompt_len = prompt_len,
@@ -4668,6 +4835,40 @@ fn resolve_visits(requested: Option<usize>, checkpoint_visits: usize) -> anyhow:
     }
 }
 
+/// Resolve stop strings to token ids for a HuggingFace tokenizer.
+///
+/// Single special tokens (`<done>`, `</tool_call>`, `<eos>`) hit the
+/// special-token map and become a one-id sequence. Anything else falls back to
+/// BPE/byte encoding, so a multi-token stop is still matched on the generated
+/// token tail without decoding output every step.
+fn resolve_stop_sequences_hf(tokenizer: &HfTokenizer, stops: &[String]) -> Vec<Vec<u32>> {
+    stops
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .filter_map(|stop| match tokenizer.token_id(stop) {
+            Some(id) => Some(vec![id]),
+            None => {
+                let ids = tokenizer.encode_stop_sequence(stop);
+                if ids.is_empty() {
+                    None
+                } else {
+                    Some(ids)
+                }
+            }
+        })
+        .collect()
+}
+
+/// Resolve stop strings with the byte-level fallback tokenizer.
+fn resolve_stop_sequences_simple(tokenizer: &SimpleTokenizer, stops: &[String]) -> Vec<Vec<u32>> {
+    stops
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .map(|stop| tokenizer.encode(stop))
+        .filter(|ids| !ids.is_empty())
+        .collect()
+}
+
 /// Decode a trained-shape model with `CpuTokenGenerator`.
 ///
 /// This is the CPU generator that runs the block stack `visits` times per
@@ -4680,6 +4881,8 @@ fn generate_cpu_generator(
     sampling: &SamplingArgs,
     temperature: f32,
     visits: usize,
+    stop_sequences: &[String],
+    stop_token_sequences: &[Vec<u32>],
 ) -> anyhow::Result<Vec<u32>> {
     use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
 
@@ -4698,6 +4901,12 @@ fn generate_cpu_generator(
         max_tokens: max_new_tokens,
         max_kv_len,
         visits,
+        stop_sequences: if stop_sequences.is_empty() {
+            None
+        } else {
+            Some(stop_sequences.to_vec())
+        },
+        stop_token_sequences: Some(stop_token_sequences.to_vec()),
         ..Default::default()
     };
     info!(
@@ -4734,6 +4943,7 @@ fn generate_student(
     gpu: Option<&ferrisres::model::gpu_forward::GpuMatmulAccelerator>,
     _dispatch: Option<&ferrisres::device::DispatchPlan>,
     prefix_cache: Option<&mut ferrisres::inference::prefix_cache_wiring::PrefixSession>,
+    stop_token_sequences: &[Vec<u32>],
 ) -> Vec<u32> {
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
     let vs = model.vocab_size;
@@ -4820,6 +5030,13 @@ fn generate_student(
     // Sample first token from prefill
     let first_token = sample_token(last_logits, temperature);
     all_tokens.push(first_token);
+    if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
+        &all_tokens[prompt_tokens.len()..],
+        stop_token_sequences,
+    ) {
+        all_tokens.truncate(all_tokens.len() - stop_len);
+        return all_tokens[prompt_tokens.len()..].to_vec();
+    }
 
     // Pre-build GPU weight cache and upload to VRAM
     let weight_cache =
@@ -4939,6 +5156,17 @@ fn generate_student(
                 info!(event = "student_gen_eos", step, "Hit EOS token");
                 break;
             }
+        }
+
+        if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
+            &all_tokens[prompt_tokens.len()..],
+            stop_token_sequences,
+        ) {
+            info!(event = "student_gen_stop", step, "Hit stop sequence");
+            // Strip the matched stop tokens so the decoded text does not
+            // contain the user-facing stop string (e.g. `<done>`).
+            all_tokens.truncate(all_tokens.len() - stop_len);
+            break;
         }
     }
 

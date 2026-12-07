@@ -49,6 +49,7 @@ dx12 = ["wgpu/dx12"]
 webgpu = ["wgpu/webgpu"]
 integrated_gpu_profile = []
 high_end_profile = []
+vision-cactus = []
 
 [build-dependencies]
 naga = "29"

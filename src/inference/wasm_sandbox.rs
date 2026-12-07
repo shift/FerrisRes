@@ -270,7 +270,7 @@ pub fn create_wasm_parse_tool() -> Tool {
     Tool::new("wasm_parse", "Validates code using a sandboxed WASM parser (tree-sitter). Sub-millisecond, zero-trust execution.")
         .with_parameters(r#"{"code": "string, the code to validate", "lang": "string: rust, python, typescript, c, go, java"}"#)
         .with_category("development")
-        .with_example(r#"TOOL_CALL:wasm_parse({"code": "fn main() { let x = 1; }", "lang": "rust"})"#)
+        .with_example(r#"<tool_call>{"name": "wasm_parse", "arguments": {"code": "fn main() { let x = 1; }", "lang": "rust"}}</tool_call>"#)
 }
 
 /// Create the wasm_exec tool definition (general-purpose WASM execution).
@@ -281,7 +281,7 @@ pub fn create_wasm_exec_tool() -> Tool {
     )
     .with_parameters(r#"{"module": "string, module name", "input": "string, input data"}"#)
     .with_category("system")
-    .with_example(r#"TOOL_CALL:wasm_exec({"module": "math_eval", "input": "2+2"})"#)
+    .with_example(r#"<tool_call>{"name": "wasm_exec", "arguments": {"module": "math_eval", "input": "2+2"}}</tool_call>"#)
 }
 
 /// Create all WASM tool definitions.

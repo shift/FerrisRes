@@ -93,6 +93,12 @@ fn kernel(
     }
 }
 
+/// `FERRISRES_SCALAR_FALLBACK=1` forces the pre-optimisation kernels so the
+/// old path stays available (and bit-identical) for debugging and A/B runs.
+fn scalar_fallback() -> bool {
+    std::env::var_os("FERRISRES_SCALAR_FALLBACK").is_some_and(|v| v != "0")
+}
+
 fn groups(n: u32, size: u32) -> u32 {
     if n == 0 {
         0
@@ -610,6 +616,188 @@ fn allowed(s: u32, t: u32) -> bool {
 }
 "#;
 
+// Subgroup-optimised forward attention.
+//
+// The scalar kernel below makes two full passes over every causal row: the
+// first finds the row maximum/normaliser, the second recomputes every QK dot to
+// weight V. This variant keeps a single online-softmax pass (the standard flash
+// update), so each QK dot is computed once, and replaces the 6-barrier
+// shared-memory tree reduction with `subgroupMax`/`subgroupAdd` plus one
+// workgroup array of per-subgroup results. The reduction is size-agnostic: it
+// uses the `num_subgroups` built-in, so wave32 NVIDIA / Intel and wave64 AMD
+// all work without a hard-coded lane count. Naga 29 implements the built-ins
+// but rejects the standard `enable subgroups;` directive ("not yet supported",
+// issue #5555), so the shader omits the directive and relies on the built-ins
+// alone.
+//
+// `head_dim` is covered in 64-wide chunks by four register accumulators, which
+// is the same bound as the scalar kernel's 256-slot accumulator. Selected only
+// when the device exposes `SUBGROUP`; `FERRISRES_SCALAR_FALLBACK=1` forces the
+// old kernel.
+const ATTENTION_FWD_SUBGROUP: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+
+const WG: u32 = 64u;
+
+var<workgroup> tile: array<f32, WG>;
+var<workgroup> red: array<f32, WG>;
+var<workgroup> qs: array<f32, 256>;
+
+fn reduce_max(x: f32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 {
+    let local = subgroupMax(x);
+    if (sg_lane == 0u) { red[sg_id] = local; }
+    workgroupBarrier();
+    var m = red[0];
+    for (var i = 1u; i < n_sg; i = i + 1u) { m = max(m, red[i]); }
+    workgroupBarrier();
+    return m;
+}
+
+fn reduce_sum(x: f32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 {
+    let local = subgroupAdd(x);
+    if (sg_lane == 0u) { red[sg_id] = local; }
+    workgroupBarrier();
+    var s = red[0];
+    for (var i = 1u; i < n_sg; i = i + 1u) { s = s + red[i]; }
+    workgroupBarrier();
+    return s;
+}
+
+fn allowed(s: u32, t: u32) -> bool {
+    if (s > t) { return false; }
+    if (p.block_size > 0u) { return (s / p.block_size) == (t / p.block_size); }
+    return true;
+}
+
+@compute @workgroup_size(WG, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_id) sg_id: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(num_subgroups) n_sg: u32,
+) {
+    let t = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
+    if (t >= p.seq || h >= p.heads) { return; }
+    let dim = p.head_dim;
+    let base = (t * p.heads + h) * p.head_dim;
+    let chunks = (dim + 63u) / 64u;
+
+    // Q is constant for the whole workgroup; read it once instead of once per
+    // key tile per lane.
+    for (var d = lane; d < dim; d = d + WG) { qs[d] = q[base + d]; }
+    workgroupBarrier();
+
+    var m_run = -1.0e30;
+    var s_run = 0.0;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
+
+    var k0 = 0u;
+    if (p.block_size > 0u) { k0 = (t / p.block_size) * p.block_size; }
+    loop {
+        if (k0 > t) { break; }
+        let s = k0 + lane;
+        var score = -1.0e30;
+        if (allowed(s, t)) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var acc = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) { acc = acc + qs[d] * k[kb + d]; }
+            score = acc * p.scale;
+        }
+
+        let mt = reduce_max(score, sg_id, sg_lane, n_sg);
+        var e = 0.0;
+        if (allowed(s, t)) { e = exp(score - mt); }
+        let st = reduce_sum(e, sg_id, sg_lane, n_sg);
+
+        let nm = max(m_run, mt);
+        let corr = exp(m_run - nm);
+        let tile_corr = exp(mt - nm);
+        s_run = s_run * corr + st * tile_corr;
+        m_run = nm;
+
+        tile[lane] = e * tile_corr;
+        workgroupBarrier();
+
+        // Weighted V accumulation. `corr` rescales the running accumulators
+        // once per tile; the keys inside a tile are visited in ascending order.
+        if (chunks > 0u) {
+            var a = 0.0;
+            if (lane < dim) {
+                for (var j = 0u; j < WG; j = j + 1u) {
+                    let key = k0 + j;
+                    if (allowed(key, t)) {
+                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + lane];
+                    }
+                }
+            }
+            acc0 = acc0 * corr + a;
+        }
+        if (chunks > 1u) {
+            let d0 = lane + 64u;
+            var a = 0.0;
+            if (d0 < dim) {
+                for (var j = 0u; j < WG; j = j + 1u) {
+                    let key = k0 + j;
+                    if (allowed(key, t)) {
+                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                    }
+                }
+            }
+            acc1 = acc1 * corr + a;
+        }
+        if (chunks > 2u) {
+            let d0 = lane + 128u;
+            var a = 0.0;
+            if (d0 < dim) {
+                for (var j = 0u; j < WG; j = j + 1u) {
+                    let key = k0 + j;
+                    if (allowed(key, t)) {
+                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                    }
+                }
+            }
+            acc2 = acc2 * corr + a;
+        }
+        if (chunks > 3u) {
+            let d0 = lane + 192u;
+            var a = 0.0;
+            if (d0 < dim) {
+                for (var j = 0u; j < WG; j = j + 1u) {
+                    let key = k0 + j;
+                    if (allowed(key, t)) {
+                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                    }
+                }
+            }
+            acc3 = acc3 * corr + a;
+        }
+        workgroupBarrier();
+        k0 = k0 + WG;
+    }
+
+    let inv = 1.0 / s_run;
+    var d = lane;
+    if (d < dim) { out[base + d] = acc0 * inv; }
+    d = lane + 64u;
+    if (d < dim) { out[base + d] = acc1 * inv; }
+    d = lane + 128u;
+    if (d < dim) { out[base + d] = acc2 * inv; }
+    d = lane + 192u;
+    if (d < dim) { out[base + d] = acc3 * inv; }
+}
+"#;
+
 // The backward pass recomputes the row instead of reading a stored score
 // matrix: same tile structure as the forward kernel, and it still writes the
 // probabilities and d(score) the dk/dv kernel transposes over.
@@ -742,6 +930,161 @@ fn allowed(s: u32, t: u32) -> bool {
     if (s > t) { return false; }
     if (p.block_size > 0u) { return (s / p.block_size) == (t / p.block_size); }
     return true;
+}
+"#;
+
+// Subgroup-optimised backward-A.
+//
+// Same two roles as the scalar kernel (row softmax/probabilities and dq), but:
+//  * the row max/normaliser and the `weighted` reduction use subgroup
+//    reductions instead of a 6-barrier shared-memory tree;
+//  * the first pass stores the scaled QK score into `probs` instead of throwing
+//    it away, so the second pass reads one float per key instead of re-reading
+//    the full Q and K rows and recomputing the dot (the buffer is scratch and
+//    is overwritten with the probabilities in pass 2 before `bwd_b` reads it);
+//  * the final dq read waits on a workgroup barrier, not a storage barrier: the
+//    `ds` row is written and consumed by this same workgroup.
+const ATTENTION_BWD_A_SUBGROUP: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dq: array<f32>;
+@group(0) @binding(5) var<storage, read_write> probs: array<f32>;
+@group(0) @binding(6) var<storage, read_write> ds: array<f32>;
+@group(0) @binding(7) var<uniform> p: P;
+
+const WG: u32 = 64u;
+
+var<workgroup> red: array<f32, WG>;
+var<workgroup> qs: array<f32, 256>;
+var<workgroup> douts: array<f32, 256>;
+
+fn reduce_max(x: f32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 {
+    let local = subgroupMax(x);
+    if (sg_lane == 0u) { red[sg_id] = local; }
+    workgroupBarrier();
+    var m = red[0];
+    for (var i = 1u; i < n_sg; i = i + 1u) { m = max(m, red[i]); }
+    workgroupBarrier();
+    return m;
+}
+
+fn reduce_sum(x: f32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 {
+    let local = subgroupAdd(x);
+    if (sg_lane == 0u) { red[sg_id] = local; }
+    workgroupBarrier();
+    var s = red[0];
+    for (var i = 1u; i < n_sg; i = i + 1u) { s = s + red[i]; }
+    workgroupBarrier();
+    return s;
+}
+
+fn allowed(s: u32, t: u32) -> bool {
+    if (s > t) { return false; }
+    if (p.block_size > 0u) { return (s / p.block_size) == (t / p.block_size); }
+    return true;
+}
+
+@compute @workgroup_size(WG, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_id) sg_id: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(num_subgroups) n_sg: u32,
+) {
+    let t = wid.x;
+    let h = wid.y;
+    let lane = lid.x;
+    if (t >= p.seq || h >= p.heads) { return; }
+    let dim = p.head_dim;
+    let base = (t * p.heads + h) * p.head_dim;
+    let row = (h * p.seq + t) * p.seq;
+
+    // Q and dout are constant for the whole workgroup; stage them once so the
+    // per-tile loops read shared memory instead of the full rows from global.
+    for (var d = lane; d < dim; d = d + WG) {
+        qs[d] = q[base + d];
+        douts[d] = dout[base + d];
+    }
+    workgroupBarrier();
+
+    // Pass 1: running max / normaliser; keep the scaled score in prob's slot.
+    var k0 = 0u;
+    if (p.block_size > 0u) { k0 = (t / p.block_size) * p.block_size; }
+    var m_run = -1.0e30;
+    var s_run = 0.0;
+    loop {
+        if (k0 > t) { break; }
+        let s = k0 + lane;
+        var score = -1.0e30;
+        if (allowed(s, t)) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var acc = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) { acc = acc + qs[d] * k[kb + d]; }
+            score = acc * p.scale;
+            probs[row + s] = score;
+        }
+        let mt = reduce_max(score, sg_id, sg_lane, n_sg);
+        var e = 0.0;
+        if (allowed(s, t)) { e = exp(score - mt); }
+        let st = reduce_sum(e, sg_id, sg_lane, n_sg);
+        let nm = max(m_run, mt);
+        s_run = s_run * exp(m_run - nm) + st * exp(mt - nm);
+        m_run = nm;
+        k0 = k0 + WG;
+    }
+    let inv = 1.0 / s_run;
+
+    // Pass 2: probability and dp from the retained score; weighted reduction.
+    var weighted_run = 0.0;
+    var j0 = 0u;
+    if (p.block_size > 0u) { j0 = (t / p.block_size) * p.block_size; }
+    loop {
+        if (j0 > t) { break; }
+        let s = j0 + lane;
+        if (allowed(s, t)) {
+            let kb = (s * p.heads + h) * p.head_dim;
+            var dp = 0.0;
+            for (var d = 0u; d < dim; d = d + 1u) {
+                dp = dp + douts[d] * v[kb + d];
+            }
+            let pv = exp(probs[row + s] - m_run) * inv;
+            probs[row + s] = pv;
+            ds[row + s] = dp;
+            weighted_run = weighted_run + pv * dp;
+        }
+        j0 = j0 + WG;
+    }
+    let w = reduce_sum(weighted_run, sg_id, sg_lane, n_sg);
+
+    // ds[s] = p[s] * (dp[s] - weighted).
+    var s0 = 0u;
+    if (p.block_size > 0u) { s0 = (t / p.block_size) * p.block_size; }
+    loop {
+        if (s0 > t) { break; }
+        let s = s0 + lane;
+        if (allowed(s, t)) {
+            ds[row + s] = probs[row + s] * (ds[row + s] - w);
+        }
+        s0 = s0 + WG;
+    }
+    // ds is written by every lane and then read by all lanes in the dq loop,
+    // so this must be a storage barrier, not a workgroup barrier.
+    storageBarrier();
+
+    for (var d0 = lane; d0 < dim; d0 = d0 + WG) {
+        var acc = 0.0;
+        for (var s = 0u; s <= t; s = s + 1u) {
+            if (allowed(s, t)) {
+                let kb = (s * p.heads + h) * p.head_dim;
+                acc = acc + ds[row + s] * p.scale * k[kb + d0];
+            }
+        }
+        dq[base + d0] = dq[base + d0] + acc;
+    }
 }
 "#;
 
@@ -1238,7 +1581,11 @@ impl TrainOps {
             attention_fwd: kernel(
                 d,
                 "attention_fwd",
-                ATTENTION_FWD,
+                if d.features().contains(wgpu::Features::SUBGROUP) && !scalar_fallback() {
+                    ATTENTION_FWD_SUBGROUP
+                } else {
+                    ATTENTION_FWD
+                },
                 "main",
                 &[true, true, true, false],
                 true,
@@ -1246,7 +1593,11 @@ impl TrainOps {
             attention_bwd_a: kernel(
                 d,
                 "attention_bwd_a",
-                ATTENTION_BWD_A,
+                if d.features().contains(wgpu::Features::SUBGROUP) && !scalar_fallback() {
+                    ATTENTION_BWD_A_SUBGROUP
+                } else {
+                    ATTENTION_BWD_A
+                },
                 "main",
                 &[true, true, true, true, false, false, false],
                 true,
