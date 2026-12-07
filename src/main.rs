@@ -355,6 +355,16 @@ enum Commands {
         /// decoding are documented in docs/inference-sampling.md.
         #[arg(long)]
         template: Option<String>,
+        /// Tool definitions as inline JSON or a path to a JSON file. When set,
+        /// the prompt is rendered with the `agentic` template and tools are
+        /// sorted into their canonical order, so a shared leading tool prefix
+        /// can be reused from `--prefix-cache`.
+        #[arg(long)]
+        tools: Option<String>,
+        /// System prompt for the `--tools` agentic template. Ignored when
+        /// `--tools` is absent.
+        #[arg(long)]
+        system_prompt: Option<String>,
         #[arg(long)]
         yarn_scale: Option<f32>,
         #[arg(long)]
@@ -807,6 +817,8 @@ async fn main() -> anyhow::Result<()> {
             sampling_preset,
             seed,
             template,
+            tools,
+            system_prompt,
             yarn_scale,
             image,
             armor,
@@ -846,6 +858,8 @@ async fn main() -> anyhow::Result<()> {
                     seed,
                 },
                 template,
+                tools,
+                system_prompt,
                 yarn_scale,
                 image,
                 armor,
@@ -1668,6 +1682,8 @@ async fn cmd_infer(
     temperature: f64,
     sampling: SamplingArgs,
     template: Option<String>,
+    tools: Option<String>,
+    system_prompt: Option<String>,
     yarn_scale: Option<f32>,
     image: Option<String>,
     armor: bool,
@@ -1723,8 +1739,49 @@ async fn cmd_infer(
 
         let model_path = std::path::Path::new(path);
 
+        // Optional canonical tool list for the agentic template. Parsed before
+        // tokenisation so the rendered text and the tool-prefix cache agree on
+        // the exact bytes.
+        let tool_request = tools.as_deref().map(parse_tools_arg).transpose()?;
+        let canonical_tool_defs = tool_request
+            .as_ref()
+            .map(ferrisres::inference::tool_prefix_cache::canonical_tools);
+        let tool_system = if canonical_tool_defs.is_some() {
+            system_prompt.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let effective_template = if canonical_tool_defs.is_some() {
+            "agentic".to_string()
+        } else {
+            template.clone().unwrap_or_default()
+        };
+
         // Tokenize
-        let formatted_prompt = if let Some(ref template_name) = template {
+        let formatted_prompt = if let Some(defs) = canonical_tool_defs.as_ref() {
+            let mut messages = Vec::new();
+            if let Some(system) = tool_system {
+                messages.push(ferrisres::training::Message::new("system", system));
+            }
+            messages.push(ferrisres::training::Message::new("user", prompt.clone()));
+            let example = ferrisres::training::TrainingExample::Chat {
+                messages,
+                tools: Some(serde_json::Value::Array(defs.clone())),
+                reasoning: None,
+                source: None,
+                licence: None,
+                redacted: None,
+            };
+            let rendered = example.render(ferrisres::training::ChatTemplate::Agentic);
+            info!(
+                event = "applied_template",
+                template = "agentic",
+                tools = defs.len(),
+                prompt_chars = rendered.len(),
+                "Rendered the canonical agentic tool prompt"
+            );
+            rendered
+        } else if let Some(ref template_name) = template {
             match ferrisres::TemplateFormat::from_name(template_name) {
                 Some(fmt) => {
                     let registry = ferrisres::PromptTemplateRegistry::new(fmt);
@@ -1752,10 +1809,11 @@ async fn cmd_infer(
 
         // Tokenize — save the tokenizer for decoding later. Stop sequences are
         // resolved to token ids here, while the tokenizer is still owned.
-        let (tokens, decoder, stop_token_sequences): (
+        let (tokens, decoder, stop_token_sequences, encode_text): (
             Vec<u32>,
             Box<dyn Fn(&[u32]) -> String>,
             Vec<Vec<u32>>,
+            Box<dyn Fn(&str) -> Vec<u32>>,
         ) = if let Some(ref tok_path) = tokenizer_path {
             match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
                 std::path::Path::new(tok_path),
@@ -1768,8 +1826,12 @@ async fn cmd_infer(
                     );
                     let enc = hf_tok.encode(&formatted_prompt);
                     let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
-                    let dec = Box::new(move |ids: &[u32]| -> String { hf_tok.decode(ids) });
-                    (enc, dec, stops)
+                    let hf_tok = Arc::new(hf_tok);
+                    let dec_tok = Arc::clone(&hf_tok);
+                    let enc_tok = Arc::clone(&hf_tok);
+                    let dec = Box::new(move |ids: &[u32]| -> String { dec_tok.decode(ids) });
+                    let encode = Box::new(move |text: &str| -> Vec<u32> { enc_tok.encode(text) });
+                    (enc, dec, stops, encode)
                 }
                 Err(e) => {
                     warn!(
@@ -1781,7 +1843,9 @@ async fn cmd_infer(
                     let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
                     let dec: Box<dyn Fn(&[u32]) -> String> =
                         Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
-                    (enc, dec, stops)
+                    let encode: Box<dyn Fn(&str) -> Vec<u32>> =
+                        Box::new(|text: &str| SimpleTokenizer::new().encode(text));
+                    (enc, dec, stops, encode)
                 }
             }
         } else {
@@ -1794,7 +1858,9 @@ async fn cmd_infer(
             let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
             let dec: Box<dyn Fn(&[u32]) -> String> =
                 Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
-            (enc, dec, stops)
+            let encode: Box<dyn Fn(&str) -> Vec<u32>> =
+                Box::new(|text: &str| SimpleTokenizer::new().encode(text));
+            (enc, dec, stops, encode)
         };
         info!(
             event = "stop_sequences_resolved",
@@ -1818,12 +1884,7 @@ async fn cmd_infer(
             // what generation may append; fold both into the cache identity so
             // a changed renderer or stop set is a miss, not a stale hit.
             let stops = stop_sequences.join("\u{1f}");
-            format!(
-                "{}\0template={}\0stops={}",
-                base,
-                template.as_deref().unwrap_or(""),
-                stops
-            )
+            format!("{}\0template={}\0stops={}", base, effective_template, stops)
         };
 
         // Build the opt-in prefix cache for one artefact. Off unless
@@ -2302,11 +2363,12 @@ async fn cmd_infer(
                             anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
                         })?;
                 Some(
-                    ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession::open(
+                    ferrisres::inference::tool_prefix_cache::ToolPrefixSession::open(
                         std::path::Path::new(dir),
                         cache_budget_bytes,
                         fingerprint,
                         tokenizer_version.clone(),
+                        effective_template.clone(),
                         ferrisres::inference::prefix_cache_wiring::principal_from_env(),
                     )
                     .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
@@ -2334,6 +2396,9 @@ async fn cmd_infer(
             None,
             &stop_token_sequences,
             gemma_prefix_session.as_mut(),
+            tool_system,
+            canonical_tool_defs.as_deref(),
+            &*encode_text,
         );
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
@@ -4614,11 +4679,12 @@ async fn cmd_serve(
                             anyhow::anyhow!("prefix cache: cannot fingerprint the model: {}", e)
                         })?;
                 Some(
-                    ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession::open(
+                    ferrisres::inference::tool_prefix_cache::ToolPrefixSession::open(
                         std::path::Path::new(dir),
                         cache_budget_bytes,
                         fingerprint,
                         tokenizer_version,
+                        chat_template.as_str().to_string(),
                         ferrisres::inference::prefix_cache_wiring::principal_from_env(),
                     )
                     .map_err(|e| anyhow::anyhow!("prefix cache: cannot open {}: {}", dir, e))?,
@@ -4723,7 +4789,7 @@ struct FerrisResApiHandler {
     chat_template: ChatTemplate,
     /// Opt-in GGUF teacher prefix KV cache. The server already serialises
     /// generation behind this handler's mutex, so the session lives here.
-    prefix_cache: Option<ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
+    prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
 }
 
 impl FerrisResApiHandler {
@@ -4781,6 +4847,8 @@ impl FerrisResApiHandler {
         };
         let tokens = self.tokenizer.encode(prompt);
         let eos = self.tokenizer.eos_id();
+        let enc_tokenizer = self.tokenizer.clone();
+        let encode_text = move |text: &str| enc_tokenizer.encode(text);
         let gen_tokens = generate_cpu_streaming(
             model,
             &tokens,
@@ -4789,6 +4857,9 @@ impl FerrisResApiHandler {
             eos,
             stop_token_sequences,
             self.prefix_cache.as_mut(),
+            None,
+            None,
+            &encode_text,
             &mut on_token,
         );
         let text = self.tokenizer.decode(&gen_tokens);
@@ -4990,6 +5061,24 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
     }
 }
 
+/// Parse `--tools`: inline JSON or a path to a JSON file. Accepts an array of
+/// tool definitions or a single definition object.
+fn parse_tools_arg(arg: &str) -> anyhow::Result<serde_json::Value> {
+    let trimmed = arg.trim();
+    let text = if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        std::fs::read_to_string(trimmed)
+            .map_err(|e| anyhow::anyhow!("--tools: cannot read {}: {}", trimmed, e))?
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("--tools: invalid JSON: {}", e))?;
+    if !value.is_array() && !value.is_object() {
+        anyhow::bail!("--tools must be a JSON array or object");
+    }
+    Ok(value)
+}
+
 /// Autoregressive generation on CPU using a loaded MappedGemma4Model.
 ///
 /// Runs the model's `forward()` in a loop, sampling one token at a time.
@@ -5001,7 +5090,10 @@ fn generate_cpu(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
-    prefix_cache: Option<&mut ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
+    mut prefix_cache: Option<&mut ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
+    tool_system: Option<&str>,
+    tool_defs: Option<&[serde_json::Value]>,
+    encode_text: &dyn Fn(&str) -> Vec<u32>,
 ) -> Vec<u32> {
     generate_cpu_streaming(
         model,
@@ -5011,6 +5103,9 @@ fn generate_cpu(
         eos_token_id,
         stop_token_sequences,
         prefix_cache,
+        tool_system,
+        tool_defs,
+        encode_text,
         &mut |_| {},
     )
 }
@@ -5027,7 +5122,10 @@ fn generate_cpu_streaming(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
-    mut prefix_cache: Option<&mut ferrisres::inference::gemma_prefix_cache::GemmaPrefixSession>,
+    mut prefix_cache: Option<&mut ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
+    tool_system: Option<&str>,
+    tool_defs: Option<&[serde_json::Value]>,
+    encode_text: &dyn Fn(&str) -> Vec<u32>,
     on_token: &mut dyn FnMut(&[u32]),
 ) -> Vec<u32> {
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
@@ -5054,17 +5152,31 @@ fn generate_cpu_streaming(
         let last_logits: Vec<f32> = if let Some(ref mut cache) = kv_cache {
             if step == 0 {
                 if let Some(session) = prefix_cache.as_deref_mut() {
-                    let out = session.prefill(model, prompt_tokens, kv_capacity);
+                    let tool_value = tool_defs.map(|defs| serde_json::Value::Array(defs.to_vec()));
+                    let out = session.prefill(
+                        model,
+                        prompt_tokens,
+                        kv_capacity,
+                        tool_system,
+                        tool_value.as_ref(),
+                        encode_text,
+                    );
                     info!(
                         event = "prefix_cache",
-                        hit = out.covered_len > 0,
-                        covered_tokens = out.covered_len,
-                        prefilled_tokens = out.prefilled_tokens,
+                        hit = out.cached_tokens > 0,
+                        cached_tokens = out.cached_tokens,
+                        prefill_tokens = out.prefill_tokens,
+                        tool_prefix_hit_len = out.tool_prefix_hit_len,
+                        tool_prefix_hit_tools = out.tool_prefix_hit_tools,
                         prompt_tokens = prompt_tokens.len(),
-                        "Prefix KV cache {}: {} of {} prompt tokens prefilled",
-                        if out.covered_len > 0 { "hit" } else { "miss" },
-                        out.prefilled_tokens,
+                        source = ?out.source,
+                        "Prefix KV cache {}: {} cached, {} prefilled of {} prompt tokens (tool prefix: {} tokens / {} tools)",
+                        if out.cached_tokens > 0 { "hit" } else { "miss" },
+                        out.cached_tokens,
+                        out.prefill_tokens,
                         prompt_tokens.len(),
+                        out.tool_prefix_hit_len,
+                        out.tool_prefix_hit_tools,
                     );
                     *cache = out.cache;
                     next_input = Vec::new();

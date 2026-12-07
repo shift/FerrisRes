@@ -47,6 +47,7 @@ pub mod tactile;
 pub mod token_merging;
 pub mod tool_bootstrapper;
 pub mod tool_creation;
+pub mod tool_prefix_cache;
 pub mod tool_search;
 pub mod tool_usage_tracker;
 pub mod trial;
