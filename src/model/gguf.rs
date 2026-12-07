@@ -1073,6 +1073,19 @@ impl GgufFile {
                 format!("{}attn_v.weight", prefix),
                 format!("layers.{}.v_proj.weight", i),
             );
+            // Qwen2/2.5 projection biases (absent from LLaMA/Gemma).
+            map.insert(
+                format!("{}attn_q.bias", prefix),
+                format!("layers.{}.q_proj.bias", i),
+            );
+            map.insert(
+                format!("{}attn_k.bias", prefix),
+                format!("layers.{}.k_proj.bias", i),
+            );
+            map.insert(
+                format!("{}attn_v.bias", prefix),
+                format!("layers.{}.v_proj.bias", i),
+            );
             map.insert(
                 format!("{}attn_output.weight", prefix),
                 format!("layers.{}.out_proj.weight", i),
