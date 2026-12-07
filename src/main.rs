@@ -1931,7 +1931,6 @@ impl SamplingArgs {
     }
 }
 
-<<<<<<< HEAD
 /// Resolve `--engine` / `--kv-cache`, fail loudly on candidates that cannot
 /// back exact decode, and warn when a lossy backend is selected explicitly.
 fn resolve_engine(
@@ -2262,12 +2261,60 @@ async fn cmd_infer(
 
         // Tokenize — save the tokenizer for decoding later. Stop sequences are
         // resolved to token ids here, while the tokenizer is still owned.
-        let (tokens, decoder, stop_token_sequences, encode_text): (
+        //
+        // `--tokenizer gguf` (or `--tokenizer model.gguf`) uses the GGUF's own
+        // tokenizer metadata. With no --tokenizer and --model-format gguf, the
+        // tokenizer is read from the model file: this is the Qwen4 path.
+        let gguf_source =
+            gguf_tokenizer_source(tokenizer_path.as_deref(), Some(path), &model_format);
+        let (tokens, decoder, stop_token_sequences, encode_text, tokenizer_base): (
             Vec<u32>,
             Box<dyn Fn(&[u32]) -> String>,
             Vec<Vec<u32>>,
             Box<dyn Fn(&str) -> Vec<u32>>,
-        ) = if let Some(ref tok_path) = tokenizer_path {
+            String,
+        ) = if let Some(ref source) = gguf_source {
+            match ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(
+                source,
+            )) {
+                Ok(gguf_tok) => {
+                    info!(
+                        event = "gguf_tokenizer_loaded",
+                        pre = %gguf_tok.pre,
+                        vocab_size = gguf_tok.vocab_size(),
+                        ignore_merges = gguf_tok.ignore_merges,
+                        "Loaded GGUF tokenizer"
+                    );
+                    let base = format!(
+                        "gguf-tokenizer-v1:{}:{}",
+                        gguf_tok.pre,
+                        gguf_tok.vocab_size()
+                    );
+                    let enc = gguf_tok.encode(&formatted_prompt);
+                    let stops = resolve_stop_sequences_gguf(&gguf_tok, &stop_sequences);
+                    let gguf_tok = Arc::new(gguf_tok);
+                    let dec_tok = Arc::clone(&gguf_tok);
+                    let enc_tok = Arc::clone(&gguf_tok);
+                    let dec = Box::new(move |ids: &[u32]| -> String { dec_tok.decode(ids) });
+                    let encode = Box::new(move |text: &str| -> Vec<u32> { enc_tok.encode(text) });
+                    (enc, dec, stops, encode, base)
+                }
+                Err(e) => {
+                    warn!(
+                        event = "tokenizer_fallback",
+                        "Failed to load GGUF tokenizer {}: {}", source, e
+                    );
+                    let tok = SimpleTokenizer::new();
+                    let enc = tok.encode(&formatted_prompt);
+                    let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+                    let dec: Box<dyn Fn(&[u32]) -> String> =
+                        Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
+                    let encode: Box<dyn Fn(&str) -> Vec<u32>> =
+                        Box::new(|text: &str| SimpleTokenizer::new().encode(text));
+                    (enc, dec, stops, encode, "simple-tokenizer-v1".to_string())
+                }
+            }
+        } else if let Some(ref tok_path) = tokenizer_path {
             match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(
                 std::path::Path::new(tok_path),
             ) {
@@ -2277,6 +2324,10 @@ async fn cmd_infer(
                         vocab_size = hf_tok.vocab_size(),
                         "Loaded HfTokenizer"
                     );
+                    let version = match std::fs::read(tok_path) {
+                        Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
+                        Err(_) => "simple-tokenizer-v1".to_string(),
+                    };
                     let enc = hf_tok.encode(&formatted_prompt);
                     let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
                     let hf_tok = Arc::new(hf_tok);
@@ -2284,7 +2335,7 @@ async fn cmd_infer(
                     let enc_tok = Arc::clone(&hf_tok);
                     let dec = Box::new(move |ids: &[u32]| -> String { dec_tok.decode(ids) });
                     let encode = Box::new(move |text: &str| -> Vec<u32> { enc_tok.encode(text) });
-                    (enc, dec, stops, encode)
+                    (enc, dec, stops, encode, version)
                 }
                 Err(e) => {
                     warn!(
@@ -2298,7 +2349,7 @@ async fn cmd_infer(
                         Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
                     let encode: Box<dyn Fn(&str) -> Vec<u32>> =
                         Box::new(|text: &str| SimpleTokenizer::new().encode(text));
-                    (enc, dec, stops, encode)
+                    (enc, dec, stops, encode, "simple-tokenizer-v1".to_string())
                 }
             }
         } else {
@@ -2313,7 +2364,7 @@ async fn cmd_infer(
                 Box::new(|ids: &[u32]| SimpleTokenizer::new().decode(ids));
             let encode: Box<dyn Fn(&str) -> Vec<u32>> =
                 Box::new(|text: &str| SimpleTokenizer::new().encode(text));
-            (enc, dec, stops, encode)
+            (enc, dec, stops, encode, "simple-tokenizer-v1".to_string())
         };
         info!(
             event = "stop_sequences_resolved",
@@ -2323,23 +2374,19 @@ async fn cmd_infer(
         );
 
         // Prefix-cache identity for the tokenizer choice. A tokenizer.json that
-        // loads is identified by its bytes; the fallback simple tokenizer by a
+        // loads is identified by its bytes, a GGUF tokenizer by its
+        // pre-tokenizer and vocab size, and the fallback simple tokenizer by a
         // fixed name.
         let tokenizer_version = {
-            let base = match tokenizer_path.as_deref() {
-                Some(p) => match std::fs::read(p) {
-                    Ok(bytes) => ferrisres::tokenizer::sha256_hex(&bytes),
-                    Err(_) => "simple-tokenizer-v1".to_string(),
-                },
-                None => "simple-tokenizer-v1".to_string(),
-            };
             // A template changes the rendered prompt, and the stop set changes
             // what generation may append; fold both into the cache identity so
             // a changed renderer or stop set is a miss, not a stale hit.
             let stops = stop_sequences.join("\u{1f}");
-            format!("{}\0template={}\0stops={}", base, effective_template, stops)
+            format!(
+                "{}\0template={}\0stops={}",
+                tokenizer_base, effective_template, stops
+            )
         };
-
         // Build the opt-in prefix cache for one artefact. Off unless
         // --prefix-cache was given; when off, the prefill is the full prefill
         // and behaviour is exactly as before.
@@ -6175,6 +6222,47 @@ fn resolve_visits(requested: Option<usize>, checkpoint_visits: usize) -> anyhow:
             Ok(checkpoint_visits)
         }
     }
+}
+
+/// Which file supplies the GGUF tokenizer, if any.
+///
+/// `--tokenizer gguf` means "use --model-path"; an explicit `.gguf` path is
+/// used directly; and a `--model-format gguf` model auto-detects its own
+/// tokenizer when no `--tokenizer` was given.
+fn gguf_tokenizer_source(
+    tokenizer: Option<&str>,
+    model_path: Option<&str>,
+    model_format: &str,
+) -> Option<String> {
+    match tokenizer {
+        Some("gguf") | Some("GGUF") => model_path.map(str::to_string),
+        Some(path) if path.to_ascii_lowercase().ends_with(".gguf") => Some(path.to_string()),
+        Some(_) => None,
+        None if model_format.eq_ignore_ascii_case("gguf") => model_path.map(str::to_string),
+        None => None,
+    }
+}
+
+/// Resolve stop strings to token ids for a GGUF tokenizer.
+fn resolve_stop_sequences_gguf(
+    tokenizer: &ferrisres::model::gguf_tokenizer::GgufTokenizer,
+    stops: &[String],
+) -> Vec<Vec<u32>> {
+    stops
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .filter_map(|stop| match tokenizer.token_id(stop) {
+            Some(id) => Some(vec![id]),
+            None => {
+                let ids = tokenizer.encode_stop_sequence(stop);
+                if ids.is_empty() {
+                    None
+                } else {
+                    Some(ids)
+                }
+            }
+        })
+        .collect()
 }
 
 /// Resolve stop strings to token ids for a HuggingFace tokenizer.
