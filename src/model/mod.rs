@@ -15,6 +15,7 @@ pub mod generation_head;
 pub mod gguf;
 pub mod gpu_forward;
 pub mod image_preprocessor;
+mod iq2_tables;
 pub mod linear;
 pub mod linear_attention;
 pub mod lm_head;
