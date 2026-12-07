@@ -28,7 +28,8 @@ Three presets fill the defaults: `greedy` (temperature 0), `creative`
 
 `ferrisres serve` (OpenAI-compatible) request fields: `temperature`, `top_p`,
 `top_k`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`, `seed`,
-`max_tokens`.
+`max_tokens`, and `stop` (a string or an array of strings). A request `stop`
+overrides the server-wide `--stop-sequences` for that request.
 
 `--stop-sequences` takes a comma-separated list or may be repeated, and defaults
 to `<done>` (the agentic-loop terminator). Each string is resolved to token ids

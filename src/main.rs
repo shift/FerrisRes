@@ -332,9 +332,9 @@ enum Commands {
         /// Seed for the sampling RNG. A fixed seed reproduces a run exactly.
         #[arg(long)]
         seed: Option<u64>,
-        /// Chat template applied to the prompt, e.g. `qwen`, `gemma`, `lfm`,
-        /// `agentic`. Seeded sampling and min-p/logit-bias/grammar decoding
-        /// are documented in docs/inference-sampling.md.
+        /// Chat template applied to the prompt: `chatml`, `llama2`, `mistral`,
+        /// `alpaca` or `raw`. Seeded sampling and min-p/logit-bias/grammar
+        /// decoding are documented in docs/inference-sampling.md.
         #[arg(long)]
         template: Option<String>,
         #[arg(long)]
@@ -4463,6 +4463,22 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         let tokens = (self.tokenizer)(&prompt);
 
+        // Per-request `stop` overrides the server-wide `--stop-sequences`.
+        let request_stop_tokens: Vec<Vec<u32>> = req
+            .stop
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|stop| !stop.is_empty())
+            .map(|stop| (self.tokenizer)(stop))
+            .filter(|ids| !ids.is_empty())
+            .collect();
+        let stop_token_sequences = if req.stop.is_some() {
+            request_stop_tokens.as_slice()
+        } else {
+            self.stop_token_sequences.as_slice()
+        };
+
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference, with the request's sampling settings.
             let sampling = SamplingArgs {
@@ -4495,7 +4511,7 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                 req.max_tokens.max(1),
                 &logit,
                 None,
-                &self.stop_token_sequences,
+                stop_token_sequences,
             );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
@@ -4554,6 +4570,21 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         let tokens = (self.tokenizer)(&req.prompt);
 
+        let request_stop_tokens: Vec<Vec<u32>> = req
+            .stop
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|stop| !stop.is_empty())
+            .map(|stop| (self.tokenizer)(stop))
+            .filter(|ids| !ids.is_empty())
+            .collect();
+        let stop_token_sequences = if req.stop.is_some() {
+            request_stop_tokens.as_slice()
+        } else {
+            self.stop_token_sequences.as_slice()
+        };
+
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference
             let gen_tokens = generate_cpu(
@@ -4565,7 +4596,7 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                     ..Default::default()
                 },
                 None,
-                &self.stop_token_sequences,
+                stop_token_sequences,
             );
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
