@@ -25,8 +25,8 @@
 
 use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use crate::model::cpu_moe::CpuMoELayer;
-use crate::model::gemma_mapper::{apply_rope, apply_rope_gqa, gelu_tanh, matmul, rms_norm};
-use crate::model::gemma_mapper::{Gemma4FfnWeights, MappedGemma4Model};
+use crate::model::model_mapper::{apply_rope, apply_rope_gqa, gelu_tanh, matmul, rms_norm};
+use crate::model::model_mapper::{FfnWeights, MappedModel};
 
 /// Stored activations from a forward pass, used for proper backward.
 ///
@@ -218,7 +218,7 @@ impl CpuBlockAttnResLayer {
 
         // Q projection + per-head norm + RoPE
         let mut q = self.q_proj.forward_batch(&normed, seq);
-        q = crate::model::gemma_mapper::per_head_rms_norm(
+        q = crate::model::model_mapper::per_head_rms_norm(
             &q,
             self.q_norm.weight(),
             seq,
@@ -247,14 +247,14 @@ impl CpuBlockAttnResLayer {
                 let v_raw = self.v_proj.forward_batch(&normed, seq);
 
                 // Per-head K/V norms
-                k = crate::model::gemma_mapper::per_head_rms_norm(
+                k = crate::model::model_mapper::per_head_rms_norm(
                     &k,
                     self.k_norm.weight(),
                     seq,
                     nkv,
                     head_d,
                 );
-                let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                     &v_raw, seq, nkv, head_d,
                 );
 
@@ -328,7 +328,7 @@ impl CpuBlockAttnResLayer {
                 let gate_out = gate.forward_packed_parallel(hidden, seq);
                 let gate_gelu: Vec<f32> = gate_out
                     .iter()
-                    .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                    .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                     .collect();
                 let mut gated = vec![0.0f32; seq * ple_dim];
                 for i in 0..seq * ple_dim {
@@ -475,7 +475,7 @@ impl CpuBlockAttnResLayer {
                 q[i] += v;
             }
         }
-        q = crate::model::gemma_mapper::per_head_rms_norm(
+        q = crate::model::model_mapper::per_head_rms_norm(
             &q,
             self.q_norm.weight(),
             seq,
@@ -508,14 +508,14 @@ impl CpuBlockAttnResLayer {
                         v_raw[i] += l;
                     }
                 }
-                k = crate::model::gemma_mapper::per_head_rms_norm(
+                k = crate::model::model_mapper::per_head_rms_norm(
                     &k,
                     self.k_norm.weight(),
                     seq,
                     nkv,
                     head_d,
                 );
-                let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                     &v_raw, seq, nkv, head_d,
                 );
                 apply_rope_gqa(
@@ -1433,7 +1433,7 @@ impl CpuBlockAttnResModel {
 
                 // Q for new token (packed parallel — 4× less memory bandwidth)
                 let mut q = layer.q_proj.forward_packed_parallel(&normed, 1);
-                q = crate::model::gemma_mapper::per_head_rms_norm(
+                q = crate::model::model_mapper::per_head_rms_norm(
                     &q,
                     layer.q_norm.weight(),
                     1,
@@ -1471,7 +1471,7 @@ impl CpuBlockAttnResModel {
                         // Still need to compute new K/V for this position
                         let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
                         let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
-                        k_new = crate::model::gemma_mapper::per_head_rms_norm(
+                        k_new = crate::model::model_mapper::per_head_rms_norm(
                             &k_new,
                             layer.k_norm.weight(),
                             1,
@@ -1494,7 +1494,7 @@ impl CpuBlockAttnResModel {
                     } else {
                         let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
                         let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
-                        k_new = crate::model::gemma_mapper::per_head_rms_norm(
+                        k_new = crate::model::model_mapper::per_head_rms_norm(
                             &k_new,
                             layer.k_norm.weight(),
                             1,
@@ -1515,7 +1515,7 @@ impl CpuBlockAttnResModel {
                 } else {
                     let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
                     let v_new = layer.v_proj.forward_packed_parallel(&normed, 1);
-                    k_new = crate::model::gemma_mapper::per_head_rms_norm(
+                    k_new = crate::model::model_mapper::per_head_rms_norm(
                         &k_new,
                         layer.k_norm.weight(),
                         1,
@@ -1531,7 +1531,7 @@ impl CpuBlockAttnResModel {
                         layer.rope_theta,
                         layer.partial_rotary_factor,
                     );
-                    let v_normed = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                    let v_normed = crate::model::model_mapper::per_head_rms_norm_no_scale(
                         &v_new,
                         1,
                         layer.num_kv_heads,
@@ -1649,7 +1649,7 @@ impl CpuBlockAttnResModel {
         }
 
         // 4. Final norm + LM head
-        hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        hidden = crate::model::model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let mut logits = self.head_logits(&hidden, 1);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -1805,7 +1805,7 @@ impl CpuBlockAttnResModel {
                         }
                     }
                 }
-                q = crate::model::gemma_mapper::per_head_rms_norm(
+                q = crate::model::model_mapper::per_head_rms_norm(
                     &q,
                     layer.q_norm.weight(),
                     seq,
@@ -1855,14 +1855,14 @@ impl CpuBlockAttnResModel {
                                 }
                             }
                         }
-                        k = crate::model::gemma_mapper::per_head_rms_norm(
+                        k = crate::model::model_mapper::per_head_rms_norm(
                             &k,
                             layer.k_norm.weight(),
                             seq,
                             layer.num_kv_heads,
                             layer.head_dim,
                         );
-                        let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                        let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                             &v_raw,
                             seq,
                             layer.num_kv_heads,
@@ -1988,7 +1988,7 @@ impl CpuBlockAttnResModel {
                             let gated: Vec<f32> = if moe.use_gelu {
                                 gated
                                     .iter()
-                                    .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                                    .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                                     .collect()
                             } else {
                                 gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -2030,7 +2030,7 @@ impl CpuBlockAttnResModel {
                     let gated: Vec<f32> = if layer.use_gelu {
                         gated
                             .iter()
-                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                             .collect()
                     } else {
                         gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -2063,7 +2063,7 @@ impl CpuBlockAttnResModel {
                         );
                         let gate_gelu: Vec<f32> = gate_out
                             .iter()
-                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                             .collect();
                         let mut gated = vec![0.0f32; seq * ple_dim];
                         for i in 0..seq * ple_dim {
@@ -2094,7 +2094,7 @@ impl CpuBlockAttnResModel {
         }
 
         // 4. Final norm + LM head (CPU — too large for GPU buffer)
-        hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        hidden = crate::model::model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let mut logits = self.head_logits(&hidden, seq);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -2202,7 +2202,7 @@ impl CpuBlockAttnResModel {
                     }
                 }
             }
-            q = crate::model::gemma_mapper::per_head_rms_norm(
+            q = crate::model::model_mapper::per_head_rms_norm(
                 &q,
                 layer.q_norm.weight(),
                 seq,
@@ -2239,14 +2239,14 @@ impl CpuBlockAttnResModel {
                             }
                         }
                     }
-                    k = crate::model::gemma_mapper::per_head_rms_norm(
+                    k = crate::model::model_mapper::per_head_rms_norm(
                         &k,
                         layer.k_norm.weight(),
                         seq,
                         nkv,
                         head_d,
                     );
-                    let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                    let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                         &v_raw, seq, nkv, head_d,
                     );
                     apply_rope_gqa(
@@ -2309,8 +2309,8 @@ impl CpuBlockAttnResModel {
         }
 
         // 4. Final norm + LM head
-        hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
-        let mut logits = crate::model::gemma_mapper::matmul(&hidden, &self.lm_head, seq, hd, vs);
+        hidden = crate::model::model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        let mut logits = crate::model::model_mapper::matmul(&hidden, &self.lm_head, seq, hd, vs);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
@@ -3055,7 +3055,7 @@ impl CpuBlockAttnResModel {
                 hd,
                 layer.q_proj.out_features(),
             );
-            q = crate::model::gemma_mapper::per_head_rms_norm(
+            q = crate::model::model_mapper::per_head_rms_norm(
                 &q,
                 layer.q_norm.weight(),
                 1,
@@ -3094,14 +3094,14 @@ impl CpuBlockAttnResModel {
                     hd,
                     layer.v_proj.out_features(),
                 );
-                k = crate::model::gemma_mapper::per_head_rms_norm(
+                k = crate::model::model_mapper::per_head_rms_norm(
                     &k,
                     layer.k_norm.weight(),
                     1,
                     layer.num_kv_heads,
                     layer.head_dim,
                 );
-                let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+                let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                     &v_raw,
                     1,
                     layer.num_kv_heads,
@@ -3208,7 +3208,7 @@ impl CpuBlockAttnResModel {
                     let gated: Vec<f32> = if moe.use_gelu {
                         gated
                             .iter()
-                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                             .collect()
                     } else {
                         gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -3247,7 +3247,7 @@ impl CpuBlockAttnResModel {
                 let gated: Vec<f32> = if layer.use_gelu {
                     gated
                         .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                        .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                         .collect()
                 } else {
                     gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -3277,7 +3277,7 @@ impl CpuBlockAttnResModel {
                     let gate_out = matmul(&hidden, &gate_w, 1, hd, ple_d);
                     let gate_gelu: Vec<f32> = gate_out
                         .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                        .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                         .collect();
                     let mut gated = vec![0.0f32; ple_d];
                     for i in 0..ple_d {
@@ -3314,7 +3314,7 @@ impl CpuBlockAttnResModel {
         }
 
         // Final norm + LM head (CPU — too large for GPU buffer on iGPU)
-        hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        hidden = crate::model::model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let mut logits = matmul(&hidden, &self.lm_head, 1, hd, vs);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -3385,7 +3385,7 @@ impl CpuBlockAttnResModel {
                 hd,
                 layer.q_proj.out_features(),
             );
-            q = crate::model::gemma_mapper::per_head_rms_norm(
+            q = crate::model::model_mapper::per_head_rms_norm(
                 &q,
                 layer.q_norm.weight(),
                 1,
@@ -3421,14 +3421,14 @@ impl CpuBlockAttnResModel {
                 hd,
                 layer.v_proj.out_features(),
             );
-            k = crate::model::gemma_mapper::per_head_rms_norm(
+            k = crate::model::model_mapper::per_head_rms_norm(
                 &k,
                 layer.k_norm.weight(),
                 1,
                 layer.num_kv_heads,
                 layer.head_dim,
             );
-            let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+            let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                 &v_raw,
                 1,
                 layer.num_kv_heads,
@@ -3530,7 +3530,7 @@ impl CpuBlockAttnResModel {
                     let gated: Vec<f32> = if moe.use_gelu {
                         gated
                             .iter()
-                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                             .collect()
                     } else {
                         gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -3566,7 +3566,7 @@ impl CpuBlockAttnResModel {
                 let gated: Vec<f32> = if layer.use_gelu {
                     gated
                         .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                        .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                         .collect()
                 } else {
                     gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -3596,7 +3596,7 @@ impl CpuBlockAttnResModel {
                     let gate_out = matmul(&hidden, &gate_w, 1, hd, ple_d);
                     let gate_gelu: Vec<f32> = gate_out
                         .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                        .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                         .collect();
                     let mut gated = vec![0.0f32; ple_d];
                     for i in 0..ple_d {
@@ -3633,7 +3633,7 @@ impl CpuBlockAttnResModel {
         }
 
         // Final norm + LM head (CPU)
-        hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        hidden = crate::model::model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let mut logits = matmul(&hidden, &self.lm_head, 1, hd, vs);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -3713,7 +3713,7 @@ impl CpuBlockAttnResModel {
                         layer.q_proj.out_features(),
                     )
                 });
-            q = crate::model::gemma_mapper::per_head_rms_norm(
+            q = crate::model::model_mapper::per_head_rms_norm(
                 &q,
                 layer.q_norm.weight(),
                 1,
@@ -3767,14 +3767,14 @@ impl CpuBlockAttnResModel {
                         layer.v_proj.out_features(),
                     )
                 });
-            k = crate::model::gemma_mapper::per_head_rms_norm(
+            k = crate::model::model_mapper::per_head_rms_norm(
                 &k,
                 layer.k_norm.weight(),
                 1,
                 layer.num_kv_heads,
                 layer.head_dim,
             );
-            let v = crate::model::gemma_mapper::per_head_rms_norm_no_scale(
+            let v = crate::model::model_mapper::per_head_rms_norm_no_scale(
                 &v_raw,
                 1,
                 layer.num_kv_heads,
@@ -3887,7 +3887,7 @@ impl CpuBlockAttnResModel {
                     let gated: Vec<f32> = if moe.use_gelu {
                         gated
                             .iter()
-                            .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                            .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                             .collect()
                     } else {
                         gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -3928,7 +3928,7 @@ impl CpuBlockAttnResModel {
                 let gated: Vec<f32> = if layer.use_gelu {
                     gated
                         .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                        .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                         .collect()
                 } else {
                     gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -3960,7 +3960,7 @@ impl CpuBlockAttnResModel {
                     let gate_out = matmul(&hidden, &gate_w, 1, hd, ple_d);
                     let gate_gelu: Vec<f32> = gate_out
                         .iter()
-                        .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                        .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                         .collect();
                     let mut gated = vec![0.0f32; ple_d];
                     for i in 0..ple_d {
@@ -3997,7 +3997,7 @@ impl CpuBlockAttnResModel {
         }
 
         // Final norm + LM head (CPU)
-        hidden = crate::model::gemma_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
+        hidden = crate::model::model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let mut logits = matmul(&hidden, &self.lm_head, 1, hd, vs);
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -4365,7 +4365,7 @@ impl TernaryBlockAttnResLayer {
 }
 
 // ---------------------------------------------------------------------------
-// Weight Mapping: MappedGemma4Model → CpuBlockAttnResModel
+// Weight Mapping: MappedModel → CpuBlockAttnResModel
 // ---------------------------------------------------------------------------
 
 /// Convert every dense FFN in a CpuBlockAttnResModel to MoE.
@@ -4501,7 +4501,7 @@ pub fn moe_load_balance_loss(
 /// Convert a loaded Gemma 4 model into a CpuBlockAttnResModel for distillation.
 /// This preserves ALL weights — the student starts from the teacher's knowledge.
 /// The conversion maps Gemma 4 architecture to BlockAttnRes with per-layer config.
-pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResModel {
+pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResModel {
     let config = &teacher.config;
     let hd = config.hidden_dim;
     let nh = config.num_heads;
@@ -4524,14 +4524,14 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
 
             // Determine FFN type
             let (ffn_gate, ffn_up, ffn_down, moe, use_gelu) = match &layer_weights.ffn {
-                Gemma4FfnWeights::Dense {
+                FfnWeights::Dense {
                     gate_proj,
                     up_proj,
                     down_proj,
                 } => {
-                    // Gate is stored transposed in gemma_mapper: [hd, inter_dim]
+                    // Gate is stored transposed in model_mapper: [hd, inter_dim]
                     // CpuLinear expects [in_features, out_features] for matmul(input, weight)
-                    // Gemma4AttnWeights stores: q_proj is [hd, q_dim] (transposed for matmul)
+                    // AttnWeights stores: q_proj is [hd, q_dim] (transposed for matmul)
                     // Same convention for gate_proj
                     (
                         Some(CpuLinear::from_weight(
@@ -4549,7 +4549,7 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
                         true, // Gemma 4 dense FFN uses GeLU
                     )
                 }
-                Gemma4FfnWeights::Moe {
+                FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
@@ -4585,7 +4585,7 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
                 CpuBlockAttnResLayer::new(hd, nh, nkv, layer_head_dim, layer_inter_dim);
             cpu_layer.layer_number = layer_idx;
 
-            // Attention weights — stored in gemma_mapper as transposed for matmul(input, weight)
+            // Attention weights — stored in model_mapper as transposed for matmul(input, weight)
             // q_proj: [hd, q_dim], k_proj: [hd, kv_dim], v_proj: [hd, kv_dim], o_proj: [q_dim, hd]
             cpu_layer.q_proj =
                 CpuLinear::from_weight(layer_weights.attn.q_proj.clone(), hd, layer_q_dim);
@@ -4649,7 +4649,7 @@ pub fn gemma4_to_block_attnres(teacher: &MappedGemma4Model) -> CpuBlockAttnResMo
         })
         .collect();
 
-    // LM head: stored as [hd, vs] in gemma_mapper (transposed for matmul)
+    // LM head: stored as [hd, vs] in model_mapper (transposed for matmul)
     let lm_head = teacher.lm_head.clone();
 
     CpuBlockAttnResModel {

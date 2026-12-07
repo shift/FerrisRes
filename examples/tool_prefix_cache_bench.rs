@@ -19,7 +19,7 @@ use std::time::Instant;
 use ferrisres::inference::tool_prefix_cache::{
     canonical_tools, render_tool_prefix, ToolPrefixSession,
 };
-use ferrisres::model::gemma_mapper::{load_gemma4_model_gguf, Gemma4Config, Gemma4Teacher};
+use ferrisres::model::model_mapper::{load_gguf_model, ModelConfig, ModelTeacher};
 use ferrisres::model::tokenizer::HfTokenizer;
 use serde_json::{json, Value};
 
@@ -102,9 +102,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("loading tokenizer {}", tok_path.display());
     let tokenizer = HfTokenizer::from_tokenizer_json(&tok_path)?;
     eprintln!("loading model {}", gguf_path.display());
-    let model = load_gemma4_model_gguf(&gguf_path, Gemma4Config::minicpm5_1b())
+    let model = load_gguf_model(&gguf_path, ModelConfig::minicpm5_1b())
         .map_err(|e| format!("load model: {e}"))?;
-    let teacher = Gemma4Teacher::new(model);
+    let teacher = ModelTeacher::new(model);
     if !teacher.supports_kv_cache() {
         return Err("this GGUF is not on the incremental dense-Llama path".into());
     }

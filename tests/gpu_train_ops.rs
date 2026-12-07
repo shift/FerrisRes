@@ -210,8 +210,8 @@ fn silu_mul_matches_cpu() {
 
 #[test]
 #[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
-fn rope_matches_cpu_gemma_mapper() {
-    use ferrisres::model::gemma_mapper::apply_rope;
+fn rope_matches_cpu_model_mapper() {
+    use ferrisres::model::model_mapper::apply_rope;
     let (device, queue) = setup();
     let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
     let (seq, heads, head_dim) = (3usize, 2usize, 8usize);

@@ -222,7 +222,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 /// (1024×768) over one token and over 64 tokens, serial and parallel, plus an
 /// fp32 `matrixmultiply` GEMM of the same shape for the machine's ceiling.
 fn micro(pool: &rayon::ThreadPool) {
-    use ferrisres::model::gemma_mapper::matmul;
+    use ferrisres::model::model_mapper::matmul;
     use ferrisres::model::ternary::{ternary_matmul, ternary_matmul_parallel};
 
     let (rows, cols) = (INTERMEDIATE, HIDDEN);

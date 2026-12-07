@@ -50,7 +50,7 @@ plus a JSON record with the fields above and the derived hours/bytes.
 
 ## Measured on this host (CPU, HD 530 idle)
 
-`warmup 1`, `iterations 2`, mapped `gemma_mapper` teacher forward, GGUF
+`warmup 1`, `iterations 2`, mapped `model_mapper` teacher forward, GGUF
 dequantized to f32 on load. Host load was 5.6–10.8 from other work, so treat the
 absolute numbers as a floor with noise and the **shape** as the result.
 
@@ -107,12 +107,12 @@ per token; that difference decides whether a corpus run takes a day or a week.
 
 - Quantisation changes speed **and** quality; a Q4 teacher is not a Q8 teacher.
   Benchmark both, and record the quant with the throughput.
-- The teacher forward in the current code maps through `gemma_mapper`; a native
+- The teacher forward in the current code maps through `model_mapper`; a native
   dense path would change the numbers. Report which path was measured.
 - Storage of the targets can exceed the compute cost: fp32 logits at 151k vocab
   are ~600 KB per token; a 1B-token run needs compression or top-k logits.
 - **E4B is unmeasured.** The ~5B-parameter teacher needs roughly 20 GB resident
   in f32; this host had ~17 GB free under load, so running it risked OOM. It
   remains the target for the T4 run, not for this host.
-- The measured path is `gemma_mapper`, not the native ternary student and not a
+- The measured path is `model_mapper`, not the native ternary student and not a
   GPU path. A GPU number from a different path is not comparable.

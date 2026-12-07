@@ -9,7 +9,7 @@ use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means, running_means,
     CpuBlockAttnResModel,
 };
-use crate::model::gemma_mapper::{
+use crate::model::model_mapper::{
     apply_rope, apply_rope_gqa, gelu_tanh, per_head_rms_norm, per_head_rms_norm_no_scale, rms_norm,
 };
 use std::collections::HashMap;

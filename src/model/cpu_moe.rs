@@ -1,4 +1,4 @@
-use crate::model::gemma_mapper::matmul;
+use crate::model::model_mapper::matmul;
 use crate::model::ternary::{pack_ternary, quantize_ternary, ternary_matmul};
 
 /// Routing data collected during MoE forward pass.
@@ -264,7 +264,7 @@ impl CpuMoELayer {
         let gated: Vec<f32> = if self.use_gelu {
             gated
                 .iter()
-                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                 .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -452,7 +452,7 @@ impl CpuMoELayer {
         let gated: Vec<f32> = if self.use_gelu {
             gated
                 .iter()
-                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                 .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -508,7 +508,7 @@ impl CpuMoELayer {
         let gated: Vec<f32> = if self.use_gelu {
             gated
                 .iter()
-                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                 .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -610,7 +610,7 @@ impl CpuMoELayer {
         let gated: Vec<f32> = if self.use_gelu {
             gated
                 .iter()
-                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                 .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
@@ -669,7 +669,7 @@ impl CpuMoELayer {
         let gated: Vec<f32> = if self.use_gelu {
             gated
                 .iter()
-                .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
+                .map(|&x| crate::model::model_mapper::gelu_tanh(x))
                 .collect()
         } else {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()

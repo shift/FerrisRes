@@ -32,7 +32,7 @@ y = W·x + scale · B·(A·x)
   `.lora.bin` file rather than recomputed from a default config.
 - `B` starts at zero, so an untrained adapter is the identity.
 
-`LoraSidecar` (`src/model/gemma_mapper.rs`) owns the adapter set and an
+`LoraSidecar` (`src/model/model_mapper.rs`) owns the adapter set and an
 `AtomicBool` enable flag. `run_llama_tokens` adds the low-rank term after each
 targeted projection: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
 `up_proj`, `down_proj`, and `lm_head` (layer index 0 for the head). The f32
@@ -162,7 +162,7 @@ candidate worth the merge/re-quantise/evaluate cycle?".
     backward/SGD: trial loss falls and passes.
 - `inference::trial::guard_reports_real_numbers_not_simulation`
   — the guard returns the evaluator's losses/sample count, not the old formula.
-- `model::gemma_mapper::tests::test_lora_sidecar_identity_and_reversibility`
+- `model::model_mapper::tests::test_lora_sidecar_identity_and_reversibility`
   — sidecar wired into the actual quantised LLaMA forward.
 
 ### Limitation of the "improving" test

@@ -1617,7 +1617,7 @@ impl BackwardPass {
                 let d_queries_gpu = GpuBuffer::from_existing(d_queries_buf, queries_grad_size);
 
                 // Dispatch GPU backward pass
-                let gpu_op = crate::model::gemma_mapper::BlockSummaryGpuOp::new(
+                let gpu_op = crate::model::model_mapper::BlockSummaryGpuOp::new(
                     self.device.clone(),
                     self.queue.clone(),
                     nq,
