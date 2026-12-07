@@ -28,13 +28,41 @@ pub mod shard;
 
 pub use checkpoint::{check_resume_world_size, RunParallelism};
 pub use error::MultiGpuError;
-pub use exchange::{WeightExchange, DEFAULT_EXCHANGE_TIMEOUT};
+pub use exchange::{available_space, WeightExchange, DEFAULT_EXCHANGE_TIMEOUT};
 pub use identity::{verify_identity, InitIdentity};
 pub use launcher::{
     check_capacity, launch, usable_adapters, AdapterSlot, LaunchOptions, LaunchReport,
     WorkerEvidence,
 };
 pub use shard::ShardPlan;
+
+/// Default directory a run's weight files live in.
+///
+/// Every rank must resolve the same path independently, so the choice is a
+/// pure function of the seed, world size and `FERRISRES_RUN_ID`. The launcher
+/// sets that run id for every child; without it, two direct invocations with
+/// the same seed and world size would share a directory. `/dev/shm` is used
+/// when present because a whole-vector round is cheaper there, but the caller
+/// checks free space and can fall back to a disk directory.
+pub fn default_exchange_dir(seed: u64, world_size: usize) -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("FERRISRES_EXCHANGE_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    let run = std::env::var("FERRISRES_RUN_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("seed{}-world{}", seed, world_size));
+    let name = format!("ferrisres-exchange-{}", run.replace('/', "_"));
+    let shm = std::path::PathBuf::from("/dev/shm");
+    let base = if shm.is_dir() {
+        shm
+    } else {
+        std::env::temp_dir()
+    };
+    base.join(name)
+}
 
 /// FNV-1a, 64 bit.
 ///

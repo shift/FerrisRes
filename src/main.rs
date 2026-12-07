@@ -256,6 +256,21 @@ enum Commands {
         /// tokenizer (259 ids) is used. The model vocabulary follows this file.
         #[arg(long)]
         tokenizer: Option<String>,
+        /// Local-SGD rank, set by `ferrisres workers`. Default 0.
+        #[arg(long, default_value_t = 0)]
+        rank: u32,
+        /// Number of training processes. Above 1 requires `--device gpu` and
+        /// averages whole f32 weights every `--average-every` steps.
+        #[arg(long, default_value_t = 1)]
+        world_size: u32,
+        /// Shared directory for weight-exchange files. Defaults to a
+        /// `FERRISRES_RUN_ID` directory under `/dev/shm`, falling back to a
+        /// disk temp directory when it is too small.
+        #[arg(long)]
+        exchange_dir: Option<String>,
+        /// Local optimizer steps between local-SGD weight averages.
+        #[arg(long, default_value_t = 25)]
+        average_every: u64,
     },
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
@@ -714,6 +729,10 @@ async fn main() -> anyhow::Result<()> {
             ternary_refresh_every,
             ternary_quantise,
             tokenizer,
+            rank,
+            world_size,
+            exchange_dir,
+            average_every,
         } => {
             cmd_train(
                 hidden_dim,
@@ -758,6 +777,10 @@ async fn main() -> anyhow::Result<()> {
                 ternary_refresh_every,
                 ternary_quantise,
                 tokenizer,
+                rank,
+                world_size,
+                exchange_dir,
+                average_every,
             )
             .await
         }
@@ -1170,6 +1193,10 @@ async fn cmd_train(
     ternary_refresh_every: u64,
     ternary_quantise: String,
     tokenizer_path: Option<String>,
+    rank: u32,
+    world_size: u32,
+    exchange_dir: Option<String>,
+    average_every: u64,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
     use ferrisres::training::ternary::{Precision, TernaryConfig};
@@ -1180,6 +1207,28 @@ async fn cmd_train(
             "--lora-rank {} is not supported by the f32 reference trainer; plain f32 \
              training has no adapter path (the block+LoRA path has a separate gradient defect)",
             rank
+        );
+    }
+    anyhow::ensure!(
+        world_size > 0,
+        "--world-size must be greater than zero (use 1 for a single process)"
+    );
+    anyhow::ensure!(
+        rank < world_size,
+        "--rank {} is not in 0..{}",
+        rank,
+        world_size
+    );
+    if world_size > 1 {
+        anyhow::ensure!(
+            device == "gpu",
+            "--world-size {} is the local-SGD GPU path; pass --device gpu",
+            world_size
+        );
+        anyhow::ensure!(
+            average_every > 0,
+            "--world-size {} needs --average-every > 0",
+            world_size
         );
     }
     if kv_sharing != KvSharingArg::PerVisit {
@@ -1492,6 +1541,10 @@ async fn cmd_train(
         rirope_block_size,
         rirope_anchor_stride,
         mtp_loss_weight,
+        rank: rank as usize,
+        world_size: world_size as usize,
+        exchange_dir: exchange_dir.map(std::path::PathBuf::from),
+        average_every,
     };
 
     let report = match device.as_str() {

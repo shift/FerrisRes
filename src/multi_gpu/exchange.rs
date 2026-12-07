@@ -186,6 +186,45 @@ impl WeightExchange {
         self.load_average(step, local.len())
     }
 
+    /// One exchange round that also removes the step files safely.
+    ///
+    /// Every rank removes its own weight file only after it has read the
+    /// average. Rank 0 removes the average once every rank file is gone, so a
+    /// slow rank can never lose the average it has not read yet.
+    pub fn round_and_cleanup(&self, step: u64, local: &[f32]) -> Result<Vec<f32>, MultiGpuError> {
+        let average = self.round(step, local)?;
+        self.finish_step(step)?;
+        Ok(average)
+    }
+
+    /// Remove this rank's file, then let rank 0 remove the average once every
+    /// rank has finished reading it.
+    pub fn finish_step(&self, step: u64) -> Result<(), MultiGpuError> {
+        remove_if_present(&self.rank_path(step, self.rank))?;
+        if self.rank != 0 {
+            return Ok(());
+        }
+        let started = Instant::now();
+        loop {
+            let remaining: Vec<usize> = (0..self.world_size)
+                .filter(|rank| self.rank_path(step, *rank).is_file())
+                .collect();
+            if remaining.is_empty() {
+                break;
+            }
+            if started.elapsed() >= self.timeout {
+                return Err(MultiGpuError::CleanupTimeout {
+                    step,
+                    waited_ms: started.elapsed().as_millis(),
+                    remaining,
+                });
+            }
+            let wait = self.timeout.saturating_sub(started.elapsed());
+            std::thread::sleep(wait.min(POLL_INTERVAL));
+        }
+        remove_if_present(&self.average_path(step))
+    }
+
     /// Remove this step's files. Best effort: a missing file is not an error.
     pub fn cleanup_step(&self, step: u64) -> Result<(), MultiGpuError> {
         let mut paths: Vec<PathBuf> = (0..self.world_size)
@@ -354,6 +393,30 @@ impl WeightExchange {
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect())
     }
+}
+
+/// Remove a file if it exists; a missing file is success.
+fn remove_if_present(path: &Path) -> Result<(), MultiGpuError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(MultiGpuError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
+/// Free bytes on the filesystem containing `dir`, when sysinfo can identify it.
+pub fn available_space(dir: &Path) -> Option<u64> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .list()
+        .iter()
+        .filter(|disk| canonical.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .map(|disk| disk.available_space())
 }
 
 fn encode_header(
@@ -549,6 +612,88 @@ mod tests {
         assert!(!rank0.average_path(4).exists());
         // A second cleanup is a no-op, not an error.
         rank0.cleanup_step(4).unwrap();
+    }
+
+    #[test]
+    fn round_and_cleanup_leaves_no_weight_files() {
+        let temp = TempDir::new("round-cleanup");
+        let world_size = 2;
+        std::thread::scope(|scope| {
+            for rank in 0..world_size {
+                let dir = temp.path();
+                scope.spawn(move || {
+                    let exchange = exchange(dir, world_size, rank, Duration::from_secs(10));
+                    exchange
+                        .round_and_cleanup(5, &[rank as f32, 2.0])
+                        .expect("round and cleanup");
+                });
+            }
+        });
+        let leftovers: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("weights-"))
+            .collect();
+        assert!(leftovers.is_empty(), "weight files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn finish_step_times_out_when_a_rank_never_acknowledges() {
+        let temp = TempDir::new("finish-timeout");
+        let world_size = 2;
+        let rank0 = exchange(temp.path(), world_size, 0, Duration::from_millis(150));
+        let rank1 = exchange(temp.path(), world_size, 1, Duration::from_millis(150));
+        rank0.publish(3, &[1.0]).unwrap();
+        rank1.publish(3, &[1.0]).unwrap();
+        assert!(matches!(
+            rank0.finish_step(3),
+            Err(MultiGpuError::CleanupTimeout { .. })
+        ));
+    }
+
+    /// The documented 111M f32 exchange: 442.9 MB per rank file plus rank 0's
+    /// average. Ignored because it writes ~1.3 GiB; run it for the per-sync
+    /// overhead number in `docs/multi-gpu-training.md`.
+    #[test]
+    #[ignore = "writes ~1.3 GiB to /dev/shm; run manually for the 111M exchange benchmark"]
+    fn two_rank_111m_round_overhead() {
+        let base = if Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("ferrisres-exchange-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let weights: Vec<f32> = vec![0.5; 110_729_480];
+        let elapsed: Vec<Duration> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|rank| {
+                    let dir = dir.clone();
+                    let weights = &weights;
+                    scope.spawn(move || {
+                        let exchange = exchange(&dir, 2, rank, Duration::from_secs(120));
+                        let started = Instant::now();
+                        let average = exchange
+                            .round_and_cleanup(0, weights)
+                            .expect("111M exchange round");
+                        assert!(average.iter().all(|value| *value == 0.5));
+                        started.elapsed()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        eprintln!(
+            "111M two-rank round: rank0={:?} rank1={:?}",
+            elapsed[0], elapsed[1]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

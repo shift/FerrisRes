@@ -86,6 +86,32 @@ restarts the schedule and is not a resume.
 Add 20–30% for restarts, evaluation and failed sessions. A 12-hour session is
 nine sessions for Base; assume one of them is lost.
 
+## Two-GPU local-SGD
+
+The process-per-GPU scheme is documented in `docs/multi-gpu-training.md`.
+Short version, after `ferrisres devices --json` reports two Vulkan `Tesla T4`
+entries with `software: false`:
+
+```
+ferrisres workers --world-size 2 \
+  --evidence-dir /kaggle/working/evidence -- \
+  ferrisres train --device gpu \
+    --data-format tokens --data /kaggle/input/<dataset>/shards/train.bin \
+    --vocab 32768 \
+    --hidden-dim 768 --num-blocks 8 --block-size 1 \
+    --visits 2 --experts 2 --tie-embeddings \
+    --heads 16 --kv-heads 1 --head-dim 48 --intermediate 2048 \
+    --seq-len 1024 --batch-size 1 --tokens 2000000000 \
+    --average-every 100 \
+    --exchange-dir /kaggle/working/exchange \
+    --checkpoint-every 500 --output /kaggle/working/ckpt/frs-s.bin
+```
+
+Each rank gets its own `WGPU_ADAPTER_INDEX`, `--rank i` and `--world-size 2`.
+Do not use `/dev/shm` for the exchange unless it has at least 1.4 GB free; use
+`/kaggle/working/exchange`. Expect 1.6–1.9× tokens per quota-hour, not a clean
+2×.
+
 ## Failure modes
 
 - **Session dies at hour N** → resume from the last uploaded checkpoint; the
