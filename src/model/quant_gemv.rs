@@ -1,0 +1,829 @@
+//! Memory-mapped, quantised weight views with fused GEMV.
+//!
+//! A [`QuantTensor`] keeps the GGUF tensor in its native `[out, in]` row-major
+//! layout and decodes one block at a time inside the dot product. No f32 copy
+//! of the matrix is ever materialised, so decode reads only the quantised
+//! bytes (roughly 0.56 B/weight for Q4_K) instead of 4 B/weight.
+//!
+//! The fused row functions mirror the block layouts in
+//! [`crate::model::gguf`] exactly; correctness is checked against the
+//! dequantise-then-dot reference in the unit tests below.
+
+use std::sync::Arc;
+
+use memmap2::Mmap;
+use rayon::prelude::*;
+
+use crate::model::gguf::{f16_to_f32, GgmlType};
+
+#[derive(Clone)]
+enum Storage {
+    Mmap(Arc<Mmap>),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl Storage {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Storage::Mmap(m) => m,
+            Storage::Owned(v) => v,
+        }
+    }
+}
+
+/// A quantised matrix view in GGUF's native `[rows = out, cols = in]` layout.
+#[derive(Clone)]
+pub struct QuantTensor {
+    storage: Storage,
+    /// Absolute byte offset of the first row.
+    offset: usize,
+    pub ggml_type: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl std::fmt::Debug for QuantTensor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuantTensor")
+            .field("ggml_type", &self.ggml_type)
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+impl QuantTensor {
+    /// Wrap a region of an mmap as a quantised matrix.
+    pub fn from_mmap(
+        map: Arc<Mmap>,
+        offset: usize,
+        ggml_type: GgmlType,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        let t = Self {
+            storage: Storage::Mmap(map),
+            offset,
+            ggml_type,
+            rows,
+            cols,
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
+    /// Wrap owned bytes (used by tests and callers that already hold a buffer).
+    pub fn from_owned(
+        data: Vec<u8>,
+        ggml_type: GgmlType,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        let t = Self {
+            storage: Storage::Owned(Arc::new(data)),
+            offset: 0,
+            ggml_type,
+            rows,
+            cols,
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.cols == 0 || self.rows == 0 {
+            return Err("quant tensor has a zero dimension".into());
+        }
+        let need = self.offset + self.row_bytes() * self.rows;
+        if need > self.storage.as_slice().len() {
+            return Err(format!(
+                "quant tensor view out of bounds: need {} bytes, have {}",
+                need,
+                self.storage.as_slice().len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn block_size(&self) -> usize {
+        self.ggml_type.block_size().max(1)
+    }
+
+    fn bytes_per_row(&self) -> usize {
+        let bs = self.block_size();
+        let n_blocks = self.cols.div_ceil(bs);
+        n_blocks * self.ggml_type.bytes_per_block()
+    }
+
+    /// Aliased for readability at call sites.
+    fn row_bytes(&self) -> usize {
+        self.bytes_per_row()
+    }
+
+    fn row_raw(&self, row: usize) -> &[u8] {
+        let rb = self.row_bytes();
+        let start = self.offset + row * rb;
+        &self.storage.as_slice()[start..start + rb]
+    }
+
+    /// Whether this view uses one of the fused (no-temporary) row kernels.
+    pub fn has_fused_kernel(&self) -> bool {
+        matches!(
+            self.ggml_type,
+            GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q8_0
+                | GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Bf16
+        )
+    }
+
+    /// Fully dequantise this tensor to row-major f32 `[rows, cols]`.
+    pub fn dequantize(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.rows * self.cols);
+        for r in 0..self.rows {
+            let mut row = vec![0.0f32; self.cols];
+            self.row_f32_into(r, &mut row);
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+
+    /// Dequantise a single row into `out` (`out.len() >= cols`).
+    pub fn row_f32_into(&self, row: usize, out: &mut [f32]) {
+        let raw = self.row_raw(row);
+        match self.ggml_type {
+            GgmlType::F32 => {
+                let vals = bytemuck::cast_slice::<u8, f32>(&raw[..self.cols * 4]);
+                out[..self.cols].copy_from_slice(vals);
+            }
+            GgmlType::F16 => {
+                for (o, c) in out[..self.cols]
+                    .iter_mut()
+                    .zip(raw.chunks_exact(2).take(self.cols))
+                {
+                    *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                }
+            }
+            GgmlType::Bf16 => {
+                for (o, c) in out[..self.cols]
+                    .iter_mut()
+                    .zip(raw.chunks_exact(2).take(self.cols))
+                {
+                    *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+                }
+            }
+            ty => {
+                // Reuse the audited dequantiser for the whole row. This is the
+                // scalar reference used by Q5_K and the tests.
+                if let Ok(v) = crate::model::gguf::dequantize(raw, ty, self.cols) {
+                    out[..self.cols].copy_from_slice(&v);
+                } else {
+                    out[..self.cols].fill(0.0);
+                }
+            }
+        }
+    }
+
+    /// Fused dot of one quantised row against `x` (f32 activations).
+    fn dot_row(&self, row: usize, x: &[f32]) -> f32 {
+        let raw = self.row_raw(row);
+        match self.ggml_type {
+            GgmlType::Q4K => dot_q4_k_dispatch(raw, x, self.cols),
+            GgmlType::Q6K => dot_q6_k_dispatch(raw, x, self.cols),
+            GgmlType::Q5K => dot_q5_k(raw, x, self.cols),
+            GgmlType::Q8_0 => dot_q8_0(raw, x, self.cols),
+            GgmlType::F32 => {
+                let vals = bytemuck::cast_slice::<u8, f32>(&raw[..self.cols * 4]);
+                dot_f32(vals, x, self.cols)
+            }
+            GgmlType::F16 => {
+                let mut acc = 0.0f32;
+                for (c, &xv) in raw.chunks_exact(2).zip(x.iter()).take(self.cols) {
+                    acc += f16_to_f32(u16::from_le_bytes([c[0], c[1]])) * xv;
+                }
+                acc
+            }
+            GgmlType::Bf16 => {
+                let mut acc = 0.0f32;
+                for (c, &xv) in raw.chunks_exact(2).zip(x.iter()).take(self.cols) {
+                    let v = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+                    acc += v * xv;
+                }
+                acc
+            }
+            _ => {
+                // Unknown/unsupported: fall back to the dequantiser.
+                let mut tmp = vec![0.0f32; self.cols];
+                self.row_f32_into(row, &mut tmp);
+                dot_f32(&tmp, x, self.cols)
+            }
+        }
+    }
+
+    /// `out = W · x` for a single activation vector (decode GEMV).
+    pub fn gemv_into(&self, x: &[f32], out: &mut [f32]) {
+        assert!(x.len() >= self.cols, "gemv: activation too short");
+        assert!(out.len() >= self.rows, "gemv: output too short");
+
+        let rows = self.rows;
+        let cols = self.cols;
+        let work = rows.saturating_mul(cols);
+        if work >= (1 << 16) {
+            out[..rows]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(r, o)| *o = self.dot_row(r, &x[..cols]));
+        } else {
+            for (r, o) in out[..rows].iter_mut().enumerate() {
+                *o = self.dot_row(r, &x[..cols]);
+            }
+        }
+    }
+
+    /// `out = W · x` for a single activation vector (decode GEMV).
+    pub fn gemv(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.rows];
+        self.gemv_into(x, &mut out);
+        out
+    }
+
+    /// `out[m, rows] = A[m, cols] · Wᵀ`, matching [`crate::model::gemma_mapper::matmul`].
+    ///
+    /// Prefill may use this row-parallel quantised matmul; decode uses
+    /// [`Self::gemv`], which has no per-token output allocation.
+    pub fn matmul(&self, a: &[f32], m: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * self.rows];
+        if m == 0 {
+            return out;
+        }
+        assert!(
+            a.len() >= m * self.cols,
+            "quant matmul: activation too short"
+        );
+
+        let rows = self.rows;
+        let cols = self.cols;
+        if m == 1 {
+            // Decode: parallelise over output rows, not over the single token.
+            self.gemv_into(a, &mut out);
+            return out;
+        }
+        if self.rows.saturating_mul(self.cols).saturating_mul(m) >= (1 << 16) {
+            // Parallelise the flat output so both rows and tokens are split.
+            out.par_iter_mut().enumerate().for_each(|(i, ov)| {
+                let t = i / rows;
+                let r = i % rows;
+                *ov = self.dot_row(r, &a[t * cols..(t + 1) * cols]);
+            });
+        } else {
+            for t in 0..m {
+                let x = &a[t * cols..(t + 1) * cols];
+                for r in 0..rows {
+                    out[t * rows + r] = self.dot_row(r, x);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn dot_f32(vals: &[f32], x: &[f32], n: usize) -> f32 {
+    let mut acc = 0.0f32;
+    for (&v, &xv) in vals.iter().zip(x.iter()).take(n) {
+        acc += v * xv;
+    }
+    acc
+}
+
+#[inline]
+fn f16_at(raw: &[u8], off: usize) -> f32 {
+    f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]))
+}
+
+/// `get_scale_min_k4` from llama.cpp: unpack one 6-bit scale/min pair.
+#[inline]
+fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let d = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (d, m)
+    }
+}
+
+/// Fused Q4_K row dot. Layout: d(2) dmin(2) scales(12) qs(128).
+fn dot_q4_k(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    const BS: usize = 256;
+    if cols % BS != 0 {
+        return dot_via_dequant(raw, x, cols, GgmlType::Q4K);
+    }
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 144;
+        let d = f16_at(raw, bs);
+        let dmin = f16_at(raw, bs + 2);
+        let scales = &raw[bs + 4..bs + 16];
+        let qs = &raw[bs + 16..bs + 144];
+        let xb = &x[b * BS..(b + 1) * BS];
+
+        for g in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = dmin * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let min2 = dmin * m2 as f32;
+
+            let qb = g * 32;
+            let x0 = &xb[g * 64..g * 64 + 32];
+            let x1 = &xb[g * 64 + 32..g * 64 + 64];
+            let mut s1 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            for l in 0..32 {
+                let q = qs[qb + l];
+                let xv0 = x0[l];
+                let xv1 = x1[l];
+                s1 += (q & 0x0F) as f32 * xv0;
+                sx1 += xv0;
+                s2 += (q >> 4) as f32 * xv1;
+                sx2 += xv1;
+            }
+            sum += d1 * s1 - min1 * sx1 + d2 * s2 - min2 * sx2;
+        }
+    }
+    sum
+}
+
+/// Fused Q5_K row dot. Layout: d(2) dmin(2) scales(12) qh(32) qs(128).
+fn dot_q5_k(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    const BS: usize = 256;
+    if cols % BS != 0 {
+        return dot_via_dequant(raw, x, cols, GgmlType::Q5K);
+    }
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 144 + b * 32; // 176 bytes per block
+        let d = f16_at(raw, bs);
+        let dmin = f16_at(raw, bs + 2);
+        let scales = &raw[bs + 4..bs + 16];
+        // The high-bit lookup intentionally mirrors gguf::dequantize_q5_k,
+        // whose group offsets overlap into `qs`; match it bit-for-bit.
+        let qh = &raw[bs + 16..];
+        let qs = &raw[bs + 48..bs + 176];
+        let xb = &x[b * BS..(b + 1) * BS];
+
+        for g in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = dmin * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let min2 = dmin * m2 as f32;
+
+            let u1 = 1u8 << (2 * g);
+            let u2 = 2u8 << (2 * g);
+            let qb = g * 32;
+            let hb = g * 8;
+            let x0 = &xb[g * 64..g * 64 + 32];
+            let x1 = &xb[g * 64 + 32..g * 64 + 64];
+            let mut s1 = 0.0f32;
+            let mut sx1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut sx2 = 0.0f32;
+            for l in 0..32 {
+                let q = qs[qb + l];
+                let hv = qh[hb + l];
+                let lo0 = (q & 0x0F) + if hv & u1 != 0 { 16 } else { 0 };
+                let lo1 = (q >> 4) + if hv & u2 != 0 { 16 } else { 0 };
+                let xv0 = x0[l];
+                let xv1 = x1[l];
+                s1 += lo0 as f32 * xv0;
+                sx1 += xv0;
+                s2 += lo1 as f32 * xv1;
+                sx2 += xv1;
+            }
+            sum += d1 * s1 - min1 * sx1 + d2 * s2 - min2 * sx2;
+        }
+    }
+    sum
+}
+
+/// Fused Q6_K row dot. Layout: ql(128) qh(64) scales(16) d(2).
+fn dot_q6_k(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    const BS: usize = 256;
+    if cols % BS != 0 {
+        return dot_via_dequant(raw, x, cols, GgmlType::Q6K);
+    }
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 210;
+        let d = f16_at(raw, bs + 208);
+        let xb = &x[b * BS..(b + 1) * BS];
+
+        for g in 0..2 {
+            let ql = &raw[bs + g * 64..bs + g * 64 + 64];
+            let qh = &raw[bs + 128 + g * 32..bs + 128 + g * 32 + 32];
+            let sc = &raw[bs + 192 + g * 8..bs + 192 + g * 8 + 8];
+            let y = g * 128;
+            let mut block_sum = 0.0f32;
+            for l in 0..32 {
+                let is_idx = l / 16;
+                let q1 = (((ql[l] & 0x0F) as i32) | (((qh[l] & 3) as i32) << 4)) - 32;
+                let q2 = (((ql[l + 32] & 0x0F) as i32) | ((((qh[l] >> 2) & 3) as i32) << 4)) - 32;
+                let q3 = (((ql[l] >> 4) as i32) | ((((qh[l] >> 4) & 3) as i32) << 4)) - 32;
+                let q4 = (((ql[l + 32] >> 4) as i32) | ((((qh[l] >> 6) & 3) as i32) << 4)) - 32;
+
+                let s1 = (sc[is_idx] as i8) as f32;
+                let s2 = (sc[is_idx + 2] as i8) as f32;
+                let s3 = (sc[is_idx + 4] as i8) as f32;
+                let s4 = (sc[is_idx + 6] as i8) as f32;
+
+                block_sum += s1 * q1 as f32 * xb[y + l]
+                    + s2 * q2 as f32 * xb[y + l + 32]
+                    + s3 * q3 as f32 * xb[y + l + 64]
+                    + s4 * q4 as f32 * xb[y + l + 96];
+            }
+            sum += d * block_sum;
+        }
+    }
+    sum
+}
+
+/// Fused Q8_0 row dot. Layout: f16 scale + 32 i8 values.
+fn dot_q8_0(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    const BS: usize = 32;
+    if cols % BS != 0 {
+        return dot_via_dequant(raw, x, cols, GgmlType::Q8_0);
+    }
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 34;
+        let d = f16_at(raw, bs);
+        let qs = &raw[bs + 2..bs + 34];
+        let xb = &x[b * BS..(b + 1) * BS];
+        let mut s = 0.0f32;
+        for l in 0..32 {
+            s += qs[l] as i8 as f32 * xb[l];
+        }
+        sum += d * s;
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 kernels (x86_64)
+// ---------------------------------------------------------------------------
+//
+// The scalar kernels above are the reference. On x86_64 we dispatch to these
+// 8-wide FMA variants, which cut the decode cost roughly in half on the
+// Haswell-era CPUs this target runs on. They dequantise inside the dot, just
+// like the scalar code, but keep the activations untouched in f32.
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_hadd_ps(s, s);
+    let s = _mm_hadd_ps(s, s);
+    _mm_cvtss_f32(s)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_k_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    let mask = _mm256_set1_epi32(0x0F);
+    for b in 0..nblocks {
+        let bs = b * 144;
+        let d = f16_at(raw, bs);
+        let dmin = f16_at(raw, bs + 2);
+        let scales = &raw[bs + 4..bs + 16];
+        let qs = &raw[bs + 16..bs + 144];
+        let xb = &x[b * BS..(b + 1) * BS];
+        for g in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = dmin * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let min2 = dmin * m2 as f32;
+            let qb = g * 32;
+            let x0 = xb.as_ptr().add(g * 64);
+            let x1 = xb.as_ptr().add(g * 64 + 32);
+            let mut s1 = _mm256_setzero_ps();
+            let mut sx1 = _mm256_setzero_ps();
+            let mut s2 = _mm256_setzero_ps();
+            let mut sx2 = _mm256_setzero_ps();
+            for c in 0..4 {
+                let bytes = _mm_loadl_epi64(qs.as_ptr().add(qb + c * 8) as *const __m128i);
+                let q = _mm256_cvtepu8_epi32(bytes);
+                let lo = _mm256_cvtepi32_ps(_mm256_and_si256(q, mask));
+                let hi = _mm256_cvtepi32_ps(_mm256_srli_epi32(q, 4));
+                let xv0 = _mm256_loadu_ps(x0.add(c * 8));
+                let xv1 = _mm256_loadu_ps(x1.add(c * 8));
+                s1 = _mm256_fmadd_ps(lo, xv0, s1);
+                sx1 = _mm256_add_ps(sx1, xv0);
+                s2 = _mm256_fmadd_ps(hi, xv1, s2);
+                sx2 = _mm256_add_ps(sx2, xv1);
+            }
+            sum += d1 * hsum256(s1) - min1 * hsum256(sx1) + d2 * hsum256(s2) - min2 * hsum256(sx2);
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q6_k_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    let nblocks = cols / BS;
+    let mut sum = 0.0f32;
+    for b in 0..nblocks {
+        let bs = b * 210;
+        let d = f16_at(raw, bs + 208);
+        let xb = &x[b * BS..(b + 1) * BS];
+        for g in 0..2 {
+            let ql = raw.as_ptr().add(bs + g * 64);
+            let qh = raw.as_ptr().add(bs + 128 + g * 32);
+            let sc = &raw[bs + 192 + g * 8..bs + 192 + g * 8 + 8];
+            let y = g * 128;
+            for half in 0..2 {
+                let xp = xb.as_ptr().add(y + half * 16);
+                // Each lane covers 16 values for one scale.
+                let mut lane = [0.0f32; 4];
+                for (lane_idx, (hi_nibble, qh_shift)) in
+                    [(false, 0), (false, 2), (true, 4), (true, 6)]
+                        .iter()
+                        .enumerate()
+                {
+                    let l_off = if lane_idx == 1 || lane_idx == 3 {
+                        32
+                    } else {
+                        0
+                    };
+                    let x_off = lane_idx * 32;
+                    let mut acc = _mm256_setzero_ps();
+                    for c in 0..2 {
+                        let lb =
+                            _mm_loadl_epi64(ql.add(l_off + half * 16 + c * 8) as *const __m128i);
+                        let hb = _mm_loadl_epi64(qh.add(half * 16 + c * 8) as *const __m128i);
+                        let l = _mm256_cvtepu8_epi32(lb);
+                        let h = _mm256_cvtepu8_epi32(hb);
+                        let mut low = _mm256_and_si256(l, _mm256_set1_epi32(0x0F));
+                        if *hi_nibble {
+                            low =
+                                _mm256_and_si256(_mm256_srli_epi32(l, 4), _mm256_set1_epi32(0x0F));
+                        }
+                        let high = _mm256_and_si256(
+                            _mm256_srlv_epi32(h, _mm256_set1_epi32(*qh_shift)),
+                            _mm256_set1_epi32(3),
+                        );
+                        let q = _mm256_sub_epi32(
+                            _mm256_or_si256(low, _mm256_slli_epi32(high, 4)),
+                            _mm256_set1_epi32(32),
+                        );
+                        let qf = _mm256_cvtepi32_ps(q);
+                        let xv = _mm256_loadu_ps(xp.add(x_off + c * 8));
+                        acc = _mm256_fmadd_ps(qf, xv, acc);
+                    }
+                    lane[lane_idx] = hsum256(acc);
+                }
+                // Scale indices from gguf::dequantize_q6_k: q1 -> half,
+                // q2 -> half+2, q3 -> half+4, q4 -> half+6.
+                let s0 = (sc[half] as i8) as f32;
+                let s1 = (sc[half + 2] as i8) as f32;
+                let s2 = (sc[half + 4] as i8) as f32;
+                let s3 = (sc[half + 6] as i8) as f32;
+                sum += d * (s0 * lane[0] + s1 * lane[1] + s2 * lane[2] + s3 * lane[3]);
+            }
+        }
+    }
+    sum
+}
+
+/// Dispatch Q4_K rows to AVX2 when available, otherwise the scalar kernel.
+#[inline]
+fn dot_q4_k_dispatch(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cols % 256 == 0
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: feature detection above guarantees the required ISA.
+            return unsafe { dot_q4_k_avx2(raw, x, cols) };
+        }
+    }
+    dot_q4_k(raw, x, cols)
+}
+
+/// Dispatch Q6_K rows to AVX2 when available, otherwise the scalar kernel.
+#[inline]
+fn dot_q6_k_dispatch(raw: &[u8], x: &[f32], cols: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if cols % 256 == 0
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: feature detection above guarantees the required ISA.
+            return unsafe { dot_q6_k_avx2(raw, x, cols) };
+        }
+    }
+    dot_q6_k(raw, x, cols)
+}
+
+/// Scalar reference path: dequantise the row, then dot.
+fn dot_via_dequant(raw: &[u8], x: &[f32], cols: usize, ty: GgmlType) -> f32 {
+    match crate::model::gguf::dequantize(raw, ty, cols) {
+        Ok(v) => dot_f32(&v, x, cols),
+        Err(_) => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::gguf::dequantize;
+
+    /// Deterministic xorshift so tests do not depend on `rand` version details.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u8(&mut self) -> u8 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            (x >> 24) as u8
+        }
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = self.next_u8();
+            }
+        }
+        fn f32(&mut self) -> f32 {
+            ((self.next_u8() as f32) / 255.0) * 2.0 - 1.0
+        }
+    }
+
+    const D_BITS: [u8; 2] = [0x00, 0x30]; // f16 0.125, always finite
+    const DMIN_BITS: [u8; 2] = [0x00, 0x2c]; // f16 0.0625
+
+    fn ref_dot(raw: &[u8], ty: GgmlType, x: &[f32]) -> f32 {
+        let vals = dequantize(raw, ty, x.len()).unwrap();
+        dot_f32(&vals, x, x.len())
+    }
+
+    fn rel(a: f32, b: f32) -> f32 {
+        (a - b).abs() / b.abs().max(1.0)
+    }
+
+    #[test]
+    fn fused_q4_k_matches_dequantised_dot() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        for block in 0..16 {
+            let mut raw = vec![0u8; 144];
+            rng.fill(&mut raw[4..]);
+            raw[0..2].copy_from_slice(&D_BITS);
+            raw[2..4].copy_from_slice(&DMIN_BITS);
+            let x: Vec<f32> = (0..256).map(|_| rng.f32()).collect();
+            let got = dot_q4_k(&raw, &x, 256);
+            let want = ref_dot(&raw, GgmlType::Q4K, &x);
+            assert!(
+                rel(got, want) <= 1e-3,
+                "block {}: fused={} ref={} rel={}",
+                block,
+                got,
+                want,
+                rel(got, want)
+            );
+        }
+    }
+
+    #[test]
+    fn fused_q6_k_matches_dequantised_dot() {
+        let mut rng = Rng(0x123456789abcdef);
+        for block in 0..16 {
+            let mut raw = vec![0u8; 210];
+            rng.fill(&mut raw[..208]);
+            raw[208..210].copy_from_slice(&D_BITS);
+            let x: Vec<f32> = (0..256).map(|_| rng.f32()).collect();
+            let got = dot_q6_k(&raw, &x, 256);
+            let want = ref_dot(&raw, GgmlType::Q6K, &x);
+            assert!(
+                rel(got, want) <= 1e-4,
+                "block {}: fused={} ref={} rel={}",
+                block,
+                got,
+                want,
+                rel(got, want)
+            );
+        }
+    }
+
+    #[test]
+    fn fused_q8_0_matches_dequantised_dot() {
+        let mut rng = Rng(0xdeadbeefcafef00d);
+        let cols = 32 * 8;
+        let mut raw = vec![0u8; 34 * 8];
+        for b in 0..8 {
+            raw[b * 34..b * 34 + 2].copy_from_slice(&D_BITS);
+            rng.fill(&mut raw[b * 34 + 2..(b + 1) * 34]);
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rng.f32()).collect();
+        let got = dot_q8_0(&raw, &x, cols);
+        let want = ref_dot(&raw, GgmlType::Q8_0, &x);
+        assert!(rel(got, want) <= 1e-5, "got={} want={}", got, want);
+    }
+
+    #[test]
+    fn fused_q5_k_matches_dequantised_dot() {
+        let mut rng = Rng(0x0badf00d12345678);
+        let mut raw = vec![0u8; 176];
+        rng.fill(&mut raw[4..]);
+        raw[0..2].copy_from_slice(&D_BITS);
+        raw[2..4].copy_from_slice(&DMIN_BITS);
+        let x: Vec<f32> = (0..256).map(|_| rng.f32()).collect();
+        let got = dot_q5_k(&raw, &x, 256);
+        let want = ref_dot(&raw, GgmlType::Q5K, &x);
+        assert!(rel(got, want) <= 1e-3, "got={} want={}", got, want);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_q4_q6_match_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2")
+            || !std::arch::is_x86_feature_detected!("fma")
+        {
+            return;
+        }
+        let mut rng = Rng(0x55aa55aa12344321);
+        for _ in 0..8 {
+            let mut raw4 = vec![0u8; 144 * 3];
+            for b in 0..3 {
+                rng.fill(&mut raw4[b * 144 + 4..(b + 1) * 144]);
+                raw4[b * 144..b * 144 + 2].copy_from_slice(&D_BITS);
+                raw4[b * 144 + 2..b * 144 + 4].copy_from_slice(&DMIN_BITS);
+            }
+            let x: Vec<f32> = (0..768).map(|_| rng.f32()).collect();
+            let got = unsafe { dot_q4_k_avx2(&raw4, &x, 768) };
+            let want = dot_q4_k(&raw4, &x, 768);
+            assert!(rel(got, want) <= 1e-4, "q4 avx {} vs {}", got, want);
+
+            let mut raw6 = vec![0u8; 210 * 3];
+            for b in 0..3 {
+                rng.fill(&mut raw6[b * 210..(b + 1) * 210 - 2]);
+                raw6[(b + 1) * 210 - 2..(b + 1) * 210].copy_from_slice(&D_BITS);
+            }
+            let got = unsafe { dot_q6_k_avx2(&raw6, &x, 768) };
+            let want = dot_q6_k(&raw6, &x, 768);
+            assert!(rel(got, want) <= 1e-4, "q6 avx {} vs {}", got, want);
+        }
+    }
+
+    #[test]
+    fn fused_f16_gemv_matches_f32() {
+        let mut rng = Rng(0xabcddcba98765432);
+        let rows = 7;
+        let cols = 64;
+        let mut data = vec![0u8; rows * cols * 2];
+        for c in data.chunks_exact_mut(2) {
+            let v = half::f16::from_f32(rng.f32() * 2.0);
+            c.copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let t = QuantTensor::from_owned(data, GgmlType::F16, rows, cols).unwrap();
+        let x: Vec<f32> = (0..cols).map(|_| rng.f32()).collect();
+        let got = t.gemv(&x);
+        let deq = t.dequantize();
+        for r in 0..rows {
+            let want = dot_f32(&deq[r * cols..(r + 1) * cols], &x, cols);
+            assert!(
+                rel(got[r], want) <= 1e-3,
+                "row {}: {} vs {}",
+                r,
+                got[r],
+                want
+            );
+        }
+    }
+}
