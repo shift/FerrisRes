@@ -1,9 +1,10 @@
 # Qwen4-Exp (`qwen4exp`) → FerrisRes port
 
-Status: research + five primitives landed (PLE lazy n-gram lookup,
-hyper-connection mixing, `Qwen4ExpConfig`, partial M-RoPE, and the recurrent
-Mamba-2/GDN layer). This document is the implementation contract for the
-remaining forward pass.
+Status: research + seven primitives landed (PLE lazy n-gram lookup,
+hyper-connection mixing, `Qwen4ExpConfig`, partial M-RoPE, the recurrent
+Mamba-2/GDN layer, the QSA indexer/pool cache, and the routed + shared-expert
+MoE). This document is the implementation contract for the remaining forward
+pass.
 
 Reference source: `/tmp/llama-b13016/` (llama.cpp b13016), primarily
 `src/models/qwen4exp.cpp`, `src/models/delta-net-base.cpp`,
@@ -528,6 +529,8 @@ Existing modules and what each contributes:
 | `src/model/qwen4_exp.rs` (new, **done**) | full hparams parse/validation, architecture detection, GGUF tensor-name map. |
 | `src/model/qwen4_rope.rs` (new, **done**) | partial multi-section M-RoPE (64 of 256 dims, sections 11/11/10/0, base 1e7). |
 | `src/model/qwen4_ssm.rs` (new, **done**) | Mamba-2/GDN recurrent layer: conv state, beta/alpha gates, L2 q/k, transposed DeltaNet state, gated output norm, `ssm_out`; prefill = stepped decode. |
+| `src/model/qwen4_qsa.rs` (new, **done**) | raw/pooled indexer cache, by-order pooling + k-norm + M-RoPE, persistent blocks, lightning-indexer scores, top-k, tail and dense cell mask. |
+| `src/model/qwen4_moe.rs` (new, **done**) | softmax router, top-k normalisation, SwiGLU experts, shared expert and scalar gate, optional residual. |
 | `src/model/quant_gemv.rs` | mmap `QuantTensor` GEMV for every trunk matrix; PLE should use its own row reader to avoid loading the table. |
 | `src/model/linear_attention.rs` | GDN/DeltaNet kernel and `LinearAttentionCache`; extend shapes/optional conv/gating to the qwen4exp Mamba-2 variant. |
 | `src/model/gemma_mapper.rs` | pattern reference for config structs and HF→internal weight mapping (not directly reusable). |
@@ -554,16 +557,16 @@ Suggested order (each step gated by the golden tests in §7):
    norm, transposed DeltaNet state (`M[j][i] = S[i][j]`), value-head→key-group
    mapping (`h % n_group`), gated output RMS norm and `ssm_out`. One-step and
    prefill paths share the same function and state.
-6. **QSA indexer + pooling.** New `src/model/qsa.rs` plus indexer cache support
-   in the KV layer: cell tracking, persistent pooled slots, per-ubatch
-   re-pooling, top-k pool selection, cell mask expansion, incomplete tail.
-   Test pooling on synthetic cells first, then a full layer against the
-   reference.
+6. **QSA indexer + pooling (done).** `src/model/qwen4_qsa.rs` implements the
+   `[raw | pooled]` cache, by-order blocks, one-shot pooling with `k_norm` and
+   M-RoPE at the first member, persistent pooled rows, lightning-indexer scores
+   (`Σ_h max(q_h·k,0)/sqrt(d)`), top-k blocks, tail retention and the dense cell
+   mask. Prefill/one-step and multi-sequence tests included.
 7. **Full attention layer.** Q+gate interleaved `wq`, Q/K norms, M-RoPE,
-   QSA mask consumption, output gate and `wo`.
-8. **MoE + shared expert.** Reuse `cpu_moe.rs` / `moe_linear.rs`; add the
-   shared-expert branch and its scalar sigmoid gate. Test router top-8 and
-   shared/expert accumulation.
+   QSA mask consumption, output gate and `wo`. (Next.)
+8. **MoE + shared expert (done).** `src/model/qwen4_moe.rs` implements the
+   softmax router, top-8 selection and normalisation, per-expert SwiGLU,
+   `ffn_gate_inp_shexp` gate, shared SwiGLU branch and optional residual.
 9. **Model assembly.** New `Qwen4ExpModel` that owns `PleLookup`, HC state,
    per-layer `QuantTensor`s and the lazy caches. Generator integration: prefill
    and decode must produce the same logits; `h_nextn` capture point before the
