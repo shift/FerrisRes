@@ -24,6 +24,7 @@ pub mod moe_linear;
 pub mod qa_tokenizer;
 pub mod quant_gemv;
 pub mod quantized_model;
+pub mod qwen4_attention;
 pub mod qwen4_exp;
 pub mod qwen4_moe;
 pub mod qwen4_ple;
