@@ -93,6 +93,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `model-licensing.md` | weights/engine/data licences and rules |
 | `model-safety-card.md` | what the model is not trusted with |
 | `model-tiers.md` | Nano/Small/Base/Large |
+| `multi-gpu-training.md` | process-per-GPU local-SGD, flags, exchange sizing, Kaggle 2×T4 |
 | `molt.md` | Mixture-of-Loops assessment and clean-room rule |
 | `naming.md` | ids, versions, artefacts, specialists |
 | `performance-this-host.md` | decode, prefill and training expectations |

@@ -60,6 +60,10 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         rirope_block_size: None,
         rirope_anchor_stride: None,
         mtp_loss_weight: None,
+        rank: 0,
+        world_size: 1,
+        exchange_dir: None,
+        average_every: 25,
     }
 }
 

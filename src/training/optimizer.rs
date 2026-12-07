@@ -486,6 +486,31 @@ impl AdamOptimizer {
         self.timestep.store(t, Ordering::SeqCst);
     }
 
+    /// Zero every moment and restart the bias-correction clock.
+    ///
+    /// Local-SGD averages weights; the moments from different data shards no
+    /// longer describe the averaged point, so a sync resets them unless
+    /// `--average-adam` explicitly averages the moments too.
+    pub fn reset_state(&mut self) -> Result<()> {
+        let names: Vec<String> = self.m_buffers.keys().cloned().collect();
+        for name in names {
+            let m_buf = self
+                .m_buffers
+                .get(&name)
+                .ok_or_else(|| FerrisResError::Device(format!("Adam: param '{}' missing", name)))?;
+            let v_buf = self
+                .v_buffers
+                .get(&name)
+                .ok_or_else(|| FerrisResError::Device(format!("Adam: param '{}' missing", name)))?;
+            self.queue
+                .write_buffer(m_buf.buffer(), 0, &vec![0u8; m_buf.size()]);
+            self.queue
+                .write_buffer(v_buf.buffer(), 0, &vec![0u8; v_buf.size()]);
+        }
+        self.timestep.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub fn set_learning_rate(&mut self, lr: f32) {
         self.learning_rate = lr;
     }

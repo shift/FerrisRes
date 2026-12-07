@@ -71,6 +71,10 @@ fn train_tiny(dir: &Path) -> PathBuf {
         rirope_block_size: None,
         rirope_anchor_stride: None,
         mtp_loss_weight: None,
+        rank: 0,
+        world_size: 1,
+        exchange_dir: None,
+        average_every: 25,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
@@ -380,6 +384,10 @@ fn export_refuses_unrepresentable_eps_with_a_named_error() {
         rirope_block_size: None,
         rirope_anchor_stride: None,
         mtp_loss_weight: None,
+        rank: 0,
+        world_size: 1,
+        exchange_dir: None,
+        average_every: 25,
     };
     options.config.eps = 1e-5;
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 3) % 32).collect();
@@ -430,6 +438,10 @@ fn looped_moe_tied_checkpoint_exports_and_loads() {
         rirope_block_size: None,
         rirope_anchor_stride: None,
         mtp_loss_weight: None,
+        rank: 0,
+        world_size: 1,
+        exchange_dir: None,
+        average_every: 25,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny looped training run");
 

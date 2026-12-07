@@ -96,6 +96,17 @@ pub struct TrainOptions {
     /// target model and cannot be added to a finished checkpoint. Only
     /// supported at `Precision::F32` and on fresh runs (no resume).
     pub mtp_loss_weight: Option<f32>,
+    /// Local-SGD rank and world size. `1/0` is the original single-process
+    /// path. A world size above one requires `--device gpu`; the GPU loop owns
+    /// sharding and the weight exchange.
+    pub rank: usize,
+    pub world_size: usize,
+    /// Shared directory for whole-weight files. `None` means the run-id based
+    /// default in [`crate::multi_gpu::default_exchange_dir`].
+    pub exchange_dir: Option<PathBuf>,
+    /// Optimizer steps between local-SGD weight averages. Zero disables
+    /// averaging (and is refused when `world_size > 1`).
+    pub average_every: u64,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -131,7 +142,10 @@ pub struct TrainReport {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 6;
+/// Version 6 is the single-rank format and stays byte-for-byte unchanged.
+/// Version 7 appends the world size after the sampler seed, and is written only
+/// by a run with more than one rank.
+const CHECKPOINT_VERSION: u32 = 7;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -148,7 +162,10 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
 
     let (mut model, mut adam, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
-            let (model, adam, step, checkpoint_precision, checkpoint_seed) = load_checkpoint(path)?;
+            let (model, adam, step, checkpoint_precision, checkpoint_seed, checkpoint_world) =
+                load_checkpoint(path)?;
+            crate::multi_gpu::check_resume_world_size(checkpoint_world, options.world_size)
+                .map_err(|err| FerrisResError::Shape(err.to_string()))?;
             ensure_precision(path, checkpoint_precision, options.precision)?;
             ensure_architecture(path, &model.config, &cfg)?;
             if model.config != cfg {
@@ -366,6 +383,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                 mean_loss,
                 options.precision,
                 sampler.seed(),
+                options.world_size,
             )?;
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
             tracing::info!(
@@ -423,6 +441,7 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         final_loss,
         options.precision,
         sampler.seed(),
+        options.world_size,
     )?;
     write_loss_csv(&options.output, &loss_rows)?;
 
@@ -513,9 +532,9 @@ pub(crate) fn total_steps(
     windows_per_epoch: usize,
     options: &TrainOptions,
 ) -> Result<u64> {
-    let tokens_per_step = (options.batch_size as u64)
-        .saturating_mul(options.seq_len as u64)
-        .max(1);
+    let world = options.world_size.max(1) as u64;
+    let batch = options.batch_size as u64 * world;
+    let tokens_per_step = batch.saturating_mul(options.seq_len as u64).max(1);
     let scheduled = match options.tokens {
         Some(target) => {
             if target == 0 {
@@ -525,7 +544,7 @@ pub(crate) fn total_steps(
         }
         None => {
             let windows = (options.epochs as u64).saturating_mul(windows_per_epoch as u64);
-            windows.div_ceil(options.batch_size as u64)
+            windows.div_ceil(batch)
         }
     };
     if options.tokens.is_none() && scheduled > MAX_EPOCH_SCHEDULED_STEPS {
@@ -542,6 +561,22 @@ pub(crate) fn total_steps(
 }
 
 pub(crate) fn validate(options: &TrainOptions, tokens: &[u32]) -> Result<()> {
+    if options.world_size == 0 {
+        return Err(FerrisResError::Shape(
+            "world_size must be > 0 (use 1 for a single process)".to_string(),
+        ));
+    }
+    if options.rank >= options.world_size {
+        return Err(FerrisResError::Shape(format!(
+            "rank {} is not in 0..{}",
+            options.rank, options.world_size
+        )));
+    }
+    if options.world_size > 1 && options.average_every == 0 {
+        return Err(FerrisResError::Shape(
+            "world_size > 1 needs --average-every > 0".to_string(),
+        ));
+    }
     if options.seq_len == 0 || options.seq_len > options.config.max_seq {
         return Err(FerrisResError::Shape(format!(
             "seq_len {} must be in 1..={} (the model's max_seq)",
@@ -846,6 +881,7 @@ pub(crate) fn save_checkpoint(
     loss: f32,
     precision: Precision,
     sampler_seed: u64,
+    world_size: usize,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -866,7 +902,12 @@ pub(crate) fn save_checkpoint(
         let mut w = BufWriter::new(file);
 
         w.write_all(CHECKPOINT_MAGIC)?;
-        write_u32(&mut w, CHECKPOINT_VERSION)?;
+        let version = if world_size > 1 {
+            CHECKPOINT_VERSION
+        } else {
+            6
+        };
+        write_u32(&mut w, version)?;
         write_u64(&mut w, step)?;
         write_u32(&mut w, precision.code())?;
         // Architecture metadata. `num_layers` is repeated from the config so a
@@ -923,6 +964,9 @@ pub(crate) fn save_checkpoint(
         write_f32_slice(&mut w, &adam.m)?;
         write_f32_slice(&mut w, &adam.v)?;
         write_u64(&mut w, sampler_seed)?;
+        if world_size > 1 {
+            write_u64(&mut w, world_size as u64)?;
+        }
         w.flush()?;
         w.get_ref().sync_all()?;
         Ok(())
@@ -938,7 +982,7 @@ pub(crate) fn save_checkpoint(
 
 pub(crate) fn load_checkpoint(
     path: &Path,
-) -> Result<(F32Model, Adam, u64, Precision, Option<u64>)> {
+) -> Result<(F32Model, Adam, u64, Precision, Option<u64>, usize)> {
     let file = File::open(path)?;
     let mut r = BufReader::new(file);
 
@@ -1142,11 +1186,18 @@ pub(crate) fn load_checkpoint(
     } else {
         None
     };
+    // Version 7 appends the world size. Version 6 and older are single-rank by
+    // construction, so a missing field means one rank, not an unknown value.
+    let world_size = if version >= 7 {
+        read_u64(&mut r)? as usize
+    } else {
+        1
+    };
     // A checkpoint from an older trainer may already contain NaN. Refuse it
     // here so a resume cannot start from a model that this run's guard would
     // immediately reject.
     ensure_finite_state(step, &model.tensors(), &adam)?;
-    Ok((model, adam, step, precision, sampler_seed))
+    Ok((model, adam, step, precision, sampler_seed, world_size))
 }
 
 fn write_config<W: Write>(w: &mut W, cfg: &F32Config) -> std::io::Result<()> {
@@ -1302,6 +1353,10 @@ mod schedule_tests {
             rirope_block_size: None,
             rirope_anchor_stride: None,
             mtp_loss_weight: None,
+            rank: 0,
+            world_size: 1,
+            exchange_dir: None,
+            average_every: 25,
         }
     }
 
@@ -1349,9 +1404,9 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-hybrid-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32, 0x5EED)
+        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32, 0x5EED, 1)
             .expect("hybrid checkpoint saves");
-        let (loaded, loaded_adam, step, _, sampler_seed) = load_checkpoint(&path).unwrap();
+        let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 1);
         assert_eq!(sampler_seed, Some(0x5EED));
         assert_eq!(
@@ -1361,6 +1416,50 @@ mod schedule_tests {
         assert_eq!(loaded.param_count(), model.param_count());
         assert_eq!(loaded_adam.m.len(), model.param_count());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checkpoint_records_world_size_only_for_multi_rank_runs() {
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+        };
+        let model = F32Model::new_random(cfg, 7);
+        let adam = Adam::new(&model);
+        let dir = std::env::temp_dir().join(format!("frs-world-checkpoint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let single = dir.join("single.bin");
+        save_checkpoint(&single, &model, &adam, 1, 1.0, Precision::F32, 1, 1).unwrap();
+        let bytes = std::fs::read(&single).unwrap();
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(version, 6, "single-rank keeps the historic format");
+        let (_, _, _, _, _, world) = load_checkpoint(&single).unwrap();
+        assert_eq!(world, 1);
+
+        let multi = dir.join("multi.bin");
+        save_checkpoint(&multi, &model, &adam, 1, 1.0, Precision::F32, 1, 2).unwrap();
+        let bytes = std::fs::read(&multi).unwrap();
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(version, 7);
+        let (_, _, _, _, _, world) = load_checkpoint(&multi).unwrap();
+        assert_eq!(world, 2);
+        assert!(crate::multi_gpu::check_resume_world_size(world, 1).is_err());
+        crate::multi_gpu::check_resume_world_size(world, 2).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1394,10 +1493,10 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-feature-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED)
+        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1)
             .expect("feature checkpoint saves");
 
-        let (loaded, loaded_adam, step, _, sampler_seed) = load_checkpoint(&path).unwrap();
+        let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 3);
         assert_eq!(sampler_seed, Some(0x5EED));
         assert_eq!(loaded.rope_reindex, Some(spec));
@@ -1434,7 +1533,7 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-v6-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED)
+        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1)
             .expect("checkpoint saves");
         let bytes = std::fs::read(&path).unwrap();
 
@@ -1467,7 +1566,7 @@ mod schedule_tests {
         legacy[8..12].copy_from_slice(&5u32.to_le_bytes());
         std::fs::write(&path, &legacy).unwrap();
 
-        let (loaded, loaded_adam, step, _, sampler_seed) = load_checkpoint(&path).unwrap();
+        let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 3);
         assert_eq!(sampler_seed, Some(0x5EED));
         assert!(loaded.mtp.is_none(), "v5 checkpoint must load without MTP");

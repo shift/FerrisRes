@@ -38,6 +38,26 @@ pub enum MultiGpuError {
     #[error("weight average for step {step} did not appear within {waited_ms} ms")]
     AverageTimeout { step: u64, waited_ms: u128 },
 
+    #[error(
+        "step {step} cleanup timed out after {waited_ms} ms; rank file(s) still present: {remaining:?}"
+    )]
+    CleanupTimeout {
+        step: u64,
+        waited_ms: u128,
+        remaining: Vec<usize>,
+    },
+
+    #[error(
+        "exchange directory {dir} has {available} bytes available but {world_size} ranks \
+         need at least {needed} bytes for one weight round; pass a larger --exchange-dir"
+    )]
+    InsufficientExchangeSpace {
+        dir: String,
+        needed: u64,
+        available: u64,
+        world_size: usize,
+    },
+
     #[error("weight averaging is rank 0's job; this process is rank {rank}")]
     NotCoordinator { rank: usize },
 

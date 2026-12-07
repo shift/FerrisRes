@@ -580,6 +580,61 @@ impl GpuModel {
         )
     }
 
+    /// Every master parameter, flattened in `F32Model::tensors` order.
+    ///
+    /// This is the vector local-SGD averages. It reads each parameter exactly
+    /// once, at a sync boundary, not every step.
+    pub fn flat_weights(&self) -> Result<Vec<f32>> {
+        let mut flat = Vec::with_capacity(self.parameter_count());
+        for name in &self.param_order {
+            let buf = &self.weights[name];
+            let values = read_f32(
+                &self.device,
+                &self.queue,
+                buf,
+                buf.size() / std::mem::size_of::<f32>(),
+            )?;
+            flat.extend_from_slice(&values);
+        }
+        Ok(flat)
+    }
+
+    /// Replace every master parameter with a flattened vector in
+    /// `F32Model::tensors` order, then rebuild the forward copies.
+    pub fn load_flat_weights(&mut self, flat: &[f32]) -> Result<()> {
+        let expected = self.parameter_count();
+        if flat.len() != expected {
+            return Err(FerrisResError::Shape(format!(
+                "averaged weight vector has {} values, expected {}",
+                flat.len(),
+                expected
+            )));
+        }
+        let mut offset = 0usize;
+        for name in &self.param_order {
+            let buf = &self.weights[name];
+            let numel = buf.size() / std::mem::size_of::<f32>();
+            self.queue.write_buffer(
+                buf.buffer(),
+                0,
+                bytemuck::cast_slice(&flat[offset..offset + numel]),
+            );
+            offset += numel;
+        }
+        if self.precision != Precision::F32 {
+            self.refresh_forward_weights_timed(true)?;
+        }
+        Ok(())
+    }
+
+    /// Total number of f32 master parameters.
+    pub fn parameter_count(&self) -> usize {
+        self.param_order
+            .iter()
+            .map(|name| self.weights[name].size() / std::mem::size_of::<f32>())
+            .sum()
+    }
+
     /// Read a parameter's gradient buffer. Used by the parity and
     /// finite-difference tests; training itself never reads gradients back.
     pub fn read_grad(&self, name: &str) -> Result<Vec<f32>> {

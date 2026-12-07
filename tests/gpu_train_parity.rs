@@ -775,6 +775,10 @@ fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
         rirope_block_size: Some(4),
         rirope_anchor_stride: None,
         mtp_loss_weight: Some(0.5),
+        rank: 0,
+        world_size: 1,
+        exchange_dir: None,
+        average_every: 25,
     };
 
     let first = cpu_run(&options(first_path.clone()), &toks).expect("seed run");

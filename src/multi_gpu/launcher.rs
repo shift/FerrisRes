@@ -75,6 +75,9 @@ pub struct LaunchOptions {
     /// `None` means no launcher-side deadline; the barrier in each worker and
     /// the training budget are the real limits. Set one for scripted runs.
     pub child_timeout: Option<Duration>,
+    /// Must match the filtering used to build the adapter list, because the
+    /// child re-selects by index with the same filter.
+    pub allow_software: bool,
 }
 
 impl LaunchOptions {
@@ -82,11 +85,17 @@ impl LaunchOptions {
         Self {
             evidence_dir: evidence_dir.into(),
             child_timeout: None,
+            allow_software: false,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.child_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_allow_software(mut self, allow_software: bool) -> Self {
+        self.allow_software = allow_software;
         self
     }
 }
@@ -162,20 +171,32 @@ pub fn launch(
     })?;
 
     let mut children: Vec<ChildSlot> = Vec::with_capacity(world_size);
+    let run_id = std::env::var("FERRISRES_RUN_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            format!("{}-{}", std::process::id(), nanos)
+        });
     for (rank, adapter) in adapters.iter().take(world_size).enumerate() {
         let mut command = Command::new(program);
         command
             .args(args)
-            .arg("--rank")
-            .arg(rank.to_string())
-            .arg("--world-size")
-            .arg(world_size.to_string())
             .env("WGPU_ADAPTER_INDEX", adapter.selector.to_string())
+            .env(
+                "FERRISRES_ALLOW_SOFTWARE",
+                if options.allow_software { "1" } else { "0" },
+            )
+            .env("FERRISRES_RUN_ID", &run_id)
             .env("FERRISRES_RANK", rank.to_string())
             .env("FERRISRES_WORLD_SIZE", world_size.to_string())
             .env("FERRISRES_EVIDENCE_DIR", dir)
             .env("FERRISRES_TOKENS_FILE", tokens_path(dir, rank))
             .stdin(Stdio::null());
+        append_rank_args(&mut command, args, rank, world_size);
         // A worker gets its own process group so that a launcher-side terminate
         // also reaches a shell script's grandchildren, not only the shell.
         #[cfg(unix)]
@@ -313,7 +334,7 @@ pub async fn run_workers(
         world_size,
         &program,
         &args,
-        &LaunchOptions::new(&dir),
+        &LaunchOptions::new(&dir).with_allow_software(allow_software),
     )?;
 
     for worker in &report.workers {
@@ -346,6 +367,35 @@ fn command_parts(command: &[String]) -> Result<(OsString, Vec<OsString>), MultiG
         OsString::from(program),
         args.iter().map(OsString::from).collect(),
     ))
+}
+
+/// Append `--rank i --world-size n` unless the caller already supplied either
+/// flag (as `--flag value` or `--flag=value`). A user-specified value wins.
+fn append_rank_args(command: &mut Command, args: &[OsString], rank: usize, world_size: usize) {
+    for value in rank_args_to_append(args, rank, world_size) {
+        command.arg(value);
+    }
+}
+
+/// The flags the launcher still has to add; a caller-supplied value wins so a
+/// command that already names `--rank` is not given a second one.
+fn rank_args_to_append(args: &[OsString], rank: usize, world_size: usize) -> Vec<String> {
+    let has = |flag: &str| {
+        args.iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg == flag || arg.starts_with(&format!("{flag}="))
+        })
+    };
+    let mut out = Vec::new();
+    if !has("--rank") {
+        out.push("--rank".to_string());
+        out.push(rank.to_string());
+    }
+    if !has("--world-size") {
+        out.push("--world-size".to_string());
+        out.push(world_size.to_string());
+    }
+    out
 }
 
 fn tokens_path(dir: &Path, rank: usize) -> PathBuf {
@@ -670,6 +720,32 @@ mod tests {
             super::command_parts(&["ferrisres".to_string(), "train".to_string()]).unwrap();
         assert_eq!(program, OsString::from("ferrisres"));
         assert_eq!(args, vec![OsString::from("train")]);
+    }
+
+    #[test]
+    fn rank_flags_are_not_duplicated() {
+        let plain = vec![OsString::from("train")];
+        assert_eq!(
+            super::rank_args_to_append(&plain, 1, 2),
+            vec!["--rank", "1", "--world-size", "2"]
+        );
+
+        let with_equals = vec![
+            OsString::from("train"),
+            OsString::from("--rank=7"),
+            OsString::from("--world-size=9"),
+        ];
+        assert!(super::rank_args_to_append(&with_equals, 1, 2).is_empty());
+
+        let with_spaced = vec![
+            OsString::from("train"),
+            OsString::from("--rank"),
+            OsString::from("7"),
+        ];
+        assert_eq!(
+            super::rank_args_to_append(&with_spaced, 1, 2),
+            vec!["--world-size", "2"]
+        );
     }
 
     /// Run manually on a host with a Vulkan ICD:

@@ -9,9 +9,15 @@
 //! format, so `--device cpu` can resume a GPU run and vice versa.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 use crate::compute::pipeline::WgpuCompute;
 use crate::error::{FerrisResError, Result};
+use crate::multi_gpu::{
+    available_space, check_resume_world_size, default_exchange_dir, MultiGpuError, ShardPlan,
+    WeightExchange,
+};
 use crate::training::checkpoint::{ensure_finite_loss, ensure_step_finite};
 use crate::training::f32_trainer::{Adam, F32BlockConfig, F32Model};
 use crate::training::gpu_trainer::GpuModel;
@@ -56,8 +62,16 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
     let (mut model, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
-            let (cpu_model, cpu_adam, step, checkpoint_precision, checkpoint_seed) =
-                load_checkpoint(path)?;
+            let (
+                cpu_model,
+                cpu_adam,
+                step,
+                checkpoint_precision,
+                checkpoint_seed,
+                checkpoint_world,
+            ) = load_checkpoint(path)?;
+            check_resume_world_size(checkpoint_world, options.world_size)
+                .map_err(|err| FerrisResError::Shape(err.to_string()))?;
             if checkpoint_precision != options.precision {
                 return Err(FerrisResError::PrecisionMismatch(format!(
                     "checkpoint {} was trained with --precision {} but this run uses --precision {}; refusing to mix precisions",
@@ -142,7 +156,25 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
         val.validate(options.seq_len, cfg.vocab)?;
     }
-    let sampler = WindowSampler::new(sampler_seed, windows_per_epoch, options.batch_size);
+    let sampler = WindowSampler::new(
+        sampler_seed,
+        windows_per_epoch,
+        options.batch_size * options.world_size.max(1),
+    );
+    let plan = if options.world_size > 1 {
+        Some(
+            ShardPlan::new(options.world_size, options.rank, sampler_seed)
+                .map_err(multi_gpu_error)?,
+        )
+    } else {
+        None
+    };
+    let exchange = if options.world_size > 1 {
+        Some(build_exchange(options)?)
+    } else {
+        None
+    };
+    let terminate = install_sigterm_handler();
     let total_step = total_steps(start_step, windows_per_epoch, options)?;
     let before = model.read_param("embed")?;
 
@@ -150,6 +182,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     let mut final_loss = f32::NAN;
     let mut final_val_loss: Option<f32> = None;
     let mut loss_rows: Vec<LossRow> = Vec::new();
+    let mut completed_step = start_step;
 
     for step in (start_step + 1)..=total_step {
         let step_started = std::time::Instant::now();
@@ -161,7 +194,11 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         let mut ms_refresh = 0.0f64;
         let mut refresh_stats = crate::training::gpu_trainer::RefreshStats::default();
         let mut ms_checkpoint = 0.0f64;
-        let windows = sampler.windows_for_step(step);
+        let mut ms_exchange = 0.0f64;
+        let windows = match &plan {
+            Some(plan) => sharded_windows(&sampler, plan, step, options.batch_size),
+            None => sampler.windows_for_step(step),
+        };
         let mut step_loss = 0.0f32;
         let mut step_layer_stats: Option<Vec<(usize, f32, f32)>> = None;
 
@@ -237,7 +274,39 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
         ms_refresh += t.elapsed().as_secs_f64() * 1e3;
 
-        let should_validate = options.val_data.is_some()
+        // Local-SGD sync. Every rank reaches this on the same global step, so
+        // the barrier is deterministic. Rank 0 averages the whole f32 vectors
+        // and writes the result; every rank then loads the same bytes back.
+        // Adam moments describe a different data shard after the average, so
+        // they are reset unless a future mode averages them explicitly.
+        if let Some(exchange) = &exchange {
+            if step % options.average_every == 0 || step == total_step {
+                let t = std::time::Instant::now();
+                let local = model.flat_weights()?;
+                let averaged = exchange
+                    .round_and_cleanup(step, &local)
+                    .map_err(multi_gpu_error)?;
+                model.load_flat_weights(&averaged)?;
+                model.adam.reset_state()?;
+                ms_exchange += t.elapsed().as_secs_f64() * 1e3;
+                if options.rank == 0 {
+                    tracing::info!(
+                        event = "local_sgd_sync",
+                        step,
+                        world_size = options.world_size,
+                        bytes = averaged.len() * std::mem::size_of::<f32>(),
+                        exchange_ms = ms_exchange,
+                        "local-SGD averaged weights over {} ranks at step {} ({:.1} ms)",
+                        options.world_size,
+                        step,
+                        ms_exchange
+                    );
+                }
+            }
+        }
+
+        let should_validate = options.rank == 0
+            && options.val_data.is_some()
             && options.val_every > 0
             && (step % options.val_every == 0 || step == total_step);
         let val_loss = if should_validate {
@@ -264,7 +333,8 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             val_loss,
         });
 
-        if options.checkpoint_every > 0 && step % options.checkpoint_every == 0 {
+        if options.rank == 0 && options.checkpoint_every > 0 && step % options.checkpoint_every == 0
+        {
             let t = std::time::Instant::now();
             if let Err(error) = save_gpu_checkpoint(
                 &options.output,
@@ -273,6 +343,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 mean_loss,
                 options.precision,
                 sampler.seed(),
+                options.world_size,
             ) {
                 note_last_finite_checkpoint(&options.output);
                 return Err(error);
@@ -282,7 +353,26 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
         let total_ms = step_started.elapsed().as_secs_f64() * 1e3;
         let tokens = (options.batch_size as u64) * (options.seq_len as u64);
-        if options.log_every > 0 && (step % options.log_every == 0 || step == total_step) {
+        let log_now =
+            options.log_every > 0 && (step % options.log_every == 0 || step == total_step);
+        if log_now && options.rank != 0 {
+            // Other ranks log the step only. Loss and validation belong to
+            // rank 0 so a multi-rank run has one authoritative log.
+            tracing::info!(
+                event = "train_rank_step",
+                step,
+                total_step,
+                rank = options.rank,
+                world_size = options.world_size,
+                elapsed_ms = total_ms,
+                "rank {}/{} step {}/{}",
+                options.rank,
+                options.world_size,
+                step,
+                total_step
+            );
+        }
+        if log_now && options.rank == 0 {
             tracing::info!(
                 event = "train_step_loss",
                 "step {}/{} loss={:.6}",
@@ -309,8 +399,9 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 refresh_device = refresh_stats.used_device,
                 refresh_device_bytes = refresh_stats.device_bytes,
                 checkpoint_ms = ms_checkpoint,
+                exchange_ms = ms_exchange,
                 tokens_per_s = tokens as f64 / (total_ms / 1e3),
-                "step timing: total={:.1}ms fwd={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B, device={} {} B) ckpt={:.1}",
+                "step timing: total={:.1}ms fwd={:.1} bwd={:.1} acc={:.1} adam={:.1} reset={:.1} refresh={:.1} (read={:.1} quant={:.1} upload={:.1}, {} tensors, {}/{} B, device={} {} B) ckpt={:.1} exchange={:.1}",
                 total_ms,
                 ms_forward,
                 ms_backward,
@@ -326,7 +417,8 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 refresh_stats.bytes_written,
                 refresh_stats.used_device,
                 refresh_stats.device_bytes,
-                ms_checkpoint
+                ms_checkpoint,
+                ms_exchange
             );
             if options.precision == Precision::Ternary {
                 for &(layer, zero_fraction, output_norm) in
@@ -347,23 +439,37 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 }
             }
         }
+        completed_step = step;
+        if terminate.load(Ordering::SeqCst) {
+            tracing::warn!(
+                event = "sigterm_graceful_stop",
+                step,
+                rank = options.rank,
+                world_size = options.world_size,
+                "SIGTERM: finishing at the last completed step; the checkpoint writer is atomic"
+            );
+            break;
+        }
     }
 
-    if let Err(error) = save_gpu_checkpoint(
-        &options.output,
-        &model,
-        total_step,
-        final_loss,
-        options.precision,
-        sampler.seed(),
-    ) {
-        note_last_finite_checkpoint(&options.output);
-        return Err(error);
+    if options.rank == 0 {
+        if let Err(error) = save_gpu_checkpoint(
+            &options.output,
+            &model,
+            completed_step,
+            final_loss,
+            options.precision,
+            sampler.seed(),
+            options.world_size,
+        ) {
+            note_last_finite_checkpoint(&options.output);
+            return Err(error);
+        }
+        write_loss_csv(&options.output, &loss_rows)?;
     }
-    write_loss_csv(&options.output, &loss_rows)?;
 
     let after = model.read_param("embed")?;
-    let steps_run = total_step - start_step;
+    let steps_run = completed_step - start_step;
     let windows_seen = steps_run.saturating_mul(options.batch_size as u64);
     let unique_windows = sampler.unique_windows_after(steps_run);
     let report = TrainReport {
@@ -376,7 +482,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         token_passes: windows_seen.saturating_mul(options.seq_len as u64),
         unique_tokens: unique_windows.saturating_mul(options.seq_len as u64),
         resumed_from: start_step,
-        total_step,
+        total_step: completed_step,
         params_changed: before != after,
         parameter_count: options.config.param_count(),
         checkpoint: options.output.clone(),
@@ -430,7 +536,7 @@ fn validation_loss(
 /// a rollback: the previous good file was never overwritten.
 fn note_last_finite_checkpoint(path: &PathBuf) {
     match load_checkpoint(path) {
-        Ok((_, _, step, _, _)) => tracing::error!(
+        Ok((_, _, step, _, _, _)) => tracing::error!(
             event = "training_diverged_kept_checkpoint",
             step,
             path = %path.display(),
@@ -457,6 +563,7 @@ fn save_gpu_checkpoint(
     loss: f32,
     precision: Precision,
     sampler_seed: u64,
+    world_size: usize,
 ) -> Result<()> {
     let cpu = model.to_f32_model()?;
     let mut m = Vec::with_capacity(cpu.param_count());
@@ -471,7 +578,16 @@ fn save_gpu_checkpoint(
         v,
         t: model.adam.timestep(),
     };
-    save_checkpoint(path, &cpu, &adam, step, loss, precision, sampler_seed)?;
+    save_checkpoint(
+        path,
+        &cpu,
+        &adam,
+        step,
+        loss,
+        precision,
+        sampler_seed,
+        world_size,
+    )?;
     tracing::info!(
         event = "checkpoint_saved_step_path",
         "Checkpoint saved: step={} path={}",
@@ -512,9 +628,117 @@ fn should_refresh(step: u64, total_step: u64, refresh_every: u64) -> bool {
     refresh_every <= 1 || step % refresh_every == 0 || step == total_step
 }
 
+/// The slice of one global step's windows this rank owns.
+///
+/// The sampler is constructed with `batch_size * world_size` windows per step,
+/// and [`ShardPlan`] chooses which contiguous slice this rank takes. The plan's
+/// rotation is deterministic, so ranks are disjoint at every step and a resume
+/// reproduces the same windows.
+fn sharded_windows(
+    sampler: &WindowSampler,
+    plan: &ShardPlan,
+    global_step: u64,
+    batch_size: usize,
+) -> Vec<usize> {
+    let windows = sampler.windows_for_step(global_step);
+    let slot = (plan.batch_index(global_step) % plan.world_size() as u64) as usize;
+    let start = slot * batch_size;
+    windows[start..start + batch_size].to_vec()
+}
+
+/// Resolve the exchange directory and refuse to start when one round cannot
+/// fit. A default `/dev/shm` directory that is too small falls back to the
+/// system temp directory, which is normally disk-backed.
+fn build_exchange(options: &TrainOptions) -> Result<WeightExchange> {
+    let world_size = options.world_size;
+    let weights_bytes = options.config.param_count() * std::mem::size_of::<f32>();
+    // rank files + rank 0's average
+    let needed = (world_size as u64 + 1) * weights_bytes as u64;
+    let mut dir = options
+        .exchange_dir
+        .clone()
+        .unwrap_or_else(|| default_exchange_dir(options.seed, world_size));
+    if let Err(source) = std::fs::create_dir_all(&dir) {
+        return Err(multi_gpu_error(MultiGpuError::Io {
+            path: dir.display().to_string(),
+            source,
+        }));
+    }
+    if let Some(available) = available_space(&dir) {
+        if available < needed {
+            if dir.starts_with("/dev/shm") {
+                let fallback = std::env::temp_dir().join(
+                    dir.file_name()
+                        .map(|name| name.to_os_string())
+                        .unwrap_or_else(|| "ferrisres-exchange".into()),
+                );
+                tracing::warn!(
+                    event = "exchange_dir_fallback",
+                    from = %dir.display(),
+                    to = %fallback.display(),
+                    needed,
+                    available,
+                    "exchange directory has {available} bytes but one round needs {needed}; \
+                     falling back to {}",
+                    fallback.display()
+                );
+                dir = fallback;
+                std::fs::create_dir_all(&dir).map_err(|source| {
+                    multi_gpu_error(MultiGpuError::Io {
+                        path: dir.display().to_string(),
+                        source,
+                    })
+                })?;
+            }
+        }
+    }
+    if let Some(available) = available_space(&dir) {
+        if available < needed {
+            return Err(multi_gpu_error(MultiGpuError::InsufficientExchangeSpace {
+                dir: dir.display().to_string(),
+                needed,
+                available,
+                world_size,
+            }));
+        }
+    }
+    WeightExchange::with_default_timeout(dir, world_size, options.rank).map_err(multi_gpu_error)
+}
+
+fn multi_gpu_error(error: MultiGpuError) -> FerrisResError {
+    FerrisResError::Device(error.to_string())
+}
+
+static TERMINATE: AtomicBool = AtomicBool::new(false);
+static INSTALL_SIGNAL_HANDLER: Once = Once::new();
+
+extern "C" fn note_sigterm(_signal: i32) {
+    TERMINATE.store(true, Ordering::SeqCst);
+}
+
+/// Install SIGTERM/SIGINT handlers once, so a killed multi-rank run stops at a
+/// step boundary instead of in the middle of an exchange. The checkpoint writer
+/// is already atomic (temporary file plus rename), so even SIGKILL cannot leave
+/// a half-written checkpoint.
+fn install_sigterm_handler() -> &'static AtomicBool {
+    INSTALL_SIGNAL_HANDLER.call_once(|| {
+        extern "C" {
+            fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        unsafe {
+            signal(15, note_sigterm);
+            signal(2, note_sigterm);
+        }
+    });
+    &TERMINATE
+}
+
 #[cfg(test)]
 mod tests {
-    use super::should_refresh;
+    use super::{sharded_windows, should_refresh};
+    use crate::multi_gpu::ShardPlan;
+    use crate::training::sampler::WindowSampler;
+    use std::collections::BTreeSet;
 
     #[test]
     fn refresh_every_one_is_every_step() {
@@ -531,5 +755,50 @@ mod tests {
         }
         // The last step is always refreshed, even when it is not a multiple.
         assert!(should_refresh(23, 23, 10));
+    }
+
+    #[test]
+    fn sharded_windows_are_disjoint_and_cover_each_global_step() {
+        let world = 3usize;
+        let batch = 4usize;
+        let sampler = WindowSampler::new(7, 10_000, batch * world);
+        let plans: Vec<ShardPlan> = (0..world)
+            .map(|rank| ShardPlan::new(world, rank, 7).unwrap())
+            .collect();
+
+        let mut all = BTreeSet::new();
+        for step in 1..=40u64 {
+            let mut owned = BTreeSet::new();
+            for plan in &plans {
+                let windows = sharded_windows(&sampler, plan, step, batch);
+                assert_eq!(windows.len(), batch);
+                for window in windows {
+                    assert!(
+                        owned.insert(window),
+                        "step {step}: two ranks share a window"
+                    );
+                    assert!(
+                        all.insert(window),
+                        "step {step}: a window repeats across steps"
+                    );
+                }
+            }
+            assert_eq!(owned.len(), world * batch);
+        }
+        assert_eq!(all.len(), 40 * world * batch);
+    }
+
+    #[test]
+    fn one_rank_matches_the_unsharded_sampler() {
+        let batch = 5usize;
+        let sampler = WindowSampler::new(99, 1_000, batch);
+        let plan = ShardPlan::new(1, 0, 99).unwrap();
+        for step in 1..=20u64 {
+            assert_eq!(
+                sharded_windows(&sampler, &plan, step, batch),
+                sampler.windows_for_step(step),
+                "single-rank step {step} changed"
+            );
+        }
     }
 }

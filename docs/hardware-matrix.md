@@ -7,9 +7,9 @@ after a recorded command and a date. Everything else is designed or blocked.
 
 | device | CPU decode | GPU inference | CPU training | GPU training | multi-process | status |
 |---|---|---|---|---|---|---|
-| **i5-6500 + HD 530** (this host) | yes | **yes**, with the Vulkan env below | yes (f32, tiny configs) | **no** — no GPU loop | coordination only; two CPU ranks not yet wired | verified for inference; training partial |
-| **CPU-only (any x86)** | yes | n/a | yes (f32) | n/a | wired next | verified correctness; throughput unmeasured |
-| **2× T4** (Kaggle) | yes | expected | yes | **blocked** on the GPU training loop | launcher tested with fake adapters only | **unverified** |
+| **i5-6500 + HD 530** (this host) | yes | **yes**, with the Vulkan env below | yes (f32, tiny configs) | **yes** (tiny configs) | **local-SGD verified** on HD 530 + llvmpipe (tiny model, 20 steps); 111M two-rank exchange measured but not trained | verified for inference; two-rank tiny training verified |
+| **CPU-only (any x86)** | yes | n/a | yes (f32) | n/a | GPU path only | verified correctness; throughput unmeasured |
+| **2× T4** (Kaggle) | yes | expected | yes | yes (`feat/multi-gpu-train`) | **wired, not yet run** | **unverified on hardware** |
 | **Pi 5** | designed | n/a | designed | n/a | n/a | designed, unverified |
 | **phone / NPU** | designed | designed | no | no | n/a | designed, unverified |
 | **Strix Halo** | designed | designed | designed | designed | planned | designed, unverified |
@@ -39,16 +39,18 @@ fact, not a broken GPU.
 | software adapter filtered and named on out-of-range | `ferrisres devices`, out-of-range test | 2026-11-26 |
 | f32 training learns and resumes | `cargo test -p ferrisres --test train_learns` | 2026-11-26 |
 | multi-GPU coordination | 32 tests with threads/fake adapters | 2026-11-26 |
+| local-SGD two ranks | `nix develop --command cargo test --test multi_gpu_train -- --ignored --nocapture` (HD 530 + llvmpipe, 20 tiny steps) | 2026-12-07 |
+| 111M exchange round | `nix develop --command cargo test --release --lib multi_gpu::exchange::tests::two_rank_111m_round_overhead -- --ignored --nocapture` (12.2 s/round) | 2026-12-07 |
 | two physical T4s | — | **not run** |
 
 ## Known blockers
 
 | blocker | effect | owner |
 |---|---|---|
-| no GPU training loop | a T4 accelerates inference and teacher forward only | `feat/gpu-train-loop` |
+| no GPU training loop | a T4 accelerates inference and teacher forward only | resolved by `feat/gpu-train-loop` |
 | no Vulkan ICD in a bare shell | `devices` reports 0 adapters | operator env |
 | two T4s share the name `NVIDIA T4` | evidence needs the PCI bus id | phase-1 amendment |
-| multi-GPU launcher not wired to training | only fake-adapter tests | `int/train-multi-gpu` |
+| two-T4 local-SGD run not executed | launcher + exchange verified on local adapters only | `docs/multi-gpu-training.md` |
 | `.deb` built only on ubuntu-22.04 | Kaggle install path | `int/train-deb` |
 
 Expected performance per device is in `performance-this-host.md`; this table is
