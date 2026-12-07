@@ -379,10 +379,11 @@ fn train_loop_with_mtp_reduces_loss() {
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
 }
 
-/// Resuming a checkpoint with `--rirope-block-size` must be refused: the
-/// reindexing is native, so it cannot change the phase geometry mid-run.
+/// RiRoPE cannot be bolted onto a checkpoint that was trained without it:
+/// the reindexing is native, so the phase geometry has to be present from the
+/// first step. Enabling it on resume is refused by flag name.
 #[test]
-fn train_loop_refuses_rirope_on_resume() {
+fn train_loop_refuses_enabling_rirope_on_resume() {
     let output = temp_checkpoint("rirope-resume");
     let report = run(&options(5, output.clone()), &fixed_tokens()).expect("training failed");
     assert!(report.total_step > 0);
@@ -400,11 +401,11 @@ fn train_loop_refuses_rirope_on_resume() {
     let _ = std::fs::remove_dir_all(opts.output.parent().expect("checkpoint has a parent"));
 }
 
-/// Resuming a checkpoint with `--mtp-loss-weight` must be refused: the MTP
-/// module has to exist from the first step, so it cannot be bolted onto a
-/// finished run.
+/// MTP cannot be bolted onto a checkpoint that was trained without it: the
+/// module has to exist from the first step. Enabling it on resume is refused
+/// by flag name.
 #[test]
-fn train_loop_refuses_mtp_on_resume() {
+fn train_loop_refuses_enabling_mtp_on_resume() {
     let output = temp_checkpoint("mtp-resume");
     let report = run(&options(5, output.clone()), &fixed_tokens()).expect("training failed");
     assert!(report.total_step > 0);
@@ -420,4 +421,69 @@ fn train_loop_refuses_mtp_on_resume() {
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
     let _ = std::fs::remove_dir_all(opts.output.parent().expect("checkpoint has a parent"));
+}
+
+/// A checkpoint created with MTP + RiRoPE must resume: the loader rebuilds
+/// both from the version 6 header, the CPU loop continues one finite step, and
+/// the stored specs can be repeated on the CLI only when they match exactly.
+#[test]
+fn resume_with_mtp_and_rirope_continues_and_refuses_mismatches() {
+    let output = temp_checkpoint("mtp-rirope-resume");
+    let mut first_opts = options(1, output.clone());
+    first_opts.mtp_loss_weight = Some(0.5);
+    first_opts.rirope_block_size = Some(8);
+    first_opts.rirope_anchor_stride = Some(16);
+    let first = run(&first_opts, &fixed_tokens()).expect("MTP+RiRoPE training failed");
+    assert_eq!(first.total_step, 1);
+
+    // Omit both flags: the checkpoint's stored specs are used as-is.
+    let mut resumed = options(1, temp_checkpoint("mtp-rirope-resume-2"));
+    resumed.resume = Some(output.clone());
+    let report = run(&resumed, &fixed_tokens()).expect("stored-feature resume failed");
+    assert_eq!(report.resumed_from, 1);
+    assert_eq!(report.total_step, 2);
+    assert!(report.initial_loss.is_finite());
+    assert!(report.final_loss.is_finite());
+
+    // Passing the same specs explicitly is accepted.
+    let mut explicit = resumed.clone();
+    explicit.output = temp_checkpoint("mtp-rirope-resume-3");
+    explicit.mtp_loss_weight = Some(0.5);
+    explicit.rirope_block_size = Some(8);
+    explicit.rirope_anchor_stride = Some(16);
+    run(&explicit, &fixed_tokens()).expect("matching feature flags must resume");
+
+    // A different MTP weight is refused by flag name.
+    let mut wrong_mtp = explicit.clone();
+    wrong_mtp.output = temp_checkpoint("mtp-rirope-resume-4");
+    wrong_mtp.mtp_loss_weight = Some(0.25);
+    let err = run(&wrong_mtp, &fixed_tokens()).expect_err("MTP weight mismatch must refuse");
+    assert!(
+        err.to_string().contains("--mtp-loss-weight"),
+        "error does not name --mtp-loss-weight: {err}"
+    );
+
+    // A different RiRoPE spec is refused by flag name.
+    let mut wrong_rirope = explicit.clone();
+    wrong_rirope.output = temp_checkpoint("mtp-rirope-resume-5");
+    wrong_rirope.rirope_block_size = Some(4);
+    let err = run(&wrong_rirope, &fixed_tokens()).expect_err("RiRoPE mismatch must refuse");
+    assert!(
+        err.to_string().contains("--rirope-block-size"),
+        "error does not name --rirope-block-size: {err}"
+    );
+
+    for name in [
+        "mtp-rirope-resume",
+        "mtp-rirope-resume-2",
+        "mtp-rirope-resume-3",
+        "mtp-rirope-resume-4",
+        "mtp-rirope-resume-5",
+    ] {
+        let _ = std::fs::remove_dir_all(
+            temp_checkpoint(name)
+                .parent()
+                .expect("checkpoint has a parent"),
+        );
+    }
 }

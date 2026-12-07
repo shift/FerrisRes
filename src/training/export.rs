@@ -55,7 +55,7 @@ use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 5;
+const CHECKPOINT_VERSION: u32 = 6;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -163,7 +163,62 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         },
     };
 
-    let layout = tensor_layout(&config);
+    // Version 6 feature block: MTP presence + loss weight and the RiRoPE
+    // spec. The MTP tensors follow the normal tensor section; this header is
+    // what tells the layout to expect them.
+    let mut has_mtp = false;
+    if version >= 6 {
+        match read_u32(&mut r)? {
+            0 => {}
+            1 => {
+                has_mtp = true;
+                let _loss_weight = read_f32(&mut r)?;
+            }
+            other => {
+                return Err(export_error(
+                    "checkpoint_mtp_presence",
+                    format!("invalid MTP presence {other}"),
+                ))
+            }
+        }
+        match read_u32(&mut r)? {
+            0 => {}
+            1 => {
+                let code = read_u32(&mut r)?;
+                if crate::training::rirope::ReindexKind::from_code(code).is_none() {
+                    return Err(export_error(
+                        "checkpoint_rirope_kind",
+                        format!("unknown RiRoPE kind code {code}"),
+                    ));
+                }
+                let _block_size = read_u64(&mut r)?;
+                match read_u32(&mut r)? {
+                    0 => {}
+                    1 => {
+                        let _anchor_stride = read_u64(&mut r)?;
+                    }
+                    other => {
+                        return Err(export_error(
+                            "checkpoint_rirope_anchor",
+                            format!("invalid RiRoPE anchor presence {other}"),
+                        ))
+                    }
+                }
+            }
+            other => {
+                return Err(export_error(
+                    "checkpoint_rirope_presence",
+                    format!("invalid RiRoPE presence {other}"),
+                ))
+            }
+        }
+    }
+
+    let mut layout = tensor_layout(&config);
+    if has_mtp {
+        layout.push(("mtp.norm".to_string(), 2 * config.hidden));
+        layout.push(("mtp.proj".to_string(), 2 * config.hidden * config.hidden));
+    }
     let tensor_count = read_u64(&mut r)? as usize;
     if tensor_count != layout.len() {
         return Err(export_error(
@@ -476,6 +531,18 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
 
 fn validate_mapping(checkpoint: &TrainedCheckpoint) -> Result<()> {
     let cfg = &checkpoint.config;
+    if checkpoint
+        .tensors
+        .iter()
+        .any(|(name, _)| name.starts_with("mtp."))
+    {
+        return Err(export_error(
+            "mtp_not_exportable",
+            "checkpoint contains an MTP module (`mtp.norm`/`mtp.proj`); the CPU inference \
+             checkpoint has no speculative MTP head, so export would silently drop it"
+                .into(),
+        ));
+    }
     if cfg.visits == 0 {
         return Err(export_error(
             "visits_zero",

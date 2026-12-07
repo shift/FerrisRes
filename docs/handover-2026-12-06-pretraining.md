@@ -2,8 +2,9 @@
 
 Status: **handover, 2026-12-06.** Two opt-in, pre-training-time features are
 landed on `main` (`8126ccf`). Both are **default-off**: if you pass neither
-flag, training is bit-identical to before. Both must be enabled on a **fresh
-run** — neither can be added to a finished checkpoint.
+flag, training is bit-identical to before. Both are stored in the checkpoint
+(FRTRAIN1 version 6) and survive `--resume`; they still must be enabled from
+the first step of the lineage and cannot be added to an older checkpoint.
 
 This document is for whoever runs the training. For the general procedure see
 `training-runbook.md`; for the reasoning behind each feature see
@@ -53,13 +54,18 @@ ferrisres train --device cpu --precision f32 \
 
 | You ask for | Constraint | Refusal text (contains) |
 |---|---|---|
-| `--rirope-block-size` + `--resume` | Fresh runs only | `--rirope-block-size cannot be combined with --resume` |
-| `--mtp-loss-weight` + `--resume` | Fresh runs only | `--mtp-loss-weight cannot be combined with --resume` |
+| `--rirope-block-size` on a checkpoint without RiRoPE | Feature must exist from step 0 | `--rirope-block-size cannot be enabled on resume` |
+| `--mtp-loss-weight` on a checkpoint without MTP | Feature must exist from step 0 | `--mtp-loss-weight cannot be enabled on resume` |
+| `--rirope-block-size` / `--rirope-anchor-stride` mismatching the stored spec | Flags must match exactly | `--rirope-block-size` |
+| `--mtp-loss-weight` mismatching the stored weight | Flags must match exactly | `--mtp-loss-weight` |
 | `--mtp-loss-weight` without `--precision f32` | F32 only | `--mtp-loss-weight currently requires --precision f32` |
 
-The refusals are deliberate: they fire **before** a device is touched or a
-checkpoint is written, so a mis-set flag can never silently drop the feature or
-leave a half-written checkpoint.
+Resume inherits the stored MTP weight and RiRoPE spec when the flags are
+omitted; passing either flag explicitly is accepted only when it matches the
+checkpoint exactly. The refusals are deliberate: they fire **before** a device
+is touched or a checkpoint is written, so a mis-set flag can never silently
+drop the feature or leave a half-written checkpoint. Checkpoints written before
+version 6 have neither feature and load with both disabled, as before.
 
 **Both features run on the GPU** (`--device gpu`, the Kaggle T4 target):
 RiRoPE landed with reindexed-position rope kernels and a block-local
@@ -90,9 +96,10 @@ and MTP landed with `Concat`/scaled-`Loss` kernels in the wgpu graph
 The MTP head is not just a training auxiliary. At inference,
 `F32Model::propose_mtp_token` uses the trained head to propose the next token,
 enabling speculative decoding against the main head. This only pays off if the
-head was **trained** (hence the fresh-run requirement). Acceptance over an
-untrained head is poor — do not enable speculation on a checkpoint that never
-ran with `--mtp-loss-weight`.
+head was **trained** (hence the requirement that MTP be present from the first
+step; `--resume` now preserves it). Acceptance over an untrained head is poor —
+do not enable speculation on a checkpoint that never ran with
+`--mtp-loss-weight`.
 
 ---
 
@@ -101,10 +108,10 @@ ran with `--mtp-loss-weight`.
 - **GRPO / RLHF.** There is no reward-model, judge, or GRPO code in
   `src/training/`. A design sketch is in `asyncgrpo-design.md`; it is gated
   behind a clean SFT run, an eval command, and a reward interface. Not now.
-- **GPU training path.** Both features are CPU-only until kernels land (see the
-  refusal table). The GPU path refuses by name rather than silently ignoring.
-- **Resume.** Neither feature survives `--resume`. If you must resume, you are
-  resuming a run that did *not* use the feature.
+- **Resume.** Both features are persisted in the FRTRAIN1 version 6 header and
+  survive `--resume` on both CPU and GPU when the checkpoint was created with
+  them. A checkpoint without the feature cannot gain it later; repeating a
+  flag must match the stored weight/spec exactly.
 - **Cross-Head Cyclic Rings, SToST, Prefix-LM.** Assessed, not implemented.
   See `paper-adoption.md` for the tiering.
 
@@ -117,7 +124,7 @@ All green on `main` (`8126ccf`):
 | Suite | Result |
 |---|---|
 | `cargo test --lib` | **1838 passed, 0 failed** |
-| `tests/train_learns.rs` | 10 passed (incl. RiRoPE + MTP end-to-end, resume refusals) |
+| `tests/train_learns.rs` | 11 passed (incl. RiRoPE + MTP end-to-end, resume and mismatch refusals) |
 | `tests/gpu_hybrid_refusal.rs` | 5 passed (incl. GPU refusal by name for both) |
 | `tests/export_round_trip.rs` | 5 passed |
 

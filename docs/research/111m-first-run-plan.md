@@ -52,9 +52,11 @@ run 2 shows a head-bound loss.
 #103 (MTP) and #104 (RiRoPE) are merged on main at `fc1357f`, and a T4 smoke ran
 `--device gpu --precision f32 --mtp-loss-weight 0.5 --rirope-block-size 8`
 successfully: parity 5/5 including the MTP and RiRoPE cases, loss 10.53 → 8.21,
-and a checkpoint was written. They remain **fresh-run-only** (neither can be
-combined with `--resume`) and MTP requires `--precision f32`
-(`src/training/gpu_train_loop.rs:32-50`). The shipping Small should include them
+and a checkpoint was written. They are now **resumable**: FRTRAIN1 version 6
+stores the MTP weight and RiRoPE spec, and `--resume` restores both on CPU and
+GPU. They still must be present from the first step of the lineage, and a flag
+repeated on resume must match the stored value. MTP requires `--precision f32`.
+The shipping Small should include them
 from step 0 if wanted; budget **+1,181,184 params** for the MTP head
 (111,910,664 total tied+MTP). Keep **RiRoPE block 8** as the default reference.
 The gate run in §3 enables both; it is still a gate, not the shipping
@@ -84,9 +86,10 @@ ferrisres train \
 
 Every omitted flag is deliberate: `--experts` 2, `--visits` 2 (fixed `visits`
 is all the trainer supports, `train_loop.rs:571`). MTP and RiRoPE are **not**
-omitted: both are supported on the GPU path and the run is fresh, so the flags
-above are the intended gate configuration. Do not pass `--resume` with either
-(`gpu_train_loop.rs:32-50`).
+omitted: both are supported on the GPU path and this is the first step of the
+lineage, so the flags above are the intended gate configuration. A later
+`--resume` may omit them (they are read from the version 6 checkpoint) or repeat
+the same values; differing values are refused by name.
 
 - **Tokenizer:** `frs-tokenizer-32k`, version **0.2.0**. The committed
   `artifacts/frs-tokenizer-32k/0.1.0/tokenizer.json` has only **18** added

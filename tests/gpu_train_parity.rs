@@ -732,3 +732,94 @@ fn rirope_model_matches_cpu_forward_backward_and_step() {
         "layer_scalar differs by {scalar_worst} (conditioned by Adam eps)"
     );
 }
+
+/// Resume gate for the real `--device gpu` path: a checkpoint written with
+/// MTP + RiRoPE must load, rebuild both features, and take one step that
+/// matches the CPU resume from the same file. If `to_f32_model` drops the MTP
+/// module on save, or the GPU loader ignores the stored reindex spec, the two
+/// post-step checkpoints diverge by far more than f32 summation order.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
+    use ferrisres::training::export::read_checkpoint;
+    use ferrisres::training::train_loop::{run as cpu_run, TrainOptions};
+
+    let cfg = config();
+    let toks = tokens(cfg.vocab, cfg.max_seq + 1, 7);
+    let dir = std::env::temp_dir().join(format!(
+        "ferrisres-gpu-resume-parity-{}",
+        std::process::id()
+    ));
+    let first_path = dir.join("first.bin");
+    let cpu_path = dir.join("cpu.bin");
+    let gpu_path = dir.join("gpu.bin");
+
+    let options = |output: std::path::PathBuf| TrainOptions {
+        config: cfg,
+        seq_len: cfg.max_seq,
+        batch_size: 1,
+        epochs: 0,
+        tokens: Some(cfg.max_seq as u64),
+        val_data: None,
+        val_every: 250,
+        learning_rate: 1e-2,
+        seed: 42,
+        checkpoint_every: 0,
+        output,
+        resume: None,
+        log_every: 0,
+        precision: ferrisres::training::ternary::Precision::F32,
+        ternary_group_size: 64,
+        ternary_refresh_every: 10,
+        ternary_quantise_device: true,
+        rirope_block_size: Some(4),
+        rirope_anchor_stride: None,
+        mtp_loss_weight: Some(0.5),
+    };
+
+    let first = cpu_run(&options(first_path.clone()), &toks).expect("seed run");
+    assert_eq!(first.total_step, 1);
+
+    let mut cpu_options = options(cpu_path.clone());
+    cpu_options.resume = Some(first_path.clone());
+    cpu_run(&cpu_options, &toks).expect("cpu resume");
+
+    let mut gpu_options = options(gpu_path.clone());
+    gpu_options.resume = Some(first_path.clone());
+    pollster::block_on(ferrisres::training::gpu_train_loop::run(
+        &gpu_options,
+        &toks,
+    ))
+    .expect("gpu resume");
+
+    let cpu = read_checkpoint(&cpu_path).expect("read cpu checkpoint");
+    let gpu = read_checkpoint(&gpu_path).expect("read gpu checkpoint");
+    assert_eq!(
+        cpu.tensors.len(),
+        gpu.tensors.len(),
+        "GPU checkpoint lost tensors (MTP module?)"
+    );
+    let mut worst = 0.0f32;
+    let mut worst_name = String::new();
+    for ((cpu_name, cpu_values), (gpu_name, gpu_values)) in
+        cpu.tensors.iter().zip(gpu.tensors.iter())
+    {
+        assert_eq!(cpu_name, gpu_name, "tensor order diverged");
+        let err = max_abs(gpu_values, cpu_values);
+        if err > worst {
+            worst = err;
+            worst_name = cpu_name.clone();
+        }
+    }
+    eprintln!("PARITY resume post-step max_abs={worst:.3e} at {worst_name}");
+    assert!(
+        cpu.tensors.iter().any(|(name, _)| name == "mtp.proj"),
+        "CPU resume checkpoint has no MTP tensor"
+    );
+    assert!(
+        worst < 2e-3,
+        "resumed GPU step differs from CPU at {worst_name}: {worst}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
