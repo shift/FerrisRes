@@ -500,6 +500,23 @@ impl HfTokenizer {
         self.inner.get_vocab_size(false)
     }
 
+    /// Look up the exact id of a special/added token (or any vocabulary entry)
+    /// by its surface form. This is the fast path for single-token stop
+    /// sequences such as `<done>` and `</tool_call>`.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.inner.get_vocab(true).get(token).copied()
+    }
+
+    /// Encode `text` without BOS/EOS wrapping, for resolving multi-token stop
+    /// sequences to ids. The stop is matched on the generated token tail, so
+    /// no output has to be decoded.
+    pub fn encode_stop_sequence(&self, text: &str) -> Vec<u32> {
+        self.inner
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .unwrap_or_default()
+    }
+
     /// Get special token IDs.
     pub fn unk_id(&self) -> u32 {
         self.unk_id.unwrap_or(0)

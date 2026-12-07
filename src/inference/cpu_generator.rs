@@ -158,6 +158,21 @@ pub struct CpuGenerateConfig {
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     pub repetition_window: usize,
+    /// Human-facing stop strings. The library default is `None` so an
+    /// embedder's output is never truncated silently; the CLI sets
+    /// `Some(vec!["<done>"])` unless the user overrides it.
+    ///
+    /// Generation matches on [`stop_token_sequences`](Self::stop_token_sequences),
+    /// which the caller resolves from its tokenizer (special-token map first,
+    /// then byte/BPE encoding). `stop_sequences` is kept here for logging and
+    /// for callers that want to resolve them lazily.
+    pub stop_sequences: Option<Vec<String>>,
+    /// Token-id forms of [`stop_sequences`](Self::stop_sequences).
+    ///
+    /// Each inner vector is matched against the tail of the generated tokens,
+    /// so single-token stops (`<done>`, `</tool_call>`, `<eos>`) cost one
+    /// comparison per emitted token and multi-token stops need no decoding.
+    pub stop_token_sequences: Option<Vec<Vec<u32>>>,
     /// Sampling RNG seed. `Some` makes generation reproducible.
     pub seed: Option<u64>,
     /// Maximum KV cache length. Defaults to 4096 if not set.
@@ -181,6 +196,8 @@ impl Default for CpuGenerateConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            stop_sequences: None,
+            stop_token_sequences: None,
             seed: None,
             max_kv_len: 4096,
             visits: 1,
@@ -201,6 +218,19 @@ impl CpuGenerateConfig {
             seed: self.seed,
         }
     }
+}
+
+/// True when `generated` ends with the token sequence `stop`.
+///
+/// A single-token stop therefore matches on the last emitted token with no
+/// string decoding, and a multi-token stop matches on the token tail.
+pub fn stop_tail_matches(generated: &[u32], stop: &[u32]) -> bool {
+    !stop.is_empty() && generated.len() >= stop.len() && generated.ends_with(stop)
+}
+
+/// True when any resolved stop sequence matches the tail of `generated`.
+pub fn hit_stop_sequence(generated: &[u32], stops: &[Vec<u32>]) -> bool {
+    stops.iter().any(|stop| stop_tail_matches(generated, stop))
 }
 
 /// CPU token generator for CpuBlockAttnResModel.
@@ -319,7 +349,11 @@ impl CpuTokenGenerator {
 
         let mut output_tokens = vec![next_token];
 
-        if config.eos_token == Some(next_token) || output_tokens.len() >= config.max_tokens {
+        let stop_sequences: &[Vec<u32>] = config.stop_token_sequences.as_deref().unwrap_or(&[]);
+        if config.eos_token == Some(next_token)
+            || output_tokens.len() >= config.max_tokens
+            || hit_stop_sequence(&output_tokens, stop_sequences)
+        {
             return Ok(output_tokens);
         }
 
@@ -329,7 +363,8 @@ impl CpuTokenGenerator {
             logit_processor.record_token(token);
             output_tokens.push(token);
 
-            if config.eos_token == Some(token) {
+            if config.eos_token == Some(token) || hit_stop_sequence(&output_tokens, stop_sequences)
+            {
                 break;
             }
             next_token = token;
@@ -957,6 +992,60 @@ mod tests {
         assert!((config.temperature - 1.0).abs() < 0.01);
         assert_eq!(config.max_tokens, 128);
         assert_eq!(config.max_kv_len, 4096);
+        assert!(config.stop_sequences.is_none());
+        assert!(config.stop_token_sequences.is_none());
+    }
+
+    #[test]
+    fn generate_stops_on_resolved_single_token_sequence() {
+        let prompt = vec![1u32, 2, 3];
+        let base = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 8,
+            visits: 1,
+            ..Default::default()
+        };
+
+        // Discover the deterministic greedy first token, then ask a fresh
+        // generator to stop on it.
+        let mut probe = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let tokens = probe.generate(&prompt, &base).expect("generate");
+        assert!(
+            tokens.len() >= 2,
+            "expected at least two tokens: {tokens:?}"
+        );
+        let stop_id = tokens[0];
+
+        let mut gen = CpuTokenGenerator::new(tiny_model(0xA11CE, 1, false), 32);
+        let cfg = CpuGenerateConfig {
+            stop_token_sequences: Some(vec![vec![stop_id]]),
+            ..base
+        };
+        let stopped = gen.generate(&prompt, &cfg).expect("generate");
+        assert_eq!(stopped, vec![stop_id], "single-token stop must end the run");
+    }
+
+    #[test]
+    fn stop_sequence_matches_single_and_multi_token_tails() {
+        let done = vec![42u32];
+        let tool_call_end = vec![7u32, 8u32];
+
+        // Single-token stop: only the last token is compared.
+        assert!(stop_tail_matches(&[1, 2, 42], &done));
+        assert!(!stop_tail_matches(&[1, 42, 2], &done));
+        assert!(!stop_tail_matches(&[], &done));
+
+        // Multi-token stop: the whole suffix must match.
+        assert!(stop_tail_matches(&[1, 2, 7, 8], &tool_call_end));
+        assert!(!stop_tail_matches(&[7, 1, 8], &tool_call_end));
+        assert!(!stop_tail_matches(&[7], &tool_call_end));
+
+        // Mixing both forms: a hit on either terminates.
+        let stops = vec![done, tool_call_end];
+        assert!(hit_stop_sequence(&[9, 42], &stops));
+        assert!(hit_stop_sequence(&[9, 7, 8], &stops));
+        assert!(!hit_stop_sequence(&[9, 7], &stops));
+        assert!(!hit_stop_sequence(&[9], &[]));
     }
 
     #[test]

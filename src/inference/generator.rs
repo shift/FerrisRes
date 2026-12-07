@@ -26,6 +26,11 @@ pub struct GenerateConfig {
     pub presence_penalty: f32,
     /// Number of recent tokens for repetition window (0 = full history).
     pub repetition_window: usize,
+    /// Optional stop sequences emitted by the model during generation.
+    /// Each element is the text of a stop string (for example `<done>` or
+    /// `</tool_call>`); generation terminates before emitting anything after
+    /// it. Stored as strings so a tokenizer can resolve them to ids.
+    pub stop_sequences: Option<Vec<String>>,
     /// Sampling RNG seed. `Some` makes generation reproducible.
     pub seed: Option<u64>,
     /// Optional chat template format. When set, the prompt is wrapped in the
@@ -56,6 +61,7 @@ impl Default for GenerateConfig {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_window: 0,
+            stop_sequences: None,
             seed: None,
             template_format: None,
             context_extension: None,
