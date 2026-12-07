@@ -36,15 +36,34 @@ separate major versions.
 
 ```
 <pad> <bos> <eos>
-<system> </system> <user> </user> <assistant> </assistant> <tool> </tool>
-<tool_call> </tool_call> <tool_result> </tool_result>
+<system> </system> <user> </user> <assistant> </assistant>
+<tool> </tool> <tool_call> </tool_call> <tool_result> </tool_result>
 <fim_prefix> <fim_suffix> <fim_middle>
+<plan> </plan> <step> </step> <reasoning> </reasoning>
+<delegate> </delegate> <done> <pause>
+<quarantine> </quarantine> <withhold>
+<concept> </concept>
 ```
+
+The order above is the order the tokens are added to the vocabulary; ids are
+assigned in that order, so changing it is a tokenizer major version.
 
 The chat template is rendered by **one** function, versioned with the tokenizer,
 shared by the dataset builder and the runtime. A stop-token set accompanies it.
 Reserve a small id range for future roles; do not let a fine-tune allocate
 specials ad hoc.
+
+### Stop-token set
+
+| stop sequence | purpose |
+|---|---|
+| `<done>` | end of an agentic loop step (run loop termination) |
+| `<eos>` | end of an assistant turn |
+| `</tool_call>` | end of an LFM-style tool-call span |
+| `<tool_call>` | start marker used to delimit tool-call JSON |
+
+The default stop set for inference (`--stop-sequences`) is `<done>`;
+tool-use inference appends `</tool_call>` to stop after the first call.
 
 ## Training the tokenizer
 
@@ -138,7 +157,7 @@ is given; resuming with a different tokenizer is a named error, not a surprise.
 ## What is not decided here
 
 - Whether German justifies a 40k vocab; measure fertility first.
-- Whether the special-token block should include a `thinking` pair for deliberate
-  mode; add it only with the mode work.
+- Whether the agentic `<delegate>` pair needs a sub-agent addressing convention
+  (`<delegate>name(args)`); this is an agent-runtime decision, not a tokenizer one.
 - Whether the code tokenizer should include repository-structure markers
   (`<file>`, `<path>`); this is a corpus-format decision, not a tokenizer one.

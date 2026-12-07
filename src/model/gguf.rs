@@ -1145,7 +1145,10 @@ impl GgufFile {
         );
         map.insert("output.weight".into(), "lm_head.weight".into());
         map.insert("output_hc_norm.weight".into(), "final_norm.weight".into());
-        map.insert("output_hc_down.weight".into(), "lm_head.hc_down.weight".into());
+        map.insert(
+            "output_hc_down.weight".into(),
+            "lm_head.hc_down.weight".into(),
+        );
         map.insert("output_hc_up.weight".into(), "lm_head.hc_up.weight".into());
 
         // Per-layer weights (blk.N.*)
@@ -1208,7 +1211,10 @@ impl GgufFile {
             );
 
             // SSM state space model
-            map.insert(format!("{}ssm_a", prefix), format!("model.layers.{}.ssm_a", i));
+            map.insert(
+                format!("{}ssm_a", prefix),
+                format!("model.layers.{}.ssm_a", i),
+            );
             map.insert(
                 format!("{}ssm_beta_alpha.weight", prefix),
                 format!("model.layers.{}.ssm_beta_alpha.weight", i),
