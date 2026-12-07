@@ -1,4 +1,5 @@
 pub mod autodiff;
+pub mod cluster;
 pub mod compute;
 pub mod corpus;
 pub mod device;

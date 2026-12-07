@@ -671,6 +671,103 @@ enum Commands {
         #[command(subcommand)]
         command: ferrisres::corpus::CorpusCommand,
     },
+
+    /// Run the phase-1 heterogeneous inference cluster.
+    ///
+    /// `controller` registers nodes, ingests measured capabilities, and routes
+    /// whole OpenAI requests. `node` wraps the existing `serve` path, advertises
+    /// per-backend capabilities, and heartbeats. This does not shard a model
+    /// across nodes; it routes each request to the best capable node.
+    Cluster {
+        #[command(subcommand)]
+        command: ClusterCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClusterCommand {
+    /// Start the cluster controller and OpenAI-compatible proxy.
+    Controller {
+        /// Address to bind, e.g. 0.0.0.0:8090. Defaults to the config file or
+        /// 0.0.0.0:8090.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Optional JSON policy file (timeouts, body limit, default model).
+        #[arg(long)]
+        config: Option<String>,
+        /// Shared token for nodes and clients. Defaults to
+        /// $FERRISRES_CLUSTER_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Start a cluster node around the existing serve path.
+    Node {
+        /// Controller base URL, e.g. http://127.0.0.1:8090.
+        #[arg(long)]
+        controller: String,
+        /// Address to bind for this node.
+        #[arg(long, default_value = "0.0.0.0:8091")]
+        listen: String,
+        /// URL the controller should call. Defaults to the listen address
+        /// with 0.0.0.0 replaced by 127.0.0.1.
+        #[arg(long)]
+        advertise: Option<String>,
+        /// Execution backend: auto, cpu, or vulkan. `auto` prefers Vulkan only
+        /// when its measured probe score beats CPU.
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        /// Worker threads passed to the serve child and recorded in the probe.
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+        /// Shared token. Defaults to $FERRISRES_CLUSTER_TOKEN.
+        #[arg(long)]
+        token: Option<String>,
+        /// Model artifact. Omit to register an empty node that reports
+        /// missing_model clearly.
+        #[arg(long)]
+        model_path: Option<String>,
+        /// Unique node identity. Defaults to host-model-port. Two nodes may
+        /// serve the same model id; their node ids must differ.
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Logical model id used by placement and the OpenAI `model` field.
+        #[arg(long, default_value = "ferrisres")]
+        model_id: String,
+        /// Model format: gguf or safetensors.
+        #[arg(long, default_value = "gguf")]
+        model_format: String,
+        /// Model config preset (e.g. minicpm5-1b).
+        #[arg(long, default_value = "e2b")]
+        model_config: String,
+        /// Tokenizer.json for the model.
+        #[arg(long)]
+        tokenizer: Option<String>,
+        /// Chat template used by the serve child.
+        #[arg(long, default_value = "qwen")]
+        chat_template: String,
+        /// Internal loopback port for the serve child.
+        #[arg(long)]
+        internal_port: Option<u16>,
+        /// Extra required feature capability, repeatable (kv_cache, prefix_cache,
+        /// tool_prefix_cache, mtp, moe, ssm, qsa, ple, lora, speculative).
+        #[arg(long = "require", value_name = "CAPABILITY")]
+        require_capabilities: Vec<String>,
+        /// Precision for the manifest and KV sizing: f32, f16, or bf16.
+        #[arg(long, default_value = "f32")]
+        precision: String,
+        /// Quant type of the artifact (q4_k, q4_0, q8_0, f16, f32, ternary).
+        #[arg(long, default_value = "")]
+        quant: String,
+        /// Architecture override (llama, gemma, qwen, minicpm, moe, ssm).
+        #[arg(long)]
+        architecture: Option<String>,
+        /// Discarded probe iterations.
+        #[arg(long, default_value_t = 1)]
+        warmup: u32,
+        /// Measured probe iterations (median is reported).
+        #[arg(long, default_value_t = 3)]
+        iterations: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1049,6 +1146,78 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Commands::Corpus { command } => ferrisres::corpus::run(command).await,
+        Commands::Cluster { command } => match command {
+            ClusterCommand::Controller {
+                listen,
+                config,
+                token,
+            } => {
+                use ferrisres::cluster::controller::{load_config, ControllerConfig};
+                let mut config = match config {
+                    Some(path) => load_config(&path)?,
+                    None => ControllerConfig::default(),
+                };
+                if let Some(listen) = listen {
+                    config.listen = listen;
+                }
+                let token = token.or_else(|| std::env::var("FERRISRES_CLUSTER_TOKEN").ok());
+                if let Some(token) = token {
+                    config.token = token;
+                }
+                ferrisres::cluster::controller::run(config).await
+            }
+            ClusterCommand::Node {
+                controller,
+                listen,
+                advertise,
+                backend,
+                threads,
+                token,
+                model_path,
+                node_id,
+                model_id,
+                model_format,
+                model_config,
+                tokenizer,
+                chat_template,
+                internal_port,
+                require_capabilities,
+                precision,
+                quant,
+                architecture,
+                warmup,
+                iterations,
+            } => {
+                use ferrisres::cluster::node::NodeConfig;
+                let token = token
+                    .or_else(|| std::env::var("FERRISRES_CLUSTER_TOKEN").ok())
+                    .unwrap_or_default();
+                let config = NodeConfig {
+                    controller,
+                    listen,
+                    advertise,
+                    token,
+                    backend,
+                    threads,
+                    model_path,
+                    node_id,
+                    model_id,
+                    model_format,
+                    model_config,
+                    tokenizer,
+                    chat_template,
+                    internal_port,
+                    warmup,
+                    iterations,
+                    require_capabilities,
+                    precision,
+                    quant,
+                    architecture,
+                    ..NodeConfig::default()
+                };
+                ferrisres::cluster::node::run(config).await
+            }
+        },
     }
 }
 
