@@ -1,253 +1,776 @@
 //! OpenAI-compatible API server for FerrisRes.
 //!
-//! Implements HTTP endpoints compatible with the OpenAI API:
-//! - POST /v1/chat/completions
-//! - POST /v1/completions
-//! - GET /v1/models
-//! - GET /health
+//! The HTTP layer is `axum` + `tokio`: concurrent connections, a request body
+//! limit, optional Bearer auth and graceful shutdown. Requests are translated
+//! into the agentic chat template and decoded by the same KV-cached CPU path
+//! used by `ferrisres infer`; generation runs on a blocking thread so it never
+//! stalls the async runtime.
 //!
-//! Uses a simple HTTP server (no external deps — pure std net).
-//! For production use, this would be replaced with axum/actix.
+//! Endpoints:
+//! - `POST /v1/chat/completions` (streaming and non-streaming)
+//! - `POST /v1/completions`
+//! - `POST /v1/embeddings`
+//! - `GET  /v1/models`
+//! - `GET  /health`
+//!
+//! See `docs/api-compatibility.md` for supported fields and known gaps.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use crate::inference::tool_search::parse_tool_call_blocks;
+use crate::model::tokenizer::HfTokenizer;
+use crate::training::dataset::{render_chat_prompt, ChatTemplate, Message as DatasetMessage};
+use crate::SimpleTokenizer;
+
+use axum::{
+    extract::{rejection::JsonRejection, DefaultBodyLimit, State},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::{stream, StreamExt};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 // ---------------------------------------------------------------------------
-// Request/Response types
+// OpenAI wire types
 // ---------------------------------------------------------------------------
 
-/// Chat completion request (OpenAI-compatible).
-#[derive(Debug, Clone)]
+/// Maximum number of tokens when a request omits `max_tokens`.
+pub const DEFAULT_MAX_TOKENS: usize = 256;
+
+/// A chat completion request (the fields agentic-loop actually sends).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ChatCompletionRequest {
-    /// Model name.
-    pub model: String,
-    /// Chat messages.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub messages: Vec<ChatMessage>,
-    /// Max tokens to generate.
-    pub max_tokens: usize,
-    /// Temperature.
-    pub temperature: f32,
-    /// Top-p.
-    pub top_p: f32,
-    /// Top-k (0 = disabled).
-    pub top_k: usize,
-    /// Multiplicative repetition penalty (1.0 = disabled).
-    pub repetition_penalty: f32,
-    /// Additive frequency penalty (0.0 = disabled).
-    pub frequency_penalty: f32,
-    /// Additive presence penalty (0.0 = disabled).
-    pub presence_penalty: f32,
-    /// Sampling RNG seed (null = from the operating system).
-    pub seed: Option<u64>,
-    /// Stop strings; generation ends when one appears at the output tail.
-    pub stop: Option<Vec<String>>,
-    /// Whether to stream.
+    /// Tool definitions the model may call.
+    #[serde(default)]
+    pub tools: Option<Vec<Tool>>,
+    /// `"none"`, `"auto"`, `"required"` or a named function object.
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    /// Non-standard but widely used (llama.cpp / vLLM): 0 disables.
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    /// `max_tokens` with the newer OpenAI spelling as an alias.
+    #[serde(default, alias = "max_completion_tokens")]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub stop: Option<Stop>,
+    #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Only 1 is supported; other values return 400.
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    /// Non-standard: multiplicative repetition penalty (1.0 = disabled).
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    /// Accepted and ignored (documented gap).
+    #[serde(default)]
+    pub logprobs: Option<bool>,
 }
 
-/// A chat message.
-#[derive(Debug, Clone)]
+/// One chat message. `content` may be a string, `null`, or an array of
+/// `{type:"text", text:...}` parts (text parts are concatenated).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ChatMessage {
+    #[serde(default)]
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_content")]
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Assistant tool calls, preserved verbatim for the template renderer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
-    pub fn system(content: &str) -> Self {
+    pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
-            content: content.to_string(),
+            content: content.into(),
+            ..Default::default()
         }
     }
-    pub fn user(content: &str) -> Self {
+    pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".to_string(),
-            content: content.to_string(),
+            content: content.into(),
+            ..Default::default()
         }
     }
-    pub fn assistant(content: &str) -> Self {
+    pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: "assistant".to_string(),
-            content: content.to_string(),
+            content: content.into(),
+            ..Default::default()
+        }
+    }
+
+    fn to_dataset_message(&self) -> DatasetMessage {
+        let mut message = DatasetMessage::new(self.role.clone(), self.content.clone());
+        message.name = self.name.clone();
+        message.tool_calls = self.tool_calls.clone();
+        message.tool_call_id = self.tool_call_id.clone();
+        message
+    }
+}
+
+fn deserialize_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::Null => String::new(),
+        Value::String(text) => text,
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        other => other.to_string(),
+    })
+}
+
+/// A function tool definition (`tools[]`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Tool {
+    #[serde(rename = "type", default = "function_type")]
+    pub kind: String,
+    pub function: FunctionDefinition,
+}
+
+fn function_type() -> String {
+    "function".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FunctionDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+/// `stop` accepts a string or an array of strings, as OpenAI does.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Stop {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl Stop {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Stop::Single(stop) => vec![stop],
+            Stop::Multiple(stops) => stops,
         }
     }
 }
 
-/// Chat completion response.
-#[derive(Debug, Clone)]
-pub struct ChatCompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<Choice>,
-    pub usage: Usage,
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
 }
 
-/// A completion choice.
-#[derive(Debug, Clone)]
-pub struct Choice {
-    pub index: usize,
-    pub message: ChatMessage,
-    pub finish_reason: String,
-}
-
-/// Token usage.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
 }
 
-/// Text completion request.
-#[derive(Debug, Clone)]
-pub struct CompletionRequest {
-    pub model: String,
-    pub prompt: String,
-    pub max_tokens: usize,
-    pub temperature: f32,
-    /// Stop strings; generation ends when one appears at the output tail.
-    pub stop: Option<Vec<String>>,
-    pub stream: bool,
+impl Usage {
+    pub fn new(prompt_tokens: usize, completion_tokens: usize) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        }
+    }
 }
 
-/// Model info.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// JSON-encoded arguments string, per the OpenAI wire format.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+impl ToolCall {
+    pub fn new(
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+        id: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: "function".to_string(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatChoice {
+    pub index: usize,
+    pub message: ResponseMessage,
+    pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// One SSE `chat.completion.chunk`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatCompletionChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChunkChoice {
+    pub index: usize,
+    pub delta: Delta,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Delta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub function: FunctionCallDelta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FunctionCallDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+/// Text completion request.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct CompletionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_prompt")]
+    pub prompt: String,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub stop: Option<Stop>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+}
+
+fn deserialize_prompt<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::String(prompt) => prompt,
+        Value::Array(prompts) => prompts
+            .iter()
+            .filter_map(|prompt| prompt.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChoice {
+    pub text: String,
+    pub index: usize,
+    pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionResponse {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input: EmbeddingInput,
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    String(String),
+    Strings(Vec<String>),
+}
+
+impl EmbeddingInput {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            EmbeddingInput::String(text) => vec![text],
+            EmbeddingInput::Strings(texts) => texts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingData {
+    pub object: String,
+    pub index: usize,
+    pub embedding: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingResponse {
+    pub object: String,
+    pub data: Vec<EmbeddingData>,
+    pub model: String,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub object: String,
+    pub created: u64,
     pub owned_by: String,
 }
 
-// ---------------------------------------------------------------------------
-// Serialization
-// ---------------------------------------------------------------------------
-
-impl ChatCompletionResponse {
-    pub fn to_json(&self) -> String {
-        let choices_json: Vec<String> = self.choices.iter().map(|c| {
-            format!(
-                r#"{{"index":{},"message":{{"role":"{}","content":"{}"}},"finish_reason":"{}"}}"#,
-                c.index, c.message.role, escape_json(&c.message.content), c.finish_reason
-            )
-        }).collect();
-
-        format!(
-            r#"{{"id":"{}","object":"{}","created":{},"model":"{}","choices":[{}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
-            self.id,
-            self.object,
-            self.created,
-            self.model,
-            choices_json.join(","),
-            self.usage.prompt_tokens,
-            self.usage.completion_tokens,
-            self.usage.total_tokens
-        )
-    }
-}
-
-impl ModelInfo {
-    pub fn to_json(&self) -> String {
-        format!(
-            r#"{{"id":"{}","object":"{}","owned_by":"{}"}}"#,
-            self.id, self.object, self.owned_by
-        )
-    }
-}
-
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelList {
+    pub object: String,
+    pub data: Vec<ModelInfo>,
 }
 
 // ---------------------------------------------------------------------------
-// SSE streaming chunk
+// Errors
 // ---------------------------------------------------------------------------
 
-/// SSE chunk for streaming responses.
-pub fn sse_chunk(data: &str) -> String {
-    format!("data: {}\n\n", data)
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+    pub kind: &'static str,
+    pub param: Option<String>,
+    pub code: Option<String>,
 }
 
-/// SSE done signal.
-pub fn sse_done() -> String {
-    "data: [DONE]\n\n".to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Simple HTTP parsing
-// ---------------------------------------------------------------------------
-
-/// Parsed HTTP request.
-pub struct HttpRequest {
-    pub method: String,
-    pub path: String,
-    pub body: String,
-    pub headers: HashMap<String, String>,
-}
-
-impl HttpRequest {
-    /// Parse from a raw TCP stream.
-    pub fn from_stream(stream: &mut BufReader<TcpStream>) -> Option<Self> {
-        let mut first_line = String::new();
-        stream.read_line(&mut first_line).ok()?;
-        let parts: Vec<&str> = first_line.trim().split(' ').collect();
-        if parts.len() < 2 {
-            return None;
+impl ApiError {
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: None,
         }
+    }
+    pub fn unauthorized() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: "Incorrect API key provided.".to_string(),
+            kind: "authentication_error",
+            param: None,
+            code: Some("invalid_api_key".to_string()),
+        }
+    }
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            kind: "server_error",
+            param: None,
+            code: Some("model_not_loaded".to_string()),
+        }
+    }
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_IMPLEMENTED,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("not_implemented".to_string()),
+        }
+    }
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+            kind: "server_error",
+            param: None,
+            code: None,
+        }
+    }
+}
 
-        let method = parts[0].to_string();
-        let path = parts[1].to_string();
-
-        let mut headers = HashMap::new();
-        let mut header_line = String::new();
-        loop {
-            header_line.clear();
-            stream.read_line(&mut header_line).ok()?;
-            if header_line.trim().is_empty() {
-                break;
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "error": {
+                "message": self.message,
+                "type": self.kind,
+                "param": self.param,
+                "code": self.code,
             }
-            if let Some((key, value)) = header_line.trim().split_once(':') {
-                headers.insert(key.trim().to_lowercase(), value.trim().to_string());
-            }
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+fn json_rejection(error: JsonRejection) -> ApiError {
+    let mut api_error = ApiError::bad_request(error.body_text());
+    api_error.status = error.status();
+    api_error
+}
+
+// ---------------------------------------------------------------------------
+// Handler contract
+// ---------------------------------------------------------------------------
+
+/// The result of one generation pass, before it is shaped into OpenAI JSON.
+#[derive(Debug, Clone)]
+pub struct GenerationOutput {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: String,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+}
+
+impl GenerationOutput {
+    pub fn usage(&self) -> Usage {
+        Usage::new(self.prompt_tokens, self.completion_tokens)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddingOutput {
+    pub embeddings: Vec<Vec<f32>>,
+    pub prompt_tokens: usize,
+}
+
+/// Events a handler pushes to the SSE bridge while it generates.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// A decoded text delta.
+    Content(String),
+    /// Tool calls detected after generation finished.
+    ToolCalls(Vec<ToolCall>),
+    /// Terminal event with usage.
+    Finish { finish_reason: String, usage: Usage },
+    /// An error that happened after the SSE headers were sent.
+    Error(String),
+}
+
+/// Model backend used by the HTTP routes.
+///
+/// `list_models` and `ready` may be called concurrently with generation, so
+/// the whole handler is wrapped in `Arc<Mutex<..>>` by [`ApiServer`].
+pub trait ApiHandler: Send + Sync {
+    /// Whether a model is loaded. Real endpoints return 503 when false.
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn list_models(&self) -> Vec<ModelInfo>;
+
+    fn chat_completion(
+        &mut self,
+        req: &ChatCompletionRequest,
+    ) -> Result<GenerationOutput, ApiError>;
+
+    fn completion(&mut self, req: &CompletionRequest) -> Result<GenerationOutput, ApiError>;
+
+    /// Streaming chat. The default implementation degrades gracefully by
+    /// emitting one content delta for a non-streaming generation.
+    fn chat_completion_stream(
+        &mut self,
+        req: &ChatCompletionRequest,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<(), ApiError> {
+        let output = self.chat_completion(req)?;
+        if !output.text.is_empty() {
+            let _ = tx.send(StreamEvent::Content(output.text.clone()));
         }
-
-        let content_length: usize = headers
-            .get("content-length")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        let mut body_bytes = vec![0u8; content_length];
-        if content_length > 0 {
-            stream.fill_buf().ok()?;
-            let _ = stream.read_exact(&mut body_bytes).ok();
+        if !output.tool_calls.is_empty() {
+            let _ = tx.send(StreamEvent::ToolCalls(output.tool_calls.clone()));
         }
-        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        let _ = tx.send(StreamEvent::Finish {
+            finish_reason: output.finish_reason.clone(),
+            usage: output.usage(),
+        });
+        Ok(())
+    }
 
-        Some(Self {
-            method,
-            path,
-            body,
-            headers,
-        })
+    /// Mean-pooled token embeddings. Defaults to a clear 501.
+    fn embeddings(&mut self, _inputs: &[String]) -> Result<EmbeddingOutput, ApiError> {
+        Err(ApiError::not_implemented(
+            "This server does not expose an embedding matrix; /v1/embeddings is unavailable.",
+        ))
     }
 }
 
 // ---------------------------------------------------------------------------
-// API Server
+// Tokenizer used for both prompt encoding and output decoding
 // ---------------------------------------------------------------------------
 
-/// The API server configuration.
+#[derive(Clone)]
+enum TokenizerInner {
+    Hf(HfTokenizer),
+    /// The 259-byte fallback; it has no state, so it is built on demand.
+    Simple,
+}
+
+/// A tokenizer that is cloned cheaply into the handler and used for BOTH
+/// encode and decode. The byte-level `SimpleTokenizer` is only a fallback for
+/// models that were trained on it; real HF tokenizers never decode through it.
+#[derive(Clone)]
+pub struct PromptTokenizer {
+    inner: Arc<TokenizerInner>,
+}
+
+impl PromptTokenizer {
+    pub fn hf(tokenizer: HfTokenizer) -> Self {
+        Self {
+            inner: Arc::new(TokenizerInner::Hf(tokenizer)),
+        }
+    }
+
+    pub fn simple() -> Self {
+        Self {
+            inner: Arc::new(TokenizerInner::Simple),
+        }
+    }
+
+    pub fn is_hf(&self) -> bool {
+        matches!(*self.inner, TokenizerInner::Hf(_))
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        match &*self.inner {
+            TokenizerInner::Hf(tokenizer) => tokenizer.encode(text),
+            TokenizerInner::Simple => SimpleTokenizer::new().encode(text),
+        }
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> String {
+        match &*self.inner {
+            TokenizerInner::Hf(tokenizer) => tokenizer.decode(ids),
+            TokenizerInner::Simple => SimpleTokenizer::new().decode(ids),
+        }
+    }
+
+    /// Decode while retaining special/control tokens, for tool-call parsing.
+    pub fn decode_raw(&self, ids: &[u32]) -> String {
+        match &*self.inner {
+            TokenizerInner::Hf(tokenizer) => tokenizer.decode_raw(ids),
+            TokenizerInner::Simple => SimpleTokenizer::new().decode(ids),
+        }
+    }
+
+    pub fn eos_id(&self) -> Option<u32> {
+        match &*self.inner {
+            TokenizerInner::Hf(tokenizer) => tokenizer.eos_id(),
+            TokenizerInner::Simple => Some(SimpleTokenizer::new().eos_id()),
+        }
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        match &*self.inner {
+            TokenizerInner::Hf(tokenizer) => tokenizer.vocab_size(),
+            TokenizerInner::Simple => SimpleTokenizer::new().vocab_size(),
+        }
+    }
+
+    /// Resolve stop strings to token ids, preferring a single special token and
+    /// falling back to raw BPE/byte encoding for multi-token stops.
+    pub fn resolve_stops(&self, stops: &[String]) -> Vec<Vec<u32>> {
+        stops
+            .iter()
+            .filter(|stop| !stop.is_empty())
+            .filter_map(|stop| match &*self.inner {
+                TokenizerInner::Hf(tokenizer) => {
+                    tokenizer.token_id(stop).map(|id| vec![id]).or_else(|| {
+                        let ids = tokenizer.encode_stop_sequence(stop);
+                        (!ids.is_empty()).then_some(ids)
+                    })
+                }
+                TokenizerInner::Simple => {
+                    let ids = SimpleTokenizer::new().encode(stop);
+                    (!ids.is_empty()).then_some(ids)
+                }
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared rendering / parsing helpers
+// ---------------------------------------------------------------------------
+
+/// Render an OpenAI request into the model's chat prompt.
+///
+/// Messages are converted to [`DatasetMessage`] and rendered by the shared
+/// `training::dataset` renderer, so tools become vocab-native `<tool>` blocks
+/// and `role: tool` messages become `<tool_result>` blocks.
+pub fn render_chat_request(req: &ChatCompletionRequest, template: ChatTemplate) -> String {
+    let messages: Vec<DatasetMessage> = req
+        .messages
+        .iter()
+        .map(ChatMessage::to_dataset_message)
+        .collect();
+    let tools = req
+        .tools
+        .as_ref()
+        .and_then(|tools| serde_json::to_value(tools).ok());
+    render_chat_prompt(template, &messages, tools.as_ref())
+}
+
+/// Convert the model's `<tool_call>` blocks into OpenAI `tool_calls`.
+pub fn tool_calls_from_text(text: &str) -> Vec<ToolCall> {
+    parse_tool_call_blocks(text)
+        .into_iter()
+        .map(|call| ToolCall::new(call.tool_name, call.arguments, call.call_id))
+        .collect()
+}
+
+/// OpenAI `finish_reason` for a completed generation.
+pub fn finish_reason(generated: usize, max_tokens: usize, has_tool_calls: bool) -> &'static str {
+    if has_tool_calls {
+        "tool_calls"
+    } else if generated >= max_tokens {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+/// API server configuration.
+#[derive(Debug, Clone)]
 pub struct ApiServerConfig {
     pub host: String,
     pub port: u16,
     pub model_name: String,
+    /// Optional Bearer token. `/v1/*` requires it when set.
+    pub api_key: Option<String>,
+    /// Maximum accepted request body.
+    pub max_body_bytes: usize,
 }
 
 impl Default for ApiServerConfig {
@@ -256,282 +779,485 @@ impl Default for ApiServerConfig {
             host: "0.0.0.0".to_string(),
             port: 8080,
             model_name: "ferrisres".to_string(),
+            api_key: None,
+            max_body_bytes: 4 * 1024 * 1024,
         }
     }
+}
+
+type SharedHandler = Arc<Mutex<Box<dyn ApiHandler + Send + Sync>>>;
+
+#[derive(Clone)]
+struct AppState {
+    handler: SharedHandler,
+    config: Arc<ApiServerConfig>,
 }
 
 /// The API server.
 pub struct ApiServer {
     config: ApiServerConfig,
-    handler: Arc<Mutex<Box<dyn ApiHandler + Send>>>,
-}
-
-/// Trait for handling API requests.
-pub trait ApiHandler {
-    /// Handle a chat completion request.
-    fn chat_completion(&mut self, req: &ChatCompletionRequest) -> ChatCompletionResponse;
-    /// Handle a text completion request.
-    fn completion(&mut self, req: &CompletionRequest) -> ChatCompletionResponse;
-    /// List available models.
-    fn list_models(&self) -> Vec<ModelInfo>;
+    handler: SharedHandler,
 }
 
 impl ApiServer {
-    pub fn new(config: ApiServerConfig, handler: Box<dyn ApiHandler + Send>) -> Self {
+    pub fn new(config: ApiServerConfig, handler: Box<dyn ApiHandler + Send + Sync>) -> Self {
         Self {
             config,
             handler: Arc::new(Mutex::new(handler)),
         }
     }
 
-    /// Run the server (blocking).
-    pub fn serve(&self) -> std::io::Result<()> {
+    /// Run until Ctrl-C / SIGTERM.
+    pub async fn serve(self) -> std::io::Result<()> {
         let addr = format!("{}:{}", self.config.host, self.config.port);
-        let listener = TcpListener::bind(&addr)?;
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
         println!("FerrisRes API server listening on {}", addr);
 
-        for stream in listener.incoming() {
-            let mut stream = stream?;
-            self.handle_connection(&mut stream);
-        }
-        Ok(())
-    }
-
-    fn handle_connection(&self, stream: &mut TcpStream) {
-        let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|e| {
-            eprintln!("Stream clone error: {}", e);
-            stream.try_clone().unwrap()
-        }));
-
-        let request = match HttpRequest::from_stream(&mut reader) {
-            Some(r) => r,
-            None => {
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-                return;
-            }
+        let max_body = self.config.max_body_bytes;
+        let state = AppState {
+            handler: self.handler,
+            config: Arc::new(self.config),
         };
 
-        let response = self.route(&request);
-        let _ = stream.write_all(response.as_bytes());
-    }
+        let app = Router::new()
+            .route("/health", get(health))
+            .route("/v1/models", get(list_models))
+            .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/completions", post(completions))
+            .route("/v1/embeddings", post(embeddings))
+            .fallback(not_found)
+            .layer(DefaultBodyLimit::max(max_body))
+            .with_state(state);
 
-    fn route(&self, req: &HttpRequest) -> String {
-        match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => http_ok(r#"{"status":"ok"}"#.to_string(), "application/json"),
-            ("GET", "/v1/models") => {
-                let handler = self.handler.lock().unwrap();
-                let models = handler.list_models();
-                let data: Vec<String> = models.iter().map(|m| m.to_json()).collect();
-                let body = format!(r#"{{"object":"list","data":[{}]}}"#, data.join(","));
-                http_ok(body, "application/json")
-            }
-            ("POST", path) if path == "/v1/chat/completions" => {
-                let chat_req = self.parse_chat_request(&req.body);
-                match chat_req {
-                    Some(chat_req) => {
-                        let mut handler = self.handler.lock().unwrap();
-                        let resp = handler.chat_completion(&chat_req);
-                        if chat_req.stream {
-                            sse_response(resp)
-                        } else {
-                            http_ok(resp.to_json(), "application/json")
-                        }
-                    }
-                    None => http_bad("Invalid request body"),
-                }
-            }
-            ("POST", path) if path == "/v1/completions" => {
-                let comp_req = self.parse_completion_request(&req.body);
-                match comp_req {
-                    Some(comp_req) => {
-                        let mut handler = self.handler.lock().unwrap();
-                        let resp = handler.completion(&comp_req);
-                        if comp_req.stream {
-                            sse_response(resp)
-                        } else {
-                            http_ok(resp.to_json(), "application/json")
-                        }
-                    }
-                    None => http_bad("Invalid request body"),
-                }
-            }
-            _ => http_not_found(),
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
         }
-    }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
 
-    fn parse_chat_request(&self, body: &str) -> Option<ChatCompletionRequest> {
-        // Simple JSON parsing (no serde dependency)
-        let model = extract_json_string(body, "model").unwrap_or_else(|| "ferrisres".to_string());
-        let max_tokens = extract_json_number(body, "max_tokens").unwrap_or(128.0) as usize;
-        let temperature = extract_json_number(body, "temperature").unwrap_or(1.0) as f32;
-        let top_p = extract_json_number(body, "top_p").unwrap_or(1.0) as f32;
-        let top_k = extract_json_number(body, "top_k").unwrap_or(0.0) as usize;
-        let repetition_penalty =
-            extract_json_number(body, "repetition_penalty").unwrap_or(1.0) as f32;
-        let frequency_penalty =
-            extract_json_number(body, "frequency_penalty").unwrap_or(0.0) as f32;
-        let presence_penalty = extract_json_number(body, "presence_penalty").unwrap_or(0.0) as f32;
-        let seed = extract_json_number(body, "seed").map(|s| s as u64);
-        let stop = extract_json_string_or_array(body, "stop");
-        let stream = body.contains("\"stream\":true");
-
-        // Parse messages array (simplified)
-        let messages = parse_messages(body).unwrap_or_default();
-
-        Some(ChatCompletionRequest {
-            model,
-            messages,
-            max_tokens,
-            temperature,
-            top_p,
-            top_k,
-            repetition_penalty,
-            frequency_penalty,
-            presence_penalty,
-            seed,
-            stop,
-            stream,
-        })
-    }
-
-    fn parse_completion_request(&self, body: &str) -> Option<CompletionRequest> {
-        let model = extract_json_string(body, "model").unwrap_or_else(|| "ferrisres".to_string());
-        let prompt = extract_json_string(body, "prompt").unwrap_or_default();
-        let max_tokens = extract_json_number(body, "max_tokens").unwrap_or(128.0) as usize;
-        let temperature = extract_json_number(body, "temperature").unwrap_or(1.0) as f32;
-        let stop = extract_json_string_or_array(body, "stop");
-        let stream = body.contains("\"stream\":true");
-
-        Some(CompletionRequest {
-            model,
-            prompt,
-            max_tokens,
-            temperature,
-            stop,
-            stream,
-        })
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
     }
 }
 
-// ---------------------------------------------------------------------------
-// HTTP response helpers
-// ---------------------------------------------------------------------------
-
-fn http_ok(body: String, content_type: &str) -> String {
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}",
-        content_type, body.len(), body
-    )
+fn lock_handler(
+    handler: &SharedHandler,
+) -> std::sync::MutexGuard<'_, Box<dyn ApiHandler + Send + Sync>> {
+    handler
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn http_bad(body: &str) -> String {
-    format!(
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
-    )
-}
-
-fn http_not_found() -> String {
-    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
-}
-
-fn sse_response(resp: ChatCompletionResponse) -> String {
-    let chunk = sse_chunk(&resp.to_json());
-    let done = sse_done();
-    let body = format!("{}{}", chunk, done);
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(), body
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Simple JSON helpers
-// ---------------------------------------------------------------------------
-
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{}\"", key);
-    let start = json.find(&pattern)?;
-    let after_key = &json[start + pattern.len()..];
-    let colon_pos = after_key.find(':')?;
-    let after_colon = &after_pos(after_key, colon_pos + 1);
-
-    // Skip whitespace
-    let trimmed = after_colon.trim_start();
-    if !trimmed.starts_with('"') {
-        return None;
-    }
-    let str_start = 1;
-    let str_end = trimmed[1..].find('"')?;
-    Some(trimmed[str_start..str_start + str_end].to_string())
-}
-
-fn extract_json_number(json: &str, key: &str) -> Option<f64> {
-    let pattern = format!("\"{}\"", key);
-    let start = json.find(&pattern)?;
-    let after_key = &json[start + pattern.len()..];
-    let colon_pos = after_key.find(':')?;
-    let after_colon = &after_pos(after_key, colon_pos + 1);
-    let trimmed = after_colon.trim_start();
-
-    let end = trimmed
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
-        .unwrap_or(trimmed.len());
-    trimmed[..end].parse().ok()
-}
-
-fn after_pos(s: &str, pos: usize) -> &str {
-    if pos < s.len() {
-        &s[pos..]
+fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(ref expected) = state.config.api_key else {
+        return Ok(());
+    };
+    let supplied = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if supplied == Some(expected.as_str()) {
+        Ok(())
     } else {
-        ""
+        Err(ApiError::unauthorized())
     }
 }
 
-/// OpenAI accepts `stop` as either a string or an array of strings.
-fn extract_json_string_or_array(json: &str, key: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    match value.get(key)? {
-        serde_json::Value::String(s) => Some(vec![s.clone()]),
-        serde_json::Value::Array(items) => Some(
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect(),
-        ),
-        _ => None,
+fn ensure_ready(state: &AppState) -> Result<(), ApiError> {
+    if lock_handler(&state.handler).ready() {
+        Ok(())
+    } else {
+        Err(ApiError::service_unavailable(
+            "No model is loaded. Start the server with --model-path to use this endpoint.",
+        ))
     }
 }
 
-fn parse_messages(json: &str) -> Option<Vec<ChatMessage>> {
-    let mut messages = Vec::new();
-    let messages_start = json.find("\"messages\"")?;
-    let array_start = json[messages_start..].find('[')?;
-    let array_content = &json[messages_start + array_start..];
+async fn health(State(state): State<AppState>) -> Response {
+    let ready = lock_handler(&state.handler).ready();
+    Json(json!({
+        "status": if ready { "ok" } else { "no_model" },
+        "model_loaded": ready,
+        "model": state.config.model_name,
+    }))
+    .into_response()
+}
 
-    // Find each message object
-    let mut pos = 0;
-    loop {
-        let obj_start = array_content[pos..].find("{\"role\"")?;
-        let obj_end = array_content[pos + obj_start..]
-            .find("}")
-            .unwrap_or(array_content.len() - pos - obj_start);
-        let obj = &array_content[pos + obj_start..pos + obj_start + obj_end];
-        let role = extract_json_string(obj, "role").unwrap_or_default();
-        let content = extract_json_string(obj, "content").unwrap_or_default();
-        messages.push(ChatMessage { role, content });
-        pos += obj_start + obj_end + 1;
-        if pos >= array_content.len() || !array_content[pos..].contains("{\"role\"") {
-            break;
+async fn list_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ModelList>, ApiError> {
+    check_auth(&state, &headers)?;
+    let data = lock_handler(&state.handler).list_models();
+    Ok(Json(ModelList {
+        object: "list".to_string(),
+        data,
+    }))
+}
+
+async fn not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: "Unknown endpoint.".to_string(),
+        kind: "invalid_request_error",
+        param: None,
+        code: Some("not_found".to_string()),
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn request_id(prefix: &str) -> String {
+    let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}{}", now_secs(), counter)
+}
+
+fn response_model(state: &AppState, requested: &Option<String>) -> String {
+    requested
+        .clone()
+        .unwrap_or_else(|| state.config.model_name.clone())
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
+) -> Response {
+    if let Err(error) = check_auth(&state, &headers) {
+        return error.into_response();
+    }
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return json_rejection(rejection).into_response(),
+    };
+    if request.messages.is_empty() {
+        return ApiError::bad_request("`messages` must not be empty.").into_response();
+    }
+    if request.n.unwrap_or(1) != 1 {
+        return ApiError::bad_request(
+            "Only n=1 is supported; batched completions are not implemented.",
+        )
+        .into_response();
+    }
+    if let Err(error) = ensure_ready(&state) {
+        return error.into_response();
+    }
+
+    if request.stream {
+        return stream_chat(state, request).await;
+    }
+
+    let id = request_id("chatcmpl");
+    let created = now_secs();
+    let model = response_model(&state, &request.model);
+    let handler = state.handler.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut handler = lock_handler(&handler);
+        handler.chat_completion(&request)
+    })
+    .await;
+
+    let output = match joined {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return error.into_response(),
+        Err(error) => {
+            return ApiError::internal(format!("generation task failed: {error}")).into_response()
         }
+    };
+
+    let usage = output.usage();
+    let content = (!output.text.is_empty()).then_some(output.text);
+    let tool_calls = (!output.tool_calls.is_empty()).then_some(output.tool_calls);
+    Json(ChatCompletionResponse {
+        id,
+        object: "chat.completion".to_string(),
+        created,
+        model,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ResponseMessage {
+                role: "assistant".to_string(),
+                content,
+                tool_calls,
+            },
+            finish_reason: Some(output.finish_reason),
+            logprobs: None,
+        }],
+        usage: Some(usage),
+    })
+    .into_response()
+}
+
+async fn stream_chat(state: AppState, request: ChatCompletionRequest) -> Response {
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .and_then(|options| options.include_usage)
+        .unwrap_or(false);
+    let id = request_id("chatcmpl");
+    let created = now_secs();
+    let model = response_model(&state, &request.model);
+    let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let handler = state.handler.clone();
+    let task_tx = tx.clone();
+
+    tokio::spawn(async move {
+        let join = tokio::task::spawn_blocking(move || {
+            let mut handler = lock_handler(&handler);
+            handler.chat_completion_stream(&request, task_tx)
+        })
+        .await;
+        if let Err(error) = join {
+            let _ = tx.send(StreamEvent::Error(format!(
+                "generation task failed: {error}"
+            )));
+        } else if let Ok(Err(error)) = join {
+            let _ = tx.send(StreamEvent::Error(error.message));
+        }
+    });
+
+    let id_for_stream = id.clone();
+    let model_for_stream = model.clone();
+    let initial = stream::once(async move {
+        let chunk = ChatCompletionChunk {
+            id: id_for_stream.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created,
+            model: model_for_stream.clone(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: Delta {
+                    role: Some("assistant".to_string()),
+                    ..Default::default()
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        Ok::<Event, Infallible>(sse_event(&chunk))
+    });
+
+    let body = UnboundedReceiverStream::new(rx).map(move |event| {
+        let chunk = match event {
+            StreamEvent::Content(text) => Some(ChatCompletionChunk {
+                id: id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta {
+                        content: Some(text),
+                        ..Default::default()
+                    },
+                    finish_reason: None,
+                }],
+                usage: None,
+            }),
+            StreamEvent::ToolCalls(calls) => Some(ChatCompletionChunk {
+                id: id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta {
+                        tool_calls: Some(
+                            calls
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, call)| ToolCallDelta {
+                                    index,
+                                    id: Some(call.id),
+                                    kind: Some(call.kind),
+                                    function: FunctionCallDelta {
+                                        name: Some(call.function.name),
+                                        arguments: Some(call.function.arguments),
+                                    },
+                                })
+                                .collect(),
+                        ),
+                        ..Default::default()
+                    },
+                    finish_reason: None,
+                }],
+                usage: None,
+            }),
+            StreamEvent::Finish {
+                finish_reason,
+                usage,
+            } => Some(ChatCompletionChunk {
+                id: id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: model.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: Delta::default(),
+                    finish_reason: Some(finish_reason),
+                }],
+                usage: include_usage.then_some(usage),
+            }),
+            StreamEvent::Error(message) => {
+                let error = json!({
+                    "error": {
+                        "message": message,
+                        "type": "server_error",
+                        "param": null,
+                        "code": null,
+                    }
+                });
+                return Ok(Event::default().data(error.to_string()));
+            }
+        };
+        Ok::<Event, Infallible>(sse_event(&chunk.unwrap()))
+    });
+
+    let done = stream::once(async { Ok::<Event, Infallible>(Event::default().data("[DONE]")) });
+
+    Sse::new(initial.chain(body).chain(done))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn sse_event(chunk: &ChatCompletionChunk) -> Event {
+    Event::default().data(serde_json::to_string(chunk).unwrap_or_else(|_| "{}".to_string()))
+}
+
+async fn completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<CompletionRequest>, JsonRejection>,
+) -> Response {
+    if let Err(error) = check_auth(&state, &headers) {
+        return error.into_response();
+    }
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return json_rejection(rejection).into_response(),
+    };
+    if request.stream {
+        return ApiError::bad_request("Streaming is only supported on /v1/chat/completions.")
+            .into_response();
+    }
+    if let Err(error) = ensure_ready(&state) {
+        return error.into_response();
     }
 
-    if messages.is_empty() {
-        None
-    } else {
-        Some(messages)
+    let id = request_id("cmpl");
+    let created = now_secs();
+    let model = response_model(&state, &request.model);
+    let handler = state.handler.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut handler = lock_handler(&handler);
+        handler.completion(&request)
+    })
+    .await;
+    let output = match joined {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return error.into_response(),
+        Err(error) => {
+            return ApiError::internal(format!("generation task failed: {error}")).into_response()
+        }
+    };
+
+    let usage = output.usage();
+    Json(CompletionResponse {
+        id,
+        object: "text_completion".to_string(),
+        created,
+        model,
+        choices: vec![CompletionChoice {
+            text: output.text,
+            index: 0,
+            finish_reason: Some(output.finish_reason),
+            logprobs: None,
+        }],
+        usage: Some(usage),
+    })
+    .into_response()
+}
+
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<EmbeddingRequest>, JsonRejection>,
+) -> Response {
+    if let Err(error) = check_auth(&state, &headers) {
+        return error.into_response();
     }
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return json_rejection(rejection).into_response(),
+    };
+    if let Err(error) = ensure_ready(&state) {
+        return error.into_response();
+    }
+    let model = response_model(&state, &request.model);
+    let inputs = request.input.into_vec();
+    let handler = state.handler.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut handler = lock_handler(&handler);
+        handler.embeddings(&inputs)
+    })
+    .await;
+    let output = match joined {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return error.into_response(),
+        Err(error) => {
+            return ApiError::internal(format!("embedding task failed: {error}")).into_response()
+        }
+    };
+
+    Json(EmbeddingResponse {
+        object: "list".to_string(),
+        data: output
+            .embeddings
+            .into_iter()
+            .enumerate()
+            .map(|(index, embedding)| EmbeddingData {
+                object: "embedding".to_string(),
+                index,
+                embedding,
+            })
+            .collect(),
+        model,
+        usage: Usage::new(output.prompt_tokens, 0),
+    })
+    .into_response()
+}
+
+// Keep the old module-level helpers available to embedders.
+pub fn sse_chunk(data: &str) -> String {
+    format!("data: {data}\n\n")
+}
+
+pub fn sse_done() -> String {
+    "data: [DONE]\n\n".to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -542,188 +1268,213 @@ fn parse_messages(json: &str) -> Option<Vec<ChatMessage>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_chat_message_constructors() {
-        let sys = ChatMessage::system("You are helpful");
-        assert_eq!(sys.role, "system");
-        let user = ChatMessage::user("Hello");
-        assert_eq!(user.role, "user");
-        let asst = ChatMessage::assistant("Hi there");
-        assert_eq!(asst.role, "assistant");
-    }
-
-    #[test]
-    fn test_chat_response_json() {
-        let resp = ChatCompletionResponse {
-            id: "chatcmpl-123".to_string(),
-            object: "chat.completion".to_string(),
-            created: 1234567890,
-            model: "ferrisres".to_string(),
-            choices: vec![Choice {
-                index: 0,
-                message: ChatMessage::assistant("Hello!"),
-                finish_reason: "stop".to_string(),
+    fn request_json() -> &'static str {
+        r#"{
+            "model": "ferrisres",
+            "messages": [
+                {"role":"system","content":"You are a tool user."},
+                {"role":"user","content":"What is 2+2?"}
+            ],
+            "tools": [{
+                "type":"function",
+                "function":{
+                    "name":"math_eval",
+                    "description":"Evaluate math",
+                    "parameters":{"type":"object","properties":{"expression":{"type":"string"}}}
+                }
             }],
-            usage: Usage {
-                prompt_tokens: 10,
+            "tool_choice":"auto",
+            "temperature":0.2,
+            "top_p":0.9,
+            "top_k":40,
+            "max_tokens":64,
+            "stop":["<done>","</tool_call>"],
+            "stream":true,
+            "stream_options":{"include_usage":true},
+            "seed":7,
+            "n":1,
+            "response_format":{"type":"text"}
+        }"#
+    }
+
+    #[test]
+    fn chat_request_serde_round_trip() {
+        let request: ChatCompletionRequest = serde_json::from_str(request_json()).unwrap();
+        assert_eq!(request.model.as_deref(), Some("ferrisres"));
+        assert_eq!(request.messages.len(), 2);
+        assert_eq!(request.messages[1].content, "What is 2+2?");
+        assert_eq!(
+            request.tools.as_ref().unwrap()[0].function.name,
+            "math_eval"
+        );
+        assert_eq!(request.max_tokens, Some(64));
+        assert_eq!(
+            request.stop.clone().unwrap().into_vec(),
+            vec!["<done>", "</tool_call>"]
+        );
+        assert!(request.stream);
+        assert!(request
+            .stream_options
+            .as_ref()
+            .unwrap()
+            .include_usage
+            .unwrap());
+
+        let encoded = serde_json::to_string(&request).unwrap();
+        let decoded: ChatCompletionRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.messages.len(), 2);
+        assert_eq!(decoded.top_k, Some(40));
+    }
+
+    #[test]
+    fn stop_accepts_string_or_array() {
+        let single: ChatCompletionRequest = serde_json::from_str(
+            r#"{"stop":"<done>","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(single.stop.unwrap().into_vec(), vec!["<done>"]);
+
+        let array: ChatCompletionRequest = serde_json::from_str(
+            r#"{"stop":["a","b"],"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(array.stop.unwrap().into_vec(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn content_null_and_parts() {
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.messages[0].content, "");
+        assert_eq!(request.messages[1].content, "hello world");
+    }
+
+    #[test]
+    fn template_renders_tools_and_tool_results() {
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages":[
+                    {"role":"system","content":"Plan the work."},
+                    {"role":"user","content":"What is 2+2?"},
+                    {"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"math_eval","arguments":"{\"expression\":\"2+2\"}"}}]},
+                    {"role":"tool","tool_call_id":"call_1","content":"4"}
+                ],
+                "tools":[{"type":"function","function":{"name":"math_eval","parameters":{"type":"object"}}}]
+            }"#,
+        )
+        .unwrap();
+        let prompt = render_chat_request(&request, ChatTemplate::Agentic);
+        assert!(prompt.contains("<tool>"), "{prompt}");
+        assert!(prompt.contains("math_eval"), "{prompt}");
+        assert!(prompt.contains("<tool_call>"), "{prompt}");
+        assert!(prompt.contains("<tool_result>"), "{prompt}");
+        assert!(prompt.contains("<plan>"), "{prompt}");
+        assert!(prompt.contains("Plan the work."), "{prompt}");
+        // A generation prompt must not start the model after a terminal sentinel.
+        assert!(!prompt.ends_with("<done>\n"), "{prompt}");
+    }
+
+    #[test]
+    fn parses_tool_call_to_openai_shape() {
+        let text = r#"Let me check. <tool_call>{"name":"math_eval","arguments":{"expression":"2+2"}}</tool_call>"#;
+        let calls = tool_calls_from_text(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].kind, "function");
+        assert_eq!(calls[0].function.name, "math_eval");
+        assert!(calls[0].id.starts_with("call_"));
+        let arguments: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(arguments["expression"], "2+2");
+
+        // The OpenAI envelope is accepted too, and arguments stay a string.
+        let envelope = r#"<tool_call>{"type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}</tool_call>"#;
+        let calls = tool_calls_from_text(envelope);
+        assert_eq!(calls[0].function.name, "f");
+        assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn finish_reason_precedence() {
+        assert_eq!(finish_reason(10, 10, true), "tool_calls");
+        assert_eq!(finish_reason(10, 10, false), "length");
+        assert_eq!(finish_reason(3, 10, false), "stop");
+    }
+
+    #[test]
+    fn usage_totals() {
+        let usage = Usage::new(11, 5);
+        assert_eq!(usage.total_tokens, 16);
+        assert_eq!(
+            GenerationOutput {
+                text: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".to_string(),
+                prompt_tokens: 11,
                 completion_tokens: 5,
-                total_tokens: 15,
-            },
+            }
+            .usage(),
+            usage
+        );
+    }
+
+    #[test]
+    fn error_body_is_openai_shaped() {
+        let response = ApiError::bad_request("bad").into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn response_serialises_tool_calls_with_string_arguments() {
+        let response = ChatCompletionResponse {
+            id: "chatcmpl-1".to_string(),
+            object: "chat.completion".to_string(),
+            created: 1,
+            model: "m".to_string(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![ToolCall::new("f", "{\"x\":1}", "call_1")]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+                logprobs: None,
+            }],
+            usage: Some(Usage::new(2, 3)),
         };
-        let json = resp.to_json();
-        assert!(json.contains("chatcmpl-123"));
-        assert!(json.contains("Hello!"));
-        assert!(json.contains("prompt_tokens\":10"));
-    }
-
-    #[test]
-    fn test_model_info_json() {
-        let info = ModelInfo {
-            id: "ferrisres".to_string(),
-            object: "model".to_string(),
-            owned_by: "ferrisres".to_string(),
-        };
-        let json = info.to_json();
-        assert!(json.contains("ferrisres"));
-    }
-
-    #[test]
-    fn test_sse_chunk() {
-        let chunk = sse_chunk("{\"text\":\"hi\"}");
-        assert!(chunk.starts_with("data: "));
-        assert!(chunk.ends_with("\n\n"));
-    }
-
-    #[test]
-    fn test_sse_done() {
-        let done = sse_done();
-        assert_eq!(done, "data: [DONE]\n\n");
-    }
-
-    #[test]
-    fn test_escape_json() {
-        assert_eq!(escape_json("hello \"world\""), "hello \\\"world\\\"");
-        assert_eq!(escape_json("line1\nline2"), "line1\\nline2");
-    }
-
-    #[test]
-    fn test_extract_json_string() {
-        let json = r#"{"model":"ferrisres","max_tokens":128}"#;
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(
-            extract_json_string(json, "model"),
-            Some("ferrisres".to_string())
+            value["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"x\":1}"
         );
+        assert_eq!(value["usage"]["total_tokens"], 5);
     }
 
     #[test]
-    fn test_extract_json_number() {
-        let json = r#"{"max_tokens":128,"temperature":0.7}"#;
-        assert_eq!(extract_json_number(json, "max_tokens"), Some(128.0));
-        assert!((extract_json_number(json, "temperature").unwrap() - 0.7).abs() < 0.01);
+    fn sse_helpers() {
+        assert_eq!(sse_chunk("{}"), "data: {}\n\n");
+        assert_eq!(sse_done(), "data: [DONE]\n\n");
     }
 
     #[test]
-    fn test_parse_stop_string_and_array() {
-        assert_eq!(
-            extract_json_string_or_array(r#"{"stop":"<done>"}"#, "stop"),
-            Some(vec!["<done>".to_string()])
-        );
-        assert_eq!(
-            extract_json_string_or_array(r#"{"stop":["</tool_call>","<done>"]}"#, "stop"),
-            Some(vec!["</tool_call>".to_string(), "<done>".to_string()])
-        );
-        assert_eq!(extract_json_string_or_array(r#"{"stop":42}"#, "stop"), None);
-        assert_eq!(
-            extract_json_string_or_array(r#"{"model":"x"}"#, "stop"),
-            None
-        );
-    }
-
-    #[test]
-    fn test_chat_request_carries_stop() {
-        let server = ApiServer::new(ApiServerConfig::default(), Box::new(NoopHandler));
-        let req = server
-            .parse_chat_request(
-                r#"{"model":"m","stop":["<done>"],"messages":[{"role":"user","content":"hi"}]}"#,
-            )
-            .expect("request parses");
-        assert_eq!(req.stop, Some(vec!["<done>".to_string()]));
-
-        let completion = server
-            .parse_completion_request(r#"{"model":"m","prompt":"hi","stop":"<done>"}"#)
-            .expect("completion parses");
-        assert_eq!(completion.stop, Some(vec!["<done>".to_string()]));
-    }
-
-    struct NoopHandler;
-
-    impl ApiHandler for NoopHandler {
-        fn chat_completion(&mut self, _req: &ChatCompletionRequest) -> ChatCompletionResponse {
-            unreachable!()
-        }
-        fn completion(&mut self, _req: &CompletionRequest) -> ChatCompletionResponse {
-            unreachable!()
-        }
-        fn list_models(&self) -> Vec<ModelInfo> {
-            Vec::new()
-        }
-    }
-
-    #[test]
-    fn test_parse_messages() {
-        let json = r#"{"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}]}"#;
-        let msgs = parse_messages(json).unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].role, "user");
-        assert_eq!(msgs[0].content, "Hello");
-        assert_eq!(msgs[1].role, "assistant");
-    }
-
-    #[test]
-    fn test_parse_messages_system() {
-        let json = r#"{"messages":[{"role":"system","content":"Be helpful"},{"role":"user","content":"Hi"}]}"#;
-        let msgs = parse_messages(json).unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].role, "system");
-    }
-
-    #[test]
-    fn test_http_ok_response() {
-        let resp = http_ok("{}".to_string(), "application/json");
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
-        assert!(resp.contains("Content-Type: application/json"));
-        assert!(resp.contains("Access-Control-Allow-Origin: *"));
-    }
-
-    #[test]
-    fn test_http_not_found() {
-        let resp = http_not_found();
-        assert!(resp.starts_with("HTTP/1.1 404"));
-    }
-
-    #[test]
-    fn test_api_config_default() {
+    fn api_config_defaults() {
         let config = ApiServerConfig::default();
         assert_eq!(config.port, 8080);
         assert_eq!(config.model_name, "ferrisres");
+        assert!(config.api_key.is_none());
     }
 
     #[test]
-    fn test_usage() {
-        let usage = Usage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-        assert_eq!(
-            usage.total_tokens,
-            usage.prompt_tokens + usage.completion_tokens
-        );
-    }
-
-    #[test]
-    fn test_extract_missing_key() {
-        let json = r#"{"foo":"bar"}"#;
-        assert!(extract_json_string(json, "model").is_none());
+    fn prompt_tokenizer_simple_round_trip() {
+        let tokenizer = PromptTokenizer::simple();
+        let ids = tokenizer.encode("hello");
+        assert!(!ids.is_empty());
+        assert_eq!(tokenizer.decode(&ids), "hello");
+        assert!(tokenizer.eos_id().is_some());
     }
 }
