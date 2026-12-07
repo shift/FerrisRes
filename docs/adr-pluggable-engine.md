@@ -96,13 +96,54 @@ engine (llama.cpp) where applicable.
 
 Plus, per lossy backend: max-abs logit divergence vs dense at the same prompt.
 
+## Evaluation matrix (evaluate every candidate, do not pre-pick a winner)
+
+Every existing implementation must be assessed, even if the conclusion is
+"not drop-in". The deliverable is a measured matrix, not a shortlist.
+
+### KV storage (`--kv-cache`)
+
+| candidate | module | drop-in? | what to measure |
+|---|---|---|---|
+| `dense` | `model_mapper::DenseKvCache` | yes (baseline) | prefill/decode tok/s, RSS |
+| `basic` | `compressed_kv::BasicKVCache` | yes | must be bit-identical to dense |
+| `turboquant` | `turboquant_kv::TurboQuantKVCache` | yes (lossy) | tok/s, RSS, max logit diff, token match |
+| `recurrent` | `recurrent_kv::RecurrentKVCache` | no (block summaries) | semantics, tok/s, divergence |
+| `hull` | `hull_kv_cache::HullKVCache` | unknown | semantics, tok/s, divergence |
+| `paged` | `paged_attention::BlockAllocator` | unknown | allocation overhead, long-context RSS |
+| `two_phase` | `two_phase::KVCache` | unknown | semantics, tok/s |
+| `student` | `student_kv_cache::ModelKVCache` | no (student path) | scope only |
+
+### Attention (`--attention`)
+
+`dense` (current), `paged`, `sparse`/hull. Record which are semantically exact
+and which change attention.
+
+### Weight matmul (`--gemv`)
+
+`dequant` (dequantise then dot) vs `fused` per GGUF tensor type (Q4_K, Q6_K,
+Q8_0, F16, IQ2/IQ3). Measure tok/s per type; require logit equality.
+
+### Decode (`--decode`)
+
+`standard`, `speculative` (`DraftModel`/`SpeculativeEngine`), `mtp` (native),
+`block` (`BlockDraftModel`). Measure acceptance rate, tokens/verify, decode
+tok/s, and output match vs standard greedy where the draft is exact.
+
+### Prefill (`--prefill`)
+
+`full` vs `chunked`; measure TTFT and peak RSS at 2k/8k.
+
 ## Phases
 
-1. `CachedKv` trait + `--kv-cache dense|turboquant`, dense bit-identical,
-   `--engine` parsing, tests and a first scorecard column.
-2. `LinearBackend` fused default + `--attention paged`/`--prefill chunked`.
-3. `DecodeStrategy` speculative/MTP with acceptance telemetry.
-4. Choose `auto`/preset defaults from measured scorecards; document the matrix.
+1. `CachedKv` trait + adapters for **every** KV candidate above, runtime
+   `--kv-cache`, `--engine` parsing, dense bit-identical, and a benchmark
+   harness that emits one scorecard row per candidate.
+2. `LinearBackend` fused vs dequant for every quant tensor type actually
+   present, plus `--attention` and `--prefill` candidates.
+3. `DecodeStrategy` standard/speculative/mtp/block with acceptance telemetry.
+4. Derive `auto`/preset defaults from the measured matrix; publish it and
+   delete or mark experimental anything that loses or changes semantics.
 
 ## Non-goals
 
