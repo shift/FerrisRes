@@ -23,7 +23,8 @@
 
 use crate::model::config::BlockAttnResConfig;
 use crate::model::quant_gemv::QuantTensor;
-use crate::training::lora::LoraConfig;
+use crate::training::lora::{LoraConfig, LoraLayer, LoraManager};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // CPU MoE Layer (for weight mapping and distillation without GPU)
@@ -1912,6 +1913,113 @@ pub struct QuantWeights {
     pub layers: Vec<QuantLayerWeights>,
 }
 
+/// Reversible LoRA sidecar for the LLaMA/quantised decode path.
+///
+/// The base weights stay frozen and quantised. Each adapted projection adds
+/// `scale · B · (A · x)` after the base matmul. Enabling and disabling only
+/// flips an atomic flag, so an A/B trial never mutates, de-quantises, or
+/// re-quantises a base weight.
+pub struct LoraSidecar {
+    adapters: Vec<(usize, String, LoraLayer)>,
+    enabled: AtomicBool,
+}
+
+impl std::fmt::Debug for LoraSidecar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoraSidecar")
+            .field("adapters", &self.adapters.len())
+            .field("enabled", &self.is_enabled())
+            .finish()
+    }
+}
+
+impl LoraSidecar {
+    /// Load a `.lora.bin` adapter (the format written by
+    /// [`crate::training::lora::LoraManager::serialize_adapters`]).
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() < 4 {
+            return Err("LoRA adapter file is truncated".into());
+        }
+        let mut manager = LoraManager::new(LoraConfig::default());
+        manager.deserialize_adapters(data)?;
+        let adapters = manager.take_adapters();
+        if adapters.is_empty() {
+            return Err("LoRA adapter file contains no adapters".into());
+        }
+        Ok(Self {
+            adapters,
+            enabled: AtomicBool::new(true),
+        })
+    }
+
+    /// Load from a path.
+    pub fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("read LoRA adapter {}: {}", path.display(), e))?;
+        Self::from_bytes(&data)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Runtime toggle. Does not touch base weights.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn num_adapters(&self) -> usize {
+        self.adapters.len()
+    }
+
+    pub fn total_params(&self) -> usize {
+        self.adapters.iter().map(|(_, _, l)| l.num_params()).sum()
+    }
+
+    /// Target names present in the sidecar.
+    pub fn target_modules(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .adapters
+            .iter()
+            .map(|(_, name, _)| name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Low-rank delta for one projection, or `None` when disabled, absent, or
+    /// shape-incompatible.
+    pub fn delta(
+        &self,
+        layer_idx: usize,
+        module_name: &str,
+        input: &[f32],
+        seq_len: usize,
+    ) -> Option<Vec<f32>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        for (li, name, layer) in &self.adapters {
+            if *li == layer_idx && name == module_name {
+                if seq_len == 0 || input.len() < seq_len * layer.in_features() {
+                    tracing::warn!(
+                        event = "lora_shape_mismatch",
+                        layer = layer_idx,
+                        module = module_name,
+                        expected = seq_len * layer.in_features(),
+                        got = input.len(),
+                        "Skipping LoRA delta with incompatible input shape"
+                    );
+                    return None;
+                }
+                return Some(layer.forward(input, seq_len));
+            }
+        }
+        None
+    }
+}
+
 /// Full Gemma 4 model weights loaded and organized.
 #[derive(Clone)]
 pub struct MappedGemma4Model {
@@ -1922,6 +2030,8 @@ pub struct MappedGemma4Model {
     pub lm_head: Vec<f32>, // [vocab_size × hidden_dim] (may be tied)
     /// Memory-mapped quantised weights used by the LLaMA decode path.
     pub quant_weights: Option<QuantWeights>,
+    /// Optional reversible LoRA adapter for the LLaMA/quantised decode path.
+    pub lora_sidecar: Option<std::sync::Arc<LoraSidecar>>,
     /// PLE model-level projection: [hidden_dim × (num_layers × ple_dim)].
     /// Projects hidden state to per-layer PLE space for Per-Layer Embeddings.
     pub ple_model_projection: Option<Vec<f32>>,
@@ -1933,6 +2043,74 @@ pub struct MappedGemma4Model {
 }
 
 impl MappedGemma4Model {
+    /// Attach a reversible LoRA sidecar to the LLaMA/quantised decode path.
+    /// Base weights are not modified.
+    pub fn attach_lora_sidecar(&mut self, sidecar: LoraSidecar) {
+        self.lora_sidecar = Some(std::sync::Arc::new(sidecar));
+    }
+
+    /// Load and attach a `.lora.bin` adapter.
+    pub fn load_lora_sidecar(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let sidecar = LoraSidecar::from_path(path)?;
+        self.attach_lora_sidecar(sidecar);
+        Ok(())
+    }
+
+    /// Enable or disable the attached sidecar at runtime.
+    pub fn set_lora_enabled(&self, enabled: bool) -> bool {
+        match self.lora_sidecar.as_ref() {
+            Some(s) => {
+                s.set_enabled(enabled);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a sidecar is attached.
+    pub fn has_lora_sidecar(&self) -> bool {
+        self.lora_sidecar.is_some()
+    }
+
+    /// Whether the attached sidecar is currently enabled.
+    pub fn lora_enabled(&self) -> bool {
+        self.lora_sidecar
+            .as_ref()
+            .map(|s| s.is_enabled())
+            .unwrap_or(false)
+    }
+
+    /// Add the sidecar's low-rank term after a projection, in place.
+    fn add_lora_delta(
+        &self,
+        layer_idx: usize,
+        module_name: &str,
+        input: &[f32],
+        seq_len: usize,
+        output: &mut [f32],
+    ) {
+        let Some(sidecar) = self.lora_sidecar.as_ref() else {
+            return;
+        };
+        let Some(delta) = sidecar.delta(layer_idx, module_name, input, seq_len) else {
+            return;
+        };
+        if delta.len() != output.len() {
+            tracing::warn!(
+                event = "lora_output_shape_mismatch",
+                layer = layer_idx,
+                module = module_name,
+                expected = output.len(),
+                got = delta.len(),
+                "Skipping LoRA delta with incompatible output shape"
+            );
+            return;
+        }
+        for (o, d) in output.iter_mut().zip(delta.iter()) {
+            *o += *d;
+        }
+    }
+
     /// Load from a mmap'd safetensors file. Only one tensor is in RAM at a time,
     /// making this suitable for large models that don't fit in memory.
     /// Auto-detects naming convention: checks for `model.language_model.embed_tokens.weight`
@@ -2044,6 +2222,7 @@ impl MappedGemma4Model {
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
             quant_weights: None,
+            lora_sidecar: None,
         })
     }
 
@@ -2110,6 +2289,7 @@ impl MappedGemma4Model {
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
             quant_weights: None,
+            lora_sidecar: None,
         })
     }
 
@@ -2295,6 +2475,7 @@ impl MappedGemma4Model {
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
             quant_weights: None,
+            lora_sidecar: None,
         })
     }
 
@@ -2549,6 +2730,7 @@ impl MappedGemma4Model {
             ple_projection_norm,
             embed_tokens_per_layer,
             quant_weights: None,
+            lora_sidecar: None,
         })
     }
 }
@@ -3009,10 +3191,18 @@ impl Gemma4Teacher {
                 Some(w) => w.k_proj.matmul(&normed, n_new),
                 None => matmul(&normed, &layer.attn.k_proj, n_new, hd, layer_kv_dim),
             };
-            let v = match ql {
+            let mut v = match ql {
                 Some(w) => w.v_proj.matmul(&normed, n_new),
                 None => matmul(&normed, &layer.attn.v_proj, n_new, hd, layer_kv_dim),
             };
+            // Reversible low-rank terms, applied after the frozen (possibly
+            // quantised) projection. Disabled sidecar → no-op.
+            self.model
+                .add_lora_delta(layer_idx, "q_proj", &normed, n_new, &mut q);
+            self.model
+                .add_lora_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
+            self.model
+                .add_lora_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
 
             apply_rope_configured(
                 &mut q,
@@ -3080,10 +3270,12 @@ impl Gemma4Teacher {
                 }
             }
 
-            let attn = match ql {
+            let mut attn = match ql {
                 Some(w) => w.o_proj.matmul(&attn_out, n_new),
                 None => matmul(&attn_out, &layer.attn.o_proj, n_new, layer_q_dim, hd),
             };
+            self.model
+                .add_lora_delta(layer_idx, "o_proj", &attn_out, n_new, &mut attn);
             hidden = residual
                 .iter()
                 .zip(attn.iter())
@@ -3099,14 +3291,23 @@ impl Gemma4Teacher {
                     down_proj,
                 } => {
                     // Gate and up projections (SwiGLU / GeGLU).
-                    let gate_raw = match ql {
+                    let mut gate_raw = match ql {
                         Some(w) => w.gate_proj.matmul(&normed2, n_new),
                         None => matmul(&normed2, gate_proj, n_new, hd, layer_inter_dim),
                     };
-                    let up = match ql {
+                    let mut up = match ql {
                         Some(w) => w.up_proj.matmul(&normed2, n_new),
                         None => matmul(&normed2, up_proj, n_new, hd, layer_inter_dim),
                     };
+                    self.model.add_lora_delta(
+                        layer_idx,
+                        "gate_proj",
+                        &normed2,
+                        n_new,
+                        &mut gate_raw,
+                    );
+                    self.model
+                        .add_lora_delta(layer_idx, "up_proj", &normed2, n_new, &mut up);
                     let mut combined = vec![0.0f32; n_new * layer_inter_dim];
                     match config.ffn_activation {
                         FfnActivation::GeluTanh => {
@@ -3121,10 +3322,13 @@ impl Gemma4Teacher {
                             }
                         }
                     }
-                    match ql {
+                    let mut down = match ql {
                         Some(w) => w.down_proj.matmul(&combined, n_new),
                         None => matmul(&combined, down_proj, n_new, layer_inter_dim, hd),
-                    }
+                    };
+                    self.model
+                        .add_lora_delta(layer_idx, "down_proj", &combined, n_new, &mut down);
+                    down
                 }
                 Gemma4FfnWeights::Moe { .. } => {
                     return Gemma4ForwardResult {
@@ -3149,17 +3353,25 @@ impl Gemma4Teacher {
 
         let mut logits = if all_logits {
             let normed = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
-            match qw {
+            let mut out = match qw {
                 Some(q) => q.lm_head.matmul(&normed, n_new),
                 None => matmul(&normed, &self.model.lm_head, n_new, hd, vs),
-            }
+            };
+            // Layer index for a model-level head is 0; the adapter file uses
+            // the same convention when a head adapter is present.
+            self.model
+                .add_lora_delta(0, "lm_head", &normed, n_new, &mut out);
+            out
         } else {
             let last = &hidden[(n_new - 1) * hd..n_new * hd];
             let normed = rms_norm(last, &self.model.final_norm, hd, 1e-6);
-            match qw {
+            let mut out = match qw {
                 Some(q) => q.lm_head.gemv(&normed),
                 None => matmul(&normed, &self.model.lm_head, 1, hd, vs),
-            }
+            };
+            self.model
+                .add_lora_delta(0, "lm_head", &normed, 1, &mut out);
+            out
         };
         if let Some(cap) = config.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -7016,6 +7228,7 @@ fn load_gemma4_model_gguf_quant(
             lm_head,
             layers: quant_layers,
         }),
+        lora_sidecar: None,
         ple_model_projection: None,
         ple_projection_norm: None,
         embed_tokens_per_layer: None,
@@ -7419,6 +7632,7 @@ impl MappedGemma4Model {
             ple_projection_norm,
             embed_tokens_per_layer,
             quant_weights: None,
+            lora_sidecar: None,
         })
     }
 }
@@ -8651,6 +8865,158 @@ mod tests {
             max_delta
         );
         assert_eq!(cache_f.len, cache_q.len);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Serialise one adapter in the `.lora.bin` layout used by
+    /// `LoraManager::serialize_adapters`.
+    fn lora_bin_one(
+        layer_idx: u32,
+        name: &str,
+        rank: u32,
+        in_f: u32,
+        out_f: u32,
+        scaling: f32,
+        a: &[f32],
+        b: &[f32],
+    ) -> Vec<u8> {
+        assert_eq!(a.len(), (rank * in_f) as usize);
+        assert_eq!(b.len(), (out_f * rank) as usize);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&layer_idx.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&rank.to_le_bytes());
+        buf.extend_from_slice(&in_f.to_le_bytes());
+        buf.extend_from_slice(&out_f.to_le_bytes());
+        buf.extend_from_slice(&scaling.to_le_bytes());
+        for &v in a {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in b {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    /// LoRA sidecar on the quantised LLaMA path: identity adapter changes
+    /// nothing, a non-zero adapter changes logits, and disabling restores the
+    /// base logits bit-for-bit.
+    #[test]
+    fn test_lora_sidecar_identity_and_reversibility() {
+        use crate::model::gguf::GgmlType;
+        use crate::model::quant_gemv::QuantTensor;
+
+        fn f16_mat(w: &[f32], rows: usize, cols: usize) -> QuantTensor {
+            let mut bytes = vec![0u8; rows * cols * 2];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = half::f16::from_f32(w[c * rows + r]);
+                    let off = (r * cols + c) * 2;
+                    bytes[off..off + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+            QuantTensor::from_owned(bytes, GgmlType::F16, rows, cols).unwrap()
+        }
+
+        let dir = std::env::temp_dir().join("ferrisres_lora_sidecar_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_llama_lora.safetensors");
+        let config = tiny_llama_config();
+        let tensors = build_tiny_model_tensors(&config);
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+            .collect();
+        write_synthetic_safetensors(&path, &flat).unwrap();
+
+        let model_f32 = load_gemma4_model(&path, config.clone()).unwrap();
+        let hd = config.hidden_dim;
+        let vs = config.vocab_size;
+        let mut qlayers = Vec::new();
+        for layer in &model_f32.layers {
+            let attn = &layer.attn;
+            let (gate, up, down) = match &layer.ffn {
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => (gate_proj, up_proj, down_proj),
+                _ => panic!("expected dense ffn"),
+            };
+            qlayers.push(QuantLayerWeights {
+                q_proj: f16_mat(&attn.q_proj, attn.q_dim, hd),
+                k_proj: f16_mat(&attn.k_proj, attn.kv_dim, hd),
+                v_proj: f16_mat(&attn.v_proj, attn.kv_dim, hd),
+                o_proj: f16_mat(&attn.o_proj, hd, attn.q_dim),
+                gate_proj: f16_mat(gate, layer.intermediate_dim, hd),
+                up_proj: f16_mat(up, layer.intermediate_dim, hd),
+                down_proj: f16_mat(down, hd, layer.intermediate_dim),
+            });
+        }
+        let mut model_q = model_f32.clone();
+        model_q.quant_weights = Some(QuantWeights {
+            embed_tokens: QuantTensor::from_owned(
+                {
+                    let mut bytes = vec![0u8; vs * hd * 2];
+                    for (i, &x) in model_f32.embed_tokens.iter().enumerate() {
+                        let v = half::f16::from_f32(x);
+                        bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+                    }
+                    bytes
+                },
+                GgmlType::F16,
+                vs,
+                hd,
+            )
+            .unwrap(),
+            lm_head: f16_mat(&model_f32.lm_head, vs, hd),
+            layers: qlayers,
+        });
+
+        let tokens = [1u32, 2, 3, 4];
+        let base = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+
+        // Identity adapter: rank 2, A arbitrary, B = 0.
+        let q_dim = config.num_heads * config.head_dim;
+        let rank = 2u32;
+        let a = vec![0.25f32; (rank as usize) * hd];
+        let b0 = vec![0.0f32; q_dim * rank as usize];
+        let identity = lora_bin_one(0, "q_proj", rank, hd as u32, q_dim as u32, 1.0, &a, &b0);
+        model_q.attach_lora_sidecar(LoraSidecar::from_bytes(&identity).unwrap());
+        assert!(model_q.lora_enabled());
+        let identity_logits = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        let max_delta = base
+            .iter()
+            .zip(identity_logits.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-6,
+            "identity adapter changed logits: {}",
+            max_delta
+        );
+
+        // Non-zero adapter changes the forward.
+        let b1: Vec<f32> = (0..q_dim * rank as usize)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.2)
+            .collect();
+        let non_zero = lora_bin_one(0, "q_proj", rank, hd as u32, q_dim as u32, 1.0, &a, &b1);
+        model_q.attach_lora_sidecar(LoraSidecar::from_bytes(&non_zero).unwrap());
+        let changed = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        let max_change = base
+            .iter()
+            .zip(changed.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_change > 1e-5, "non-zero adapter had no effect");
+
+        // Disable: the base forward must be bit-identical to before the trial.
+        assert!(model_q.set_lora_enabled(false));
+        let after = Gemma4Teacher::new(model_q.clone()).forward(&tokens);
+        assert_eq!(base, after, "base logits changed after disabling sidecar");
 
         let _ = std::fs::remove_file(&path);
     }

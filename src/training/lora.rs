@@ -265,6 +265,12 @@ impl LoraLayer {
         self.scaling
     }
 
+    /// Override the scaling factor, e.g. when restoring a serialised adapter
+    /// whose saved scaling differs from `alpha / rank`.
+    pub fn set_scaling(&mut self, scaling: f32) {
+        self.scaling = scaling;
+    }
+
     /// Get mutable reference to gradients.
     pub fn gradients(&mut self) -> (&mut [f32], &mut [f32]) {
         if self.grad_a.is_none() {
@@ -491,6 +497,13 @@ impl LoraManager {
         &self.config
     }
 
+    /// Consume the manager and return its adapters as
+    /// `(layer_idx, module_name, layer)`. Used to build an inference sidecar
+    /// from a deserialised `.lora.bin` file.
+    pub fn take_adapters(self) -> Vec<(usize, String, LoraLayer)> {
+        self.adapters
+    }
+
     /// Get the number of adapters.
     pub fn num_adapters(&self) -> usize {
         self.adapters.len()
@@ -664,7 +677,7 @@ impl LoraManager {
             let rank = read_u32(data, &mut pos)? as usize;
             let in_f = read_u32(data, &mut pos)? as usize;
             let out_f = read_u32(data, &mut pos)? as usize;
-            let _scaling = read_f32(data, &mut pos)?;
+            let scaling = read_f32(data, &mut pos)?;
 
             let a_count = rank * in_f;
             if pos + a_count * 4 > data.len() {
@@ -688,9 +701,17 @@ impl LoraManager {
             }
             pos += b_count * 4;
 
-            // Reconstruct LoraLayer
-            let config = LoraConfig::targeting(rank, vec![name.as_str()]);
+            // Reconstruct LoraLayer. Preserve the saved scaling exactly
+            // instead of recomputing alpha/rank from the config default.
+            let config = LoraConfig {
+                rank,
+                alpha: scaling * rank as f32,
+                dropout: 0.0,
+                target_modules: vec![name.clone()],
+                merge_on_inference: false,
+            };
             let mut layer = LoraLayer::new(in_f, out_f, &config);
+            layer.set_scaling(scaling);
             // Copy deserialized weights
             let a_mut = layer.lora_a_mut();
             a_mut.copy_from_slice(&a_data);
