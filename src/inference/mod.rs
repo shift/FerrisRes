@@ -14,6 +14,7 @@ pub mod domain_detector;
 pub mod ee;
 pub mod emergence_benchmark;
 pub mod episodic_memory;
+pub mod gemma_prefix_cache;
 pub mod generator;
 pub mod host_tools;
 pub mod hull_kv_cache;
@@ -48,6 +49,7 @@ pub mod tool_bootstrapper;
 pub mod tool_creation;
 pub mod tool_search;
 pub mod tool_usage_tracker;
+pub mod trial;
 pub mod tts_stream;
 pub mod turboquant_kv;
 pub mod two_phase;
@@ -90,7 +92,10 @@ pub use rag::{
 };
 pub use sampling::{sample_argmax, sample_temperature, sample_top_k, sample_top_p};
 pub use token_merging::{cosine_sim, ToMeConfig, ToMeMerger, TokenSizes};
-pub use tool_search::{SelectedTool, Tool, ToolCall, ToolRegistry, ToolResult, ToolSearchConfig};
+pub use tool_search::{
+    parse_tool_call_blocks, SelectedTool, Tool, ToolCall, ToolRegistry, ToolResult,
+    ToolSearchConfig,
+};
 pub use two_phase::{GenerationState, KVCache, Sampler, TwoPhaseConfig, TwoPhaseInference};
 pub mod adaptive_blocks;
 pub mod buddy_moe;

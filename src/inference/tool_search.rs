@@ -203,6 +203,86 @@ impl KeywordIndex {
     }
 }
 
+/// Parse every vocab-native tool call in `output`.
+///
+/// This is the registry-independent half of [`ToolRegistry::parse_tool_call`]:
+/// it accepts the same `<tool_call>{...}</tool_call>` objects (and the legacy
+/// LFM markers as a fallback) but does not require the tool to be registered,
+/// so an API server can report a model's requested call to a client that owns
+/// the tool definitions. Arguments are normalised to a JSON string, matching
+/// the OpenAI wire format.
+pub fn parse_tool_call_blocks(output: &str) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let markers = [
+        ("<tool_call>", "</tool_call>"),
+        ("<|tool_call_start|>", "<|tool_call_end|>"),
+    ];
+
+    for (start_marker, end_marker) in markers {
+        let mut rest = output;
+        while let Some(start) = rest.find(start_marker) {
+            let after = &rest[start + start_marker.len()..];
+            let end = after.find(end_marker).unwrap_or(after.len());
+            let json_text = after[..end].trim();
+            if !json_text.is_empty() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_text) {
+                    collect_tool_calls(&value, &mut calls);
+                }
+            }
+            rest = &after[end.saturating_add(end_marker.len()).min(after.len())..];
+        }
+        if !calls.is_empty() {
+            break;
+        }
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for (index, call) in calls.iter_mut().enumerate() {
+        call.call_id = format!("call_{stamp}_{index}");
+    }
+    calls
+}
+
+fn collect_tool_calls(value: &serde_json::Value, out: &mut Vec<ToolCall>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_tool_calls(item, out);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            // OpenAI envelope: {"type":"function","function":{...}}.
+            let function = obj.get("function").and_then(|f| f.as_object());
+            let source = function.unwrap_or(obj);
+            let Some(name) = source.get("name").and_then(|n| n.as_str()) else {
+                return;
+            };
+            let arguments = source
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+            let arguments = match arguments {
+                serde_json::Value::String(s) => s,
+                other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
+            };
+            let call_id = obj
+                .get("id")
+                .and_then(|id| id.as_str())
+                .unwrap_or_default()
+                .to_string();
+            out.push(ToolCall {
+                tool_name: name.to_string(),
+                arguments,
+                call_id,
+            });
+        }
+        _ => {}
+    }
+}
+
 /// Tool search registry with embedding-based and keyword-based search.
 pub struct ToolRegistry {
     tools: HashMap<String, Tool>,
