@@ -2420,6 +2420,12 @@ async fn cmd_infer(
     };
 
     let logit_config = sampling.to_logit_config(temperature as f32)?;
+
+    // This GPU skeleton path tokenizes with SimpleTokenizer, so resolve the
+    // CLI stop strings against that same tokenizer before generation.
+    let stop_token_sequences =
+        resolve_stop_sequences_simple(&SimpleTokenizer::new(), &stop_sequences);
+
     let gen_config = ferrisres::inference::generator::GenerateConfig {
         temperature: logit_config.temperature,
         top_k: logit_config.top_k,
@@ -2432,6 +2438,11 @@ async fn cmd_infer(
             None
         } else {
             Some(stop_sequences.clone())
+        },
+        stop_token_sequences: if stop_token_sequences.is_empty() {
+            None
+        } else {
+            Some(stop_token_sequences.clone())
         },
         seed: logit_config.seed,
         max_tokens,
@@ -2461,6 +2472,7 @@ async fn cmd_infer(
                     presence_penalty: gen_config.presence_penalty,
                     repetition_window: gen_config.repetition_window,
                     stop_sequences: gen_config.stop_sequences.clone(),
+                    stop_token_sequences: gen_config.stop_token_sequences.clone(),
                     max_tokens,
                     ..Default::default()
                 },

@@ -230,7 +230,21 @@ pub fn stop_tail_matches(generated: &[u32], stop: &[u32]) -> bool {
 
 /// True when any resolved stop sequence matches the tail of `generated`.
 pub fn hit_stop_sequence(generated: &[u32], stops: &[Vec<u32>]) -> bool {
-    stops.iter().any(|stop| stop_tail_matches(generated, stop))
+    matched_stop_len(generated, stops).is_some()
+}
+
+/// Length of the longest resolved stop sequence matching the tail of
+/// `generated`, or `None` when no stop matches.
+///
+/// The longest match is returned so callers that strip a matched stop remove
+/// the whole stop when one sequence is a suffix of another (for example `[42]`
+/// and `[7, 42]`).
+pub fn matched_stop_len(generated: &[u32], stops: &[Vec<u32>]) -> Option<usize> {
+    stops
+        .iter()
+        .filter(|stop| stop_tail_matches(generated, stop))
+        .map(|stop| stop.len())
+        .max()
 }
 
 /// CPU token generator for CpuBlockAttnResModel.
@@ -1046,6 +1060,30 @@ mod tests {
         assert!(hit_stop_sequence(&[9, 7, 8], &stops));
         assert!(!hit_stop_sequence(&[9, 7], &stops));
         assert!(!hit_stop_sequence(&[9], &[]));
+    }
+
+    #[test]
+    fn matched_stop_len_reports_longest_overlapping_tail() {
+        // No resolved stops: nothing matches, even on an empty tail.
+        assert_eq!(matched_stop_len(&[1, 2, 3], &[]), None);
+        assert_eq!(matched_stop_len(&[], &[vec![1]]), None);
+
+        // Single-token stop.
+        assert_eq!(matched_stop_len(&[1, 2, 3], &[vec![3]]), Some(1));
+        assert_eq!(matched_stop_len(&[1, 2, 3], &[vec![4]]), None);
+
+        // A partial suffix does not count.
+        assert_eq!(matched_stop_len(&[1, 2, 3], &[vec![2, 4]]), None);
+
+        // Both [3] and [2, 3] match; the longer stop wins so a caller strips
+        // the complete sequence.
+        assert_eq!(
+            matched_stop_len(&[1, 2, 3], &[vec![3], vec![2, 3]]),
+            Some(2)
+        );
+
+        // A non-overlapping stop elsewhere in the tail does not match.
+        assert_eq!(matched_stop_len(&[1, 2, 3], &[vec![1, 2]]), None);
     }
 
     #[test]

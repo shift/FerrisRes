@@ -4,6 +4,7 @@ use wgpu::{Device, Queue};
 
 use crate::compute::buffer::GpuBuffer;
 use crate::error::Result;
+use crate::inference::cpu_generator::matched_stop_len;
 use crate::inference::kv_cache::ModelKVCache;
 use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
 use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
@@ -28,9 +29,20 @@ pub struct GenerateConfig {
     pub repetition_window: usize,
     /// Optional stop sequences emitted by the model during generation.
     /// Each element is the text of a stop string (for example `<done>` or
-    /// `</tool_call>`); generation terminates before emitting anything after
-    /// it. Stored as strings so a tokenizer can resolve them to ids.
+    /// `</tool_call>`). The generator matches on
+    /// [`stop_token_sequences`](Self::stop_token_sequences); the CLI resolves
+    /// these strings with its model tokenizer before generating. Library
+    /// embedders can call [`GenerateConfig::resolve_stop_sequences`] with the
+    /// tokenizer that encoded the prompt.
     pub stop_sequences: Option<Vec<String>>,
+    /// Token-id forms of [`stop_sequences`](Self::stop_sequences).
+    ///
+    /// Each inner vector is matched against the tail of the generated tokens
+    /// (the same semantics as `CpuGenerateConfig::stop_token_sequences`). On a
+    /// hit, the matching tokens are removed from the returned output and
+    /// generation ends. `None` (the default) disables stop matching, so an
+    /// embedder's output is never truncated silently.
+    pub stop_token_sequences: Option<Vec<Vec<u32>>>,
     /// Sampling RNG seed. `Some` makes generation reproducible.
     pub seed: Option<u64>,
     /// Optional chat template format. When set, the prompt is wrapped in the
@@ -62,6 +74,7 @@ impl Default for GenerateConfig {
             presence_penalty: 0.0,
             repetition_window: 0,
             stop_sequences: None,
+            stop_token_sequences: None,
             seed: None,
             template_format: None,
             context_extension: None,
@@ -85,6 +98,25 @@ impl GenerateConfig {
             repetition_window: self.repetition_window,
             seed: self.seed,
         }
+    }
+
+    /// Resolve [`stop_sequences`](Self::stop_sequences) to token ids and store
+    /// the result in [`stop_token_sequences`](Self::stop_token_sequences).
+    ///
+    /// The CLI does this with its model tokenizer before generation. A library
+    /// embedder should call it with the same tokenizer it used to encode the
+    /// prompt, so stops match exactly the ids the model can emit. Empty stops
+    /// and stops that encode to no ids are dropped; `None` leaves
+    /// `stop_token_sequences` as `None` (no stop matching).
+    pub fn resolve_stop_sequences(&mut self, tokenizer: &SimpleTokenizer) {
+        self.stop_token_sequences = self.stop_sequences.as_ref().map(|stops| {
+            stops
+                .iter()
+                .filter(|stop| !stop.is_empty())
+                .map(|stop| tokenizer.encode(stop))
+                .filter(|ids| !ids.is_empty())
+                .collect()
+        });
     }
 
     /// Apply chat template to a raw prompt string.
@@ -162,6 +194,12 @@ fn readback_buffer(device: &Device, queue: &Queue, buffer: &GpuBuffer) -> Vec<f3
 fn sample_token(processor: &mut LogitProcessor, logits: &[f32]) -> usize {
     let mut logits = logits.to_vec();
     processor.process_and_sample(&mut logits)
+}
+
+/// Send `tokens` in order, returning `false` when the receiver was dropped
+/// (cancellation).
+fn blocking_send_tokens(tx: &tokio::sync::mpsc::Sender<u32>, tokens: &[u32]) -> bool {
+    tokens.iter().all(|&token| tx.blocking_send(token).is_ok())
 }
 
 impl TokenGenerator {
@@ -315,7 +353,19 @@ impl TokenGenerator {
         logit_processor.record_token(next_token);
         output_tokens.push(next_token);
 
-        if config.eos_token == Some(next_token) || output_tokens.len() >= config.max_tokens {
+        // Resolved stops are matched on the generated token-id tail. With no
+        // stops (`None`/empty) this is a no-op and the existing EOS/max_tokens
+        // behaviour is unchanged.
+        let stop_sequences: &[Vec<u32>] = config.stop_token_sequences.as_deref().unwrap_or(&[]);
+
+        if config.eos_token == Some(next_token) {
+            return Ok(output_tokens);
+        }
+        if let Some(stop_len) = matched_stop_len(&output_tokens, stop_sequences) {
+            output_tokens.truncate(output_tokens.len() - stop_len);
+            return Ok(output_tokens);
+        }
+        if output_tokens.len() >= config.max_tokens {
             return Ok(output_tokens);
         }
 
@@ -366,6 +416,10 @@ impl TokenGenerator {
             next_token = next;
 
             if config.eos_token == Some(next) {
+                break;
+            }
+            if let Some(stop_len) = matched_stop_len(&output_tokens, stop_sequences) {
+                output_tokens.truncate(output_tokens.len() - stop_len);
                 break;
             }
         }
@@ -420,6 +474,15 @@ impl TokenGenerator {
             });
             let mut logit_processor = LogitProcessor::new(config.to_logit_config());
             logit_processor.record_prompt(&prompt_tokens);
+
+            // A stop can span up to `max_stop_len` tokens, so the last
+            // `max_stop_len - 1` tokens cannot be sent until we know they are
+            // not the start of a stop. With no stops this is zero and tokens
+            // are sent immediately, as before.
+            let stops: Vec<Vec<u32>> = config.stop_token_sequences.clone().unwrap_or_default();
+            let max_stop_len = stops.iter().map(|stop| stop.len()).max().unwrap_or(0);
+            let keep = max_stop_len.saturating_sub(1);
+            let mut pending: Vec<u32> = Vec::new();
 
             // Context extension engine for YaRN/StreamingLLM in streaming mode
             let mut ctx_ext = config
@@ -528,14 +591,25 @@ impl TokenGenerator {
             let logits = readback_buffer(&self.device, &self.queue, &logits_buf);
             let mut next_token = sample_token(&mut logit_processor, &logits) as u32;
             logit_processor.record_token(next_token);
+            pending.push(next_token);
 
-            // Send first token; exit if receiver dropped (cancellation)
-            if tx.blocking_send(next_token).is_err() {
+            if config.eos_token == Some(next_token) {
+                let _ = blocking_send_tokens(&tx, &pending);
+                return;
+            }
+            if let Some(stop_len) = matched_stop_len(&pending, &stops) {
+                pending.truncate(pending.len() - stop_len);
+                let _ = blocking_send_tokens(&tx, &pending);
                 return;
             }
 
-            if config.eos_token == Some(next_token) {
-                return;
+            // Send the prefix that can no longer become part of a stop.
+            let ready = pending.len().saturating_sub(keep);
+            if ready > 0 {
+                let ready_tokens: Vec<u32> = pending.drain(..ready).collect();
+                if !blocking_send_tokens(&tx, &ready_tokens) {
+                    return;
+                }
             }
 
             // --- Decode loop: one token per step ---
@@ -631,18 +705,29 @@ impl TokenGenerator {
                 let logits = readback_buffer(&self.device, &self.queue, &logits_buf);
                 let token = sample_token(&mut logit_processor, &logits) as u32;
                 logit_processor.record_token(token);
-
-                // blocking_send applies backpressure; Err means receiver dropped → cancel
-                if tx.blocking_send(token).is_err() {
-                    return;
-                }
-
+                pending.push(token);
                 next_token = token;
 
                 if config.eos_token == Some(token) {
                     break;
                 }
+                if let Some(stop_len) = matched_stop_len(&pending, &stops) {
+                    pending.truncate(pending.len() - stop_len);
+                    break;
+                }
+
+                // blocking_send applies backpressure; Err means receiver dropped → cancel
+                let ready = pending.len().saturating_sub(keep);
+                if ready > 0 {
+                    let ready_tokens: Vec<u32> = pending.drain(..ready).collect();
+                    if !blocking_send_tokens(&tx, &ready_tokens) {
+                        return;
+                    }
+                }
             }
+
+            // Flush the tail still held back for stop matching.
+            let _ = blocking_send_tokens(&tx, &pending);
         });
 
         rx
@@ -808,10 +893,39 @@ mod tests {
         assert!((config.top_p - 1.0).abs() < 0.01);
         assert!((config.repetition_penalty - 1.0).abs() < 0.01);
         assert!(config.eos_token.is_none());
+        assert!(config.stop_sequences.is_none());
+        assert!(config.stop_token_sequences.is_none());
         assert!(config.template_format.is_none());
         assert!(config.context_extension.is_none());
         assert!(config.rag_config.is_none());
         assert!(config.tool_registry.is_none());
+    }
+
+    #[test]
+    fn test_resolve_stop_sequences_uses_tokenizer_ids() {
+        let tokenizer = SimpleTokenizer::new();
+        let mut config = GenerateConfig {
+            stop_sequences: Some(vec!["<done>".to_string(), String::new()]),
+            ..Default::default()
+        };
+        config.resolve_stop_sequences(&tokenizer);
+
+        let resolved = config
+            .stop_token_sequences
+            .as_ref()
+            .expect("stop strings must resolve");
+        assert_eq!(*resolved, vec![tokenizer.encode("<done>")]);
+
+        // The resolved ids are what the matcher sees, not the strings.
+        assert!(matched_stop_len(&resolved[0], resolved).is_some());
+    }
+
+    #[test]
+    fn test_resolve_stop_sequences_none_stays_disabled() {
+        let tokenizer = SimpleTokenizer::new();
+        let mut config = GenerateConfig::default();
+        config.resolve_stop_sequences(&tokenizer);
+        assert!(config.stop_token_sequences.is_none());
     }
 
     #[test]
