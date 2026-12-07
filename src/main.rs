@@ -56,6 +56,17 @@ enum Commands {
         json: bool,
     },
 
+    /// Report what each inference backend can actually run.
+    ///
+    /// The report lists the GGUF quant types and features (KV cache, prefix
+    /// cache, MoE, GPU weight residency, …) per backend so cluster placement can
+    /// filter without loading a model.
+    Capabilities {
+        /// Emit JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Build and inspect the 32k source tokenizer.
     ///
     /// `train` writes `tokenizer.json`, `special_tokens.json`,
@@ -307,6 +318,11 @@ enum Commands {
         /// Path to tokenizer.json (HuggingFace format). Recommended when using --model-path.
         #[arg(long)]
         tokenizer: Option<String>,
+        /// Inference device: `cpu` (the audited f32/quant reference) or `gpu`
+        /// (Vulkan GGUF projections). `gpu` falls back to CPU, naming the
+        /// reason, when the model or adapter is unsupported.
+        #[arg(long, default_value = "cpu")]
+        device: String,
         #[arg(long, default_value_t = 512)]
         hidden_dim: usize,
         #[arg(long, default_value_t = 8)]
@@ -704,6 +720,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Info => cmd_info().await,
         Commands::Devices { json } => cmd_devices(json).await,
+        Commands::Capabilities { json } => cmd_capabilities(json).await,
         Commands::Tokenizer { command } => cmd_tokenizer(command),
         Commands::Workers {
             world_size,
@@ -824,6 +841,7 @@ async fn main() -> anyhow::Result<()> {
             config_path,
             model_format,
             tokenizer,
+            device,
             hidden_dim,
             num_blocks,
             block_size,
@@ -866,6 +884,7 @@ async fn main() -> anyhow::Result<()> {
                 config_path,
                 model_format,
                 tokenizer,
+                device,
                 hidden_dim,
                 num_blocks,
                 block_size,
@@ -1196,6 +1215,41 @@ async fn cmd_devices(json: bool) -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+async fn cmd_capabilities(json: bool) -> anyhow::Result<()> {
+    let caps = ferrisres::model::quant_gpu::capabilities();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&caps)?);
+        return Ok(());
+    }
+    for backend in ["cpu", "vulkan"] {
+        let b = &caps[backend];
+        let types = b["quant_types"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let feats = b["features"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        println!(
+            "{:<7} gguf={} types={}",
+            backend, b["gguf_inference"], types
+        );
+        println!("        {}", feats);
+    }
     Ok(())
 }
 
@@ -1744,6 +1798,7 @@ async fn cmd_infer(
     config_path: Option<String>,
     model_format: String,
     tokenizer_path: Option<String>,
+    device: String,
     hidden_dim: usize,
     num_blocks: usize,
     block_size: usize,
@@ -2432,6 +2487,58 @@ async fn cmd_infer(
         // ========================================================================
         // Wrap in teacher for forward() access
         let teacher = ModelTeacher::new(loaded_model);
+
+        // Vulkan GGUF path: quantised projections and LM head on the GPU, the
+        // audited CPU attention/activation stack between them. A requested GPU
+        // run falls back to CPU and names the reason; it never silently runs
+        // the CPU path while claiming `--device gpu`.
+        if device == "gpu" {
+            match run_gpu_gguf(
+                &teacher,
+                &tokens,
+                max_tokens,
+                &sampling,
+                temperature as f32,
+                &stop_token_sequences,
+                &decoder,
+                armor_layer.as_mut(),
+            ) {
+                Ok(Some(gen_tokens)) => {
+                    let output_text = decoder(&gen_tokens);
+                    let display_output = if let Some(ref mut layer) = armor_layer {
+                        match layer.sanitize_output(&output_text) {
+                            ferrisres::SecurityVerdict::Redact(sanitized) => sanitized,
+                            _ => output_text.clone(),
+                        }
+                    } else {
+                        output_text.clone()
+                    };
+                    info!(
+                        event = "gpu_gguf_inference_complete",
+                        prompt_tokens = tokens.len(),
+                        generated_tokens = gen_tokens.len(),
+                        "Vulkan GGUF inference complete"
+                    );
+                    println!("{}", display_output);
+                    return Ok(());
+                }
+                Ok(None) => {
+                    warn!(
+                        event = "gpu_gguf_fallback",
+                        "Vulkan GGUF path declined; continuing on CPU"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        event = "gpu_gguf_fallback",
+                        error = %e,
+                        "Vulkan GGUF path failed; continuing on CPU"
+                    );
+                }
+            }
+        } else if device != "cpu" {
+            anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", device);
+        }
 
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
@@ -5297,6 +5404,141 @@ fn parse_tools_arg(arg: &str) -> anyhow::Result<serde_json::Value> {
 
 /// Autoregressive generation on CPU using a loaded MappedModel.
 ///
+/// Vulkan GGUF generation: upload once, prefilling the prompt in one GEMM,
+/// then decode one token at a time through the same KV cache.
+///
+/// Returns `Ok(None)` when the model is not the dense-LLaMA quantised stack
+/// this path implements, so the caller can continue on CPU without pretending
+/// the GPU ran anything.
+fn run_gpu_gguf(
+    model: &ModelTeacher,
+    prompt_tokens: &[u32],
+    max_new_tokens: usize,
+    sampling: &SamplingArgs,
+    temperature: f32,
+    stop_token_sequences: &[Vec<u32>],
+    decoder: &dyn Fn(&[u32]) -> String,
+    _armor: Option<&mut ferrisres::ArmorLayer>,
+) -> anyhow::Result<Option<Vec<u32>>> {
+    use ferrisres::model::quant_gpu::QuantGpuModel;
+
+    let _ = decoder;
+    let qw = match model.model().quant_weights.as_ref() {
+        Some(q) => q,
+        None => {
+            warn!(
+                event = "gpu_gguf_unsupported",
+                reason = "model has no quantised GGUF weights (use --model-format gguf)",
+                "Vulkan GGUF path declined"
+            );
+            return Ok(None);
+        }
+    };
+    if !model.supports_kv_cache() {
+        warn!(
+            event = "gpu_gguf_unsupported",
+            reason = "architecture is not the dense-LLaMA KV-cached stack",
+            "Vulkan GGUF path declined"
+        );
+        return Ok(None);
+    }
+    for (i, l) in qw.layers.iter().enumerate() {
+        for (name, t) in [
+            ("q", &l.q_proj),
+            ("k", &l.k_proj),
+            ("v", &l.v_proj),
+            ("o", &l.o_proj),
+            ("gate", &l.gate_proj),
+            ("up", &l.up_proj),
+            ("down", &l.down_proj),
+        ] {
+            if ferrisres::model::quant_gpu::supported_quant_types()
+                .iter()
+                .all(|s| *s != t.ggml_type)
+            {
+                warn!(
+                    event = "gpu_gguf_unsupported",
+                    layer = i,
+                    tensor = name,
+                    ggml_type = ?t.ggml_type,
+                    "Vulkan GGUF path declined: unsupported quant type"
+                );
+                return Ok(None);
+            }
+        }
+    }
+
+    let capacity = prompt_tokens.len() + max_new_tokens + 16;
+    let gpu = match QuantGpuModel::from_model(model.model(), prompt_tokens.len().max(1)) {
+        Ok(g) => g,
+        Err(e) => {
+            warn!(
+                event = "gpu_gguf_unavailable",
+                error = %e,
+                "Vulkan adapter/weight upload failed; falling back to CPU"
+            );
+            return Ok(None);
+        }
+    };
+    info!(
+        event = "gpu_gguf_selected",
+        adapter = gpu.adapter_name(),
+        software = gpu.software,
+        resident_mb = gpu.resident_bytes / (1024 * 1024),
+        layers = gpu.layers.len(),
+        "Vulkan GGUF decode selected"
+    );
+
+    let logit_config = sampling.to_logit_config(temperature)?;
+
+    let mut processor = ferrisres::inference::LogitProcessor::new(logit_config);
+    processor.record_prompt(prompt_tokens);
+    let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
+    let prompt_len = prompt_tokens.len();
+    let mut cache = model.new_kv_cache(capacity);
+    let mut next_input: Vec<u32> = prompt_tokens.to_vec();
+    let gen_start = std::time::Instant::now();
+    let mut prefill_secs = 0.0f64;
+
+    for step in 0..max_new_tokens {
+        let input = std::mem::take(&mut next_input);
+        let logits = model.forward_cached_gpu(&input, &mut cache, &gpu);
+        if step == 0 {
+            prefill_secs = gen_start.elapsed().as_secs_f64();
+        }
+        let mut logits = logits;
+        let next_token = processor.process_and_sample(&mut logits) as u32;
+        processor.record_token(next_token);
+
+        all_tokens.push(next_token);
+        if let Some(stop_len) = ferrisres::inference::cpu_generator::matched_stop_len(
+            &all_tokens[prompt_len..],
+            stop_token_sequences,
+        ) {
+            all_tokens.truncate(all_tokens.len() - stop_len);
+            break;
+        }
+        next_input = vec![next_token];
+    }
+
+    let total_secs = gen_start.elapsed().as_secs_f64();
+    let decode_secs = (total_secs - prefill_secs).max(1e-9);
+    let generated = all_tokens.len().saturating_sub(prompt_len);
+    info!(
+        event = "gpu_gguf_perf",
+        adapter = gpu.adapter_name(),
+        software = gpu.software,
+        prompt_len,
+        generated,
+        prefill_ms = (prefill_secs * 1000.0) as u64,
+        decode_ms = (decode_secs * 1000.0) as u64,
+        prompt_tok_s = prompt_len as f64 / prefill_secs.max(1e-9),
+        decode_tok_s = generated as f64 / decode_secs,
+        "Vulkan GGUF generation performance"
+    );
+    Ok(Some(all_tokens[prompt_len..].to_vec()))
+}
+
 /// Runs the model's `forward()` in a loop, sampling one token at a time.
 /// Returns the generated token IDs (excluding the prompt tokens).
 fn generate_cpu(
