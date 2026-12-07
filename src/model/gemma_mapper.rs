@@ -22,6 +22,7 @@
 //! Reference: Dettmers et al. QLoRA + FerrisRes Block AttnRes design.
 
 use crate::model::config::BlockAttnResConfig;
+use crate::model::quant_gemv::QuantTensor;
 use crate::training::lora::LoraConfig;
 
 // ---------------------------------------------------------------------------
@@ -1888,6 +1889,29 @@ pub struct Gemma4LayerWeights {
     pub intermediate_dim: usize,
 }
 
+/// Quantised projection weights for one layer, kept in GGUF's native
+/// `[out, in]` layout so decode can read them straight from the mmap.
+#[derive(Clone)]
+pub struct QuantLayerWeights {
+    pub q_proj: QuantTensor,
+    pub k_proj: QuantTensor,
+    pub v_proj: QuantTensor,
+    pub o_proj: QuantTensor,
+    pub gate_proj: QuantTensor,
+    pub up_proj: QuantTensor,
+    pub down_proj: QuantTensor,
+}
+
+/// Optional memory-mapped quantised weights. When present, the LLaMA decode
+/// path consumes these directly instead of the f32 `Vec`s above (which stay
+/// empty to avoid materialising a second copy of the model).
+#[derive(Clone)]
+pub struct QuantWeights {
+    pub embed_tokens: QuantTensor,
+    pub lm_head: QuantTensor,
+    pub layers: Vec<QuantLayerWeights>,
+}
+
 /// Full Gemma 4 model weights loaded and organized.
 #[derive(Clone)]
 pub struct MappedGemma4Model {
@@ -1896,6 +1920,8 @@ pub struct MappedGemma4Model {
     pub layers: Vec<Gemma4LayerWeights>,
     pub final_norm: Vec<f32>,
     pub lm_head: Vec<f32>, // [vocab_size × hidden_dim] (may be tied)
+    /// Memory-mapped quantised weights used by the LLaMA decode path.
+    pub quant_weights: Option<QuantWeights>,
     /// PLE model-level projection: [hidden_dim × (num_layers × ple_dim)].
     /// Projects hidden state to per-layer PLE space for Per-Layer Embeddings.
     pub ple_model_projection: Option<Vec<f32>>,
@@ -2017,6 +2043,7 @@ impl MappedGemma4Model {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            quant_weights: None,
         })
     }
 
@@ -2082,6 +2109,7 @@ impl MappedGemma4Model {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            quant_weights: None,
         })
     }
 
@@ -2266,6 +2294,7 @@ impl MappedGemma4Model {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            quant_weights: None,
         })
     }
 
@@ -2519,6 +2548,7 @@ impl MappedGemma4Model {
             ple_model_projection,
             ple_projection_norm,
             embed_tokens_per_layer,
+            quant_weights: None,
         })
     }
 }
@@ -2899,7 +2929,23 @@ impl Gemma4Teacher {
             let start = (seq - 1) * vs;
             return logits[start..start + vs].to_vec();
         }
+        self.run_llama_tokens(token_ids, cache, false, false).logits
+    }
 
+    /// Shared LLaMA-style incremental forward used by `forward_cached` (decode)
+    /// and by `forward` on a memory-mapped quantised model (all positions).
+    ///
+    /// When `quant` weights are present the projections consume the GGUF's
+    /// quantised blocks directly; otherwise the f32 `Vec`s are used.
+    /// `all_logits == false` computes the LM head only for the final position
+    /// (the decode case); `true` applies it to every new position.
+    fn run_llama_tokens(
+        &self,
+        token_ids: &[u32],
+        cache: &mut Gemma4KvCache,
+        collect_states: bool,
+        all_logits: bool,
+    ) -> Gemma4ForwardResult {
         let config = &self.model.config;
         let hd = config.hidden_dim;
         let nh = config.num_heads;
@@ -2908,6 +2954,8 @@ impl Gemma4Teacher {
         let n_new = token_ids.len();
         let start = cache.len;
         let end = start + n_new;
+        let qw = self.model.quant_weights.as_ref();
+        let mut layer_states: Vec<Vec<f32>> = Vec::new();
 
         assert!(
             end <= cache.capacity,
@@ -2918,9 +2966,15 @@ impl Gemma4Teacher {
 
         // Embedding for the new tokens only (no scale on the LLaMA path).
         let mut hidden = vec![0.0f32; n_new * hd];
+        let mut emb_row = vec![0.0f32; hd];
         for (t, &tid) in token_ids.iter().enumerate() {
             let id = tid as usize;
-            if id * hd + hd <= self.model.embed_tokens.len() {
+            if let Some(q) = qw {
+                if id < q.embed_tokens.rows {
+                    q.embed_tokens.row_f32_into(id, &mut emb_row);
+                    hidden[t * hd..(t + 1) * hd].copy_from_slice(&emb_row);
+                }
+            } else if id * hd + hd <= self.model.embed_tokens.len() {
                 hidden[t * hd..(t + 1) * hd]
                     .copy_from_slice(&self.model.embed_tokens[id * hd..id * hd + hd]);
             }
@@ -2930,19 +2984,32 @@ impl Gemma4Teacher {
                 *h *= config.embedding_scale;
             }
         }
+        if collect_states {
+            layer_states.push(hidden.clone());
+        }
 
         for (layer_idx, layer) in self.model.layers.iter().enumerate() {
             let layer_head_dim = layer.attn.head_dim;
             let layer_q_dim = layer.attn.q_dim;
             let layer_kv_dim = layer.attn.kv_dim;
             let layer_inter_dim = layer.intermediate_dim;
+            let ql = qw.and_then(|q| q.layers.get(layer_idx));
 
             let residual = std::mem::take(&mut hidden);
             let normed = rms_norm(&residual, &layer.attn.input_norm, hd, 1e-6);
 
-            let mut q = matmul(&normed, &layer.attn.q_proj, n_new, hd, layer_q_dim);
-            let mut k = matmul(&normed, &layer.attn.k_proj, n_new, hd, layer_kv_dim);
-            let v = matmul(&normed, &layer.attn.v_proj, n_new, hd, layer_kv_dim);
+            let mut q = match ql {
+                Some(w) => w.q_proj.matmul(&normed, n_new),
+                None => matmul(&normed, &layer.attn.q_proj, n_new, hd, layer_q_dim),
+            };
+            let mut k = match ql {
+                Some(w) => w.k_proj.matmul(&normed, n_new),
+                None => matmul(&normed, &layer.attn.k_proj, n_new, hd, layer_kv_dim),
+            };
+            let v = match ql {
+                Some(w) => w.v_proj.matmul(&normed, n_new),
+                None => matmul(&normed, &layer.attn.v_proj, n_new, hd, layer_kv_dim),
+            };
 
             apply_rope_configured(
                 &mut q,
@@ -3010,7 +3077,10 @@ impl Gemma4Teacher {
                 }
             }
 
-            let attn = matmul(&attn_out, &layer.attn.o_proj, n_new, layer_q_dim, hd);
+            let attn = match ql {
+                Some(w) => w.o_proj.matmul(&attn_out, n_new),
+                None => matmul(&attn_out, &layer.attn.o_proj, n_new, layer_q_dim, hd),
+            };
             hidden = residual
                 .iter()
                 .zip(attn.iter())
@@ -3024,21 +3094,40 @@ impl Gemma4Teacher {
                     gate_proj,
                     up_proj,
                     down_proj,
-                } => match config.ffn_activation {
-                    FfnActivation::GeluTanh => self.dense_ffn_gelu(
-                        &normed2,
-                        gate_proj,
-                        up_proj,
-                        down_proj,
-                        hd,
-                        layer_inter_dim,
-                    ),
-                    FfnActivation::Silu => {
-                        self.dense_ffn(&normed2, gate_proj, up_proj, down_proj, hd, layer_inter_dim)
+                } => {
+                    // Gate and up projections (SwiGLU / GeGLU).
+                    let gate_raw = match ql {
+                        Some(w) => w.gate_proj.matmul(&normed2, n_new),
+                        None => matmul(&normed2, gate_proj, n_new, hd, layer_inter_dim),
+                    };
+                    let up = match ql {
+                        Some(w) => w.up_proj.matmul(&normed2, n_new),
+                        None => matmul(&normed2, up_proj, n_new, hd, layer_inter_dim),
+                    };
+                    let mut combined = vec![0.0f32; n_new * layer_inter_dim];
+                    match config.ffn_activation {
+                        FfnActivation::GeluTanh => {
+                            for i in 0..combined.len() {
+                                combined[i] = gelu_tanh(gate_raw[i]) * up[i];
+                            }
+                        }
+                        FfnActivation::Silu => {
+                            for i in 0..combined.len() {
+                                let g = gate_raw[i];
+                                combined[i] = (g / (1.0 + (-g).exp())) * up[i];
+                            }
+                        }
                     }
-                },
+                    match ql {
+                        Some(w) => w.down_proj.matmul(&combined, n_new),
+                        None => matmul(&combined, down_proj, n_new, layer_inter_dim, hd),
+                    }
+                }
                 Gemma4FfnWeights::Moe { .. } => {
-                    return self.forward(token_ids);
+                    return Gemma4ForwardResult {
+                        logits: self.forward(token_ids),
+                        layer_states,
+                    };
                 }
             };
 
@@ -3047,25 +3136,50 @@ impl Gemma4Teacher {
                 .zip(ffn_out.iter())
                 .map(|(r, f)| r + f)
                 .collect();
+
+            if collect_states {
+                layer_states.push(hidden.clone());
+            }
         }
 
         cache.len = end;
 
-        // Final norm + LM head for the last position only.
-        let last = &hidden[(n_new - 1) * hd..n_new * hd];
-        let normed = rms_norm(last, &self.model.final_norm, hd, 1e-6);
-        let mut logits = matmul(&normed, &self.model.lm_head, 1, hd, vs);
+        let mut logits = if all_logits {
+            let normed = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
+            match qw {
+                Some(q) => q.lm_head.matmul(&normed, n_new),
+                None => matmul(&normed, &self.model.lm_head, n_new, hd, vs),
+            }
+        } else {
+            let last = &hidden[(n_new - 1) * hd..n_new * hd];
+            let normed = rms_norm(last, &self.model.final_norm, hd, 1e-6);
+            match qw {
+                Some(q) => q.lm_head.gemv(&normed),
+                None => matmul(&normed, &self.model.lm_head, 1, hd, vs),
+            }
+        };
         if let Some(cap) = config.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
             }
         }
-        logits
+        Gemma4ForwardResult {
+            logits,
+            layer_states,
+        }
     }
 
     /// Unified forward implementation shared by forward() and forward_with_hidden_states().
     /// Single source of truth for the entire Gemma 4 transformer.
     fn forward_impl(&self, token_ids: &[u32], collect_states: bool) -> Gemma4ForwardResult {
+        // Memory-mapped quantised models have empty f32 projection matrices;
+        // run the shared LLaMA path for the full prompt so all positions (and
+        // optional per-layer states) are available.
+        if self.model.quant_weights.is_some() {
+            let mut cache = self.new_kv_cache(token_ids.len().max(1));
+            return self.run_llama_tokens(token_ids, &mut cache, collect_states, true);
+        }
+
         let config = &self.model.config;
         let hd = config.hidden_dim;
         let nh = config.num_heads;
@@ -6742,8 +6856,174 @@ pub fn load_gemma4_model_mmap(
     }
 }
 
+/// Whether the memory-mapped quantised path can run this architecture.
+///
+/// It implements the simple LLaMA stack (no sandwich norms, no Q/K/V norm,
+/// no PLE, no shared KV, dense FFN). Everything else keeps the f32 path.
+fn quant_path_supported(config: &Gemma4Config) -> bool {
+    !config.sandwich_post_attn_norm
+        && !config.qk_norm
+        && !config.v_norm
+        && config.hidden_size_per_layer_input.is_none()
+        && config.num_kv_shared_layers == 0
+}
+
+fn gguf_quant_tensor(
+    map: &std::sync::Arc<memmap2::Mmap>,
+    data_offset: u64,
+    info: &crate::model::gguf::GgufTensorInfo,
+) -> Result<QuantTensor, String> {
+    if info.dimensions.is_empty() || info.dimensions.len() > 2 {
+        return Err(format!("{}: expected a 1-D or 2-D tensor", info.name));
+    }
+    let cols = info.dimensions[0] as usize;
+    let rows = if info.dimensions.len() == 2 {
+        info.dimensions[1] as usize
+    } else {
+        1
+    };
+    QuantTensor::from_mmap(
+        map.clone(),
+        (data_offset + info.offset) as usize,
+        info.ggml_type,
+        rows,
+        cols,
+    )
+    .map_err(|e| format!("{}: {}", info.name, e))
+}
+
+/// Load a GGUF model without materialising f32 projection weights.
+///
+/// The file is mmap'd once; every matrix is a [`QuantTensor`] view into it.
+/// Only the small norm vectors are decompressed to f32.
+fn load_gemma4_model_gguf_quant(
+    path: &std::path::Path,
+    gguf: &crate::model::gguf::GgufFile,
+    config: Gemma4Config,
+) -> Result<MappedGemma4Model, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open GGUF: {}", e))?;
+    // SAFETY: the file is immutable for the lifetime of the mapping; the
+    // mapping is kept alive by every QuantTensor (Arc<Mmap>).
+    let map = std::sync::Arc::new(unsafe {
+        memmap2::Mmap::map(&file).map_err(|e| format!("mmap GGUF: {}", e))?
+    });
+
+    let hd = config.hidden_dim;
+    let data_offset = gguf.data_offset;
+
+    let tensor = |name: &str| -> Result<QuantTensor, String> {
+        let info = gguf
+            .tensor_infos
+            .get(name)
+            .ok_or_else(|| format!("missing GGUF tensor '{}'", name))?;
+        gguf_quant_tensor(&map, data_offset, info)
+    };
+    let f32_tensor = |name: &str| -> Result<Vec<f32>, String> {
+        gguf.load_tensor(name)
+            .map(|t| t.data)
+            .map_err(|e| format!("{}: {:?}", name, e))
+    };
+
+    let embed_tokens = tensor("token_embd.weight")?;
+    let lm_head = match tensor("output.weight") {
+        Ok(t) => t,
+        Err(_) => embed_tokens.clone(),
+    };
+    let final_norm = f32_tensor("output_norm.weight")?;
+
+    let mut layers = Vec::with_capacity(config.num_layers);
+    let mut quant_layers = Vec::with_capacity(config.num_layers);
+    for layer_idx in 0..config.num_layers {
+        let p = format!("blk.{}.", layer_idx);
+        let q_proj = tensor(&format!("{}attn_q.weight", p))?;
+        let k_proj = tensor(&format!("{}attn_k.weight", p))?;
+        let v_proj = tensor(&format!("{}attn_v.weight", p))?;
+        let o_proj = tensor(&format!("{}attn_output.weight", p))?;
+        let gate_proj = tensor(&format!("{}ffn_gate.weight", p))?;
+        let up_proj = tensor(&format!("{}ffn_up.weight", p))?;
+        let down_proj = tensor(&format!("{}ffn_down.weight", p))?;
+
+        let layer_q_dim = q_proj.rows;
+        let layer_kv_dim = k_proj.rows;
+        let layer_head_dim = layer_q_dim / config.num_heads;
+        let layer_inter_dim = gate_proj.rows;
+
+        let input_norm = f32_tensor(&format!("{}attn_norm.weight", p))?;
+        let post_attn_norm = f32_tensor(&format!("{}ffn_norm.weight", p))?;
+        let layer_scalar = f32_tensor(&format!("{}layer_output_scale.weight", p))
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(1.0f32);
+
+        layers.push(Gemma4LayerWeights {
+            attn: Gemma4AttnWeights {
+                q_proj: Vec::new(),
+                k_proj: Vec::new(),
+                v_proj: Vec::new(),
+                o_proj: Vec::new(),
+                input_norm,
+                post_attn_norm,
+                q_norm: vec![1.0f32; layer_head_dim],
+                k_norm: vec![1.0f32; layer_head_dim],
+                head_dim: layer_head_dim,
+                q_dim: layer_q_dim,
+                kv_dim: layer_kv_dim,
+            },
+            ffn: Gemma4FfnWeights::Dense {
+                gate_proj: Vec::new(),
+                up_proj: Vec::new(),
+                down_proj: Vec::new(),
+            },
+            pre_ffn_norm: vec![1.0f32; hd],
+            post_ffn_norm: vec![1.0f32; hd],
+            layer_scalar,
+            per_layer_input_gate: None,
+            per_layer_projection: None,
+            post_per_layer_input_norm: None,
+            rope_theta: config.layer_rope_theta(layer_idx),
+            partial_rotary_factor: config.layer_partial_rotary_factor(layer_idx),
+            intermediate_dim: layer_inter_dim,
+        });
+        quant_layers.push(QuantLayerWeights {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            gate_proj,
+            up_proj,
+            down_proj,
+        });
+    }
+
+    tracing::info!(
+        event = "gguf_quant_mmap",
+        layers = config.num_layers,
+        bytes = map.len(),
+        "Using mmap'd quantised weights (no f32 materialisation)"
+    );
+
+    Ok(MappedGemma4Model {
+        config,
+        embed_tokens: Vec::new(),
+        layers,
+        final_norm,
+        lm_head: Vec::new(),
+        quant_weights: Some(QuantWeights {
+            embed_tokens,
+            lm_head,
+            layers: quant_layers,
+        }),
+        ple_model_projection: None,
+        ple_projection_norm: None,
+        embed_tokens_per_layer: None,
+    })
+}
+
 /// Load a model from GGUF format.
-/// Dequantizes tensors to F32 on load.
+///
+/// By default quantised projection weights are memory-mapped and consumed
+/// directly (see [`crate::model::quant_gemv`]). Set `FERRISRES_F32_WEIGHTS=1`
+/// to force the legacy full dequantisation to f32.
 pub fn load_gemma4_model_gguf(
     path: &std::path::Path,
     config: Gemma4Config,
@@ -6760,6 +7040,18 @@ pub fn load_gemma4_model_gguf(
             config.rope_interleaved = true;
         }
         _ => {}
+    }
+
+    let force_f32 = std::env::var("FERRISRES_F32_WEIGHTS").as_deref() == Ok("1");
+    if !force_f32 && quant_path_supported(&config) {
+        match load_gemma4_model_gguf_quant(path, &gguf, config.clone()) {
+            Ok(model) => return Ok(model),
+            Err(e) => tracing::warn!(
+                event = "gguf_quant_fallback",
+                error = %e,
+                "Quantised mmap load failed; falling back to f32 dequantisation"
+            ),
+        }
     }
 
     // Map GGUF tensor names to HuggingFace names
@@ -7113,6 +7405,7 @@ impl MappedGemma4Model {
             ple_model_projection,
             ple_projection_norm,
             embed_tokens_per_layer,
+            quant_weights: None,
         })
     }
 }
@@ -8232,6 +8525,119 @@ mod tests {
             "cached decode diverged from full forward: max_delta={}",
             max_delta
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Quantised weights without a real GGUF: take the synthetic f32 model,
+    /// store every projection as native-row-major F16 and check the fused GEMV
+    /// path matches the f32 path for both full-prefix and KV-cached decode.
+    #[test]
+    fn test_quant_fused_gemv_matches_f32_forward() {
+        use crate::model::gguf::GgmlType;
+        use crate::model::quant_gemv::QuantTensor;
+
+        // Transposed matmul layout [in, out] -> native [out, in] F16 bytes.
+        fn f16_from_matmul(w: &[f32], rows: usize, cols: usize) -> QuantTensor {
+            let mut bytes = vec![0u8; rows * cols * 2];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = half::f16::from_f32(w[c * rows + r]);
+                    let off = (r * cols + c) * 2;
+                    bytes[off..off + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+            QuantTensor::from_owned(bytes, GgmlType::F16, rows, cols).unwrap()
+        }
+        fn f16_native(w: &[f32], rows: usize, cols: usize) -> QuantTensor {
+            let mut bytes = vec![0u8; rows * cols * 2];
+            for (i, &x) in w.iter().take(rows * cols).enumerate() {
+                let v = half::f16::from_f32(x);
+                bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            QuantTensor::from_owned(bytes, GgmlType::F16, rows, cols).unwrap()
+        }
+
+        let dir = std::env::temp_dir().join("ferrisres_quant_gemv_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_llama_quant.safetensors");
+        let config = tiny_llama_config();
+        let tensors = build_tiny_model_tensors(&config);
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+            .collect();
+        write_synthetic_safetensors(&path, &flat).unwrap();
+
+        let model_f32 = load_gemma4_model(&path, config.clone()).unwrap();
+        let teacher_f32 = Gemma4Teacher::new(model_f32.clone());
+
+        let mut model_q = model_f32.clone();
+        let hd = config.hidden_dim;
+        let vs = config.vocab_size;
+        let mut qlayers = Vec::new();
+        for layer in &model_f32.layers {
+            let attn = &layer.attn;
+            let (gate, up, down) = match &layer.ffn {
+                Gemma4FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => (gate_proj, up_proj, down_proj),
+                _ => panic!("expected dense ffn"),
+            };
+            qlayers.push(QuantLayerWeights {
+                q_proj: f16_from_matmul(&attn.q_proj, attn.q_dim, hd),
+                k_proj: f16_from_matmul(&attn.k_proj, attn.kv_dim, hd),
+                v_proj: f16_from_matmul(&attn.v_proj, attn.kv_dim, hd),
+                o_proj: f16_from_matmul(&attn.o_proj, hd, attn.q_dim),
+                gate_proj: f16_from_matmul(gate, layer.intermediate_dim, hd),
+                up_proj: f16_from_matmul(up, layer.intermediate_dim, hd),
+                down_proj: f16_from_matmul(down, hd, layer.intermediate_dim),
+            });
+        }
+        model_q.quant_weights = Some(QuantWeights {
+            embed_tokens: f16_native(&model_f32.embed_tokens, vs, hd),
+            lm_head: f16_from_matmul(&model_f32.lm_head, vs, hd),
+            layers: qlayers,
+        });
+        let teacher_q = Gemma4Teacher::new(model_q);
+
+        // Full-prefix forward (all positions) matches within f16 round-off.
+        let full_f = teacher_f32.forward(&[1, 2, 3, 4]);
+        let full_q = teacher_q.forward(&[1, 2, 3, 4]);
+        assert_eq!(full_f.len(), full_q.len());
+        let max_delta = full_f
+            .iter()
+            .zip(full_q.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-2,
+            "quantised full forward diverged: max_delta={}",
+            max_delta
+        );
+
+        // KV-cached decode with fused GEMV matches the f32 cached path.
+        let mut cache_f = teacher_f32.new_kv_cache(16);
+        let mut cache_q = teacher_q.new_kv_cache(16);
+        let _ = teacher_f32.forward_cached(&[1, 2], &mut cache_f);
+        let _ = teacher_q.forward_cached(&[1, 2], &mut cache_q);
+        let _ = teacher_f32.forward_cached(&[3], &mut cache_f);
+        let _ = teacher_q.forward_cached(&[3], &mut cache_q);
+        let inc_f = teacher_f32.forward_cached(&[4], &mut cache_f);
+        let inc_q = teacher_q.forward_cached(&[4], &mut cache_q);
+        let max_delta = inc_f
+            .iter()
+            .zip(inc_q.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-2,
+            "quantised cached decode diverged: max_delta={}",
+            max_delta
+        );
+        assert_eq!(cache_f.len, cache_q.len);
 
         let _ = std::fs::remove_file(&path);
     }
