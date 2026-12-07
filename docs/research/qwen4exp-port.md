@@ -1,10 +1,10 @@
 # Qwen4-Exp (`qwen4exp`) → FerrisRes port
 
-Status: research + eight primitives landed (PLE lazy n-gram lookup,
-hyper-connection mixing, `Qwen4ExpConfig`, partial M-RoPE, the recurrent
-Mamba-2/GDN layer, the QSA indexer/pool cache, the routed + shared-expert MoE,
-and the full-attention layer). This document is the implementation contract for
-the remaining forward pass.
+Status: research + ten primitives landed (PLE lazy lookup + layer math,
+hyper-connection mixing + block composition, `Qwen4ExpConfig`, partial M-RoPE,
+the recurrent Mamba-2/GDN layer, the QSA indexer/pool cache, the routed +
+shared-expert MoE, and the full-attention layer). This document is the
+implementation contract for the remaining forward pass.
 
 Reference source: `/tmp/llama-b13016/` (llama.cpp b13016), primarily
 `src/models/qwen4exp.cpp`, `src/models/delta-net-base.cpp`,
@@ -525,7 +525,9 @@ Existing modules and what each contributes:
 |---|---|
 | `src/model/gguf.rs` | metadata/tensor parsing, quant dequant; add arch detection and make sure IQ types from the other agent are usable. `PleConfig::from_gguf` lives in the new PLE module. |
 | `src/model/qwen4_ple.rs` (new, **done**) | PLE hash + lazy row reads + per-row dequant. |
+| `src/model/qwen4_ple_layer.rs` (new, **done**) | PLE layer math: key/query/value projections, grouped norms, signed-sqrt gate, dilated depthwise conv + persistent history. |
 | `src/model/hyper_connection.rs` (new, **done**) | grouped RMSNorm, low-rank HC mix/combine, stream mean (scalar reference with tests). |
+| `src/model/qwen4_hc_block.rs` (new, **done**) | embedding→streams broadcast, per-layer HC mix/combine around pluggable token-mixer/FFN closures, final head mixer. |
 | `src/model/qwen4_exp.rs` (new, **done**) | full hparams parse/validation, architecture detection, GGUF tensor-name map. |
 | `src/model/qwen4_rope.rs` (new, **done**) | partial multi-section M-RoPE (64 of 256 dims, sections 11/11/10/0, base 1e7). |
 | `src/model/qwen4_ssm.rs` (new, **done**) | Mamba-2/GDN recurrent layer: conv state, beta/alpha gates, L2 q/k, transposed DeltaNet state, gated output norm, `ssm_out`; prefill = stepped decode. |
@@ -544,12 +546,15 @@ Suggested order (each step gated by the golden tests in §7):
    `Qwen4ExpConfig` from GGUF (all constants in §1), validates the recurrent
    bitmask, QSA ratio uniformity, SSM/PLE/rope relationships and MTP count, and
    exposes the GGUF tensor-name map. `dispatcher.rs` now detects `qwen4exp`.
-2. **PLE lookup (done).** Wire `PleLookup<PreadRowSource>` into the model;
-   unit tests are in place.
-3. **HC mixing primitive (done).** `src/model/hyper_connection.rs` implements
-   grouped RMSNorm, low-rank down/inject/up, sigmoid, stream mean and combine,
-   with unit tests. This is the second primitive to land before any
-   attention/SSM work because every block starts and ends here.
+2. **PLE lookup + layer math (done).** `src/model/qwen4_ple.rs` hashes and
+   lazily reads rows; `src/model/qwen4_ple_layer.rs` applies the two grouped
+   key/query norms, signed-sqrt sigmoid gate, gated value, conv norm, dilated
+   depthwise conv (kernel 4, dilation 3) and persistent 9-token history.
+3. **HC mixing + block composition (done).** `hyper_connection.rs` implements
+   grouped RMSNorm, low-rank down/inject/up, sigmoid, stream mean, combine and
+   the final no-inject mixer. `qwen4_hc_block.rs` broadcasts the embedding into
+   `[T, hc, n_embd]` and wraps a pluggable token mixer + FFN in the two HC
+   mix/combine pairs.
 4. **Partial M-RoPE (done).** `src/model/qwen4_rope.rs` implements the NeoX
    pair rotation over the first 64 dimensions with sections `[11,11,10,0]`,
    including the zero extra section and unchanged 64..255 tail.
