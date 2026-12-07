@@ -90,17 +90,18 @@ pub fn grouped_rms_norm(
     Ok(out)
 }
 
-/// Column-major `[out, tokens]` matrix product with a ggml-layout weight
-/// `w[o * n_in + i]` (GGUF stores `ne[0] = n_in`, `ne[1] = n_out`).
+/// Token-major matrix product `[T, n_in] -> [T, n_out]` with a ggml-layout
+/// weight `w[o * n_in + i]` (GGUF stores `ne[0] = n_in`, `ne[1] = n_out`).
 fn matmul(w: &[f32], x: &[f32], n_in: usize, n_out: usize, n_tokens: usize, out: &mut [f32]) {
-    for o in 0..n_out {
-        let wrow = &w[o * n_in..(o + 1) * n_in];
-        for t in 0..n_tokens {
+    for t in 0..n_tokens {
+        for o in 0..n_out {
+            let wrow = &w[o * n_in..(o + 1) * n_in];
+            let xrow = &x[t * n_in..(t + 1) * n_in];
             let mut acc = 0.0f32;
             for i in 0..n_in {
-                acc += wrow[i] * x[i * n_tokens + t];
+                acc += wrow[i] * xrow[i];
             }
-            out[o * n_tokens + t] = acc;
+            out[t * n_out + o] = acc;
         }
     }
 }
@@ -113,8 +114,8 @@ fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-/// Result of a hyper-connection mixer: the mixed `[n_embd, T]` stream and the
-/// `[hc, T]` scatter weights (before the `2*sigmoid` in [`combine`]).
+/// Result of a hyper-connection mixer: the mixed `[T, n_embd]` stream and the
+/// `[T, hc]` scatter weights (before the `2*sigmoid` in [`combine`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HcMix {
     pub mixed: Vec<f32>,
@@ -123,7 +124,7 @@ pub struct HcMix {
 
 /// `build_hc_mix` with the merged `[hc_dim, low_rank + hc]` down/inject weight.
 ///
-/// * `x` — residual `[n_embd, hc, T]`
+/// * `x` — residual `[T, hc, n_embd]`, layout `(t*hc+s)*n_embd+c`
 /// * `norm_gamma` — `[n_embd, hc]`
 /// * `down_inject` — `[hc_dim, low_rank + hc]`, rows 0..low_rank are `down`,
 ///   the last `hc` rows are `inject`
@@ -163,14 +164,14 @@ pub fn mix(
     let scale = 1.0 / streams as f32;
     let mut lo = vec![0.0f32; low_rank * n_tokens];
     let mut inject = vec![0.0f32; streams * n_tokens];
-    for o in 0..down_rows {
-        let dst = if o < low_rank {
-            &mut lo[o * n_tokens..(o + 1) * n_tokens]
-        } else {
-            &mut inject[(o - low_rank) * n_tokens..(o - low_rank + 1) * n_tokens]
-        };
-        for t in 0..n_tokens {
-            dst[t] = lo_inject[o * n_tokens + t] * scale;
+    for t in 0..n_tokens {
+        for o in 0..down_rows {
+            let v = lo_inject[t * down_rows + o] * scale;
+            if o < low_rank {
+                lo[t * low_rank + o] = v;
+            } else {
+                inject[t * streams + (o - low_rank)] = v;
+            }
         }
     }
     for v in &mut lo {
@@ -186,13 +187,60 @@ pub fn mix(
             let mut acc = 0.0f32;
             for s in 0..streams {
                 let i = (t * streams + s) * n_embd + c;
-                acc += xn[i] * sigmoid(gate[(s * n_embd + c) * n_tokens + t]);
+                acc += xn[i] * sigmoid(gate[t * hc_dim + s * n_embd + c]);
             }
-            mixed[c * n_tokens + t] = acc / streams as f32;
+            mixed[t * n_embd + c] = acc / streams as f32;
         }
     }
 
     Ok(HcMix { mixed, inject })
+}
+
+/// `build_hc_mix` with a separate `[low_rank, hc_dim]` down projection and no
+/// inject rows. Used by the final output mixer, whose `output_hc_*` tensors
+/// have no inject half.
+pub fn mix_final(
+    hc: HyperConnection,
+    x: &[f32],
+    norm_gamma: &[f32],
+    down: &[f32],
+    up: &[f32],
+    n_tokens: usize,
+    eps: f32,
+) -> Result<Vec<f32>> {
+    let n_embd = hc.n_embd;
+    let streams = hc.hc;
+    let hc_dim = hc.hc_dim();
+    let low_rank = hc.low_rank;
+
+    check_len("hc final input", x.len(), hc_dim * n_tokens)?;
+    check_len("hc final down", down.len(), low_rank * hc_dim)?;
+    check_len("hc final up", up.len(), low_rank * hc_dim)?;
+
+    let xn = grouped_rms_norm(x, norm_gamma, n_embd, streams, n_tokens, eps)?;
+
+    let mut lo = vec![0.0f32; low_rank * n_tokens];
+    matmul(down, &xn, hc_dim, low_rank, n_tokens, &mut lo);
+    let scale = 1.0 / streams as f32;
+    for v in &mut lo {
+        *v = silu(*v * scale);
+    }
+
+    let mut gate = vec![0.0f32; hc_dim * n_tokens];
+    matmul(up, &lo, low_rank, hc_dim, n_tokens, &mut gate);
+
+    let mut mixed = vec![0.0f32; n_embd * n_tokens];
+    for t in 0..n_tokens {
+        for c in 0..n_embd {
+            let mut acc = 0.0f32;
+            for s in 0..streams {
+                let i = (t * streams + s) * n_embd + c;
+                acc += xn[i] * sigmoid(gate[t * hc_dim + s * n_embd + c]);
+            }
+            mixed[t * n_embd + c] = acc / streams as f32;
+        }
+    }
+    Ok(mixed)
 }
 
 /// `build_hc_combine`: every stream adds the same block output, weighted by
@@ -216,10 +264,10 @@ pub fn combine(
     let mut out = residual.to_vec();
     for s in 0..hc {
         for t in 0..n_tokens {
-            let w = 2.0 * sigmoid(inject[s * n_tokens + t]);
+            let w = 2.0 * sigmoid(inject[t * hc + s]);
             let base = (t * hc + s) * n_embd;
             for c in 0..n_embd {
-                out[base + c] += block_out[c * n_tokens + t] * w;
+                out[base + c] += block_out[t * n_embd + c] * w;
             }
         }
     }
@@ -234,7 +282,7 @@ pub fn stream_mean(x: &[f32], n_embd: usize, hc: usize, n_tokens: usize) -> Resu
         for s in 0..hc {
             let base = (t * hc + s) * n_embd;
             for c in 0..n_embd {
-                out[c * n_tokens + t] += x[base + c] / hc as f32;
+                out[t * n_embd + c] += x[base + c] / hc as f32;
             }
         }
     }
