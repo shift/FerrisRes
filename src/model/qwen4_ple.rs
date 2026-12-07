@@ -616,11 +616,34 @@ impl PleRowSource for OwnedRowSource {
 // Lazy table + lookup
 // ---------------------------------------------------------------------------
 
+/// Bounded direct-mapped cache of dequantised PLE rows.
+///
+/// A request hashes to at most `(ngram_size - 1) * heads_per_ngram` rows per
+/// token, and adjacent tokens re-hash many of the same n-grams, so a small hot
+/// set avoids the per-token `pread` + dequantise. The table is never
+/// materialised: only cache slots that were actually touched hold memory.
+struct RowCache {
+    slots: Vec<Option<(u64, Box<[f32]>)>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl RowCache {
+    fn new(slots: usize) -> Self {
+        Self {
+            slots: vec![None; slots.max(1)],
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
 /// A dequantising view over a PLE row source. `cols` is the head dimension.
 pub struct PleTable<S: PleRowSource> {
     source: S,
     ggml_type: GgmlType,
     cols: usize,
+    cache: Mutex<RowCache>,
 }
 
 impl<S: PleRowSource> PleTable<S> {
@@ -639,7 +662,14 @@ impl<S: PleRowSource> PleTable<S> {
             source,
             ggml_type,
             cols,
+            cache: Mutex::new(RowCache::new(4096)),
         })
+    }
+
+    /// Cache hit/miss counters since load.
+    pub fn cache_stats(&self) -> (u64, u64) {
+        let c = self.cache.lock().expect("PLE cache mutex");
+        (c.hits, c.misses)
     }
 
     pub fn cols(&self) -> usize {
@@ -654,19 +684,45 @@ impl<S: PleRowSource> PleTable<S> {
         self.ggml_type
     }
 
-    /// Read and dequantise exactly one row.
-    pub fn read_row(&self, row: u64) -> Result<Vec<f32>> {
+    /// Read and dequantise exactly one row, consulting the hot-row cache.
+    pub fn read_row_into(&self, row: u64, out: &mut [f32]) -> Result<()> {
+        assert!(out.len() >= self.cols, "PLE row output too short");
+        let n_slots = self.cache.lock().expect("PLE cache mutex").slots.len();
+        let idx = (row as usize) % n_slots;
+        {
+            let mut cache = self.cache.lock().expect("PLE cache mutex");
+            if let Some((key, vals)) = &cache.slots[idx] {
+                if *key == row {
+                    out[..self.cols].copy_from_slice(vals);
+                    cache.hits += 1;
+                    return Ok(());
+                }
+            }
+        }
+        // Miss: pread + dequantise, then install into the direct-mapped slot.
         let mut raw = vec![0u8; self.source.row_bytes()];
         self.source.read_raw(row, &mut raw)?;
-        dequantize(&raw, self.ggml_type, self.cols)
+        let vals = dequantize(&raw, self.ggml_type, self.cols)?;
+        out[..self.cols].copy_from_slice(&vals);
+        let mut cache = self.cache.lock().expect("PLE cache mutex");
+        cache.slots[idx] = Some((row, vals.into_boxed_slice()));
+        cache.misses += 1;
+        Ok(())
+    }
+
+    /// Read and dequantise exactly one row.
+    pub fn read_row(&self, row: u64) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; self.cols];
+        self.read_row_into(row, &mut out)?;
+        Ok(out)
     }
 
     /// Read and dequantise the given rows, in order. The output is flat, one
     /// `cols`-wide row per index.
     pub fn gather(&self, rows: &[u32]) -> Result<Vec<f32>> {
-        let mut out = Vec::with_capacity(rows.len() * self.cols);
-        for &row in rows {
-            out.extend_from_slice(&self.read_row(row as u64)?);
+        let mut out = vec![0.0f32; rows.len() * self.cols];
+        for (i, &row) in rows.iter().enumerate() {
+            self.read_row_into(row as u64, &mut out[i * self.cols..(i + 1) * self.cols])?;
         }
         Ok(out)
     }
@@ -953,7 +1009,10 @@ mod tests {
         // so gather a small in-range list and check the source saw exactly it.
         let picked: Vec<u32> = vec![3, 17, 3, 42];
         let out = table.gather(&picked).unwrap();
-        assert_eq!(table.source.read_rows(), vec![3, 17, 3, 42]);
+        // The second lookup of row 3 is served from the hot-row cache, so the
+        // source sees each distinct row once (still only requested rows).
+        assert_eq!(table.source.read_rows(), vec![3, 17, 42]);
+        assert_eq!(table.cache_stats(), (1, 3));
         assert_eq!(out.len(), picked.len() * cols);
         assert_eq!(
             out[..cols],
