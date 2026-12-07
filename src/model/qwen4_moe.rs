@@ -17,6 +17,8 @@
 //! The residual add lives outside this block in qwen4exp (the HC combine), but
 //! [`forward_residual`] is provided for standalone use and tests.
 
+use rayon::prelude::*;
+
 use crate::error::{FerrisResError, Result};
 use crate::model::qwen4_matrix::{Qwen4ExpertMatrix, Qwen4Matrix};
 
@@ -237,8 +239,48 @@ fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRout
     })
 }
 
+/// Reusable per-layer MoE scratch. Allocating this once avoids eight Vecs per
+/// token/layer and lets the expert-parallel path write each expert's down
+/// projection into a stable slot.
+pub struct MoeScratch {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    s_gate: Vec<f32>,
+    s_up: Vec<f32>,
+    s_act: Vec<f32>,
+    s_down: Vec<f32>,
+    expert_down: Vec<f32>,
+}
+
+impl MoeScratch {
+    pub fn new(cfg: &MoeConfig) -> Self {
+        Self {
+            gate: vec![0.0; cfg.n_ff_exp],
+            up: vec![0.0; cfg.n_ff_exp],
+            act: vec![0.0; cfg.n_ff_exp],
+            s_gate: vec![0.0; cfg.n_ff_shexp],
+            s_up: vec![0.0; cfg.n_ff_shexp],
+            s_act: vec![0.0; cfg.n_ff_shexp],
+            s_down: vec![0.0; cfg.n_embd],
+            expert_down: vec![0.0; cfg.n_expert_used * cfg.n_embd],
+        }
+    }
+}
+
 /// Run the routed + shared FFN block; returns `ffn_out` (`[n_tokens, n_embd]`).
 pub fn forward(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<Vec<f32>> {
+    let mut scratch = MoeScratch::new(cfg);
+    forward_with_scratch(cfg, w, x, &mut scratch)
+}
+
+/// [`forward`] with caller-owned scratch buffers.
+pub fn forward_with_scratch(
+    cfg: &MoeConfig,
+    w: &MoeWeights<'_>,
+    x: &[f32],
+    scratch: &mut MoeScratch,
+) -> Result<Vec<f32>> {
     cfg.validate()?;
     w.validate(cfg)?;
     if x.len() % cfg.n_embd != 0 {
@@ -250,45 +292,80 @@ pub fn forward(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<Vec<f32
     }
     let n_tokens = x.len() / cfg.n_embd;
     let mut out = vec![0.0f32; x.len()];
-
-    let mut gate = vec![0.0f32; cfg.n_ff_exp];
-    let mut up = vec![0.0f32; cfg.n_ff_exp];
-    let mut act = vec![0.0f32; cfg.n_ff_exp];
-    let mut down = vec![0.0f32; cfg.n_embd];
-
-    let mut s_gate = vec![0.0f32; cfg.n_ff_shexp];
-    let mut s_up = vec![0.0f32; cfg.n_ff_shexp];
-    let mut s_act = vec![0.0f32; cfg.n_ff_shexp];
-    let mut s_down = vec![0.0f32; cfg.n_embd];
+    let n_embd = cfg.n_embd;
+    let n_ff = cfg.n_ff_exp;
 
     for t in 0..n_tokens {
-        let xt = &x[t * cfg.n_embd..(t + 1) * cfg.n_embd];
+        let xt = &x[t * n_embd..(t + 1) * n_embd];
         let route = route_token(cfg, w, xt)?;
-        let yt = &mut out[t * cfg.n_embd..(t + 1) * cfg.n_embd];
+        let yt = &mut out[t * n_embd..(t + 1) * n_embd];
         yt.fill(0.0);
+        let k = route.experts.len();
 
-        for (j, &e) in route.experts.iter().enumerate() {
-            w.gate_exps.gemv_expert_into(e, xt, &mut gate);
-            w.up_exps.gemv_expert_into(e, xt, &mut up);
-            for i in 0..cfg.n_ff_exp {
-                act[i] = silu(gate[i]) * up[i];
+        // One task per active expert: each runs the three expert GEMVs
+        // serially and writes its weighted down projection into a stable
+        // slot. This uses one rayon region per token instead of three per
+        // expert (24 regions per layer).
+        // Decode has one token: one task per expert is the widest, lowest
+        // overhead split. Prefill keeps row-parallel GEMV, which has far more
+        // independent work per expert.
+        let use_experts = n_tokens == 1 && k > 1 && rayon::current_num_threads() > 1;
+        if use_experts {
+            scratch.expert_down.resize(k * n_embd, 0.0);
+            scratch.expert_down[..k * n_embd]
+                .par_chunks_mut(n_embd)
+                .enumerate()
+                .for_each(|(j, dbuf)| {
+                    let e = route.experts[j];
+                    let mut gate = vec![0.0f32; n_ff];
+                    let mut up = vec![0.0f32; n_ff];
+                    let mut act = vec![0.0f32; n_ff];
+                    // Nested rayon: idle workers steal row chunks from the
+                    // other experts, keeping all threads busy when the expert
+                    // count is not a multiple of the pool size.
+                    w.gate_exps.gemv_expert_into(e, xt, &mut gate);
+                    w.up_exps.gemv_expert_into(e, xt, &mut up);
+                    for i in 0..n_ff {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    w.down_exps.gemv_expert_into(e, &act, dbuf);
+                    let wt = route.weights[j];
+                    for v in dbuf.iter_mut() {
+                        *v *= wt;
+                    }
+                });
+            for j in 0..k {
+                let d = &scratch.expert_down[j * n_embd..(j + 1) * n_embd];
+                for (o, &v) in yt.iter_mut().zip(d) {
+                    *o += v;
+                }
             }
-            w.down_exps.gemv_expert_into(e, &act, &mut down);
-            let wt = route.weights[j];
-            for i in 0..cfg.n_embd {
-                yt[i] += wt * down[i];
+        } else {
+            for (j, &e) in route.experts.iter().enumerate() {
+                w.gate_exps
+                    .gemv_expert_into(e, xt, &mut scratch.gate);
+                w.up_exps.gemv_expert_into(e, xt, &mut scratch.up);
+                for i in 0..n_ff {
+                    scratch.act[i] = silu(scratch.gate[i]) * scratch.up[i];
+                }
+                w.down_exps
+                    .gemv_expert_into(e, &scratch.act, &mut scratch.s_down);
+                let wt = route.weights[j];
+                for (o, &d) in yt.iter_mut().zip(scratch.s_down.iter()) {
+                    *o += wt * d;
+                }
             }
         }
 
         // Shared expert: its own SwiGLU output, gated by a per-token scalar.
-        w.gate_shexp.gemv_into(xt, &mut s_gate);
-        w.up_shexp.gemv_into(xt, &mut s_up);
+        w.gate_shexp.gemv_into(xt, &mut scratch.s_gate);
+        w.up_shexp.gemv_into(xt, &mut scratch.s_up);
         for i in 0..cfg.n_ff_shexp {
-            s_act[i] = silu(s_gate[i]) * s_up[i];
+            scratch.s_act[i] = silu(scratch.s_gate[i]) * scratch.s_up[i];
         }
-        w.down_shexp.gemv_into(&s_act, &mut s_down);
-        for i in 0..cfg.n_embd {
-            yt[i] += route.shared_gate * s_down[i];
+        w.down_shexp.gemv_into(&scratch.s_act, &mut scratch.s_down);
+        for (o, &d) in yt.iter_mut().zip(scratch.s_down.iter()) {
+            *o += route.shared_gate * d;
         }
     }
 

@@ -137,6 +137,31 @@ impl<'a> Qwen4ExpertMatrix<'a> {
         }
     }
 
+    /// Single-threaded expert GEMV; the MoE kernel parallelises over experts.
+    pub fn gemv_expert_into_serial(&self, expert: usize, x: &[f32], out: &mut [f32]) {
+        assert!(expert < self.n_expert(), "expert index out of range");
+        let rows = self.rows();
+        let cols = self.cols();
+        assert!(x.len() >= cols, "expert gemv: activation too short");
+        assert!(out.len() >= rows, "expert gemv: output too short");
+        match self {
+            Self::F32 { data, .. } => {
+                let base = expert * rows * cols;
+                for o in 0..rows {
+                    let row = &data[base + o * cols..base + (o + 1) * cols];
+                    let mut acc = 0.0f32;
+                    for i in 0..cols {
+                        acc += row[i] * x[i];
+                    }
+                    out[o] = acc;
+                }
+            }
+            Self::Quant { tensor, .. } => {
+                tensor.gemv_rows_into_serial(x, out, expert * rows, rows);
+            }
+        }
+    }
+
     pub fn validate(&self, rows: usize, cols: usize, n_expert: usize) -> bool {
         self.rows() == rows && self.cols() == cols && self.n_expert() == n_expert
     }

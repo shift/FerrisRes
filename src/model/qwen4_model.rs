@@ -200,6 +200,7 @@ pub struct Qwen4ExpModel {
     layers: Vec<LayerWeights>,
     caches: Vec<LayerCache>,
     ple: Option<PleLookup<PreadRowSource>>,
+    moe_scratch: qwen4_moe::MoeScratch,
     token_history: Vec<u32>,
     n_past: usize,
 }
@@ -359,6 +360,7 @@ impl Qwen4ExpModel {
             });
         }
 
+        let moe_scratch = qwen4_moe::MoeScratch::new(&moe_cfg);
         Ok(Self {
             cfg,
             hc,
@@ -375,6 +377,7 @@ impl Qwen4ExpModel {
             layers,
             caches,
             ple,
+            moe_scratch,
             token_history: Vec::new(),
             n_past: 0,
         })
@@ -647,7 +650,12 @@ impl Qwen4ExpModel {
                 up_shexp: Qwen4Matrix::Quant(&moe_w.up_shexp),
                 down_shexp: Qwen4Matrix::Quant(&moe_w.down_shexp),
             };
-            let ffn_out = qwen4_moe::forward(&self.moe_cfg, &moe_weights, &ffn_mix.mixed)?;
+            let ffn_out = qwen4_moe::forward_with_scratch(
+                &self.moe_cfg,
+                &moe_weights,
+                &ffn_mix.mixed,
+                &mut self.moe_scratch,
+            )?;
             if prof_on {
                 prof[PROF_MOE] += phase.elapsed().as_secs_f64();
                 phase = Instant::now();

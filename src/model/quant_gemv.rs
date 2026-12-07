@@ -263,6 +263,18 @@ impl QuantTensor {
         }
     }
 
+    /// Like [`Self::gemv_rows_into`] but always single-threaded. Used when the
+    /// caller already parallelises at a coarser granularity (MoE experts).
+    pub fn gemv_rows_into_serial(&self, x: &[f32], out: &mut [f32], row_start: usize, n: usize) {
+        assert!(x.len() >= self.cols, "gemv: activation too short");
+        assert!(out.len() >= n, "gemv: output too short");
+        assert!(row_start + n <= self.rows, "gemv: row range out of bounds");
+        let x = &x[..self.cols];
+        for (r, o) in out[..n].iter_mut().enumerate() {
+            *o = self.dot_row(row_start + r, x);
+        }
+    }
+
     /// `out = W · x` for a single activation vector (decode GEMV).
     pub fn gemv(&self, x: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0f32; self.rows];
@@ -872,13 +884,13 @@ fn sign_mask_table() -> &'static [[i32; 8]; 256] {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn iq_group_avx2(
     grid: u64,
-    signs: u8,
+    sign_mask: *const i32,
     xp: *const f32,
 ) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let g = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(grid as i64));
     let gf = _mm256_cvtepi32_ps(g);
-    let sm = _mm256_loadu_si256(sign_mask_table()[signs as usize].as_ptr() as *const __m256i);
+    let sm = _mm256_loadu_si256(sign_mask as *const __m256i);
     let signed = _mm256_xor_ps(gf, _mm256_castsi256_ps(sm));
     _mm256_mul_ps(signed, _mm256_loadu_ps(xp))
 }
@@ -889,6 +901,7 @@ unsafe fn dot_iq2_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     use std::arch::x86_64::*;
     const BS: usize = 256;
     let nblocks = cols / BS;
+    let stable = sign_mask_table();
     let mut sum = 0.0f32;
     for b in 0..nblocks {
         let bs = b * 66;
@@ -905,7 +918,7 @@ unsafe fn dot_iq2_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
             for l in 0..4 {
                 let grid = IQ2XXS_GRID[aux8[l] as usize];
                 let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
-                acc = _mm256_add_ps(acc, iq_group_avx2(grid, signs, xp.add(l * 8)));
+                acc = _mm256_add_ps(acc, iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8)));
             }
             sum += db * hsum256(acc);
         }
@@ -919,6 +932,7 @@ unsafe fn dot_iq2_xs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     use std::arch::x86_64::*;
     const BS: usize = 256;
     let nblocks = cols / BS;
+    let stable = sign_mask_table();
     let mut sum = 0.0f32;
     for b in 0..nblocks {
         let bs = b * 74;
@@ -938,7 +952,7 @@ unsafe fn dot_iq2_xs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let q = u16::from_le_bytes([raw[qoff], raw[qoff + 1]]);
                 let grid = IQ2XS_GRID[(q & 511) as usize];
                 let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
-                let v = iq_group_avx2(grid, signs, xp.add(l * 8));
+                let v = iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8));
                 acc[l / 2] = _mm256_add_ps(acc[l / 2], v);
             }
             sum += db[0] * hsum256(acc[0]) + db[1] * hsum256(acc[1]);
@@ -953,6 +967,7 @@ unsafe fn dot_iq2_s_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     use std::arch::x86_64::*;
     const BS: usize = 256;
     let nblocks = cols / BS;
+    let stable = sign_mask_table();
     let mut sum = 0.0f32;
     for b in 0..nblocks {
         let bs = b * 82;
@@ -976,7 +991,7 @@ unsafe fn dot_iq2_s_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let high = (qhb << (8 - 2 * l)) & 0x300;
                 let grid = IQ2S_GRID[(low | high) as usize];
                 let sign_mask = raw[signs_off + 4 * ib32 + l];
-                let v = iq_group_avx2(grid, sign_mask, xp.add(l * 8));
+                let v = iq_group_avx2(grid, stable[sign_mask as usize].as_ptr(), xp.add(l * 8));
                 acc[l / 2] = _mm256_add_ps(acc[l / 2], v);
             }
             sum += db[0] * hsum256(acc[0]) + db[1] * hsum256(acc[1]);
@@ -992,6 +1007,7 @@ unsafe fn dot_iq3_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     use std::arch::x86_64::*;
     const BS: usize = 256;
     let nblocks = cols / BS;
+    let stable = sign_mask_table();
     let mut sum = 0.0f32;
     for b in 0..nblocks {
         let bs = b * 98;
@@ -1010,7 +1026,7 @@ unsafe fn dot_iq3_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let g1 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l] as usize] as u64;
                 let g2 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l + 1] as usize] as u64;
                 let grid = g1 | (g2 << 32);
-                acc = _mm256_add_ps(acc, iq_group_avx2(grid, signs, xp.add(l * 8)));
+                acc = _mm256_add_ps(acc, iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8)));
             }
             sum += db * hsum256(acc);
         }
