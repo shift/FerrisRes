@@ -7756,6 +7756,7 @@ pub(crate) mod test_support {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            lora_sidecar: None,
         };
         Gemma4Teacher::new(model)
     }
