@@ -275,7 +275,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -413,7 +413,7 @@ enum Commands {
         /// Path to Gemma 4 safetensors file.
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -503,7 +503,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -2682,7 +2682,11 @@ fn resolve_model_config(config_name: &str) -> anyhow::Result<gemma_mapper::Gemma
             info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config");
             Ok(Gemma4Config::qwen2_7b())
         }
-        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b", other),
+        "minicpm5-1b" => {
+            info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config");
+            Ok(Gemma4Config::minicpm5_1b())
+        }
+        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
     }
 }
 
@@ -2740,7 +2744,9 @@ async fn cmd_distill(
 
         "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using Qwen 2.5 7B config"); Gemma4Config::qwen2_7b() }
 
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b", other),
+        "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); Gemma4Config::minicpm5_1b() }
+
+        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, minicpm5-1b", other),
     };
 
     info!(
@@ -4558,16 +4564,38 @@ fn generate_cpu(
     let prompt_len = prompt_tokens.len();
     let vs = model.model().config.vocab_size;
 
-    for step in 0..max_new_tokens {
-        // Run full forward pass on all tokens so far
-        let logits = model.forward(&all_tokens);
+    // Incremental decode for architectures that support it: prefill the prompt
+    // once, then feed one token per step instead of recomputing the prefix.
+    let mut kv_cache = if model.supports_kv_cache() {
+        Some(model.new_kv_cache(prompt_len + max_new_tokens + 16))
+    } else {
+        None
+    };
+    let mut next_input: Vec<u32> = prompt_tokens.to_vec();
+    let gen_start = std::time::Instant::now();
+    let mut prefill_secs = 0.0f64;
 
-        // Take logits for the last token position
-        let last_offset = (all_tokens.len() - 1) * vs;
-        let last_logits = &logits[last_offset..last_offset + vs];
+    for step in 0..max_new_tokens {
+        let last_logits: Vec<f32> = if let Some(ref mut cache) = kv_cache {
+            let out = model.forward_cached(&next_input, cache);
+            next_input = Vec::new();
+            if step == 0 {
+                prefill_secs = gen_start.elapsed().as_secs_f64();
+            }
+            out
+        } else {
+            // Fallback: rerun the full prefix (Gemma sandwich/PLE/shared-KV).
+            let logits = model.forward(&all_tokens);
+            let last_offset = (all_tokens.len() - 1) * vs;
+            logits[last_offset..last_offset + vs].to_vec()
+        };
+
+        if step == 0 && prefill_secs == 0.0 {
+            prefill_secs = gen_start.elapsed().as_secs_f64();
+        }
 
         // Diagnostic: dump top-5 logits on first 3 steps
-        if step <= 2 {
+        if step <= 2 && ferrisres::model::gemma_mapper::infer_diag_enabled() {
             let mut indexed: Vec<(usize, f32)> = last_logits
                 .iter()
                 .enumerate()
@@ -4608,6 +4636,9 @@ fn generate_cpu(
         }
 
         all_tokens.push(next_token);
+        if kv_cache.is_some() {
+            next_input = vec![next_token];
+        }
 
         // Log the chosen token
         if step <= 5 || step % 10 == 0 {
@@ -4629,6 +4660,19 @@ fn generate_cpu(
         }
     }
 
+    let total_secs = gen_start.elapsed().as_secs_f64();
+    let decode_secs = (total_secs - prefill_secs).max(1e-9);
+    let generated = all_tokens.len() - prompt_len;
+    info!(
+        event = "cpu_gen_perf",
+        prompt_len,
+        generated,
+        prefill_ms = (prefill_secs * 1000.0) as u64,
+        decode_ms = (decode_secs * 1000.0) as u64,
+        prompt_tok_s = prompt_len as f64 / prefill_secs.max(1e-9),
+        decode_tok_s = generated as f64 / decode_secs,
+        "CPU generation performance"
+    );
     info!(
         event = "cpu_gen_done",
         prompt_len = prompt_len,
