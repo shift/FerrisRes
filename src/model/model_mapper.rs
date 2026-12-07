@@ -565,6 +565,8 @@ pub struct ModelConfig {
     pub intermediate_dim: usize,
     pub num_experts: usize,
     pub top_k: usize,
+    /// Number of always-on shared experts (Qwen2-MoE style). 0 = none.
+    pub num_shared_experts: usize,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     pub sliding_window: usize,
@@ -730,6 +732,7 @@ impl ModelConfig {
             intermediate_dim,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size,
             max_position_embeddings: max_pos,
             sliding_window,
@@ -812,6 +815,7 @@ impl ModelConfig {
             intermediate_dim: 6144, // 4×1536, use_double_wide_mlp
             num_experts: 1,         // Dense
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 262144,
             max_position_embeddings: 131072,
             sliding_window: 512,
@@ -851,6 +855,7 @@ impl ModelConfig {
             intermediate_dim: 10240, // 4×2560
             num_experts: 1,          // Dense (enable_moe_block: false)
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 262144,
             max_position_embeddings: 131072,
             sliding_window: 512,
@@ -887,6 +892,7 @@ impl ModelConfig {
             intermediate_dim: 14336,
             num_experts: 128,
             top_k: 2,
+            num_shared_experts: 0,
             vocab_size: 262144,
             max_position_embeddings: 131072,
             sliding_window: 1024,
@@ -922,6 +928,7 @@ impl ModelConfig {
             intermediate_dim: 16384,
             num_experts: 128,
             top_k: 2,
+            num_shared_experts: 0,
             vocab_size: 262144,
             max_position_embeddings: 262144,
             sliding_window: 1024,
@@ -965,6 +972,7 @@ impl ModelConfig {
             intermediate_dim: 2112, // expert_intermediate_size (not the usual 4×hidden)
             num_experts: 128,
             top_k: 8,
+            num_shared_experts: 0,
             vocab_size: 262144,
             max_position_embeddings: 262144,
             sliding_window: 1024,
@@ -1002,6 +1010,7 @@ impl ModelConfig {
             intermediate_dim: 21504, // 4×5376
             num_experts: 1,          // Dense
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 262144,
             max_position_embeddings: 262144,
             sliding_window: 1024,
@@ -1036,6 +1045,7 @@ impl ModelConfig {
             intermediate_dim: 14336,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 128256,
             max_position_embeddings: 131072,
             sliding_window: 8192,
@@ -1069,6 +1079,7 @@ impl ModelConfig {
             intermediate_dim: 28672,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 128256,
             max_position_embeddings: 131072,
             sliding_window: 8192,
@@ -1102,6 +1113,7 @@ impl ModelConfig {
             intermediate_dim: 14336,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 32768,
             max_position_embeddings: 32768,
             sliding_window: 4096,
@@ -1124,21 +1136,25 @@ impl ModelConfig {
         }
     }
 
-    /// Mistral 8x7B (MoE) config.
+    /// Mixtral 8x7B (MoE) config.
+    /// Source: mistralai/Mixtral-8x7B-v0.1 config.json (verified 2026-12-07)
+    /// 8 experts, top-2, GQA 32Q/8KV, every layer is MoE, no shared experts.
     pub fn mixtral_8x7b() -> Self {
         Self {
             hidden_dim: 4096,
             num_layers: 32,
             num_heads: 32,
-            num_kv_heads: 32,
+            num_kv_heads: 8,
             head_dim: 128,
-            intermediate_dim: 14336,
+            intermediate_dim: 14336, // per-expert intermediate size
             num_experts: 8,
             top_k: 2,
+            num_shared_experts: 0,
             vocab_size: 32000,
             max_position_embeddings: 32768,
-            sliding_window: 4096,
-            moe_layers: (0..32).step_by(2).collect(),
+            sliding_window: 0,
+            // Mixtral replaces the dense FFN on every layer with a sparse MoE.
+            moe_layers: (0..32).collect(),
             hidden_size_per_layer_input: None,
             final_logit_softcapping: None,
             embedding_scale: 1.0,
@@ -1150,7 +1166,7 @@ impl ModelConfig {
             rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
             layer_types: vec![],
             global_head_dim: 256,
-            rope_theta_sliding: 10000.0,
+            rope_theta_sliding: 1000000.0,
             rope_theta_full: 1000000.0,
             partial_rotary_factor_full: 0.25,
             num_kv_shared_layers: 0,
@@ -1168,6 +1184,7 @@ impl ModelConfig {
             intermediate_dim: 8192,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 32064,
             max_position_embeddings: 131072,
             sliding_window: 4096,
@@ -1201,6 +1218,7 @@ impl ModelConfig {
             intermediate_dim: 18944,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 152064,
             max_position_embeddings: 131072,
             sliding_window: 4096,
@@ -1247,6 +1265,7 @@ impl ModelConfig {
             head_dim,
             intermediate_dim,
             num_experts: 1,
+            num_shared_experts: 0,
             top_k: 1,
             vocab_size,
             max_position_embeddings,
@@ -1265,6 +1284,43 @@ impl ModelConfig {
             global_head_dim: head_dim,
             rope_theta_sliding: 1_000_000.0,
             rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 1.0,
+            num_kv_shared_layers: 0,
+        }
+    }
+
+    /// Qwen3-30B-A3B (MoE) config.
+    /// Source: Qwen/Qwen3-30B-A3B config.json (verified 2026-12-07)
+    /// 128 experts, top-8, every layer is MoE, no shared experts,
+    /// per-expert intermediate size 768 (not the dense 6144).
+    pub fn qwen3_30b_a3b() -> Self {
+        Self {
+            hidden_dim: 2048,
+            num_layers: 48,
+            num_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 128,
+            intermediate_dim: 768, // moe_intermediate_size (expert width)
+            num_experts: 128,
+            top_k: 8,
+            num_shared_experts: 0, // Qwen3-MoE has no shared expert
+            vocab_size: 151936,
+            max_position_embeddings: 40960,
+            sliding_window: 0,
+            moe_layers: (0..48).collect(),
+            hidden_size_per_layer_input: None,
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (128f32).sqrt(),
+            rope_interleaved: false, // GGUF loader enables interleaved RoPE for qwen3
+            layer_types: vec![],     // no sliding-window layers
+            global_head_dim: 128,
+            rope_theta_sliding: 1000000.0,
+            rope_theta_full: 1000000.0,
             partial_rotary_factor_full: 1.0,
             num_kv_shared_layers: 0,
         }
@@ -1328,6 +1384,7 @@ impl ModelConfig {
             head_dim,
             intermediate_dim,
             num_experts: 1,
+            num_shared_experts: 0,
             top_k: 1,
             vocab_size,
             max_position_embeddings,
@@ -1440,6 +1497,7 @@ impl ModelConfig {
             intermediate_dim: 4608,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 130560,
             max_position_embeddings: 131072,
             sliding_window: 0,
@@ -1476,6 +1534,7 @@ impl ModelConfig {
             head_dim: 128,
             intermediate_dim: 6144,
             num_experts: 1,
+            num_shared_experts: 0,
             top_k: 1,
             vocab_size: 130560,
             max_position_embeddings: 131072,
@@ -2131,7 +2190,19 @@ pub enum FfnWeights {
         expert_gates: Vec<Vec<f32>>,
         expert_ups: Vec<Vec<f32>>,
         expert_downs: Vec<Vec<f32>>,
+        /// Optional always-on shared expert (Qwen2-MoE style).
+        shared: Option<SharedExpertWeights>,
     },
+}
+
+/// Dense f32 shared-expert FFN weights.
+#[derive(Clone)]
+pub struct SharedExpertWeights {
+    /// Shared-expert gate vector `[hidden]`; `None` means weight 1.0.
+    pub router: Option<Vec<f32>>,
+    pub gate_proj: Vec<f32>,
+    pub up_proj: Vec<f32>,
+    pub down_proj: Vec<f32>,
 }
 
 /// All weights for a single Gemma 4 layer.
@@ -2167,6 +2238,8 @@ pub struct QuantLayerWeights {
     pub k_proj: QuantTensor,
     pub v_proj: QuantTensor,
     pub o_proj: QuantTensor,
+    /// Dense FFN gate. For MoE layers this aliases expert 0 so the dense
+    /// fallback always has a valid view; the routed path uses `moe`.
     pub gate_proj: QuantTensor,
     pub up_proj: QuantTensor,
     pub down_proj: QuantTensor,
@@ -2174,6 +2247,41 @@ pub struct QuantLayerWeights {
     pub q_bias: Option<Vec<f32>>,
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
+    /// Present when this layer is sparse MoE.
+    pub moe: Option<QuantMoeWeights>,
+}
+
+/// Optional shared-expert FFN (Qwen2-MoE style). Qwen3-MoE and Mixtral have
+/// no shared expert, in which case this is `None`.
+#[derive(Clone)]
+pub struct QuantSharedExpert {
+    /// Shared-expert router weight `[hidden]`; `None` means weight 1.0.
+    pub router: Option<Vec<f32>>,
+    pub gate_proj: QuantTensor,
+    pub up_proj: QuantTensor,
+    pub down_proj: QuantTensor,
+    pub gate_bias: Option<Vec<f32>>,
+    pub up_bias: Option<Vec<f32>>,
+    pub down_bias: Option<Vec<f32>>,
+}
+
+/// Routed sparse-expert weights kept as views into the GGUF mmap.
+///
+/// `expert_*[e]` is a `[out, in]` view of one expert. Only selected experts
+/// are ever read from the mapping; the stack itself is never materialised.
+#[derive(Clone)]
+pub struct QuantMoeWeights {
+    /// Router `[num_experts, hidden]`.
+    pub router: QuantTensor,
+    pub router_bias: Option<Vec<f32>>,
+    pub expert_gates: Vec<QuantTensor>,
+    pub expert_ups: Vec<QuantTensor>,
+    pub expert_downs: Vec<QuantTensor>,
+    /// Per-expert biases (`None` when the checkpoint has no expert bias).
+    pub expert_gate_bias: Option<Vec<Vec<f32>>>,
+    pub expert_up_bias: Option<Vec<Vec<f32>>>,
+    pub expert_down_bias: Option<Vec<Vec<f32>>>,
+    pub shared: Option<QuantSharedExpert>,
 }
 
 /// Optional memory-mapped quantised weights. When present, the LLaMA decode
@@ -2706,6 +2814,7 @@ impl MappedModel {
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    shared: None,
                 }
             } else {
                 // Dense FFN
@@ -3630,57 +3739,81 @@ impl ModelTeacher {
 
             let residual2 = std::mem::take(&mut hidden);
             let normed2 = rms_norm(&residual2, &layer.attn.post_attn_norm, hd, 1e-6);
-            let ffn_out = match &layer.ffn {
-                FfnWeights::Dense {
-                    gate_proj,
-                    up_proj,
-                    down_proj,
-                } => {
-                    // Gate and up projections (SwiGLU / GeGLU).
-                    let mut gate_raw = match ql {
-                        Some(w) => w.gate_proj.matmul(&normed2, n_new),
-                        None => matmul(&normed2, gate_proj, n_new, hd, layer_inter_dim),
-                    };
-                    let mut up = match ql {
-                        Some(w) => w.up_proj.matmul(&normed2, n_new),
-                        None => matmul(&normed2, up_proj, n_new, hd, layer_inter_dim),
-                    };
-                    self.model.add_lora_delta(
-                        layer_idx,
-                        "gate_proj",
-                        &normed2,
-                        n_new,
-                        &mut gate_raw,
-                    );
-                    self.model
-                        .add_lora_delta(layer_idx, "up_proj", &normed2, n_new, &mut up);
-                    let mut combined = vec![0.0f32; n_new * layer_inter_dim];
-                    match config.ffn_activation {
-                        FfnActivation::GeluTanh => {
-                            for i in 0..combined.len() {
-                                combined[i] = gelu_tanh(gate_raw[i]) * up[i];
+            let ffn_out = if let Some(moe) = ql.and_then(|w| w.moe.as_ref()) {
+                // Routed sparse MoE over mmap-quantised experts. Only the
+                // selected top-k experts are ever read.
+                quant_moe_forward(&normed2, moe, hd, config.top_k, config.ffn_activation)
+            } else {
+                match &layer.ffn {
+                    FfnWeights::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    } => {
+                        // Gate and up projections (SwiGLU / GeGLU).
+                        let mut gate_raw = match ql {
+                            Some(w) => w.gate_proj.matmul(&normed2, n_new),
+                            None => matmul(&normed2, gate_proj, n_new, hd, layer_inter_dim),
+                        };
+                        let mut up = match ql {
+                            Some(w) => w.up_proj.matmul(&normed2, n_new),
+                            None => matmul(&normed2, up_proj, n_new, hd, layer_inter_dim),
+                        };
+                        self.model.add_lora_delta(
+                            layer_idx,
+                            "gate_proj",
+                            &normed2,
+                            n_new,
+                            &mut gate_raw,
+                        );
+                        self.model
+                            .add_lora_delta(layer_idx, "up_proj", &normed2, n_new, &mut up);
+                        let mut combined = vec![0.0f32; n_new * layer_inter_dim];
+                        match config.ffn_activation {
+                            FfnActivation::GeluTanh => {
+                                for i in 0..combined.len() {
+                                    combined[i] = gelu_tanh(gate_raw[i]) * up[i];
+                                }
+                            }
+                            FfnActivation::Silu => {
+                                for i in 0..combined.len() {
+                                    let g = gate_raw[i];
+                                    combined[i] = (g / (1.0 + (-g).exp())) * up[i];
+                                }
                             }
                         }
-                        FfnActivation::Silu => {
-                            for i in 0..combined.len() {
-                                let g = gate_raw[i];
-                                combined[i] = (g / (1.0 + (-g).exp())) * up[i];
-                            }
-                        }
+                        let mut down = match ql {
+                            Some(w) => w.down_proj.matmul(&combined, n_new),
+                            None => matmul(&combined, down_proj, n_new, layer_inter_dim, hd),
+                        };
+                        self.model.add_lora_delta(
+                            layer_idx,
+                            "down_proj",
+                            &combined,
+                            n_new,
+                            &mut down,
+                        );
+                        down
                     }
-                    let mut down = match ql {
-                        Some(w) => w.down_proj.matmul(&combined, n_new),
-                        None => matmul(&combined, down_proj, n_new, layer_inter_dim, hd),
-                    };
-                    self.model
-                        .add_lora_delta(layer_idx, "down_proj", &combined, n_new, &mut down);
-                    down
-                }
-                FfnWeights::Moe { .. } => {
-                    return ForwardResult {
-                        logits: self.forward(token_ids),
-                        layer_states,
-                    };
+                    FfnWeights::Moe {
+                        router,
+                        expert_gates,
+                        expert_ups,
+                        expert_downs,
+                        shared,
+                    } => self.moe_ffn(
+                        &normed2,
+                        router,
+                        expert_gates,
+                        expert_ups,
+                        expert_downs,
+                        shared.as_ref(),
+                        hd,
+                        layer_inter_dim,
+                        config.num_experts,
+                        config.top_k,
+                        config.ffn_activation,
+                    ),
                 }
             };
 
@@ -3719,6 +3852,7 @@ impl ModelTeacher {
                 .add_lora_delta(0, "lm_head", &normed, 1, &mut out);
             out
         };
+        sanitize_logits(&mut logits, "llama_path");
         if let Some(cap) = config.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
@@ -4039,16 +4173,19 @@ impl ModelTeacher {
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    shared,
                 } => self.moe_ffn(
                     &normed2,
                     router,
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    shared.as_ref(),
                     hd,
                     layer_inter_dim,
                     config.num_experts,
                     config.top_k,
+                    config.ffn_activation,
                 ),
             };
 
@@ -4243,7 +4380,10 @@ impl ModelTeacher {
             tracing::info!(event = "logits_raw", min = min_l, max = max_l, mean = mean_l, top5 = ?top5, "Raw logits (last pos, pre-softcap)");
         }
 
-        // 5. Final logit softcapping: logits = tanh(logits / cap) * cap
+        // 5. Reject/replace NaN or infinite logits before sampling.
+        sanitize_logits(&mut logits, "full_path");
+
+        // Final logit softcapping: logits = tanh(logits / cap) * cap
         if let Some(cap) = config.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
@@ -4651,6 +4791,7 @@ impl ModelTeacher {
     }
 
     /// MoE FFN: route to top-k experts, weighted combination.
+    #[allow(clippy::too_many_arguments)]
     fn moe_ffn(
         &self,
         input: &[f32],
@@ -4658,18 +4799,21 @@ impl ModelTeacher {
         expert_gates: &[Vec<f32>],
         expert_ups: &[Vec<f32>],
         expert_downs: &[Vec<f32>],
+        shared: Option<&SharedExpertWeights>,
         hidden_dim: usize,
         intermediate_dim: usize,
         num_experts: usize,
         top_k: usize,
+        activation: FfnActivation,
     ) -> Vec<f32> {
         let seq = input.len() / hidden_dim;
         let mut output = vec![0.0f32; seq * hidden_dim];
+        let top_k = top_k.clamp(1, num_experts);
 
         for t in 0..seq {
             let token = &input[t * hidden_dim..(t + 1) * hidden_dim];
 
-            // Router logits
+            // Router logits `[num_experts]`.
             let mut logits = vec![0.0f32; num_experts];
             for e in 0..num_experts {
                 for d in 0..hidden_dim {
@@ -4677,39 +4821,257 @@ impl ModelTeacher {
                 }
             }
 
-            // Top-k selection
-            let mut indices: Vec<usize> = (0..num_experts).collect();
-            indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-            indices.truncate(top_k);
+            let selected = topk_softmax(&logits, top_k);
 
-            // Softmax over top-k
-            let max_l = logits[indices[0]];
-            let mut weights = vec![0.0f32; top_k];
-            let mut sum_exp = 0.0f32;
-            for (k, &idx) in indices.iter().enumerate() {
-                weights[k] = (logits[idx] - max_l).exp();
-                sum_exp += weights[k];
-            }
-            for w in &mut weights {
-                *w /= sum_exp;
-            }
-
-            // Expert forward
-            for (k, &expert_idx) in indices.iter().enumerate() {
-                let gate_w = &expert_gates[expert_idx];
-                let up_w = &expert_ups[expert_idx];
-                let down_w = &expert_downs[expert_idx];
-
-                let expert_out =
-                    self.dense_ffn(token, gate_w, up_w, down_w, hidden_dim, intermediate_dim);
-
+            // Expert forward: only the selected experts are evaluated.
+            for &(expert_idx, weight) in &selected {
+                let expert_out = dense_ffn_activated(
+                    token,
+                    &expert_gates[expert_idx],
+                    &expert_ups[expert_idx],
+                    &expert_downs[expert_idx],
+                    hidden_dim,
+                    intermediate_dim,
+                    activation,
+                );
                 for (d, &v) in expert_out.iter().enumerate() {
-                    output[t * hidden_dim + d] += weights[k] * v;
+                    output[t * hidden_dim + d] += weight * v;
+                }
+            }
+
+            // Always-on shared expert (Qwen2-MoE). Its router, when present,
+            // produces a sigmoid gate; otherwise the contribution is unscaled.
+            if let Some(sh) = shared {
+                let gate_weight = match &sh.router {
+                    Some(r) if r.len() >= hidden_dim => {
+                        let dot: f32 = (0..hidden_dim).map(|d| token[d] * r[d]).sum();
+                        1.0 / (1.0 + (-dot).exp())
+                    }
+                    _ => 1.0,
+                };
+                let sh_out = dense_ffn_activated(
+                    token,
+                    &sh.gate_proj,
+                    &sh.up_proj,
+                    &sh.down_proj,
+                    hidden_dim,
+                    intermediate_dim,
+                    activation,
+                );
+                for (d, &v) in sh_out.iter().enumerate() {
+                    output[t * hidden_dim + d] += gate_weight * v;
                 }
             }
         }
 
         output
+    }
+}
+
+/// Select the top-`k` router logits and return softmax weights.
+///
+/// Mixtral and Qwen3-MoE both normalise over the selected top-k set (Qwen3's
+/// `norm_topk_prob=true`). Ties are broken deterministically by expert index.
+pub(crate) fn topk_softmax(logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = top_k.clamp(1, n);
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| {
+        logits[b]
+            .partial_cmp(&logits[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    indices.truncate(k);
+
+    let max_l = logits[indices[0]];
+    let mut weights: Vec<f32> = indices.iter().map(|&i| (logits[i] - max_l).exp()).collect();
+    let sum: f32 = weights.iter().sum();
+    if sum.is_finite() && sum > 0.0 {
+        for w in &mut weights {
+            *w /= sum;
+        }
+    } else {
+        // Degenerate router (all -inf/NaN): fall back to uniform weights over
+        // the selected experts instead of propagating NaNs.
+        let uniform = 1.0 / k as f32;
+        weights.iter_mut().for_each(|w| *w = uniform);
+    }
+    indices.into_iter().zip(weights).collect()
+}
+
+/// Dense SwiGLU/GeGLU used for one expert (f32 path).
+fn dense_ffn_activated(
+    input: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    down: &[f32],
+    hidden_dim: usize,
+    intermediate_dim: usize,
+    activation: FfnActivation,
+) -> Vec<f32> {
+    let seq = input.len() / hidden_dim;
+    let gated = matmul(input, gate, seq, hidden_dim, intermediate_dim);
+    let upped = matmul(input, up, seq, hidden_dim, intermediate_dim);
+    let mut combined = vec![0.0f32; seq * intermediate_dim];
+    for i in 0..combined.len() {
+        let g = gated[i];
+        let act = match activation {
+            FfnActivation::GeluTanh => gelu_tanh(g),
+            FfnActivation::Silu => g / (1.0 + (-g).exp()),
+        };
+        combined[i] = act * upped[i];
+    }
+    matmul(&combined, down, seq, intermediate_dim, hidden_dim)
+}
+
+/// One-token dense FFN over quantised `[out, in]` views, with optional biases.
+fn quant_dense_token(
+    x: &[f32],
+    gate: &QuantTensor,
+    up: &QuantTensor,
+    down: &QuantTensor,
+    gate_bias: Option<&[f32]>,
+    up_bias: Option<&[f32]>,
+    down_bias: Option<&[f32]>,
+    activation: FfnActivation,
+) -> Vec<f32> {
+    let mut g = gate.gemv(x);
+    if let Some(b) = gate_bias {
+        for (v, &b) in g.iter_mut().zip(b) {
+            *v += b;
+        }
+    }
+    let mut u = up.gemv(x);
+    if let Some(b) = up_bias {
+        for (v, &b) in u.iter_mut().zip(b) {
+            *v += b;
+        }
+    }
+    let mut combined = vec![0.0f32; g.len()];
+    for i in 0..combined.len() {
+        let act = match activation {
+            FfnActivation::GeluTanh => gelu_tanh(g[i]),
+            FfnActivation::Silu => g[i] / (1.0 + (-g[i]).exp()),
+        };
+        combined[i] = act * u[i];
+    }
+    let mut out = down.gemv(&combined);
+    if let Some(b) = down_bias {
+        for (v, &b) in out.iter_mut().zip(b) {
+            *v += b;
+        }
+    }
+    out
+}
+
+/// Routed MoE forward over mmap-quantised expert views.
+///
+/// Vectors are computed only for the top-k experts selected per token; the
+/// remaining experts are never read from the mapping. An optional shared expert
+/// is evaluated once per token and added (sigmoid-gated when a shared router is
+/// present), matching Qwen2-MoE. Mixtral and Qwen3-MoE have no shared expert.
+pub(crate) fn quant_moe_forward(
+    input: &[f32],
+    moe: &QuantMoeWeights,
+    hidden_dim: usize,
+    top_k: usize,
+    activation: FfnActivation,
+) -> Vec<f32> {
+    let seq = input.len() / hidden_dim;
+    let mut output = vec![0.0f32; seq * hidden_dim];
+    let num_experts = moe
+        .expert_gates
+        .len()
+        .min(moe.expert_ups.len())
+        .min(moe.expert_downs.len().min(moe.router.rows));
+    if num_experts == 0 {
+        return output;
+    }
+    let top_k = top_k.clamp(1, num_experts);
+
+    for t in 0..seq {
+        let token = &input[t * hidden_dim..(t + 1) * hidden_dim];
+        let mut logits = moe.router.gemv(token);
+        if let Some(b) = &moe.router_bias {
+            for (v, &b) in logits.iter_mut().zip(b) {
+                *v += b;
+            }
+        }
+        let selected = topk_softmax(&logits, top_k);
+
+        for &(expert_idx, weight) in &selected {
+            let gate = &moe.expert_gates[expert_idx];
+            let up = &moe.expert_ups[expert_idx];
+            let down = &moe.expert_downs[expert_idx];
+            let gb = moe
+                .expert_gate_bias
+                .as_ref()
+                .and_then(|b| b.get(expert_idx))
+                .map(Vec::as_slice);
+            let ub = moe
+                .expert_up_bias
+                .as_ref()
+                .and_then(|b| b.get(expert_idx))
+                .map(Vec::as_slice);
+            let db = moe
+                .expert_down_bias
+                .as_ref()
+                .and_then(|b| b.get(expert_idx))
+                .map(Vec::as_slice);
+            let expert_out = quant_dense_token(token, gate, up, down, gb, ub, db, activation);
+            for (d, &v) in expert_out.iter().enumerate() {
+                output[t * hidden_dim + d] += weight * v;
+            }
+        }
+
+        if let Some(sh) = &moe.shared {
+            let gate_weight = match &sh.router {
+                Some(r) if r.len() >= hidden_dim => {
+                    let dot: f32 = (0..hidden_dim).map(|d| token[d] * r[d]).sum();
+                    1.0 / (1.0 + (-dot).exp())
+                }
+                _ => 1.0,
+            };
+            let sh_out = quant_dense_token(
+                token,
+                &sh.gate_proj,
+                &sh.up_proj,
+                &sh.down_proj,
+                sh.gate_bias.as_deref(),
+                sh.up_bias.as_deref(),
+                sh.down_bias.as_deref(),
+                activation,
+            );
+            for (d, &v) in sh_out.iter().enumerate() {
+                output[t * hidden_dim + d] += gate_weight * v;
+            }
+        }
+    }
+
+    output
+}
+
+/// Replace non-finite logits with a finite floor and emit a diagnostic.
+/// Keeps a broken checkpoint from poisoning sampling with NaNs.
+fn sanitize_logits(logits: &mut [f32], context: &'static str) {
+    let mut bad = 0usize;
+    for v in logits.iter_mut() {
+        if !v.is_finite() {
+            *v = -1.0e30;
+            bad += 1;
+        }
+    }
+    if bad > 0 {
+        tracing::warn!(
+            event = "non_finite_logits",
+            context,
+            count = bad,
+            "Replaced non-finite logits; checkpoint or quantisation may be invalid"
+        );
     }
 }
 
@@ -4961,6 +5323,7 @@ impl DistilledStudent {
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    ..
                 } => {
                     // Build a temporary CpuMoELayer
                     let mut moe = CpuMoELayer::new(
@@ -5072,6 +5435,7 @@ impl DistilledStudent {
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    ..
                 } => {
                     let mut moe = CpuMoELayer::new(
                         hd,
@@ -5175,6 +5539,7 @@ impl DistilledStudent {
                         expert_gates,
                         expert_ups,
                         expert_downs,
+                        ..
                     } => {
                         let mut moe = CpuMoELayer::new(
                             hd,
@@ -5239,6 +5604,7 @@ impl DistilledStudent {
                         expert_gates,
                         expert_ups,
                         expert_downs,
+                        ..
                     } => {
                         let mut moe = CpuMoELayer::new(
                             hd,
@@ -5518,6 +5884,7 @@ impl DistilledStudent {
                 expert_gates,
                 expert_ups,
                 expert_downs,
+                ..
             } => {
                 let mut moe = CpuMoELayer::new(
                     hd,
@@ -7435,15 +7802,21 @@ fn gguf_quant_tensor(
     data_offset: u64,
     info: &crate::model::gguf::GgufTensorInfo,
 ) -> Result<QuantTensor, String> {
-    if info.dimensions.is_empty() || info.dimensions.len() > 2 {
-        return Err(format!("{}: expected a 1-D or 2-D tensor", info.name));
+    if info.dimensions.is_empty() || info.dimensions.len() > 3 {
+        return Err(format!(
+            "{}: expected a 1-D, 2-D or stacked 3-D tensor",
+            info.name
+        ));
     }
+    // GGML's innermost dimension (ne[0]) is the contraction/input dimension.
+    // Outer dimensions are flattened into rows, so a stacked expert tensor
+    // `[in, out, num_experts]` becomes `[num_experts * out, in]`.
     let cols = info.dimensions[0] as usize;
-    let rows = if info.dimensions.len() == 2 {
-        info.dimensions[1] as usize
-    } else {
-        1
-    };
+    let rows: usize = info.dimensions[1..]
+        .iter()
+        .map(|&d| d as usize)
+        .product::<usize>()
+        .max(1);
     QuantTensor::from_mmap(
         map.clone(),
         (data_offset + info.offset) as usize,
@@ -7503,14 +7876,175 @@ fn load_gguf_model_quant(
         let k_proj = tensor(&format!("{}attn_k.weight", p))?;
         let v_proj = tensor(&format!("{}attn_v.weight", p))?;
         let o_proj = tensor(&format!("{}attn_output.weight", p))?;
-        let gate_proj = tensor(&format!("{}ffn_gate.weight", p))?;
-        let up_proj = tensor(&format!("{}ffn_up.weight", p))?;
-        let down_proj = tensor(&format!("{}ffn_down.weight", p))?;
 
         let layer_q_dim = q_proj.rows;
         let layer_kv_dim = k_proj.rows;
         let layer_head_dim = layer_q_dim / config.num_heads;
-        let layer_inter_dim = gate_proj.rows;
+
+        // Split an optional `*.bias` tensor into `n_exp` contiguous chunks of
+        // `per` elements each (GGML outer dimension is expert-major).
+        let split_expert_bias =
+            |name: &str, per: usize, n_exp: usize| -> Result<Option<Vec<Vec<f32>>>, String> {
+                if !gguf.tensor_infos.contains_key(name) {
+                    return Ok(None);
+                }
+                let data = f32_tensor(name)?;
+                if data.len() != per * n_exp {
+                    return Err(format!(
+                        "{}: expected {} elements ({}x{}), got {}",
+                        name,
+                        per * n_exp,
+                        per,
+                        n_exp,
+                        data.len()
+                    ));
+                }
+                Ok(Some(
+                    (0..n_exp)
+                        .map(|e| data[e * per..(e + 1) * per].to_vec())
+                        .collect(),
+                ))
+            };
+
+        let moe_tensor = format!("{}ffn_gate_exps.weight", p);
+        let (gate_proj, up_proj, down_proj, moe, layer_inter_dim) = if gguf
+            .tensor_infos
+            .contains_key(&moe_tensor)
+        {
+            let router = tensor(&format!("{}ffn_gate_inp.weight", p))?;
+            let gate_stack = tensor(&format!("{}ffn_gate_exps.weight", p))?;
+            let up_stack = tensor(&format!("{}ffn_up_exps.weight", p))?;
+            let down_stack = tensor(&format!("{}ffn_down_exps.weight", p))?;
+
+            let n_exp = router.rows;
+            if n_exp == 0 {
+                return Err(format!("{}: router has zero experts", p));
+            }
+            if config.num_experts > 1 && config.num_experts != n_exp {
+                return Err(format!(
+                    "{}: config expects {} experts but GGUF router has {}",
+                    p, config.num_experts, n_exp
+                ));
+            }
+            if router.cols != hd {
+                return Err(format!(
+                    "{}: router input dim {} != hidden {}",
+                    p, router.cols, hd
+                ));
+            }
+            if gate_stack.rows % n_exp != 0 || up_stack.rows % n_exp != 0 {
+                return Err(format!(
+                    "{}: stacked expert rows ({}, {}) not divisible by {} experts",
+                    p, gate_stack.rows, up_stack.rows, n_exp
+                ));
+            }
+            let inter = gate_stack.rows / n_exp;
+            if gate_stack.cols != hd
+                || up_stack.cols != hd
+                || up_stack.rows != gate_stack.rows
+                || down_stack.cols != inter
+                || down_stack.rows != hd * n_exp
+            {
+                return Err(format!(
+                        "{}: unexpected stacked expert shapes gate={:?} up={:?} down={:?} (hd={}, inter={}, experts={})",
+                        p,
+                        (gate_stack.rows, gate_stack.cols),
+                        (up_stack.rows, up_stack.cols),
+                        (down_stack.rows, down_stack.cols),
+                        hd,
+                        inter,
+                        n_exp
+                    ));
+            }
+
+            let expert_gates = (0..n_exp)
+                .map(|e| gate_stack.slice_rows(e * inter, inter))
+                .collect::<Result<Vec<_>, _>>()?;
+            let expert_ups = (0..n_exp)
+                .map(|e| up_stack.slice_rows(e * inter, inter))
+                .collect::<Result<Vec<_>, _>>()?;
+            let expert_downs = (0..n_exp)
+                .map(|e| down_stack.slice_rows(e * hd, hd))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let shared = if gguf
+                .tensor_infos
+                .contains_key(&format!("{}ffn_gate_shexp.weight", p))
+            {
+                let s_gate = tensor(&format!("{}ffn_gate_shexp.weight", p))?;
+                let s_up = tensor(&format!("{}ffn_up_shexp.weight", p))?;
+                let s_down = tensor(&format!("{}ffn_down_shexp.weight", p))?;
+                let shared_inter = s_gate.rows;
+                if s_gate.cols != hd
+                    || s_up.cols != hd
+                    || s_up.rows != shared_inter
+                    || s_down.cols != shared_inter
+                    || s_down.rows != hd
+                {
+                    return Err(format!(
+                        "{}: unexpected shared expert shapes gate={:?} up={:?} down={:?}",
+                        p,
+                        (s_gate.rows, s_gate.cols),
+                        (s_up.rows, s_up.cols),
+                        (s_down.rows, s_down.cols)
+                    ));
+                }
+                let shared_router = f32_tensor(&format!("{}ffn_gate_inp_shexp.weight", p))
+                    .ok()
+                    .map(|v| {
+                        if v.len() == hd {
+                            v
+                        } else {
+                            // Some converters store it as [hidden, 1];
+                            // keep only the first hidden values.
+                            v.into_iter().take(hd).collect()
+                        }
+                    });
+                Some(QuantSharedExpert {
+                    router: shared_router,
+                    gate_proj: s_gate,
+                    up_proj: s_up,
+                    down_proj: s_down,
+                    gate_bias: f32_tensor(&format!("{}ffn_gate_shexp.bias", p)).ok(),
+                    up_bias: f32_tensor(&format!("{}ffn_up_shexp.bias", p)).ok(),
+                    down_bias: f32_tensor(&format!("{}ffn_down_shexp.bias", p)).ok(),
+                })
+            } else {
+                None
+            };
+
+            let moe = QuantMoeWeights {
+                router_bias: f32_tensor(&format!("{}ffn_gate_inp.bias", p)).ok(),
+                router,
+                expert_gate_bias: split_expert_bias(
+                    &format!("{}ffn_gate_exps.bias", p),
+                    inter,
+                    n_exp,
+                )?,
+                expert_up_bias: split_expert_bias(&format!("{}ffn_up_exps.bias", p), inter, n_exp)?,
+                expert_down_bias: split_expert_bias(
+                    &format!("{}ffn_down_exps.bias", p),
+                    hd,
+                    n_exp,
+                )?,
+                expert_gates,
+                expert_ups,
+                expert_downs,
+                shared,
+            };
+
+            // Dense fallback aliases expert 0 (never used by the routed path).
+            let g0 = moe.expert_gates[0].clone();
+            let u0 = moe.expert_ups[0].clone();
+            let d0 = moe.expert_downs[0].clone();
+            (g0, u0, d0, Some(moe), inter)
+        } else {
+            let gate_proj = tensor(&format!("{}ffn_gate.weight", p))?;
+            let up_proj = tensor(&format!("{}ffn_up.weight", p))?;
+            let down_proj = tensor(&format!("{}ffn_down.weight", p))?;
+            let inter = gate_proj.rows;
+            (gate_proj, up_proj, down_proj, None, inter)
+        };
 
         let input_norm = f32_tensor(&format!("{}attn_norm.weight", p))?;
         let post_attn_norm = f32_tensor(&format!("{}ffn_norm.weight", p))?;
@@ -7568,6 +8102,7 @@ fn load_gguf_model_quant(
             q_bias,
             k_bias,
             v_bias,
+            moe,
         });
     }
 
@@ -7610,7 +8145,7 @@ pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<Ma
     // family architectures therefore need interleaved RoPE when read from GGUF.
     let mut config = config;
     match gguf.architecture() {
-        "llama" | "mistral" | "qwen2" | "qwen3" | "phi3" => {
+        "llama" | "mistral" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "phi3" => {
             config.rope_interleaved = true;
         }
         _ => {}
@@ -7623,6 +8158,33 @@ pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<Ma
         if theta.is_finite() && theta > 0.0 {
             config.rope_theta_sliding = theta;
             config.rope_theta_full = theta;
+        }
+    }
+
+    // Sparse MoE checkpoints: if the caller passed a dense config, infer the
+    // expert count from the router tensor and mark every layer as MoE. An
+    // explicit preset (moe_layers non-empty, num_experts > 1) is left alone.
+    if config.moe_layers.is_empty() {
+        if let Some(router) = gguf.tensor_infos.get("blk.0.ffn_gate_inp.weight") {
+            if config.num_experts <= 1 {
+                if let Some(&n) = router.dimensions.get(1) {
+                    config.num_experts = n as usize;
+                    if config.top_k <= 1 {
+                        config.top_k = gguf
+                            .metadata_u32(&format!("{}.expert_used_count", gguf.architecture()))
+                            .map(|k| k as usize)
+                            .unwrap_or(2)
+                            .clamp(1, config.num_experts.max(1));
+                    }
+                }
+            }
+            config.moe_layers = (0..config.num_layers).collect();
+            config.intermediate_dim = gguf
+                .tensor_infos
+                .get("blk.0.ffn_gate_exps.weight")
+                .and_then(|t| t.dimensions.get(1).copied())
+                .map(|v| v as usize)
+                .unwrap_or(config.intermediate_dim);
         }
     }
 
@@ -7838,6 +8400,7 @@ impl MappedModel {
                     "model.layers.{}.block_sparse_moe.gate.weight",
                     layer_idx
                 ))
+                .or_else(|| get(&format!("layers.{}.moe_router.weight", layer_idx)))
                 .or_else(|| get(&format!("layers.{}.ff_gate.weight", layer_idx)))
                 .ok_or_else(|| format!("Missing MoE router for layer {}", layer_idx))?;
                 let router = transpose(&router_raw, config.num_experts, hd);
@@ -7846,38 +8409,107 @@ impl MappedModel {
                 let mut expert_ups = Vec::new();
                 let mut expert_downs = Vec::new();
 
-                for e in 0..config.num_experts {
-                    let g_raw = get(&format!(
-                        "model.layers.{}.block_sparse_moe.experts.{}.w1.weight",
-                        layer_idx, e
-                    ))
-                    .or_else(|| get(&format!("layers.{}.expert.{}.gate.weight", layer_idx, e)))
-                    .ok_or_else(|| format!("Missing expert {} gate for layer {}", e, layer_idx))?;
-                    let u_raw = get(&format!(
-                        "model.layers.{}.block_sparse_moe.experts.{}.w3.weight",
-                        layer_idx, e
-                    ))
-                    .or_else(|| get(&format!("layers.{}.expert.{}.up.weight", layer_idx, e)))
-                    .ok_or_else(|| format!("Missing expert {} up for layer {}", e, layer_idx))?;
-                    let d_raw = get(&format!(
-                        "model.layers.{}.block_sparse_moe.experts.{}.w2.weight",
-                        layer_idx, e
-                    ))
-                    .or_else(|| get(&format!("layers.{}.expert.{}.down.weight", layer_idx, e)))
-                    .ok_or_else(|| format!("Missing expert {} down for layer {}", e, layer_idx))?;
-                    let g = transpose(&g_raw, layer_inter_dim, hd);
-                    let u = transpose(&u_raw, layer_inter_dim, hd);
-                    let d = transpose(&d_raw, hd, layer_inter_dim);
-                    expert_gates.push(g);
-                    expert_ups.push(u);
-                    expert_downs.push(d);
+                // GGUF stores all experts in one stacked tensor; split it into
+                // the per-expert f32 layout used by the dense path.
+                if let Some(g_stack) = get(&format!("layers.{}.moe_expert_gate.weight", layer_idx))
+                {
+                    let u_stack = get(&format!("layers.{}.moe_expert_up.weight", layer_idx))
+                        .ok_or_else(|| {
+                            format!("Missing stacked expert up for layer {}", layer_idx)
+                        })?;
+                    let d_stack = get(&format!("layers.{}.moe_expert_down.weight", layer_idx))
+                        .ok_or_else(|| {
+                            format!("Missing stacked expert down for layer {}", layer_idx)
+                        })?;
+                    let g_stride = layer_inter_dim * hd;
+                    let d_stride = hd * layer_inter_dim;
+                    if g_stack.len() != g_stride * config.num_experts
+                        || u_stack.len() != g_stride * config.num_experts
+                        || d_stack.len() != d_stride * config.num_experts
+                    {
+                        return Err(format!(
+                            "Layer {}: stacked expert sizes do not match {} experts of {}x{}",
+                            layer_idx, config.num_experts, layer_inter_dim, hd
+                        ));
+                    }
+                    for e in 0..config.num_experts {
+                        expert_gates.push(transpose(
+                            &g_stack[e * g_stride..(e + 1) * g_stride],
+                            layer_inter_dim,
+                            hd,
+                        ));
+                        expert_ups.push(transpose(
+                            &u_stack[e * g_stride..(e + 1) * g_stride],
+                            layer_inter_dim,
+                            hd,
+                        ));
+                        expert_downs.push(transpose(
+                            &d_stack[e * d_stride..(e + 1) * d_stride],
+                            hd,
+                            layer_inter_dim,
+                        ));
+                    }
+                } else {
+                    for e in 0..config.num_experts {
+                        let g_raw = get(&format!(
+                            "model.layers.{}.block_sparse_moe.experts.{}.w1.weight",
+                            layer_idx, e
+                        ))
+                        .or_else(|| get(&format!("layers.{}.expert.{}.gate.weight", layer_idx, e)))
+                        .ok_or_else(|| {
+                            format!("Missing expert {} gate for layer {}", e, layer_idx)
+                        })?;
+                        let u_raw = get(&format!(
+                            "model.layers.{}.block_sparse_moe.experts.{}.w3.weight",
+                            layer_idx, e
+                        ))
+                        .or_else(|| get(&format!("layers.{}.expert.{}.up.weight", layer_idx, e)))
+                        .ok_or_else(|| {
+                            format!("Missing expert {} up for layer {}", e, layer_idx)
+                        })?;
+                        let d_raw = get(&format!(
+                            "model.layers.{}.block_sparse_moe.experts.{}.w2.weight",
+                            layer_idx, e
+                        ))
+                        .or_else(|| get(&format!("layers.{}.expert.{}.down.weight", layer_idx, e)))
+                        .ok_or_else(|| {
+                            format!("Missing expert {} down for layer {}", e, layer_idx)
+                        })?;
+                        let g = transpose(&g_raw, layer_inter_dim, hd);
+                        let u = transpose(&u_raw, layer_inter_dim, hd);
+                        let d = transpose(&d_raw, hd, layer_inter_dim);
+                        expert_gates.push(g);
+                        expert_ups.push(u);
+                        expert_downs.push(d);
+                    }
                 }
+
+                let shared =
+                    get(&format!("layers.{}.moe_shared_gate.weight", layer_idx)).map(|s_gate| {
+                        SharedExpertWeights {
+                            router: get(&format!("layers.{}.moe_shared_router.weight", layer_idx)),
+                            gate_proj: transpose(&s_gate, layer_inter_dim, hd),
+                            up_proj: transpose(
+                                &get(&format!("layers.{}.moe_shared_up.weight", layer_idx))
+                                    .expect("shared gate present without shared up"),
+                                layer_inter_dim,
+                                hd,
+                            ),
+                            down_proj: transpose(
+                                &get(&format!("layers.{}.moe_shared_down.weight", layer_idx))
+                                    .expect("shared gate present without shared down"),
+                                hd,
+                                layer_inter_dim,
+                            ),
+                        }
+                    });
 
                 FfnWeights::Moe {
                     router,
                     expert_gates,
                     expert_ups,
                     expert_downs,
+                    shared,
                 }
             } else {
                 let gate_raw =
@@ -8040,6 +8672,7 @@ pub(crate) mod test_support {
             intermediate_dim,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size,
             max_position_embeddings: 256,
             sliding_window: 32,
@@ -8891,6 +9524,7 @@ mod tests {
             intermediate_dim: 64,
             num_experts: 1,
             top_k: 1,
+            num_shared_experts: 0,
             vocab_size: 128,
             max_position_embeddings: 256,
             sliding_window: 32,
@@ -9403,6 +10037,7 @@ mod tests {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                moe: None,
             });
         }
         model_q.quant_weights = Some(QuantWeights {
@@ -9479,6 +10114,7 @@ mod tests {
                 q_bias: attn.q_bias.clone(),
                 k_bias: attn.k_bias.clone(),
                 v_bias: attn.v_bias.clone(),
+                moe: None,
             });
         }
         let mut model_q_b = model_f32_b.clone();
@@ -9521,6 +10157,91 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_topk_softmax_selects_highest() {
+        let logits = [0.1f32, 2.0, 1.0, 2.5];
+        let sel = super::topk_softmax(&logits, 2);
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel[0].0, 3); // 2.5 is highest
+        assert_eq!(sel[1].0, 1); // 2.0 next
+        let sum: f32 = sel.iter().map(|(_, w)| *w).sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!(sel[0].1 > sel[1].1);
+        // k larger than the expert count is clamped.
+        assert_eq!(super::topk_softmax(&logits, 9).len(), 4);
+        // Empty router never panics.
+        assert!(super::topk_softmax(&[], 2).is_empty());
+    }
+
+    fn f16_quant_tensor(
+        w: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> crate::model::quant_gemv::QuantTensor {
+        use crate::model::gguf::GgmlType;
+        use crate::model::quant_gemv::QuantTensor;
+        let mut bytes = vec![0u8; rows * cols * 2];
+        for (i, &x) in w.iter().enumerate() {
+            let v = half::f16::from_f32(x);
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        QuantTensor::from_owned(bytes, GgmlType::F16, rows, cols).unwrap()
+    }
+
+    #[test]
+    fn test_quant_moe_single_expert_matches_dense_reference() {
+        let hd = 4usize;
+        let inter = 6usize;
+        // [out, in] native row-major matrices.
+        let gate: Vec<f32> = (0..inter * hd).map(|i| ((i as f32) - 7.0) * 0.05).collect();
+        let up: Vec<f32> = (0..inter * hd).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let down: Vec<f32> = (0..hd * inter).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let router: Vec<f32> = vec![0.0; hd]; // unused with one expert
+
+        let gate_q = f16_quant_tensor(&gate, inter, hd);
+        let up_q = f16_quant_tensor(&up, inter, hd);
+        let down_q = f16_quant_tensor(&down, hd, inter);
+        let moe = QuantMoeWeights {
+            router: f16_quant_tensor(&router, 1, hd),
+            router_bias: None,
+            expert_gates: vec![gate_q.clone()],
+            expert_ups: vec![up_q.clone()],
+            expert_downs: vec![down_q.clone()],
+            expert_gate_bias: None,
+            expert_up_bias: None,
+            expert_down_bias: None,
+            shared: None,
+        };
+        let x = [0.5f32, -1.0, 0.25, 2.0];
+        let got = super::quant_moe_forward(&x, &moe, hd, 1, FfnActivation::Silu);
+        assert_eq!(got.len(), hd);
+
+        // Reference: dequantise the same views and do the dense SwiGLU.
+        let gd = gate_q.dequantize();
+        let ud = up_q.dequantize();
+        let dd = down_q.dequantize();
+        let mut combined = vec![0.0f32; inter];
+        for j in 0..inter {
+            let g: f32 = (0..hd).map(|d| x[d] * gd[j * hd + d]).sum();
+            let u: f32 = (0..hd).map(|d| x[d] * ud[j * hd + d]).sum();
+            combined[j] = (g / (1.0 + (-g).exp())) * u;
+        }
+        let mut want = vec![0.0f32; hd];
+        for d in 0..hd {
+            want[d] = (0..inter).map(|j| combined[j] * dd[d * inter + j]).sum();
+        }
+        for d in 0..hd {
+            assert!(
+                (got[d] - want[d]).abs() < 1e-3,
+                "expert output {}: got {} want {}",
+                d,
+                got[d],
+                want[d]
+            );
+            assert!(got[d].is_finite());
+        }
     }
 
     /// Serialise one adapter in the `.lora.bin` layout used by
@@ -9611,6 +10332,7 @@ mod tests {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                moe: None,
             });
         }
         let mut model_q = model_f32.clone();
@@ -9901,6 +10623,28 @@ mod tests {
             assert_eq!(cfg.rope_theta_full, 500_000.0);
             assert_eq!(cfg.layer_rope_theta(0), 500_000.0);
         }
+    }
+
+    #[test]
+    fn moe_presets_match_published_configs() {
+        let mixtral = ModelConfig::mixtral_8x7b();
+        assert_eq!(mixtral.num_experts, 8);
+        assert_eq!(mixtral.top_k, 2);
+        assert_eq!(mixtral.num_shared_experts, 0);
+        assert_eq!(mixtral.num_kv_heads, 8);
+        assert_eq!(mixtral.moe_layers.len(), 32);
+        assert_eq!(mixtral.intermediate_dim, 14336);
+
+        let qwen3 = ModelConfig::qwen3_30b_a3b();
+        assert_eq!(qwen3.num_experts, 128);
+        assert_eq!(qwen3.top_k, 8);
+        assert_eq!(qwen3.num_shared_experts, 0);
+        assert_eq!(qwen3.hidden_dim, 2048);
+        assert_eq!(qwen3.num_layers, 48);
+        assert_eq!(qwen3.intermediate_dim, 768);
+        assert_eq!(qwen3.moe_layers.len(), 48);
+        // qwen3 is handled by the GGUF interleaved-RoPE branch.
+        assert!(qwen3.num_experts > 1);
     }
 
     #[test]
