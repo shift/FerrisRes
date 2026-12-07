@@ -682,7 +682,7 @@ fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
 }
 
 // Reuse the f16_to_f32 from safetensors.rs
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 1;
     let exp = (h >> 10) & 0x1F;
     let mant = h & 0x3FF;
@@ -717,7 +717,7 @@ fn bf16_to_f32(h: u16) -> f32 {
 }
 
 /// Dequantize raw tensor data to f32 based on GGML type.
-fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
+pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
     match ggml_type {
         GgmlType::F32 => {
             if raw.len() < n_elements * 4 {
