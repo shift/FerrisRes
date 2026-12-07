@@ -1,7 +1,8 @@
 # Qwen4-Exp (`qwen4exp`) → FerrisRes port
 
-Status: research + two primitives landed (PLE lazy n-gram lookup and
-hyper-connection mixing). This document is the implementation contract for the
+Status: research + five primitives landed (PLE lazy n-gram lookup,
+hyper-connection mixing, `Qwen4ExpConfig`, partial M-RoPE, and the recurrent
+Mamba-2/GDN layer). This document is the implementation contract for the
 remaining forward pass.
 
 Reference source: `/tmp/llama-b13016/` (llama.cpp b13016), primarily
@@ -524,6 +525,9 @@ Existing modules and what each contributes:
 | `src/model/gguf.rs` | metadata/tensor parsing, quant dequant; add arch detection and make sure IQ types from the other agent are usable. `PleConfig::from_gguf` lives in the new PLE module. |
 | `src/model/qwen4_ple.rs` (new, **done**) | PLE hash + lazy row reads + per-row dequant. |
 | `src/model/hyper_connection.rs` (new, **done**) | grouped RMSNorm, low-rank HC mix/combine, stream mean (scalar reference with tests). |
+| `src/model/qwen4_exp.rs` (new, **done**) | full hparams parse/validation, architecture detection, GGUF tensor-name map. |
+| `src/model/qwen4_rope.rs` (new, **done**) | partial multi-section M-RoPE (64 of 256 dims, sections 11/11/10/0, base 1e7). |
+| `src/model/qwen4_ssm.rs` (new, **done**) | Mamba-2/GDN recurrent layer: conv state, beta/alpha gates, L2 q/k, transposed DeltaNet state, gated output norm, `ssm_out`; prefill = stepped decode. |
 | `src/model/quant_gemv.rs` | mmap `QuantTensor` GEMV for every trunk matrix; PLE should use its own row reader to avoid loading the table. |
 | `src/model/linear_attention.rs` | GDN/DeltaNet kernel and `LinearAttentionCache`; extend shapes/optional conv/gating to the qwen4exp Mamba-2 variant. |
 | `src/model/gemma_mapper.rs` | pattern reference for config structs and HF→internal weight mapping (not directly reusable). |
@@ -532,25 +536,24 @@ Existing modules and what each contributes:
 
 Suggested order (each step gated by the golden tests in §7):
 
-1. **Metadata + arch detection.** Add `qwen4exp` to the architecture detector and
-   a `Qwen4ExpConfig` parsed from GGUF (all constants in §1). Validate the
-   recurrent bitmask, QSA ratio uniformity, PLE constants and MTP count.
+1. **Metadata + arch detection (done).** `src/model/qwen4_exp.rs` parses a
+   `Qwen4ExpConfig` from GGUF (all constants in §1), validates the recurrent
+   bitmask, QSA ratio uniformity, SSM/PLE/rope relationships and MTP count, and
+   exposes the GGUF tensor-name map. `dispatcher.rs` now detects `qwen4exp`.
 2. **PLE lookup (done).** Wire `PleLookup<PreadRowSource>` into the model;
    unit tests are in place.
 3. **HC mixing primitive (done).** `src/model/hyper_connection.rs` implements
    grouped RMSNorm, low-rank down/inject/up, sigmoid, stream mean and combine,
    with unit tests. This is the second primitive to land before any
    attention/SSM work because every block starts and ends here.
-4. **Partial M-RoPE.** Add sections/dimension-count support to the existing RoPE
-   kernel or a qwen4-specific wrapper; test each of the 11/11/10 frequency
-   groups against NumPy, including positions > 2048.
-5. **Recurrent SSM layer.** Extend `linear_attention.rs` with:
-   - configurable key/value head counts (16/32) and head width 128;
-   - the qwen4 conv state (`[3,8192]` per layer) and its prepend/split;
-   - beta/alpha merge, `softplus(alpha+dt) * ssm_a` gate, L2 q/k norm;
-   - sigmoid-gated output RMS norm (`ssm_norm`), unlike GDN's SiLU gate;
-   - reuse the existing delta-net state update if its shapes generalise,
-     otherwise add a qwen4 variant with the same cache interface.
+4. **Partial M-RoPE (done).** `src/model/qwen4_rope.rs` implements the NeoX
+   pair rotation over the first 64 dimensions with sections `[11,11,10,0]`,
+   including the zero extra section and unchanged 64..255 tail.
+5. **Recurrent SSM layer (done).** `src/model/qwen4_ssm.rs` implements the
+   conv history, `ssm_a`/`ssm_dt` softplus decay, merged beta/alpha, L2 q/k
+   norm, transposed DeltaNet state (`M[j][i] = S[i][j]`), value-head→key-group
+   mapping (`h % n_group`), gated output RMS norm and `ssm_out`. One-step and
+   prefill paths share the same function and state.
 6. **QSA indexer + pooling.** New `src/model/qsa.rs` plus indexer cache support
    in the KV layer: cell tracking, persistent pooled slots, per-ubatch
    re-pooling, top-k pool selection, cell mask expansion, incomplete tail.
