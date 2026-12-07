@@ -3802,7 +3802,10 @@ impl ModelTeacher {
             // Compressed backends dequantise the prefix through `get_range`.
             cache.append(layer_idx, &k, &v);
             let fallback = if cache.keys(layer_idx).is_none() || cache.values(layer_idx).is_none() {
-                Some(cache.get_range(layer_idx, 0, end))
+                let mut kb = vec![0.0f32; end * layer_kv_dim];
+                let mut vb = vec![0.0f32; end * layer_kv_dim];
+                cache.copy_range_into(layer_idx, 0, end, &mut kb, &mut vb);
+                Some((kb, vb))
             } else {
                 None
             };

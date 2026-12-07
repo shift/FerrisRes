@@ -41,6 +41,22 @@ pub trait CachedKv {
     /// Dequantising fallback: `[start, end)` × `kv_dim(layer)`.
     fn get_range(&self, layer: usize, start: usize, end: usize) -> (Vec<f32>, Vec<f32>);
 
+    /// Allocation-free fallback used by the hot loop. The default writes
+    /// through [`CachedKv::get_range`]; compressed backends override this to
+    /// dequantise directly into the caller's buffers.
+    fn copy_range_into(
+        &self,
+        layer: usize,
+        start: usize,
+        end: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+    ) {
+        let (kk, vv) = self.get_range(layer, start, end);
+        k.copy_from_slice(&kk);
+        v.copy_from_slice(&vv);
+    }
+
     /// Current sequence length (number of positions stored).
     fn len(&self) -> usize;
 
@@ -381,6 +397,42 @@ impl CachedKv for TurboQuantKVCache {
         TurboQuantKVCache::get_range(self, layer, start, end)
     }
 
+    fn copy_range_into(
+        &self,
+        layer: usize,
+        start: usize,
+        end: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+    ) {
+        let kv_dim = self.kv_dim;
+        let range_len = end.saturating_sub(start);
+        assert!(k.len() >= range_len * kv_dim);
+        assert!(v.len() >= range_len * kv_dim);
+        let group_size = self.group_size;
+        for (i, pos) in (start..end).enumerate() {
+            if pos >= self.k_cache[layer].len() {
+                continue;
+            }
+            let k_codes =
+                crate::inference::turboquant_kv::unpack_3bit(&self.k_cache[layer][pos], kv_dim);
+            let v_codes =
+                crate::inference::turboquant_kv::unpack_3bit(&self.v_cache[layer][pos], kv_dim);
+            dequantize_into(
+                &k_codes,
+                &self.k_scales[layer][pos],
+                group_size,
+                &mut k[i * kv_dim..(i + 1) * kv_dim],
+            );
+            dequantize_into(
+                &v_codes,
+                &self.v_scales[layer][pos],
+                group_size,
+                &mut v[i * kv_dim..(i + 1) * kv_dim],
+            );
+        }
+    }
+
     fn len(&self) -> usize {
         self.current_len
     }
@@ -428,6 +480,17 @@ impl CachedKv for RecurrentKVCache {
         self.get_recent(layer, start, end)
     }
 
+    fn copy_range_into(
+        &self,
+        layer: usize,
+        start: usize,
+        end: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+    ) {
+        self.recent_kv.copy_range_into(layer, start, end, k, v)
+    }
+
     fn len(&self) -> usize {
         self.recent_len()
     }
@@ -446,6 +509,24 @@ impl CachedKv for RecurrentKVCache {
 
     fn memory_bytes(&self) -> usize {
         RecurrentKVCache::memory_bytes(self)
+    }
+}
+
+/// Dequantise one layer-position's codes into `dst` without allocating.
+fn dequantize_into(codes: &[u8], scales: &[[f32; 2]], group_size: usize, dst: &mut [f32]) {
+    let num_groups = scales.len();
+    for g in 0..num_groups {
+        let start = g * group_size;
+        let end = (start + group_size).min(dst.len());
+        let [min_val, max_val] = scales[g];
+        let step = if max_val == min_val {
+            0.0
+        } else {
+            (max_val - min_val) / 7.0
+        };
+        for (i, &code) in codes[start..end].iter().enumerate() {
+            dst[start + i] = min_val + code as f32 * step;
+        }
     }
 }
 
@@ -475,6 +556,12 @@ mod tests {
         let (k, v) = cache.get_range(1, 1, 2);
         assert_eq!(k.len(), 4);
         assert_eq!(v.len(), 4);
+        let (all_k, all_v) = cache.get_range(0, 0, 2);
+        let mut kc = vec![0.0f32; 8];
+        let mut vc = vec![0.0f32; 8];
+        cache.copy_range_into(0, 0, 2, &mut kc, &mut vc);
+        assert_eq!(kc, all_k);
+        assert_eq!(vc, all_v);
         if let Some(slice) = cache.keys(0) {
             assert!(slice.len() >= 8);
         }
