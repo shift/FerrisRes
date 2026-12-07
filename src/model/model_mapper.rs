@@ -3438,15 +3438,32 @@ pub struct DenseKvCache {
     capacity: usize,
     /// Number of positions currently stored.
     pub len: usize,
+    /// Per-layer row count. Layers are appended independently, so a layer that
+    /// is one token ahead of the others must not move the write cursor.
+    layer_len: Vec<usize>,
 }
 
 impl DenseKvCache {
+    /// Allocate `num_layers` equal-width layers of `capacity` positions.
+    pub fn new(num_layers: usize, kv_dim: usize, capacity: usize) -> Self {
+        Self {
+            k: vec![vec![0.0f32; capacity * kv_dim]; num_layers],
+            v: vec![vec![0.0f32; capacity * kv_dim]; num_layers],
+            capacity,
+            len: 0,
+            layer_len: vec![0; num_layers],
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     pub fn clear(&mut self) {
         self.len = 0;
+        for n in &mut self.layer_len {
+            *n = 0;
+        }
     }
 
     /// Per-layer K buffers, laid out `[capacity × kv_dim]`.
@@ -3464,12 +3481,78 @@ impl DenseKvCache {
     pub fn from_layer_kv(k: Vec<Vec<f32>>, v: Vec<Vec<f32>>, capacity: usize, len: usize) -> Self {
         debug_assert_eq!(k.len(), v.len());
         debug_assert!(len <= capacity);
+        let layers = k.len();
         Self {
             k,
             v,
             capacity,
             len,
+            layer_len: vec![len; layers],
         }
+    }
+}
+
+impl crate::inference::cached_kv::CachedKv for DenseKvCache {
+    fn append(&mut self, layer: usize, k: &[f32], v: &[f32]) {
+        let kv_dim = self.k[layer].len() / self.capacity.max(1);
+        assert_eq!(k.len(), v.len(), "K/V append length mismatch");
+        assert_eq!(k.len() % kv_dim.max(1), 0, "append is not a whole position");
+        let start = self.layer_len[layer];
+        let n = k.len() / kv_dim.max(1);
+        assert!(
+            start + n <= self.capacity,
+            "KV cache overflow: {} > {}",
+            start + n,
+            self.capacity
+        );
+        self.k[layer][start * kv_dim..(start + n) * kv_dim].copy_from_slice(k);
+        self.v[layer][start * kv_dim..(start + n) * kv_dim].copy_from_slice(v);
+        self.layer_len[layer] = start + n;
+        if layer == 0 {
+            self.len = self.layer_len[0];
+        }
+    }
+
+    fn keys(&self, layer: usize) -> Option<&[f32]> {
+        Some(&self.k[layer])
+    }
+
+    fn values(&self, layer: usize) -> Option<&[f32]> {
+        Some(&self.v[layer])
+    }
+
+    fn get_range(&self, layer: usize, start: usize, end: usize) -> (Vec<f32>, Vec<f32>) {
+        let kv_dim = self.k[layer].len() / self.capacity.max(1);
+        let end = end.min(self.layer_len[layer]).min(self.capacity);
+        let start = start.min(end);
+        (
+            self.k[layer][start * kv_dim..end * kv_dim].to_vec(),
+            self.v[layer][start * kv_dim..end * kv_dim].to_vec(),
+        )
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn kv_dim(&self, layer: usize) -> usize {
+        self.k[layer].len() / self.capacity.max(1)
+    }
+
+    fn reset(&mut self) {
+        self.clear();
+    }
+
+    fn memory_bytes(&self) -> usize {
+        // Report occupied positions, not the preallocated capacity, so the
+        // scorecard's KV bytes/token is comparable across backends.
+        (0..self.k.len())
+            .map(|layer| self.layer_len[layer] * self.kv_dim(layer) * 4 * 2)
+            .sum()
     }
 }
 
@@ -3520,20 +3603,51 @@ impl ModelTeacher {
     /// Allocate a KV cache sized for `capacity` positions.
     pub fn new_kv_cache(&self, capacity: usize) -> DenseKvCache {
         let kv_dims: Vec<usize> = self.model.layers.iter().map(|l| l.attn.kv_dim).collect();
-        let k = kv_dims
+        let k: Vec<Vec<f32>> = kv_dims
             .iter()
             .map(|&d| vec![0.0f32; capacity * d])
             .collect();
-        let v = kv_dims
+        let v: Vec<Vec<f32>> = kv_dims
             .iter()
             .map(|&d| vec![0.0f32; capacity * d])
             .collect();
         DenseKvCache {
+            layer_len: vec![0; k.len()],
             k,
             v,
             capacity,
             len: 0,
         }
+    }
+
+    /// Allocate the selected KV backend for `capacity` positions.
+    ///
+    /// `dense` keeps the reference layout. Every other candidate must have a
+    /// uniform `kv_dim` across layers; a model that does not is refused rather
+    /// than silently truncating. Candidates that cannot store exact causal K/V
+    /// return an error from
+    /// [`crate::inference::cached_kv::build_uniform`].
+    pub fn new_kv_cache_backend(
+        &self,
+        kind: crate::inference::cached_kv::KvCacheKind,
+        capacity: usize,
+    ) -> Result<Box<dyn crate::inference::cached_kv::CachedKv>, anyhow::Error> {
+        use crate::inference::cached_kv::{build_uniform, KvCacheKind};
+        if kind == KvCacheKind::Dense {
+            return Ok(Box::new(self.new_kv_cache(capacity)));
+        }
+        let dims: Vec<usize> = self.model.layers.iter().map(|l| l.attn.kv_dim).collect();
+        let Some(&kv_dim) = dims.first() else {
+            anyhow::bail!("model has no layers; cannot size a KV cache");
+        };
+        if dims.iter().any(|&d| d != kv_dim) {
+            anyhow::bail!(
+                "--kv-cache {} needs one kv_dim across layers; this model has {:?}",
+                kind.as_str(),
+                dims
+            );
+        }
+        build_uniform(kind, dims.len(), kv_dim, capacity).map_err(|e| anyhow::anyhow!("{}", e))
     }
 
     /// Incremental forward: append `token_ids` to `cache` and return logits for
@@ -3542,7 +3656,11 @@ impl ModelTeacher {
     /// On the first call this is the prefill; later calls pass a single token
     /// and only compute one position, so attention is O(cache_len) instead of
     /// recomputing the whole prefix.
-    pub fn forward_cached(&self, token_ids: &[u32], cache: &mut DenseKvCache) -> Vec<f32> {
+    pub fn forward_cached(
+        &self,
+        token_ids: &[u32],
+        cache: &mut dyn crate::inference::cached_kv::CachedKv,
+    ) -> Vec<f32> {
         if token_ids.is_empty() {
             return Vec::new();
         }
@@ -3566,7 +3684,7 @@ impl ModelTeacher {
     fn run_llama_tokens(
         &self,
         token_ids: &[u32],
-        cache: &mut DenseKvCache,
+        cache: &mut dyn crate::inference::cached_kv::CachedKv,
         collect_states: bool,
         all_logits: bool,
     ) -> ForwardResult {
@@ -3576,16 +3694,16 @@ impl ModelTeacher {
         let n_kv = config.num_kv_heads;
         let vs = config.vocab_size;
         let n_new = token_ids.len();
-        let start = cache.len;
+        let start = cache.len();
         let end = start + n_new;
         let qw = self.model.quant_weights.as_ref();
         let mut layer_states: Vec<Vec<f32>> = Vec::new();
 
         assert!(
-            end <= cache.capacity,
+            end <= cache.capacity(),
             "KV cache overflow: {} > {}",
             end,
-            cache.capacity
+            cache.capacity()
         );
 
         // Embedding for the new tokens only (no scale on the LLaMA path).
@@ -3680,12 +3798,24 @@ impl ModelTeacher {
                 config.rope_interleaved,
             );
 
-            // Append the new K/V to the cache.
-            cache.k[layer_idx][start * layer_kv_dim..end * layer_kv_dim].copy_from_slice(&k);
-            cache.v[layer_idx][start * layer_kv_dim..end * layer_kv_dim].copy_from_slice(&v);
-
-            let kv_k = &cache.k[layer_idx];
-            let kv_v = &cache.v[layer_idx];
+            // Append the new K/V to the cache, then prefer a zero-copy view.
+            // Compressed backends dequantise the prefix through `get_range`.
+            cache.append(layer_idx, &k, &v);
+            let fallback = if cache.keys(layer_idx).is_none() || cache.values(layer_idx).is_none() {
+                let mut kb = vec![0.0f32; end * layer_kv_dim];
+                let mut vb = vec![0.0f32; end * layer_kv_dim];
+                cache.copy_range_into(layer_idx, 0, end, &mut kb, &mut vb);
+                Some((kb, vb))
+            } else {
+                None
+            };
+            let (kv_k, kv_v): (&[f32], &[f32]) = match &fallback {
+                Some((k, v)) => (k.as_slice(), v.as_slice()),
+                None => (
+                    cache.keys(layer_idx).expect("checked above"),
+                    cache.values(layer_idx).expect("checked above"),
+                ),
+            };
             let heads_per_kv = nh / n_kv;
             let scale = config.attn_scale;
             let mut attn_out = vec![0.0f32; n_new * layer_q_dim];
@@ -3827,8 +3957,6 @@ impl ModelTeacher {
                 layer_states.push(hidden.clone());
             }
         }
-
-        cache.len = end;
 
         let mut logits = if all_logits {
             let normed = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
@@ -10242,6 +10370,77 @@ mod tests {
             );
             assert!(got[d].is_finite());
         }
+    }
+    /// Dense must stay bit-identical after the `CachedKv` refactor, `basic`
+    /// must match dense bit-for-bit, and `turboquant` must stay finite and
+    /// within a documented bound on a tiny deterministic model.
+    #[test]
+    fn test_cached_kv_dense_basic_turboquant() {
+        use crate::inference::cached_kv::{CachedKv, KvCacheKind};
+
+        let dir = std::env::temp_dir().join("ferrisres_cached_kv_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_llama_cached_kv.safetensors");
+        let config = tiny_llama_config();
+        let tensors = build_tiny_model_tensors(&config);
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+            .collect();
+        write_synthetic_safetensors(&path, &flat).unwrap();
+
+        let teacher = ModelTeacher::new(load_model(&path, config.clone()).unwrap());
+        assert!(teacher.supports_kv_cache());
+        let prompt = [1u32, 2, 3, 4, 5];
+
+        // Dense one-shot prefill.
+        let mut dense = teacher.new_kv_cache(32);
+        let dense_logits = teacher.forward_cached(&prompt, &mut dense);
+
+        // Dense incremental prefill must produce the same final logits.
+        let mut dense_split = teacher.new_kv_cache(32);
+        let _ = teacher.forward_cached(&prompt[..2], &mut dense_split);
+        let split_logits = teacher.forward_cached(&prompt[2..], &mut dense_split);
+        assert_eq!(
+            dense_logits, split_logits,
+            "dense prefill vs incremental decode diverged"
+        );
+        assert_eq!(dense.len(), prompt.len());
+
+        // Basic is exact.
+        let mut basic = teacher
+            .new_kv_cache_backend(KvCacheKind::Basic, 32)
+            .expect("basic");
+        let basic_logits = teacher.forward_cached(&prompt, basic.as_mut());
+        assert_eq!(dense_logits, basic_logits, "basic must match dense exactly");
+
+        // TurboQuant is lossy but finite and bounded.
+        let mut turbo = teacher
+            .new_kv_cache_backend(KvCacheKind::Turboquant, 32)
+            .expect("turboquant");
+        let turbo_logits = teacher.forward_cached(&prompt, turbo.as_mut());
+        assert!(turbo_logits.iter().all(|v| v.is_finite()));
+        let max_diff = dense_logits
+            .iter()
+            .zip(turbo_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // Tiny random model, greedy next-token only needs ordering to survive.
+        assert!(
+            max_diff < 1.0,
+            "turboquant diverged beyond the documented 1.0 bound: {max_diff}"
+        );
+
+        // Every constructible backend reports a position-indexed dim.
+        for backend in [&dense as &dyn CachedKv, basic.as_ref(), turbo.as_ref()] {
+            assert_eq!(
+                backend.kv_dim(0),
+                config.num_kv_heads * (config.hidden_dim / config.num_heads)
+            );
+            assert!(backend.memory_bytes() > 0);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Serialise one adapter in the `.lora.bin` layout used by

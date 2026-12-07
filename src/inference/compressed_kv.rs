@@ -67,6 +67,16 @@ impl BasicKVCache {
             seq_len: 0,
         }
     }
+
+    /// Zero-copy K slice for one layer.
+    pub fn layer_keys(&self, layer: usize) -> &[f32] {
+        &self.keys[layer]
+    }
+
+    /// Zero-copy V slice for one layer.
+    pub fn layer_values(&self, layer: usize) -> &[f32] {
+        &self.values[layer]
+    }
 }
 
 impl KVCacheBackend for BasicKVCache {

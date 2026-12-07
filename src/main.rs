@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp};
+use ferrisres::inference::{CachedKv, EngineConfig, EnginePreset, KvCacheKind, KvCacheStatus};
 use ferrisres::model::model_mapper::{
     self, load_gguf_model, load_mmap_model, DistillationCheckpoint, ModelConfig, ModelTeacher,
 };
@@ -391,6 +392,15 @@ enum Commands {
         /// In-memory budget for the prefix KV cache, in bytes. Entries beyond it are evicted LRU.
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         cache_budget_bytes: usize,
+        /// KV-cache backend: dense (exact reference), basic (exact), turboquant
+        /// (3-bit lossy), recurrent (recent-window lossy), or a candidate that
+        /// cannot back exact decode (hull, two_phase, paged) and fails loudly.
+        #[arg(long, value_enum)]
+        kv_cache: Option<KvCacheKind>,
+        /// Engine preset: auto (exact default), agentic, speed, memory. An
+        /// explicit --kv-cache always wins; auto never selects a lossy backend.
+        #[arg(long, value_enum, default_value = "auto")]
+        engine: EnginePreset,
         /// Load as FerrisRes student model (Block AttnRes + MoE with ternary weights).
         /// Converts Gemma 4 weights to student architecture on load.
         #[arg(long)]
@@ -455,6 +465,13 @@ enum Commands {
         /// Emit the report as JSON.
         #[arg(long)]
         json: bool,
+        /// KV-cache backend for the teacher-forced forward (dense is the
+        /// reference; lossy candidates are reported, never silently selected).
+        #[arg(long, value_enum)]
+        kv_cache: Option<KvCacheKind>,
+        /// Engine preset; an explicit --kv-cache wins.
+        #[arg(long, value_enum, default_value = "auto")]
+        engine: EnginePreset,
     },
 
     /// GPU microbenchmark: matmul, RMSNorm, softmax and elementwise kernels.
@@ -624,6 +641,13 @@ enum Commands {
         /// beyond it are evicted LRU; disk entries are kept.
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         cache_budget_bytes: usize,
+        /// KV-cache backend: dense, basic, turboquant, recurrent, hull,
+        /// two_phase or paged. See `infer --help` for the exact/lossy split.
+        #[arg(long, value_enum)]
+        kv_cache: Option<KvCacheKind>,
+        /// Engine preset; an explicit --kv-cache always wins.
+        #[arg(long, value_enum, default_value = "auto")]
+        engine: EnginePreset,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -827,6 +851,8 @@ async fn main() -> anyhow::Result<()> {
             kv_path,
             prefix_cache,
             cache_budget_bytes,
+            kv_cache,
+            engine,
             student,
             moe_experts,
             lora_path,
@@ -868,6 +894,8 @@ async fn main() -> anyhow::Result<()> {
                 kv_path,
                 prefix_cache,
                 cache_budget_bytes,
+                kv_cache,
+                engine,
                 student,
                 moe_experts,
                 lora_path,
@@ -888,6 +916,8 @@ async fn main() -> anyhow::Result<()> {
             probes,
             min_improvement,
             json,
+            kv_cache,
+            engine,
         } => {
             cmd_trial(
                 model_path,
@@ -899,6 +929,8 @@ async fn main() -> anyhow::Result<()> {
                 probes,
                 min_improvement,
                 json,
+                kv_cache,
+                engine,
             )
             .await
         }
@@ -973,6 +1005,8 @@ async fn main() -> anyhow::Result<()> {
             api_key,
             prefix_cache,
             cache_budget_bytes,
+            kv_cache,
+            engine,
         } => {
             cmd_serve(
                 model_path,
@@ -990,6 +1024,8 @@ async fn main() -> anyhow::Result<()> {
                 api_key,
                 prefix_cache,
                 cache_budget_bytes,
+                kv_cache,
+                engine,
             )
             .await
         }
@@ -1667,6 +1703,41 @@ impl SamplingArgs {
     }
 }
 
+/// Resolve `--engine` / `--kv-cache`, fail loudly on candidates that cannot
+/// back exact decode, and warn when a lossy backend is selected explicitly.
+fn resolve_engine(
+    preset: EnginePreset,
+    explicit: Option<KvCacheKind>,
+) -> anyhow::Result<EngineConfig> {
+    let cfg = EngineConfig::resolve(preset, explicit);
+    match cfg.kv_cache.status() {
+        KvCacheStatus::Unsupported(reason) => {
+            anyhow::bail!(
+                "--kv-cache {} is unsupported for exact decode: {}",
+                cfg.kv_cache.as_str(),
+                reason
+            );
+        }
+        KvCacheStatus::Approximate(reason) => {
+            warn!(
+                event = "kv_cache_lossy",
+                backend = cfg.kv_cache.as_str(),
+                reason,
+                "Selected a lossy KV-cache backend; outputs may diverge from dense"
+            );
+        }
+        KvCacheStatus::Exact => {}
+    }
+    info!(
+        event = "engine_resolved",
+        preset = preset.as_str(),
+        kv_cache = cfg.kv_cache.as_str(),
+        explicit = cfg.kv_cache_from_flag,
+        "Resolved engine configuration"
+    );
+    Ok(cfg)
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -1692,6 +1763,8 @@ async fn cmd_infer(
     kv_path: Option<String>,
     prefix_cache: Option<String>,
     cache_budget_bytes: usize,
+    kv_cache: Option<KvCacheKind>,
+    engine: EnginePreset,
     student: bool,
     moe_experts: usize,
     lora_path: Option<String>,
@@ -1704,6 +1777,8 @@ async fn cmd_infer(
         event = "initializing_inference_pipeline",
         "Initializing inference pipeline"
     );
+
+    let engine_cfg = resolve_engine(engine, kv_cache)?;
 
     // Initialize Armor if enabled
     let mut armor_layer = if armor {
@@ -1917,6 +1992,14 @@ async fn cmd_infer(
                 path = %model_path.display(),
                 "Loading FerrisRes-native checkpoint"
             );
+            if engine_cfg.kv_cache != KvCacheKind::Dense {
+                warn!(
+                    event = "kv_cache_unused",
+                    backend = engine_cfg.kv_cache.as_str(),
+                    "The native checkpoint path owns its own KV cache; --kv-cache applies to \
+                     the dense-LLaMA teacher path only"
+                );
+            }
             let prefix = prefix.to_string_lossy();
             let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
                 kv_sharing.into();
@@ -2127,6 +2210,14 @@ async fn cmd_infer(
                 event = "student_inference_path",
                 "Converting to FerrisRes student model (ternary Block AttnRes)"
             );
+            if engine_cfg.kv_cache != KvCacheKind::Dense {
+                warn!(
+                    event = "kv_cache_unused",
+                    backend = engine_cfg.kv_cache.as_str(),
+                    "The student path uses student_kv_cache::ModelKVCache; --kv-cache applies to \
+                     the dense-LLaMA teacher path only"
+                );
+            }
 
             let mut student_model =
                 ferrisres::model::cpu_block_attn_res::mapped_model_to_block_attnres(&loaded_model);
@@ -2348,6 +2439,10 @@ async fn cmd_infer(
         // Prefix reuse on the dense-LLaMA GGUF path. Only this stack has the
         // incremental `forward_cached`; sandwich/PLE/shared-KV/MoE keep the
         // full-recompute path and the old warning.
+        if prefix_cache.is_some() {
+            ferrisres::inference::ensure_prefix_supported(engine_cfg.kv_cache)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+        }
         let mut prefix_session = if prefix_cache.is_some() {
             if teacher.supports_kv_cache() {
                 let mut artifacts: Vec<std::path::PathBuf> = vec![model_path.to_path_buf()];
@@ -2398,7 +2493,8 @@ async fn cmd_infer(
             tool_system,
             canonical_tool_defs.as_deref(),
             &*encode_text,
-        );
+            engine_cfg.kv_cache,
+        )?;
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
         let output_text = decoder(&gen_tokens);
@@ -4660,7 +4756,10 @@ async fn cmd_serve(
     api_key: Option<String>,
     prefix_cache: Option<String>,
     cache_budget_bytes: usize,
+    kv_cache: Option<KvCacheKind>,
+    engine: EnginePreset,
 ) -> anyhow::Result<()> {
+    let engine_cfg = resolve_engine(engine, kv_cache)?;
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
 
@@ -4775,6 +4874,10 @@ async fn cmd_serve(
     // Open the GGUF teacher prefix session now, while the artefact paths are
     // still known. The session moves into the handler, which already serialises
     // generation behind its mutex, so no extra locking is needed.
+    if prefix_cache.is_some() {
+        ferrisres::inference::ensure_prefix_supported(engine_cfg.kv_cache)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+    }
     let prefix_cache_session = if let Some(ref dir) = prefix_cache {
         match loaded_model.as_ref() {
             Some(model) if model.supports_kv_cache() => {
@@ -4857,6 +4960,7 @@ async fn cmd_serve(
         stop_token_sequences,
         chat_template,
         prefix_cache: prefix_cache_session,
+        kv_cache_kind: engine_cfg.kv_cache,
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -4898,6 +5002,8 @@ struct FerrisResApiHandler {
     /// Opt-in GGUF teacher prefix KV cache. The server already serialises
     /// generation behind this handler's mutex, so the session lives here.
     prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
+    /// KV backend resolved from `--engine` / `--kv-cache` at startup.
+    kv_cache_kind: KvCacheKind,
 }
 
 impl FerrisResApiHandler {
@@ -4968,8 +5074,10 @@ impl FerrisResApiHandler {
             None,
             None,
             &encode_text,
+            self.kv_cache_kind,
             &mut on_token,
-        );
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
         let text = self.tokenizer.decode(&gen_tokens);
         // Special tokens are skipped by `decode`, but the tool-call delimiters
         // are specials, so parse the raw decode instead.
@@ -5198,11 +5306,12 @@ fn generate_cpu(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
-    mut prefix_cache: Option<&mut ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
+    prefix_cache: Option<&mut ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
     tool_system: Option<&str>,
     tool_defs: Option<&[serde_json::Value]>,
     encode_text: &dyn Fn(&str) -> Vec<u32>,
-) -> Vec<u32> {
+    kv_cache_kind: KvCacheKind,
+) -> anyhow::Result<Vec<u32>> {
     generate_cpu_streaming(
         model,
         prompt_tokens,
@@ -5214,8 +5323,44 @@ fn generate_cpu(
         tool_system,
         tool_defs,
         encode_text,
+        kv_cache_kind,
         &mut |_| {},
     )
+}
+
+/// Materialise any backend into the exact f32 `DenseKvCache` shape the prefix
+/// snapshot store writes.
+fn backend_to_dense(
+    model: &ModelTeacher,
+    cache: &dyn ferrisres::inference::CachedKv,
+) -> ferrisres::model::model_mapper::DenseKvCache {
+    let len = cache.len();
+    let mut dense = model.new_kv_cache(len.max(1));
+    for layer in 0..model.model().layers.len() {
+        let (k, v) = cache.get_range(layer, 0, len);
+        dense.append(layer, &k, &v);
+    }
+    dense
+}
+
+/// Copy a dense cache (for example a prefix snapshot restored by the dense
+/// prefix store) into the selected backend, preserving f32 values on exact
+/// backends and quantising once on lossy ones.
+fn dense_to_backend(
+    model: &ModelTeacher,
+    dense: ferrisres::model::model_mapper::DenseKvCache,
+    kind: KvCacheKind,
+) -> anyhow::Result<Box<dyn ferrisres::inference::CachedKv>> {
+    if kind == KvCacheKind::Dense {
+        return Ok(Box::new(dense));
+    }
+    let len = dense.len();
+    let mut out = model.new_kv_cache_backend(kind, dense.capacity())?;
+    for layer in 0..model.model().layers.len() {
+        let (k, v) = dense.get_range(layer, 0, len);
+        out.append(layer, &k, &v);
+    }
+    Ok(out)
 }
 
 /// The KV-cached CPU decode loop with a per-accepted-token callback.
@@ -5234,8 +5379,9 @@ fn generate_cpu_streaming(
     tool_system: Option<&str>,
     tool_defs: Option<&[serde_json::Value]>,
     encode_text: &dyn Fn(&str) -> Vec<u32>,
+    kv_cache_kind: KvCacheKind,
     on_token: &mut dyn FnMut(&[u32]),
-) -> Vec<u32> {
+) -> anyhow::Result<Vec<u32>> {
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
     processor.record_prompt(prompt_tokens);
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
@@ -5247,8 +5393,8 @@ fn generate_cpu_streaming(
     // The opt-in prefix session replaces the full prefill with a cached prefix
     // plus a suffix-only run, but only on this same supported stack.
     let kv_capacity = prompt_len + max_new_tokens + 16;
-    let mut kv_cache = if model.supports_kv_cache() {
-        Some(model.new_kv_cache(kv_capacity))
+    let mut kv_cache: Option<Box<dyn CachedKv>> = if model.supports_kv_cache() {
+        Some(model.new_kv_cache_backend(kv_cache_kind, kv_capacity)?)
     } else {
         None
     };
@@ -5286,18 +5432,18 @@ fn generate_cpu_streaming(
                         out.tool_prefix_hit_len,
                         out.tool_prefix_hit_tools,
                     );
-                    *cache = out.cache;
+                    *cache = dense_to_backend(model, out.cache, kv_cache_kind)?;
                     next_input = Vec::new();
                     prefill_secs = gen_start.elapsed().as_secs_f64();
                     out.logits
                 } else {
-                    let out = model.forward_cached(&next_input, cache);
+                    let out = model.forward_cached(&next_input, cache.as_mut());
                     next_input = Vec::new();
                     prefill_secs = gen_start.elapsed().as_secs_f64();
                     out
                 }
             } else {
-                let out = model.forward_cached(&next_input, cache);
+                let out = model.forward_cached(&next_input, cache.as_mut());
                 next_input = Vec::new();
                 out
             }
@@ -5395,11 +5541,13 @@ fn generate_cpu_streaming(
     // The last sampled token is not fed back when generation stops, so the
     // cache can be one row shorter than `all_tokens`.
     if let (Some(session), Some(cache)) = (prefix_cache.as_deref_mut(), kv_cache.as_ref()) {
-        if cache.len <= all_tokens.len() {
-            match session.persist(model, &all_tokens[..cache.len], cache) {
+        let cache_len = cache.len();
+        if cache_len <= all_tokens.len() {
+            let dense = backend_to_dense(model, cache.as_ref());
+            match session.persist(model, &all_tokens[..cache_len], &dense) {
                 Ok(()) => info!(
                     event = "prefix_cache_persisted",
-                    tokens = cache.len,
+                    tokens = cache_len,
                     "Persisted the extended KV prefix"
                 ),
                 Err(err) => warn!(
@@ -5430,7 +5578,7 @@ fn generate_cpu_streaming(
         generated = all_tokens.len() - prompt_len,
         "Generation complete"
     );
-    all_tokens[prompt_len..].to_vec()
+    Ok(all_tokens[prompt_len..].to_vec())
 }
 
 /// Resolve the effective looped depth for `infer`.
@@ -5856,8 +6004,24 @@ async fn cmd_trial(
     probes_path: String,
     min_improvement: f32,
     json: bool,
+    kv_cache: Option<KvCacheKind>,
+    engine: EnginePreset,
 ) -> anyhow::Result<()> {
     use ferrisres::inference::trial::{ProbeSet, RealTrialEvaluator, TrialEvaluator};
+
+    // Resolve and validate the selection so `trial` accepts the same runtime
+    // axes as `infer`/`serve`. The teacher-forced evaluator currently scores
+    // through the dense forward; a non-dense selection is reported, not
+    // silently applied.
+    let engine_cfg = resolve_engine(engine, kv_cache)?;
+    if engine_cfg.kv_cache != KvCacheKind::Dense {
+        warn!(
+            event = "kv_cache_unused",
+            backend = engine_cfg.kv_cache.as_str(),
+            "trial scores through the dense forward; the KV selection is accepted for CLI \
+             parity but does not change the measured logits"
+        );
+    }
 
     let config = if let Some(ref cp) = config_path {
         ModelConfig::from_config_file(std::path::Path::new(cp))
@@ -6198,4 +6362,84 @@ fn truncate_grad(d_hidden: &[f32], seq: usize, out_dim: usize, hd: usize) -> Vec
         }
     }
     out
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn infer_args(extra: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "ferrisres".to_string(),
+            "infer".to_string(),
+            "--model-path".to_string(),
+            "model.gguf".to_string(),
+            "--prompt".to_string(),
+            "hi".to_string(),
+        ];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
+    }
+
+    #[test]
+    fn parses_kv_cache_and_engine_flags() {
+        let cli = Cli::try_parse_from(infer_args(&[
+            "--kv-cache",
+            "turboquant",
+            "--engine",
+            "memory",
+        ]))
+        .expect("parse");
+        match cli.command {
+            Commands::Infer {
+                kv_cache, engine, ..
+            } => {
+                assert_eq!(kv_cache, Some(KvCacheKind::Turboquant));
+                assert_eq!(engine, EnginePreset::Memory);
+            }
+            _ => panic!("expected infer"),
+        }
+    }
+
+    #[test]
+    fn parses_every_kv_cache_value_including_two_phase() {
+        for value in [
+            "dense",
+            "basic",
+            "turboquant",
+            "recurrent",
+            "hull",
+            "two_phase",
+            "paged",
+        ] {
+            let cli = Cli::try_parse_from(infer_args(&["--kv-cache", value]))
+                .unwrap_or_else(|e| panic!("{value}: {e}"));
+            match cli.command {
+                Commands::Infer { kv_cache, .. } => {
+                    assert_eq!(kv_cache.unwrap().as_str(), value)
+                }
+                _ => panic!("expected infer"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_kv_cache() {
+        assert!(Cli::try_parse_from(infer_args(&["--kv-cache", "magic"])).is_err());
+    }
+
+    #[test]
+    fn auto_and_presets_never_select_lossy_unless_memory() {
+        let auto = EngineConfig::resolve(EnginePreset::Auto, None);
+        assert_eq!(auto.kv_cache, KvCacheKind::Dense);
+        let agentic = EngineConfig::resolve(EnginePreset::Agentic, None);
+        assert_eq!(agentic.kv_cache, KvCacheKind::Dense);
+        let speed = EngineConfig::resolve(EnginePreset::Speed, None);
+        assert_eq!(speed.kv_cache, KvCacheKind::Dense);
+        let memory = EngineConfig::resolve(EnginePreset::Memory, None);
+        assert_eq!(memory.kv_cache, KvCacheKind::Turboquant);
+        let explicit = EngineConfig::resolve(EnginePreset::Auto, Some(KvCacheKind::Basic));
+        assert_eq!(explicit.kv_cache, KvCacheKind::Basic);
+        assert!(explicit.kv_cache_from_flag);
+    }
 }
