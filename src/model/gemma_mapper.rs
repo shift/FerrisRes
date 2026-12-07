@@ -1050,8 +1050,8 @@ impl Gemma4Config {
             rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
             layer_types: vec![],
             global_head_dim: 256,
-            rope_theta_sliding: 10000.0,
-            rope_theta_full: 1000000.0,
+            rope_theta_sliding: 500000.0,
+            rope_theta_full: 500000.0,
             partial_rotary_factor_full: 0.25,
             num_kv_shared_layers: 0,
         }
@@ -1083,8 +1083,8 @@ impl Gemma4Config {
             rope_interleaved: false, // GGUF loader enables permuted/interleaved RoPE
             layer_types: vec![],
             global_head_dim: 256,
-            rope_theta_sliding: 10000.0,
-            rope_theta_full: 1000000.0,
+            rope_theta_sliding: 500000.0,
+            rope_theta_full: 500000.0,
             partial_rotary_factor_full: 0.25,
             num_kv_shared_layers: 0,
         }
@@ -7042,6 +7042,16 @@ pub fn load_gemma4_model_gguf(
         _ => {}
     }
 
+    // The GGUF carries the checkpoint's actual RoPE base (e.g. Llama 3.x is
+    // 500000, not the 10000 of Llama 2). Prefer it over preset defaults.
+    let rope_key = format!("{}.rope.freq_base", gguf.architecture());
+    if let Some(theta) = gguf.metadata_f64(&rope_key) {
+        if theta.is_finite() && theta > 0.0 {
+            config.rope_theta_sliding = theta;
+            config.rope_theta_full = theta;
+        }
+    }
+
     let force_f32 = std::env::var("FERRISRES_F32_WEIGHTS").as_deref() == Ok("1");
     if !force_f32 && quant_path_supported(&config) {
         match load_gemma4_model_gguf_quant(path, &gguf, config.clone()) {
@@ -8774,6 +8784,17 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn llama3_presets_use_llama3_rope_theta() {
+        // Llama 3.x uses a 500000 RoPE base for every layer; the old 10000
+        // preset silently truncated long-context positions.
+        for cfg in [Gemma4Config::llama3_8b(), Gemma4Config::llama3_70b()] {
+            assert_eq!(cfg.rope_theta_sliding, 500_000.0);
+            assert_eq!(cfg.rope_theta_full, 500_000.0);
+            assert_eq!(cfg.layer_rope_theta(0), 500_000.0);
+        }
     }
 }
 
