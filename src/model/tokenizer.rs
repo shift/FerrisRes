@@ -495,6 +495,16 @@ impl HfTokenizer {
         })
     }
 
+    /// Decode token IDs while keeping special/control tokens (`<tool_call>`,
+    /// `<done>`, ...). Used to parse the model's raw tool-call syntax: the
+    /// human-facing [`decode`](Self::decode) skips those tokens.
+    pub fn decode_raw(&self, ids: &[u32]) -> String {
+        self.inner.decode(ids, false).unwrap_or_else(|e| {
+            tracing::warn!(event = "tokenizer_decode_error", "Decoding failed: {}", e);
+            String::new()
+        })
+    }
+
     /// Vocabulary size.
     pub fn vocab_size(&self) -> usize {
         self.inner.get_vocab_size(false)

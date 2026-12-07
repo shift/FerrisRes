@@ -392,6 +392,29 @@ impl TrainingExample {
     }
 }
 
+/// Render a chat conversation as a *generation prompt*.
+///
+/// This is [`TrainingExample::Chat`]'s renderer minus the terminal sentinel:
+/// the agentic template normally ends a complete example with `<done>`, but a
+/// server prompt must stop after the final user/tool turn so the model can
+/// produce the next `<step>`. Use [`TrainingExample::render`] for training
+/// examples and this function for inference.
+pub fn render_chat_prompt(
+    template: ChatTemplate,
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+) -> String {
+    let mut prompt = render_chat(template, messages, tools, None);
+    if template == ChatTemplate::Agentic {
+        if let Some(stripped) = prompt.strip_suffix("<done>\n") {
+            prompt.truncate(stripped.len());
+        } else if let Some(stripped) = prompt.strip_suffix("<done>") {
+            prompt.truncate(stripped.len());
+        }
+    }
+    prompt
+}
+
 // ---------------------------------------------------------------------------
 // Options, stats, errors
 // ---------------------------------------------------------------------------

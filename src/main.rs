@@ -543,6 +543,16 @@ enum Commands {
         /// empty string to disable.
         #[arg(long, value_delimiter = ',', default_value = "<done>")]
         stop_sequences: Vec<String>,
+        /// Chat template used to render /v1/chat/completions requests:
+        /// agentic, gemma, qwen, lfm or plain.
+        /// Defaults to `qwen` (ChatML), which is correct for external models
+        /// such as MiniCPM5; use `agentic` only for models trained with the
+        /// Ferris agentic template.
+        #[arg(long, default_value = "qwen")]
+        chat_template: String,
+        /// Optional Bearer token required by /v1/* endpoints.
+        #[arg(long)]
+        api_key: Option<String>,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -852,6 +862,8 @@ async fn main() -> anyhow::Result<()> {
             cognitive,
             concepts_path,
             stop_sequences,
+            chat_template,
+            api_key,
         } => {
             cmd_serve(
                 model_path,
@@ -865,6 +877,8 @@ async fn main() -> anyhow::Result<()> {
                 cognitive,
                 concepts_path,
                 stop_sequences,
+                chat_template,
+                api_key,
             )
             .await
         }
@@ -4298,6 +4312,8 @@ async fn cmd_serve(
     cognitive: bool,
     concepts_path: Option<String>,
     stop_sequences: Vec<String>,
+    chat_template_name: String,
+    api_key: Option<String>,
 ) -> anyhow::Result<()> {
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
@@ -4339,42 +4355,56 @@ async fn cmd_serve(
         None
     };
 
-    // Build tokenizer
-    let (tokenizer, stop_token_sequences): (
-        Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>>,
-        Vec<Vec<u32>>,
-    ) = if let Some(ref tok_path) = tokenizer_path {
-        match ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(std::path::Path::new(
-            tok_path,
-        )) {
-            Ok(hf_tok) => {
-                info!(
-                    event = "tokenizer_loaded",
-                    "Loaded HfTokenizer from {}", tok_path
-                );
-                let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
-                (Arc::new(move |text: &str| hf_tok.encode(text)), stops)
+    // Build the tokenizer used for BOTH prompt encoding and output decoding.
+    // The byte-level fallback is reserved for byte-tokenizer models; a real
+    // model run with a `--tokenizer` always decodes through that HF tokenizer.
+    let (tokenizer, stop_token_sequences): (ferrisres::server::PromptTokenizer, Vec<Vec<u32>>) =
+        if let Some(ref tok_path) = tokenizer_path {
+            match HfTokenizer::from_tokenizer_json(std::path::Path::new(tok_path)) {
+                Ok(hf_tok) => {
+                    info!(
+                        event = "tokenizer_loaded",
+                        vocab_size = hf_tok.vocab_size(),
+                        "Loaded HfTokenizer from {}",
+                        tok_path
+                    );
+                    let stops = resolve_stop_sequences_hf(&hf_tok, &stop_sequences);
+                    (ferrisres::server::PromptTokenizer::hf(hf_tok), stops)
+                }
+                Err(e) => {
+                    warn!(
+                        event = "tokenizer_fallback",
+                        "Failed to load tokenizer: {}, using byte-level SimpleTokenizer", e
+                    );
+                    let tok = SimpleTokenizer::new();
+                    let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+                    (ferrisres::server::PromptTokenizer::simple(), stops)
+                }
             }
-            Err(e) => {
-                warn!(
-                    event = "tokenizer_fallback",
-                    "Failed to load tokenizer: {}, using SimpleTokenizer", e
-                );
-                let tok = SimpleTokenizer::new();
-                let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
-                (Arc::new(move |text: &str| tok.encode(text)), stops)
-            }
-        }
-    } else {
-        let tok = SimpleTokenizer::new();
-        let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
-        (Arc::new(move |text: &str| tok.encode(text)), stops)
-    };
+        } else {
+            warn!(
+                event = "tokenizer_fallback",
+                "No --tokenizer provided; using the byte-level SimpleTokenizer. \
+                 Real models need their tokenizer.json for correct prompts and output."
+            );
+            let tok = SimpleTokenizer::new();
+            let stops = resolve_stop_sequences_simple(&tok, &stop_sequences);
+            (ferrisres::server::PromptTokenizer::simple(), stops)
+        };
     info!(
         event = "stop_sequences_resolved",
         requested = stop_sequences.len(),
         resolved = stop_token_sequences.len(),
         "Resolved stop sequences to token ids"
+    );
+
+    let chat_template = chat_template_name
+        .parse::<ChatTemplate>()
+        .map_err(|e| anyhow::anyhow!("invalid --chat-template: {e}"))?;
+    info!(
+        event = "chat_template_selected",
+        template = chat_template.as_str(),
+        "Rendering chat requests with this template"
     );
 
     // Build cognitive pipeline if requested
@@ -4415,12 +4445,15 @@ async fn cmd_serve(
         loaded_model,
         _armor: armor,
         stop_token_sequences,
+        chat_template,
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
         host: host.clone(),
         port,
         model_name,
+        api_key,
+        ..Default::default()
     };
 
     let server = ferrisres::server::ApiServer::new(server_config, handler);
@@ -4432,227 +4465,282 @@ async fn cmd_serve(
     println!("Endpoints:");
     println!("  GET  /health              - Health check");
     println!("  GET  /v1/models            - List models");
-    println!("  POST /v1/chat/completions  - Chat completions");
+    println!("  POST /v1/chat/completions  - Chat completions (streaming supported)");
     println!("  POST /v1/completions       - Text completions");
+    println!("  POST /v1/embeddings        - Mean-pooled token embeddings");
 
-    server.serve()?;
+    server.serve().await?;
     Ok(())
 }
 
 /// API handler that wires the model to the server routes.
 struct FerrisResApiHandler {
     model_name: String,
-    tokenizer: Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>>,
+    /// Used for BOTH prompt encoding and output decoding.
+    tokenizer: ferrisres::server::PromptTokenizer,
     loaded_model: Option<Gemma4Teacher>,
     _armor: bool,
     /// Stop sequences resolved from `--stop-sequences` at startup.
     stop_token_sequences: Vec<Vec<u32>>,
+    /// Renderer for /v1/chat/completions.
+    chat_template: ChatTemplate,
+}
+
+impl FerrisResApiHandler {
+    fn resolve_stops(&self, request_stop: Option<&ferrisres::server::Stop>) -> Vec<Vec<u32>> {
+        match request_stop {
+            Some(stop) => self.tokenizer.resolve_stops(&stop.clone().into_vec()),
+            None => self.stop_token_sequences.clone(),
+        }
+    }
+
+    fn logit_config(
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        top_k: Option<usize>,
+        presence_penalty: Option<f32>,
+        frequency_penalty: Option<f32>,
+        repetition_penalty: Option<f32>,
+        seed: Option<u64>,
+    ) -> ferrisres::inference::LogitProcessorConfig {
+        let mut config = ferrisres::inference::LogitProcessorConfig::default();
+        config.temperature = temperature.unwrap_or(1.0);
+        if let Some(value) = top_p {
+            config.top_p = value;
+        }
+        if let Some(value) = top_k {
+            config.top_k = value;
+        }
+        if let Some(value) = presence_penalty {
+            config.presence_penalty = value;
+        }
+        if let Some(value) = frequency_penalty {
+            config.frequency_penalty = value;
+        }
+        if let Some(value) = repetition_penalty {
+            config.repetition_penalty = value;
+        }
+        config.seed = seed;
+        config
+    }
+
+    fn generate(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        config: &ferrisres::inference::LogitProcessorConfig,
+        stop_token_sequences: &[Vec<u32>],
+        mut on_token: impl FnMut(&[u32]),
+    ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
+        use ferrisres::server::ApiError;
+
+        let Some(model) = self.loaded_model.as_ref() else {
+            return Err(ApiError::service_unavailable(
+                "No model is loaded. Start the server with --model-path to use this endpoint.",
+            ));
+        };
+        let tokens = self.tokenizer.encode(prompt);
+        let eos = self.tokenizer.eos_id();
+        let gen_tokens = generate_cpu_streaming(
+            model,
+            &tokens,
+            max_tokens.max(1),
+            config,
+            eos,
+            stop_token_sequences,
+            &mut on_token,
+        );
+        let text = self.tokenizer.decode(&gen_tokens);
+        // Special tokens are skipped by `decode`, but the tool-call delimiters
+        // are specials, so parse the raw decode instead.
+        let raw_text = self.tokenizer.decode_raw(&gen_tokens);
+        let tool_calls = ferrisres::server::tool_calls_from_text(&raw_text);
+        let finish_reason = ferrisres::server::finish_reason(
+            gen_tokens.len(),
+            max_tokens.max(1),
+            !tool_calls.is_empty(),
+        )
+        .to_string();
+        Ok(ferrisres::server::GenerationOutput {
+            text,
+            tool_calls,
+            finish_reason,
+            prompt_tokens: tokens.len(),
+            completion_tokens: gen_tokens.len(),
+        })
+    }
 }
 
 impl ferrisres::server::ApiHandler for FerrisResApiHandler {
+    fn ready(&self) -> bool {
+        self.loaded_model.is_some()
+    }
+
     fn chat_completion(
         &mut self,
         req: &ferrisres::server::ChatCompletionRequest,
-    ) -> ferrisres::server::ChatCompletionResponse {
-        use ferrisres::server::*;
-
-        // Concatenate messages into a single prompt
-        let prompt: String = req
-            .messages
-            .iter()
-            .map(|m| format!("{}: {}", m.role, m.content))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let tokens = (self.tokenizer)(&prompt);
-
-        // Per-request `stop` overrides the server-wide `--stop-sequences`.
-        let request_stop_tokens: Vec<Vec<u32>> = req
-            .stop
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|stop| !stop.is_empty())
-            .map(|stop| (self.tokenizer)(stop))
-            .filter(|ids| !ids.is_empty())
-            .collect();
-        let stop_token_sequences = if req.stop.is_some() {
-            request_stop_tokens.as_slice()
-        } else {
-            self.stop_token_sequences.as_slice()
-        };
-
-        if let Some(ref model) = self.loaded_model {
-            // Real CPU inference, with the request's sampling settings.
-            let sampling = SamplingArgs {
-                top_p: req.top_p,
-                top_k: req.top_k,
-                repetition_penalty: req.repetition_penalty,
-                frequency_penalty: req.frequency_penalty,
-                presence_penalty: req.presence_penalty,
-                repetition_window: 0,
-                preset: None,
-                seed: req.seed,
-            };
-            let logit = sampling
-                .to_logit_config(req.temperature)
-                .unwrap_or_else(|_| ferrisres::inference::LogitProcessorConfig::default());
-            // The gemma teacher path only takes a temperature today; the
-            // penalties and top-k are part of the logit config and are logged
-            // so a dropped knob is visible rather than silent.
-            info!(
-                event = "chat_sampling",
-                temperature = logit.temperature,
-                top_k = logit.top_k,
-                top_p = logit.top_p,
-                repetition_penalty = logit.repetition_penalty,
-                "sampling settings for this request"
-            );
-            let gen_tokens = generate_cpu(
-                model,
-                &tokens,
-                req.max_tokens.max(1),
-                &logit,
-                None,
-                stop_token_sequences,
-            );
-            let simple_tok = SimpleTokenizer::new();
-            let generated_text = simple_tok.decode(&gen_tokens);
-
-            ChatCompletionResponse {
-                id: format!("chatcmpl-{}", chrono_hash(&prompt)),
-                object: "chat.completion".into(),
-                created: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                model: self.model_name.clone(),
-                choices: vec![Choice {
-                    index: 0,
-                    message: ChatMessage::assistant(&generated_text),
-                    finish_reason: "stop".into(),
-                }],
-                usage: Usage {
-                    prompt_tokens: tokens.len(),
-                    completion_tokens: gen_tokens.len(),
-                    total_tokens: tokens.len() + gen_tokens.len(),
-                },
-            }
-        } else {
-            // Placeholder response
-            ChatCompletionResponse {
-                id: format!("chatcmpl-{}", chrono_hash(&prompt)),
-                object: "chat.completion".into(),
-                created: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                model: self.model_name.clone(),
-                choices: vec![Choice {
-                    index: 0,
-                    message: ChatMessage::assistant(
-                        &format!("[FerrisRes] No model loaded. Received {} tokens from {} message(s). Provide --model-path to enable generation.",
-                            tokens.len(), req.messages.len())
-                    ),
-                    finish_reason: "stop".into(),
-                }],
-                usage: Usage {
-                    prompt_tokens: tokens.len(),
-                    completion_tokens: 0,
-                    total_tokens: tokens.len(),
-                },
-            }
-        }
+    ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
+        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let stops = self.resolve_stops(req.stop.as_ref());
+        let max_tokens = req
+            .max_tokens
+            .unwrap_or(ferrisres::server::DEFAULT_MAX_TOKENS);
+        let config = Self::logit_config(
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.presence_penalty,
+            req.frequency_penalty,
+            req.repetition_penalty,
+            req.seed,
+        );
+        info!(
+            event = "chat_sampling",
+            temperature = config.temperature,
+            top_k = config.top_k,
+            top_p = config.top_p,
+            repetition_penalty = config.repetition_penalty,
+            presence_penalty = config.presence_penalty,
+            frequency_penalty = config.frequency_penalty,
+            prompt_chars = prompt.len(),
+            "sampling settings for this request"
+        );
+        self.generate(&prompt, max_tokens, &config, &stops, |_| {})
     }
 
     fn completion(
         &mut self,
         req: &ferrisres::server::CompletionRequest,
-    ) -> ferrisres::server::ChatCompletionResponse {
-        use ferrisres::server::*;
+    ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
+        let stops = self.resolve_stops(req.stop.as_ref());
+        let max_tokens = req
+            .max_tokens
+            .unwrap_or(ferrisres::server::DEFAULT_MAX_TOKENS);
+        let config = Self::logit_config(
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.presence_penalty,
+            req.frequency_penalty,
+            req.repetition_penalty,
+            req.seed,
+        );
+        // A raw completion is its own prompt; do not wrap it in a chat template.
+        self.generate(&req.prompt, max_tokens, &config, &stops, |_| {})
+    }
 
-        let tokens = (self.tokenizer)(&req.prompt);
+    fn chat_completion_stream(
+        &mut self,
+        req: &ferrisres::server::ChatCompletionRequest,
+        tx: tokio::sync::mpsc::UnboundedSender<ferrisres::server::StreamEvent>,
+    ) -> Result<(), ferrisres::server::ApiError> {
+        use ferrisres::server::StreamEvent;
 
-        let request_stop_tokens: Vec<Vec<u32>> = req
-            .stop
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|stop| !stop.is_empty())
-            .map(|stop| (self.tokenizer)(stop))
-            .filter(|ids| !ids.is_empty())
-            .collect();
-        let stop_token_sequences = if req.stop.is_some() {
-            request_stop_tokens.as_slice()
-        } else {
-            self.stop_token_sequences.as_slice()
-        };
+        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let stops = self.resolve_stops(req.stop.as_ref());
+        let max_tokens = req
+            .max_tokens
+            .unwrap_or(ferrisres::server::DEFAULT_MAX_TOKENS);
+        let config = Self::logit_config(
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.presence_penalty,
+            req.frequency_penalty,
+            req.repetition_penalty,
+            req.seed,
+        );
 
-        if let Some(ref model) = self.loaded_model {
-            // Real CPU inference
-            let gen_tokens = generate_cpu(
-                model,
-                &tokens,
-                req.max_tokens,
-                &ferrisres::inference::LogitProcessorConfig {
-                    temperature: 0.7,
-                    ..Default::default()
-                },
-                None,
-                stop_token_sequences,
-            );
-            let simple_tok = SimpleTokenizer::new();
-            let generated_text = simple_tok.decode(&gen_tokens);
-
-            ChatCompletionResponse {
-                id: format!("cmpl-{}", chrono_hash(&req.prompt)),
-                object: "text_completion".into(),
-                created: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                model: self.model_name.clone(),
-                choices: vec![Choice {
-                    index: 0,
-                    message: ChatMessage::assistant(&generated_text),
-                    finish_reason: "stop".into(),
-                }],
-                usage: Usage {
-                    prompt_tokens: tokens.len(),
-                    completion_tokens: gen_tokens.len(),
-                    total_tokens: tokens.len() + gen_tokens.len(),
-                },
+        let mut decoded_so_far = String::new();
+        let mut suppress_tool_text = false;
+        let output = self.generate(&prompt, max_tokens, &config, &stops, |generated| {
+            if suppress_tool_text {
+                return;
             }
-        } else {
-            // Placeholder response
-            ChatCompletionResponse {
-                id: format!("cmpl-{}", chrono_hash(&req.prompt)),
-                object: "text_completion".into(),
-                created: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                model: self.model_name.clone(),
-                choices: vec![Choice {
-                    index: 0,
-                    message: ChatMessage::assistant(
-                        &format!("[FerrisRes] No model loaded. Received {} tokens. Provide --model-path to enable generation.", tokens.len())
-                    ),
-                    finish_reason: "stop".into(),
-                }],
-                usage: Usage {
-                    prompt_tokens: tokens.len(),
-                    completion_tokens: 0,
-                    total_tokens: tokens.len(),
-                },
+            let raw = self.tokenizer.decode_raw(generated);
+            let text = self.tokenizer.decode(generated);
+            if raw.contains("<tool_call>") || raw.contains("<|tool_call_start|>") {
+                // Do not stream raw control tokens; the tool calls are sent in
+                // their OpenAI shape at the end instead.
+                suppress_tool_text = true;
+                return;
             }
+            if text.starts_with(&decoded_so_far) && text.len() > decoded_so_far.len() {
+                let delta = text[decoded_so_far.len()..].to_string();
+                decoded_so_far = text;
+                if !delta.is_empty() {
+                    let _ = tx.send(StreamEvent::Content(delta));
+                }
+            }
+        })?;
+
+        if !output.tool_calls.is_empty() {
+            let _ = tx.send(StreamEvent::ToolCalls(output.tool_calls.clone()));
         }
+        let usage = output.usage();
+        let _ = tx.send(StreamEvent::Finish {
+            finish_reason: output.finish_reason,
+            usage,
+        });
+        Ok(())
+    }
+
+    fn embeddings(
+        &mut self,
+        inputs: &[String],
+    ) -> Result<ferrisres::server::EmbeddingOutput, ferrisres::server::ApiError> {
+        use ferrisres::server::ApiError;
+
+        let Some(model) = self.loaded_model.as_ref() else {
+            return Err(ApiError::service_unavailable("No model is loaded."));
+        };
+        let mapped = model.model();
+        let hidden = mapped.config.hidden_dim;
+        let table = &mapped.embed_tokens;
+        if hidden == 0 || table.len() < hidden {
+            return Err(ApiError::not_implemented(
+                "This model does not expose a usable token embedding matrix.",
+            ));
+        }
+
+        let mut prompt_tokens = 0usize;
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let ids = self.tokenizer.encode(input);
+            prompt_tokens += ids.len();
+            let mut sum = vec![0f32; hidden];
+            let mut count = 0usize;
+            for id in ids {
+                let offset = id as usize * hidden;
+                if offset + hidden <= table.len() {
+                    for (dst, value) in sum.iter_mut().zip(&table[offset..offset + hidden]) {
+                        *dst += *value;
+                    }
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let scale = 1.0 / count as f32;
+                for value in &mut sum {
+                    *value *= scale;
+                }
+            }
+            embeddings.push(sum);
+        }
+        Ok(ferrisres::server::EmbeddingOutput {
+            embeddings,
+            prompt_tokens,
+        })
     }
 
     fn list_models(&self) -> Vec<ferrisres::server::ModelInfo> {
         vec![ferrisres::server::ModelInfo {
             id: self.model_name.clone(),
             object: "model".into(),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
             owned_by: "ferrisres".into(),
         }]
     }
@@ -4669,6 +4757,31 @@ fn generate_cpu(
     logit: &ferrisres::inference::LogitProcessorConfig,
     eos_token_id: Option<u32>,
     stop_token_sequences: &[Vec<u32>],
+) -> Vec<u32> {
+    generate_cpu_streaming(
+        model,
+        prompt_tokens,
+        max_new_tokens,
+        logit,
+        eos_token_id,
+        stop_token_sequences,
+        &mut |_| {},
+    )
+}
+
+/// The KV-cached CPU decode loop with a per-accepted-token callback.
+///
+/// `on_token` receives the generated tokens (excluding the prompt) whenever a
+/// token survives the EOS/stop checks, so an SSE handler can decode and send a
+/// delta without waiting for the whole completion.
+fn generate_cpu_streaming(
+    model: &Gemma4Teacher,
+    prompt_tokens: &[u32],
+    max_new_tokens: usize,
+    logit: &ferrisres::inference::LogitProcessorConfig,
+    eos_token_id: Option<u32>,
+    stop_token_sequences: &[Vec<u32>],
+    on_token: &mut dyn FnMut(&[u32]),
 ) -> Vec<u32> {
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
     processor.record_prompt(prompt_tokens);
@@ -4762,6 +4875,8 @@ fn generate_cpu(
             all_tokens.truncate(all_tokens.len() - stop_len);
             break;
         }
+
+        on_token(&all_tokens[prompt_len..]);
 
         // Log the chosen token
         if step <= 5 || step % 10 == 0 {
@@ -5217,14 +5332,6 @@ fn rand_in_range(lo: f32, hi: f32) -> f32 {
 }
 
 /// Simple hash for generating unique IDs.
-fn chrono_hash(s: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    s.hash(&mut hasher);
-    format!("{:x}", hasher.finish())
-}
-
 async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {
     info!(
         event = "ferrisres_evaluation",
