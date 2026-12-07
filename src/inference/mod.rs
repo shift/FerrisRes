@@ -90,7 +90,10 @@ pub use rag::{
 };
 pub use sampling::{sample_argmax, sample_temperature, sample_top_k, sample_top_p};
 pub use token_merging::{cosine_sim, ToMeConfig, ToMeMerger, TokenSizes};
-pub use tool_search::{SelectedTool, Tool, ToolCall, ToolRegistry, ToolResult, ToolSearchConfig};
+pub use tool_search::{
+    parse_tool_call_blocks, SelectedTool, Tool, ToolCall, ToolRegistry, ToolResult,
+    ToolSearchConfig,
+};
 pub use two_phase::{GenerationState, KVCache, Sampler, TwoPhaseConfig, TwoPhaseInference};
 pub mod adaptive_blocks;
 pub mod buddy_moe;
