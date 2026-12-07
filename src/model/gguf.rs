@@ -103,11 +103,20 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            16 => Self::IQ2xxxs,
+            17 => Self::IQ2xs,
+            18 => Self::IQ3xxxs,
+            19 => Self::IQ1s,
+            20 => Self::IQ4nl,
+            21 => Self::IQ3s,
+            22 => Self::IQ2s,
+            23 => Self::IQ4xs,
             24 => Self::I8,
             25 => Self::I16,
             26 => Self::I32,
             27 => Self::I64,
             28 => Self::F64,
+            29 => Self::IQ1m,
             30 => Self::Bf16,
             _ => Self::Unknown,
         }
@@ -134,6 +143,7 @@ impl GgmlType {
             Self::Q5K => 256,
             Self::Q6K => 256,
             Self::Q8K => 256,
+            Self::IQ3xxxs => 256,
             _ => 1,
         }
     }
@@ -172,6 +182,8 @@ impl GgmlType {
             Self::Q6K => 210,
             // Q8_K: d(2) + dmin(2) + qs[256] = 292 (approximate)
             Self::Q8K => 292,
+            // IQ3_XXS: d(2) + qs[3*(QK_K/8)] = 2 + 96 = 98
+            Self::IQ3xxxs => 98,
             _ => 4,
         }
     }
@@ -191,6 +203,7 @@ impl GgmlType {
                 | Self::Q4K
                 | Self::Q5K
                 | Self::Q6K
+                | Self::IQ3xxxs
         )
     }
 
@@ -210,6 +223,15 @@ impl GgmlType {
                 | Self::Q5K
                 | Self::Q6K
                 | Self::Q8K
+                | Self::IQ2xxxs
+                | Self::IQ2xs
+                | Self::IQ3xxxs
+                | Self::IQ1s
+                | Self::IQ4nl
+                | Self::IQ3s
+                | Self::IQ2s
+                | Self::IQ4xs
+                | Self::IQ1m
         )
     }
 }
@@ -702,6 +724,122 @@ fn dequantize_q6_k(raw: &[u8], n_elements: usize) -> Vec<f32> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// IQ3_XXS lookup tables
+// ---------------------------------------------------------------------------
+//
+// Copied verbatim from llama.cpp `ggml/src/ggml-common.h` (master @
+// 5bc3f57a4c96b5dc1e3537404643a969db190c2e, fetched 2026-12-07), matching the
+// upstream block layout used by
+// `dequantize_row_iq3_xxs`. Each `u32` entry packs four 8-bit grid values; the
+// dequantiser reads them with `to_le_bytes()`.
+
+#[rustfmt::skip]
+const IQ3XXS_GRID: [u32; 256] = [
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+];
+
+#[rustfmt::skip]
+const KSIGNS_IQ2XS: [u8; 128] = [
+      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
+    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
+    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
+     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
+    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
+     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
+     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+];
+
+const KMASK_IQ2XS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Bit-accurate IQ3_XXS dequantization.
+/// Block layout (98 bytes, 256 elements), matching `block_iq3_xxs` in
+/// llama.cpp/ggml:
+///   d[2]: f16 super-block scale
+///   qs[96]: 64 low-bit grid indices followed by eight 4-byte aux words
+///           (scale in the top nibble, 28 bits of sign data)
+/// Reference: llama.cpp dequantize_row_iq3_xxs()
+fn dequantize_iq3_xxs(raw: &[u8], n_elements: usize) -> Vec<f32> {
+    const BLOCK_SIZE: usize = 256;
+    const BYTES_PER_BLOCK: usize = 98;
+    let n_blocks = n_elements / BLOCK_SIZE;
+    let mut out = vec![0.0f32; n_elements];
+
+    for b in 0..n_blocks {
+        let bs = b * BYTES_PER_BLOCK;
+        if bs + BYTES_PER_BLOCK > raw.len() {
+            break;
+        }
+
+        let d = f16_to_f32(u16::from_le_bytes([raw[bs], raw[bs + 1]]));
+        let qs_start = bs + 2;
+        let scales_and_signs = qs_start + 64;
+        let y_base = b * BLOCK_SIZE;
+
+        for ib32 in 0..8 {
+            let ss = scales_and_signs + 4 * ib32;
+            let aux32 = u32::from_le_bytes([raw[ss], raw[ss + 1], raw[ss + 2], raw[ss + 3]]);
+            let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[raw[qs_start + 8 * ib32 + 2 * l] as usize].to_le_bytes();
+                let grid2 =
+                    IQ3XXS_GRID[raw[qs_start + 8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                let y = y_base + 32 * ib32 + 8 * l;
+                for j in 0..4 {
+                    let s1 = if signs & KMASK_IQ2XS[j] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    let s2 = if signs & KMASK_IQ2XS[j + 4] != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    out[y + j] = db * grid1[j] as f32 * s1;
+                    out[y + j + 4] = db * grid2[j] as f32 * s2;
+                }
+            }
+        }
+    }
+
+    out
+}
+
 // Reuse the f16_to_f32 from safetensors.rs
 pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 1;
@@ -788,6 +926,15 @@ pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> 
         GgmlType::Q4K => Ok(dequantize_q4_k(raw, n_elements)),
         GgmlType::Q5K => Ok(dequantize_q5_k(raw, n_elements)),
         GgmlType::Q6K => Ok(dequantize_q6_k(raw, n_elements)),
+        GgmlType::IQ3xxxs => {
+            if n_elements % 256 != 0 {
+                return Err(FerrisResError::Shape(format!(
+                    "IQ3_XXS tensor: element count {} is not a multiple of 256",
+                    n_elements
+                )));
+            }
+            Ok(dequantize_iq3_xxs(raw, n_elements))
+        }
         other => Err(FerrisResError::Unsupported(format!(
             "Cannot dequantize GGML type {:?}",
             other
@@ -1195,6 +1342,8 @@ mod tests {
         assert_eq!(GgmlType::from_u32(2), GgmlType::Q4_0);
         assert_eq!(GgmlType::from_u32(8), GgmlType::Q8_0);
         assert_eq!(GgmlType::from_u32(12), GgmlType::Q4K);
+        assert_eq!(GgmlType::from_u32(18), GgmlType::IQ3xxxs);
+        assert_eq!(GgmlType::from_u32(29), GgmlType::IQ1m);
         assert_eq!(GgmlType::from_u32(255), GgmlType::Unknown);
     }
 
@@ -1203,8 +1352,17 @@ mod tests {
         assert!(GgmlType::Q4_0.is_quantized());
         assert!(GgmlType::Q8_0.is_quantized());
         assert!(GgmlType::Q4K.is_quantized());
+        assert!(GgmlType::IQ3xxxs.is_quantized());
         assert!(!GgmlType::F32.is_quantized());
         assert!(!GgmlType::F16.is_quantized());
+    }
+
+    #[test]
+    fn test_iq3_xxs_block_layout() {
+        assert_eq!(GgmlType::IQ3xxxs.block_size(), 256);
+        assert_eq!(GgmlType::IQ3xxxs.bytes_per_block(), 98);
+        assert!(GgmlType::IQ3xxxs.supports_dequant());
+        assert!(GgmlType::IQ3xxxs.is_quantized());
     }
 
     #[test]
@@ -1357,6 +1515,223 @@ mod tests {
         assert_eq!(
             name_map.get("blk.2.attn_q.weight"),
             Some(&"layers.2.q_proj.weight".to_string())
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // IQ3_XXS
+    // -----------------------------------------------------------------
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        assert!(s.len() % 2 == 0, "odd hex length");
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    /// Hand-built golden block (see `scripts/iq3_ref.py::golden_block`):
+    /// d = 0.75, qs[i] = (13*i + 5) & 0xff, aux32[i] = (i << 28) |
+    /// ((0x01234567 * (i+1)) & 0x0fffffff). Exercises every scale nibble and
+    /// all four sign groups of every aux word.
+    const GOLDEN_HEX: &str = concat!(
+        "003a05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e",
+        "8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e",
+        "2b3867452301ce8a461235d069239c158d34035bb0456aa0d356d1e5f667382b",
+        "1a79",
+    );
+
+    /// Expected output of `scripts/iq3_ref.py --golden` (independent Python
+    /// reference), rounded only for source readability.
+    #[rustfmt::skip]
+    const GOLDEN_VALUES: [f32; 256] = [
+        -11.625, -2.25, -0.75, 0.75, 0.75, -5.25, -2.25, -0.75,
+        11.625, -5.25, 3.75, -0.75, 11.625, 8.25, 6.75, 0.75,
+        -2.25, 9.75, -11.625, -0.75, 3.75, 0.75, 2.25, -2.25,
+        -0.75, 3.75, 5.25, -2.25, 0.75, 6.75, 11.625, 2.25,
+        2.25, -6.75, -6.75, -11.25, 34.875, 15.75, -11.25, 11.25,
+        -20.25, 34.875, -24.75, 11.25, -2.25, 2.25, 6.75, -15.75,
+        15.75, -15.75, 15.75, -15.75, -20.25, 2.25, 2.25, -20.25,
+        24.75, -20.25, 15.75, 20.25, -2.25, 34.875, 2.25, 24.75,
+        -18.75, 58.125, -33.75, 41.25, -33.75, -48.75, 18.75, 48.75,
+        18.75, 26.25, 3.75, 58.125, 3.75, -3.75, 41.25, -58.125,
+        -18.75, -33.75, -3.75, 3.75, 3.75, -58.125, 11.25, 3.75,
+        -11.25, -3.75, 26.25, -3.75, -58.125, 3.75, 41.25, 3.75,
+        26.25, 15.75, -5.25, -15.75, -15.75, 5.25, 26.25, -15.75,
+        -15.75, -5.25, 47.25, -15.75, 36.75, -15.75, 5.25, 26.25,
+        36.75, 68.25, -15.75, 26.25, -5.25, -15.75, 36.75, -26.25,
+        57.75, 47.25, -81.375, 26.25, 47.25, -47.25, 15.75, 36.75,
+        -6.75, -6.75, 74.25, 47.25, 47.25, 74.25, 6.75, 60.75,
+        74.25, -33.75, -74.25, 60.75, -74.25, -74.25, 20.25, 74.25,
+        -60.75, 33.75, 104.625, 74.25, 74.25, 6.75, -74.25, 87.75,
+        -33.75, 20.25, -33.75, -104.625, 6.75, -6.75, 6.75, 6.75,
+        57.75, -8.25, 24.75, -8.25, 24.75, -24.75, -41.25, 8.25,
+        90.75, 41.25, 57.75, 8.25, 74.25, 107.25, -107.25, -8.25,
+        41.25, -57.75, -8.25, -24.75, 24.75, 41.25, -41.25, 24.75,
+        74.25, -41.25, -90.75, 24.75, -24.75, -57.75, 8.25, 41.25,
+        -48.75, 9.75, 48.75, 48.75, -107.25, 68.25, -87.75, -48.75,
+        -29.25, -48.75, 9.75, -68.25, 9.75, 29.25, -48.75, 68.25,
+        -87.75, -29.25, 126.75, -68.25, -151.125, 68.25, -48.75, -87.75,
+        -9.75, -29.25, -151.125, -87.75, -48.75, -9.75, 68.25, 107.25,
+        146.25, 101.25, 11.25, -146.25, -33.75, -56.25, 174.375, -146.25,
+        123.75, -33.75, -78.75, 174.375, -78.75, 33.75, -11.25, 11.25,
+        123.75, 56.25, 33.75, -11.25, 78.75, -78.75, -56.25, -11.25,
+        101.25, 101.25, 101.25, -11.25, 78.75, 101.25, -174.375, 11.25,
+    ];
+
+    #[test]
+    fn iq3_xxs_tables_have_expected_shape() {
+        assert_eq!(IQ3XXS_GRID.len(), 256);
+        assert_eq!(KSIGNS_IQ2XS.len(), 128);
+        assert_eq!(KMASK_IQ2XS, [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(IQ3XXS_GRID[0], 0x0404_0404);
+        assert_eq!(IQ3XXS_GRID[255], 0x3e34_1c04);
+        assert_eq!(KSIGNS_IQ2XS[0], 0);
+        assert_eq!(KSIGNS_IQ2XS[127], 255);
+    }
+
+    #[test]
+    fn iq3_xxs_golden_vector_matches_python_reference() {
+        let raw = decode_hex(GOLDEN_HEX);
+        assert_eq!(raw.len(), 98);
+        let got = dequantize(&raw, GgmlType::IQ3xxxs, 256).expect("golden IQ3_XXS dequantises");
+        assert_eq!(got.len(), 256);
+        for (i, (&g, &w)) in got.iter().zip(GOLDEN_VALUES.iter()).enumerate() {
+            let tol = 1e-4 * w.abs().max(1.0);
+            assert!((g - w).abs() <= tol, "index {}: got {}, want {}", i, g, w);
+        }
+
+        // All four 7-bit sign groups of every aux word must be covered.
+        for ib32 in 0..8 {
+            let aux = u32::from_le_bytes([
+                raw[66 + 4 * ib32],
+                raw[67 + 4 * ib32],
+                raw[68 + 4 * ib32],
+                raw[69 + 4 * ib32],
+            ]);
+            assert_eq!(aux >> 28, ib32 as u32);
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                assert_ne!(signs, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn iq3_xxs_rejects_partial_block() {
+        let raw = vec![0u8; 98];
+        let err = dequantize(&raw, GgmlType::IQ3xxxs, 255).expect_err("partial block must error");
+        assert!(format!("{}", err).contains("multiple of 256"), "{}", err);
+    }
+
+    fn json_str_field(json: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{}\": \"", key);
+        let start = json.find(&pat)? + pat.len();
+        let rest = &json[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    fn json_u64_field(json: &str, key: &str) -> Option<u64> {
+        let pat = format!("\"{}\": ", key);
+        let start = json.find(&pat)? + pat.len();
+        let rest = &json[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+
+    fn script_path() -> Option<PathBuf> {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/iq3_ref.py");
+        p.exists().then_some(p)
+    }
+
+    /// Compare a genuine IQ3_XXS block from the installed Qwen4 shard with the
+    /// independent Python reference. Skips loudly when the model (or a
+    /// readable IQ3_XXS block within the first shard) is unavailable.
+    #[test]
+    fn iq3_xxs_real_block_matches_python_reference() {
+        let py = match script_path() {
+            Some(p) => p,
+            None => {
+                eprintln!("skipping: scripts/iq3_ref.py not found");
+                return;
+            }
+        };
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(p) = std::env::var("FERRISRES_IQ3XXS_GGUF") {
+            candidates.push(PathBuf::from(p));
+        }
+        candidates.push(PathBuf::from("/tmp/qwen4_head.gguf"));
+        candidates.push(PathBuf::from(
+            "/home/shift/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        ));
+
+        for path in candidates.iter().filter(|p| p.exists()) {
+            let out = match std::process::Command::new("python3")
+                .arg(&py)
+                .arg("--gguf-block")
+                .arg(path)
+                .output()
+            {
+                Ok(o) if o.status.success() => o,
+                _ => continue,
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let hex = match json_str_field(&stdout, "hex") {
+                Some(h) => h,
+                None => continue,
+            };
+            let offset = match json_u64_field(&stdout, "offset") {
+                Some(o) => o,
+                None => continue,
+            };
+            let raw = decode_hex(&hex);
+            assert_eq!(raw.len(), 98, "real IQ3_XXS block must be 98 bytes");
+
+            // Independently confirm the bytes really live at that file offset.
+            let mut f = File::open(path).expect("open model");
+            f.seek(SeekFrom::Start(offset)).expect("seek block");
+            let mut on_disk = [0u8; 98];
+            if f.read_exact(&mut on_disk).is_err() {
+                continue;
+            }
+            assert_eq!(on_disk.to_vec(), raw, "block bytes differ on disk");
+
+            let got = dequantize(&raw, GgmlType::IQ3xxxs, 256).expect("real block dequantises");
+
+            let ref_out = std::process::Command::new("python3")
+                .arg(&py)
+                .arg("--block")
+                .arg(&hex)
+                .output()
+                .expect("run python reference");
+            assert!(ref_out.status.success(), "python reference failed");
+            let ref_json = String::from_utf8_lossy(&ref_out.stdout);
+            let want: Vec<f32> = ref_json
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|s| s.trim().parse::<f32>().expect("float"))
+                .collect();
+            assert_eq!(want.len(), 256);
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                let tol = 1e-4 * w.abs().max(1.0);
+                assert!((g - w).abs() <= tol, "index {}: got {}, want {}", i, g, w);
+            }
+            eprintln!(
+                "iq3_xxs real-block test: matched python reference for {} ({})",
+                path.display(),
+                json_str_field(&stdout, "name").unwrap_or_default()
+            );
+            return;
+        }
+
+        eprintln!(
+            "skipping iq3_xxs real-block test: no readable IQ3_XXS block in /tmp/qwen4_head.gguf \
+             or the Qwen4 shard (tensor offsets may point past the available shard)"
         );
     }
 

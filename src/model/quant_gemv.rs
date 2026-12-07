@@ -860,6 +860,81 @@ mod tests {
         }
     }
 
+    /// Build a deterministic 98-byte IQ3_XXS block with the given f16 scale.
+    fn iq3_xxs_block(d: f32) -> Vec<u8> {
+        let mut raw = vec![0u8; 98];
+        raw[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        for i in 0..64 {
+            raw[2 + i] = ((i * 13 + 5) & 0xFF) as u8;
+        }
+        for i in 0..8 {
+            let aux = ((i as u32) << 28) | ((0x0123_4567u32 * (i as u32 + 1)) & 0x0FFF_FFFF);
+            raw[2 + 64 + 4 * i..2 + 68 + 4 * i].copy_from_slice(&aux.to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn iq3_xxs_quant_tensor_validate_row_and_dot() {
+        let raw = iq3_xxs_block(0.75);
+        // Construction runs `validate`, so this asserts IQ3_XXS is accepted.
+        let t = QuantTensor::from_owned(raw.clone(), GgmlType::IQ3xxxs, 1, 256)
+            .expect("IQ3_XXS must pass validate");
+
+        let mut row = vec![0.0f32; 256];
+        t.row_f32_into(0, &mut row);
+        let want = dequantize(&raw, GgmlType::IQ3xxxs, 256).unwrap();
+        for (i, (&g, &w)) in row.iter().zip(want.iter()).enumerate() {
+            assert!(g.is_finite(), "row[{}] not finite: {}", i, g);
+            assert!((g - w).abs() <= 1e-5, "row[{}]: {} vs {}", i, g, w);
+        }
+
+        let x: Vec<f32> = (0..256).map(|i| ((i % 11) as f32 - 5.0) * 0.125).collect();
+        let got = t.dot_row(0, &x);
+        let expected = dot_f32(&want, &x, 256);
+        assert!(got.is_finite(), "dot not finite: {}", got);
+        assert!(
+            (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+            "dot {} vs dequantised {}",
+            got,
+            expected
+        );
+
+        let mut out = [0.0f32; 1];
+        t.gemv_into(&x, &mut out);
+        assert!(out[0].is_finite());
+        assert!((out[0] - expected).abs() <= 1e-4 * expected.abs().max(1.0));
+    }
+
+    #[test]
+    fn iq3_xxs_multi_block_row_stride() {
+        // Three rows with the same body but d = 1, 2, 3. A row-stride bug would
+        // decode the wrong block for rows 1 and 2.
+        let factors = [1.0f32, 2.0, 3.0];
+        let mut data = Vec::new();
+        for f in factors {
+            data.extend(iq3_xxs_block(f));
+        }
+        let t = QuantTensor::from_owned(data, GgmlType::IQ3xxxs, factors.len(), 256).unwrap();
+        let x: Vec<f32> = (0..256).map(|i| ((i % 13) as f32 - 6.0) * 0.0625).collect();
+        let got = t.gemv(&x);
+
+        let mut base = vec![0.0f32; 256];
+        t.row_f32_into(0, &mut base);
+        let unit = dot_f32(&base, &x, 256);
+        for (r, f) in factors.iter().enumerate() {
+            let want = unit * f;
+            assert!(
+                (got[r] - want).abs() <= 1e-4 * want.abs().max(1.0),
+                "row {}: got {}, want {} (d={})",
+                r,
+                got[r],
+                want,
+                f
+            );
+        }
+    }
+
     #[test]
     fn rejects_unsupported_ggml_type() {
         assert!(GgmlType::Q4K.supports_dequant());
