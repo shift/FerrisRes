@@ -342,8 +342,7 @@ pub fn forward_with_scratch(
             }
         } else {
             for (j, &e) in route.experts.iter().enumerate() {
-                w.gate_exps
-                    .gemv_expert_into(e, xt, &mut scratch.gate);
+                w.gate_exps.gemv_expert_into(e, xt, &mut scratch.gate);
                 w.up_exps.gemv_expert_into(e, xt, &mut scratch.up);
                 for i in 0..n_ff {
                     scratch.act[i] = silu(scratch.gate[i]) * scratch.up[i];

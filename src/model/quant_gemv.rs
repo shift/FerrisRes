@@ -619,20 +619,11 @@ fn dot_q8_0(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 /// Accumulate `grid`-byte values with per-lane signs and the activation span
 /// `xb` into `acc`. Shared by the scalar IQ kernels.
 #[inline]
-fn iq2_group_scalar(
-    grid: u64,
-    signs: u8,
-    xb: &[f32],
-    acc: &mut f32,
-) {
+fn iq2_group_scalar(grid: u64, signs: u8, xb: &[f32], acc: &mut f32) {
     let g = grid.to_le_bytes();
     for j in 0..8 {
         let v = g[j] as f32;
-        let sign = if signs & KMASK_IQ2XS[j] != 0 {
-            -v
-        } else {
-            v
-        };
+        let sign = if signs & KMASK_IQ2XS[j] != 0 { -v } else { v };
         *acc += sign * xb[j];
     }
 }
@@ -767,8 +758,16 @@ fn dot_iq3_xxs(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let g2 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
                 let y = l * 8;
                 for j in 0..4 {
-                    let s1 = if signs & KMASK_IQ2XS[j] != 0 { -1.0 } else { 1.0 };
-                    let s2 = if signs & KMASK_IQ2XS[j + 4] != 0 { -1.0 } else { 1.0 };
+                    let s1 = if signs & KMASK_IQ2XS[j] != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let s2 = if signs & KMASK_IQ2XS[j + 4] != 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
                     acc += db * g1[j] as f32 * s1 * xg[y + j];
                     acc += db * g2[j] as f32 * s2 * xg[y + j + 4];
                 }
@@ -949,15 +948,9 @@ unsafe fn dot_q6_k_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
             for i in 0..4 {
                 let l = i * 8;
                 let idx = i / 2;
-                let l0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    ql.add(l) as *const __m128i
-                ));
-                let l1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    ql.add(l + 32) as *const __m128i
-                ));
-                let h = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    qh.add(l) as *const __m128i
-                ));
+                let l0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql.add(l) as *const __m128i));
+                let l1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql.add(l + 32) as *const __m128i));
+                let h = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qh.add(l) as *const __m128i));
                 let q1 = _mm256_sub_epi32(
                     _mm256_or_si256(
                         _mm256_and_si256(l0, mask),
@@ -968,30 +961,21 @@ unsafe fn dot_q6_k_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let q2 = _mm256_sub_epi32(
                     _mm256_or_si256(
                         _mm256_and_si256(l1, mask),
-                        _mm256_slli_epi32(
-                            _mm256_and_si256(_mm256_srli_epi32(h, 2), mask3),
-                            4,
-                        ),
+                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 2), mask3), 4),
                     ),
                     sub32,
                 );
                 let q3 = _mm256_sub_epi32(
                     _mm256_or_si256(
                         _mm256_and_si256(_mm256_srli_epi32(l0, 4), mask),
-                        _mm256_slli_epi32(
-                            _mm256_and_si256(_mm256_srli_epi32(h, 4), mask3),
-                            4,
-                        ),
+                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 4), mask3), 4),
                     ),
                     sub32,
                 );
                 let q4 = _mm256_sub_epi32(
                     _mm256_or_si256(
                         _mm256_and_si256(_mm256_srli_epi32(l1, 4), mask),
-                        _mm256_slli_epi32(
-                            _mm256_and_si256(_mm256_srli_epi32(h, 6), mask3),
-                            4,
-                        ),
+                        _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 6), mask3), 4),
                     ),
                     sub32,
                 );
@@ -1087,7 +1071,10 @@ unsafe fn dot_iq2_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
             for l in 0..4 {
                 let grid = IQ2XXS_GRID[aux8[l] as usize];
                 let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
-                acc = _mm256_add_ps(acc, iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8)));
+                acc = _mm256_add_ps(
+                    acc,
+                    iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8)),
+                );
             }
             sum += db * hsum256(acc);
         }
@@ -1195,7 +1182,10 @@ unsafe fn dot_iq3_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let g1 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l] as usize] as u64;
                 let g2 = IQ3XXS_GRID[raw[qs + 8 * ib32 + 2 * l + 1] as usize] as u64;
                 let grid = g1 | (g2 << 32);
-                acc = _mm256_add_ps(acc, iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8)));
+                acc = _mm256_add_ps(
+                    acc,
+                    iq_group_avx2(grid, stable[signs as usize].as_ptr(), xp.add(l * 8)),
+                );
             }
             sum += db * hsum256(acc);
         }
@@ -1209,11 +1199,7 @@ unsafe fn dot_iq3_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn iq32_q8(
-    grids: [u64; 4],
-    signs: [u8; 4],
-    xq: &[i8],
-) -> (i32, i32) {
+unsafe fn iq32_q8(grids: [u64; 4], signs: [u8; 4], xq: &[i8]) -> (i32, i32) {
     use std::arch::x86_64::*;
     let sb = sign_bytes_table();
     let g = _mm256_set_epi64x(
@@ -1406,22 +1392,12 @@ unsafe fn dot_q5_k_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
                 let q = _mm256_cvtepu8_epi32(bytes);
                 let hb = _mm_loadl_epi64(qh.add(c * 8) as *const __m128i);
                 let h = _mm256_cvtepu8_epi32(hb);
-                let lo_bit = _mm256_and_si256(
-                    _mm256_srlv_epi32(h, _mm256_set1_epi32(sh1 as i32)),
-                    one,
-                );
-                let hi_bit = _mm256_and_si256(
-                    _mm256_srlv_epi32(h, _mm256_set1_epi32(sh2 as i32)),
-                    one,
-                );
-                let lo = _mm256_add_epi32(
-                    _mm256_and_si256(q, mask),
-                    _mm256_slli_epi32(lo_bit, 4),
-                );
-                let hi = _mm256_add_epi32(
-                    _mm256_srli_epi32(q, 4),
-                    _mm256_slli_epi32(hi_bit, 4),
-                );
+                let lo_bit =
+                    _mm256_and_si256(_mm256_srlv_epi32(h, _mm256_set1_epi32(sh1 as i32)), one);
+                let hi_bit =
+                    _mm256_and_si256(_mm256_srlv_epi32(h, _mm256_set1_epi32(sh2 as i32)), one);
+                let lo = _mm256_add_epi32(_mm256_and_si256(q, mask), _mm256_slli_epi32(lo_bit, 4));
+                let hi = _mm256_add_epi32(_mm256_srli_epi32(q, 4), _mm256_slli_epi32(hi_bit, 4));
                 let lof = _mm256_cvtepi32_ps(lo);
                 let hif = _mm256_cvtepi32_ps(hi);
                 let xv0 = _mm256_loadu_ps(x0.add(c * 8));
@@ -1525,20 +1501,10 @@ macro_rules! iq_dispatch {
     };
 }
 
-iq_dispatch!(
-    dot_iq2_xxs_dispatch,
-    dot_iq2_xxs_avx2,
-    dot_iq2_xxs,
-    IQ2xxxs
-);
+iq_dispatch!(dot_iq2_xxs_dispatch, dot_iq2_xxs_avx2, dot_iq2_xxs, IQ2xxxs);
 iq_dispatch!(dot_iq2_xs_dispatch, dot_iq2_xs_avx2, dot_iq2_xs, IQ2xs);
 iq_dispatch!(dot_iq2_s_dispatch, dot_iq2_s_avx2, dot_iq2_s, IQ2s);
-iq_dispatch!(
-    dot_iq3_xxs_dispatch,
-    dot_iq3_xxs_avx2,
-    dot_iq3_xxs,
-    IQ3xxxs
-);
+iq_dispatch!(dot_iq3_xxs_dispatch, dot_iq3_xxs_avx2, dot_iq3_xxs, IQ3xxxs);
 
 /// Scalar reference path: dequantise the row, then dot.
 fn dot_via_dequant(raw: &[u8], x: &[f32], cols: usize, ty: GgmlType) -> f32 {

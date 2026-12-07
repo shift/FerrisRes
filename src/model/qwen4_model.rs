@@ -719,7 +719,11 @@ impl Qwen4ExpModel {
                     " {}={:.3}s({:.0}%)",
                     name,
                     prof[i],
-                    if total > 0.0 { 100.0 * prof[i] / total } else { 0.0 }
+                    if total > 0.0 {
+                        100.0 * prof[i] / total
+                    } else {
+                        0.0
+                    }
                 ));
             }
             eprintln!("{}", line);
