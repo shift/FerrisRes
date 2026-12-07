@@ -223,20 +223,25 @@ impl QuantTensor {
 
     /// `out = W · x` for a single activation vector (decode GEMV).
     pub fn gemv_into(&self, x: &[f32], out: &mut [f32]) {
-        assert!(x.len() >= self.cols, "gemv: activation too short");
-        assert!(out.len() >= self.rows, "gemv: output too short");
+        self.gemv_rows_into(x, out, 0, self.rows);
+    }
 
-        let rows = self.rows;
+    /// `out[..n] = W[row_start .. row_start+n] · x`, used by expert slices of a
+    /// stacked `[n_expert * rows, cols]` tensor.
+    pub fn gemv_rows_into(&self, x: &[f32], out: &mut [f32], row_start: usize, n: usize) {
+        assert!(x.len() >= self.cols, "gemv: activation too short");
+        assert!(out.len() >= n, "gemv: output too short");
+        assert!(row_start + n <= self.rows, "gemv: row range out of bounds");
+
         let cols = self.cols;
-        let work = rows.saturating_mul(cols);
+        let work = n.saturating_mul(cols);
         if work >= (1 << 16) {
-            out[..rows]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(r, o)| *o = self.dot_row(r, &x[..cols]));
+            out[..n].par_iter_mut().enumerate().for_each(|(r, o)| {
+                *o = self.dot_row(row_start + r, &x[..cols]);
+            });
         } else {
-            for (r, o) in out[..rows].iter_mut().enumerate() {
-                *o = self.dot_row(r, &x[..cols]);
+            for (r, o) in out[..n].iter_mut().enumerate() {
+                *o = self.dot_row(row_start + r, &x[..cols]);
             }
         }
     }
@@ -858,6 +863,74 @@ mod tests {
                 f
             );
         }
+    }
+
+    /// IQ2 block that decodes to a constant `d` in every lane: d is the
+    /// super-block scale, grid index 0 is all 0x08, and all signs/scales are
+    /// zero, so `db = d * 0.125` and `08 * db = d`.
+    fn golden_iq2_flat_block(ty: GgmlType, d: f32) -> Vec<u8> {
+        let mut block = vec![0u8; ty.bytes_per_block()];
+        block[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        block
+    }
+
+    fn assert_iq2_flat_multi_block(ty: GgmlType) {
+        // Three consecutive blocks with d = 1, 2, 3. A row-stride bug reads the
+        // wrong block for rows 1 and 2; each row's dot must scale with its d.
+        let factors = [1.0f32, 2.0, 3.0];
+        let mut data = Vec::new();
+        for f in factors {
+            data.extend(golden_iq2_flat_block(ty, f));
+        }
+        let t = QuantTensor::from_owned(data, ty, factors.len(), 256)
+            .unwrap_or_else(|e| panic!("{:?} quant tensor validates: {}", ty, e));
+
+        for (r, f) in factors.iter().enumerate() {
+            let mut row = vec![0.0f32; 256];
+            t.row_f32_into(r, &mut row);
+            for (i, v) in row.iter().enumerate() {
+                assert_eq!(
+                    v.to_bits(),
+                    f.to_bits(),
+                    "{:?} row {} dequant[{}] = {}, want {}",
+                    ty,
+                    r,
+                    i,
+                    v,
+                    f
+                );
+            }
+        }
+
+        let x = vec![1.0f32; 256];
+        let got = t.gemv(&x);
+        for (r, f) in factors.iter().enumerate() {
+            let want = 256.0 * f;
+            assert!(
+                (got[r] - want).abs() <= 1e-3,
+                "{:?} row {}: got {}, want {} (d={})",
+                ty,
+                r,
+                got[r],
+                want,
+                f
+            );
+        }
+    }
+
+    #[test]
+    fn iq2_xxs_multi_block_row_stride() {
+        assert_iq2_flat_multi_block(GgmlType::IQ2xxxs);
+    }
+
+    #[test]
+    fn iq2_xs_multi_block_row_stride() {
+        assert_iq2_flat_multi_block(GgmlType::IQ2xs);
+    }
+
+    #[test]
+    fn iq2_s_multi_block_row_stride() {
+        assert_iq2_flat_multi_block(GgmlType::IQ2s);
     }
 
     #[test]

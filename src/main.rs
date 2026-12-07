@@ -1512,6 +1512,124 @@ impl SamplingArgs {
     }
 }
 
+/// Dedicated Qwen4-Exp inference path. Blocking CPU work is wrapped in
+/// `spawn_blocking` by the caller context being a single-threaded CLI command.
+async fn run_qwen4_infer(
+    model_path: &str,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f64,
+    sampling: &SamplingArgs,
+    stop_sequences: &[String],
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::time::Instant;
+
+    let load_start = Instant::now();
+    let mut model =
+        ferrisres::model::qwen4_model::Qwen4ExpModel::load(std::path::Path::new(model_path))?;
+    let tokenizer = ferrisres::model::qwen4_tokenizer::Qwen4Tokenizer::from_gguf(
+        std::path::Path::new(model_path),
+    )?;
+    tracing::info!(
+        event = "qwen4_loaded",
+        path = model_path,
+        vocab = tokenizer.vocab_size(),
+        load_s = load_start.elapsed().as_secs_f64(),
+        "Qwen4 model loaded"
+    );
+
+    let prompt_ids = tokenizer.encode(prompt);
+    if prompt_ids.is_empty() {
+        anyhow::bail!("tokenizer produced no tokens for the prompt");
+    }
+    eprintln!(
+        "qwen4: prompt_tokens={} load={:.2}s",
+        prompt_ids.len(),
+        load_start.elapsed().as_secs_f64()
+    );
+
+    let prefill_start = Instant::now();
+    let mut logits = model.prefill(&prompt_ids)?;
+    let prefill_s = prefill_start.elapsed().as_secs_f64();
+    eprintln!(
+        "qwen4: prefill {:.2}s ({:.2} tok/s)",
+        prefill_s,
+        prompt_ids.len() as f64 / prefill_s.max(1e-9)
+    );
+
+    let gen_start = Instant::now();
+    let mut generated: Vec<u32> = Vec::new();
+    let mut stop_hit = false;
+    for _ in 0..max_tokens {
+        let next = if temperature <= 0.0 || sampling.preset.as_deref() == Some("greedy") {
+            (ferrisres::inference::sampling::sample_argmax(&logits) as u32)
+        } else {
+            let mut l = logits.clone();
+            for v in &mut l {
+                *v /= temperature as f32;
+            }
+            if sampling.top_k > 0 {
+                (ferrisres::inference::sampling::sample_top_k(&mut l, sampling.top_k) as u32)
+            } else if sampling.top_p > 0.0 && sampling.top_p < 1.0 {
+                (ferrisres::inference::sampling::sample_top_p(&mut l, sampling.top_p) as u32)
+            } else {
+                (ferrisres::inference::sampling::sample_argmax(&l) as u32)
+            }
+        };
+        if tokenizer.is_eos(next) {
+            break;
+        }
+        generated.push(next);
+        let text = tokenizer.decode(&generated);
+        if stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .any(|s| text.contains(s.as_str()))
+        {
+            stop_hit = true;
+            break;
+        }
+        logits = model.step(next)?;
+    }
+    let gen_s = gen_start.elapsed().as_secs_f64();
+    let mut text = tokenizer.decode(&generated);
+    for stop in stop_sequences {
+        if !stop.is_empty() {
+            if let Some(pos) = text.find(stop) {
+                text.truncate(pos);
+                stop_hit = true;
+            }
+        }
+    }
+    print!("{}", text);
+    let _ = std::io::stdout().flush();
+    if !text.ends_with('\n') {
+        println!();
+    }
+
+    let rss_kb = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|v| v.to_string()))
+        })
+        .unwrap_or_else(|| "?".into());
+    eprintln!(
+        "qwen4: generated={} decode={:.2}s ({:.2} tok/s) peak_rss={} MiB stop={}",
+        generated.len(),
+        gen_s,
+        generated.len() as f64 / gen_s.max(1e-9),
+        rss_kb
+            .parse::<f64>()
+            .map(|kb| (kb / 1024.0).round())
+            .unwrap_or(0.0),
+        stop_hit
+    );
+    Ok(())
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -1566,6 +1684,25 @@ async fn cmd_infer(
                 info!(event = "armor_redacted", "Input sanitized");
             }
             _ => {}
+        }
+    }
+
+    // Qwen4-Exp dedicated CPU path (GGUF). Kept separate from MiniCPM5 and
+    // the generic teacher path so those stay untouched.
+    if let Some(ref path) = model_path {
+        if config_name.eq_ignore_ascii_case("qwen4-35b-a3b")
+            || config_name.eq_ignore_ascii_case("qwen4exp")
+            || config_name.eq_ignore_ascii_case("qwen4")
+        {
+            return run_qwen4_infer(
+                path,
+                &prompt,
+                max_tokens,
+                temperature,
+                &sampling,
+                &stop_sequences,
+            )
+            .await;
         }
     }
 

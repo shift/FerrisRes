@@ -23,6 +23,7 @@
 use crate::error::{FerrisResError, Result};
 use crate::model::hyper_connection::grouped_rms_norm;
 use crate::model::qwen4_exp::Qwen4ExpConfig;
+use crate::model::qwen4_matrix::Qwen4Matrix;
 
 /// Shape constants for the single PLE module.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,9 +103,9 @@ impl PleLayerConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct PleLayerWeights<'a> {
     /// `ple_key.weight`, `[hc_dim, n_embd]`.
-    pub key: &'a [f32],
+    pub key: Qwen4Matrix<'a>,
     /// `ple_value.weight`, `[n_embd, n_embd]`.
-    pub value: &'a [f32],
+    pub value: Qwen4Matrix<'a>,
     /// `ple_norm_key.weight`, `[n_embd, hc]`.
     pub norm_key: &'a [f32],
     /// `ple_norm_query.weight`, `[n_embd, hc]`.
@@ -117,9 +118,25 @@ pub struct PleLayerWeights<'a> {
 
 impl<'a> PleLayerWeights<'a> {
     pub fn validate(&self, cfg: &PleLayerConfig) -> Result<()> {
+        if !self.key.validate(cfg.hc_dim(), cfg.n_embd) {
+            return Err(FerrisResError::Shape(format!(
+                "ple_key has shape {}x{}, expected {}x{}",
+                self.key.rows(),
+                self.key.cols(),
+                cfg.hc_dim(),
+                cfg.n_embd
+            )));
+        }
+        if !self.value.validate(cfg.n_embd, cfg.n_embd) {
+            return Err(FerrisResError::Shape(format!(
+                "ple_value has shape {}x{}, expected {}x{}",
+                self.value.rows(),
+                self.value.cols(),
+                cfg.n_embd,
+                cfg.n_embd
+            )));
+        }
         let checks = [
-            ("ple_key", self.key.len(), cfg.hc_dim() * cfg.n_embd),
-            ("ple_value", self.value.len(), cfg.n_embd * cfg.n_embd),
             ("ple_norm_key", self.norm_key.len(), cfg.hc_dim()),
             ("ple_norm_query", self.norm_query.len(), cfg.hc_dim()),
             ("ple_norm_conv", self.norm_conv.len(), cfg.hc_dim()),
@@ -217,17 +234,6 @@ pub fn signed_sqrt_gate(score: f32) -> f32 {
     sigmoid(s)
 }
 
-fn matvec(w: &[f32], x: &[f32], n_in: usize, n_out: usize, out: &mut [f32]) {
-    for o in 0..n_out {
-        let row = &w[o * n_in..(o + 1) * n_in];
-        let mut acc = 0.0f32;
-        for i in 0..n_in {
-            acc += row[i] * x[i];
-        }
-        out[o] = acc;
-    }
-}
-
 /// Run the PLE layer for `[T, n_embd]` PLE embeddings and the current
 /// `[T, hc, n_embd]` hyper-connection residual. Returns the updated residual.
 pub fn forward(
@@ -268,15 +274,10 @@ pub fn forward(
     let mut key_row = vec![0.0f32; hc_dim];
     for t in 0..n_tokens {
         let emb = &ple_emb[t * n_embd..(t + 1) * n_embd];
-        matvec(w.key, emb, n_embd, hc_dim, &mut key_row);
+        w.key.gemv_into(emb, &mut key_row);
         key[t * hc_dim..(t + 1) * hc_dim].copy_from_slice(&key_row);
-        matvec(
-            w.value,
-            emb,
-            n_embd,
-            n_embd,
-            &mut value[t * n_embd..(t + 1) * n_embd],
-        );
+        w.value
+            .gemv_into(emb, &mut value[t * n_embd..(t + 1) * n_embd]);
     }
 
     let key = grouped_rms_norm(&key, w.norm_key, n_embd, hc, n_tokens, cfg.eps)?;
@@ -385,8 +386,8 @@ mod tests {
 
     fn weights_struct(w: &W) -> PleLayerWeights<'_> {
         PleLayerWeights {
-            key: &w.key,
-            value: &w.value,
+            key: Qwen4Matrix::f32(&w.key, 4, 2),
+            value: Qwen4Matrix::f32(&w.value, 2, 2),
             norm_key: &w.nk,
             norm_query: &w.nq,
             norm_conv: &w.nc,
