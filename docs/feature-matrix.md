@@ -1,6 +1,6 @@
 # Dense and MoE model support matrix
 
-Status: **2026-12-07.** This file separates three things that are easy to
+Status: **2026-12-08.** This file separates three things that are easy to
 confuse: a model we actually ran end-to-end, a preset that exists but has no
 checkpoint in this environment, and an architecture that is not implemented.
 
@@ -15,11 +15,11 @@ unproven.
 | Model | Path used | Checkpoint (exact file) | Evidence recorded |
 |---|---|---|---|
 | Ferris native 111M | native FRS checkpoint | project 111M gate checkpoint (verified in an earlier session; not re-run here) | earlier first-run/val record in `docs/research/111m-real-run.md` |
-| MiniCPM5-1B | LLaMA-style dense + incremental KV | `/home/shift/models/MiniCPM5-1B-Q4_K_M.gguf` on gw (`192.168.1.148`) | prompt `The capital of France is`, greedy 12 tokens → ` Paris, a city that has been a significant center of culture`; peak RSS 662,620 KB |
+| MiniCPM5-1B | LLaMA-style dense + incremental KV | `/home/shift/models/MiniCPM5-1B-Q4_K_M.gguf` on gw (`192.168.1.148`) | prompt `The capital of France is`, greedy 12 tokens → ` Paris, a city that has been a significant center of culture`; peak RSS 662,620 KB; 116-token context curve prefill **12.94** / decode **9.89** tok/s (see `performance-this-host.md`) |
 | MiniCPM5-2B | LLaMA-style dense + incremental KV (new preset) | `/home/shift/models/MiniCPM5-2B-Q4_K_M.gguf` on gw | prompt `The capital of France is`, greedy 12 tokens → ` a well-known fact, but what about the capital of other`; peak RSS 1,478,464 KB |
 | Qwen2.5-Coder-7B-Instruct | LLaMA/Qwen dense, GQA, **Q/K/V bias** (new) | `/home/shift/models/unsloth-Qwen2.5-Coder-7B-Instruct-Q6_K.gguf` | prompt `The capital of France is`, greedy → first generated token id **12095** (` Paris`), text ` Paris. The capital of Spain is Madrid. The capital of Italy is Rome.` (16 tokens) |
-| **MiniCPM5-15B-A2.5B MoE** | `minicpm5_moe`: 160 routed experts, top-16, 1 shared expert, sigmoid router + `exp_probs_b` + norm/scale, `attn_gate`, dense layer 0 | `/home/shift/models/MiniCPM5-15B-A2.5B-IQ2_S.gguf` on gw (`192.168.1.148`) | prompt `The capital of France is`, greedy 8 tokens → ` Paris, which is also the largest city`; prefill **0.87 tok/s**, decode **0.84 tok/s**, peak RSS **3,220,400 KB**; matches llama.cpp b13016 raw completion exactly |
-| Qwen4-35B-A3B | experimental MoE path | `/home/shift/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf` | **experimental**: verified in an earlier session, not re-run here |
+| **MiniCPM5-15B-A2.5B MoE** | `minicpm5_moe`: 160 routed experts, top-16, 1 shared expert, sigmoid router + `exp_probs_b` + norm/scale, `attn_gate`, dense layer 0 | `/home/shift/models/MiniCPM5-15B-A2.5B-IQ2_S.gguf` on gw (`192.168.1.148`) | prompt `The capital of France is`, greedy 8 tokens → ` Paris, which is also the largest city`; **~2.0 prefill / 2.25 decode tok/s**, ~3.1 GiB RSS (llama.cpp b13016: 6.33 / 6.11); **exact greedy match** to llama.cpp |
+| Qwen4-35B-A3B | experimental MoE path (`qwen4exp`) | `/home/shift/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf` | **experimental**: **9/11** teacher-forced top-1 vs llama.cpp, **2.9 prefill / 2.8 decode tok/s** at 3.7 GiB RSS on gw. Not exact logits parity. |
 
 ### Qwen2.5 verification detail
 
@@ -102,15 +102,18 @@ Measured on gw (6-core x86_64, 31 GiB, 5 threads, mmap):
 - prompt ids `[0, 608, 4894, 304, 6918, 357]` — identical to
   `llama-tokenize` on the same file.
 - output **` Paris, which is also the largest city`**.
-- prefill 6 tokens in 6,906 ms (**0.87 tok/s**), decode 8 tokens in 9,524 ms
-  (**0.84 tok/s**), peak RSS **3,220,400 KB** (~3.07 GiB).
+- Current best window after the IQ3_S/IQ4_XS fused GEMV and Q8-activation work:
+  **~2.0 prefill / 2.25 decode tok/s**, peak RSS **~3.1 GiB**.
+- The first run, before those kernels, was 6 tokens in 6,906 ms
+  (**0.87 tok/s**) and 8 decode tokens in 9,524 ms (**0.84 tok/s**), peak RSS
+  3,220,400 KB (~3.07 GiB). Those numbers are historical, not current.
 - Only the 16 selected experts per layer are read from the mmap; the 160-expert
   stacks are never materialised.
 - Reference: llama.cpp b13016 `llama-server` raw `/completion` with the same
   prompt, `temperature=0`, `top_k=1` returns the **same** text
   ` Paris, which is also the largest city`; its timings were 6.33 prompt tok/s
-  and 6.11 decode tok/s. FerrisRes is slower because `IQ3_S`/`IQ4_XS` rows
-  still go through the scalar dequantising GEMV fallback.
+  and 6.11 decode tok/s. The remaining gap is the sparse expert gather and the
+  35 W package ceiling, not IQ3_S/IQ4_XS row decoding (those are fused now).
 - A sampled run with the CLI defaults (`temperature 0.7`) produced
   ` Paris. It is the largest city and` (peak RSS 2,990,320 KB), which is not
   the greedy comparison.
@@ -185,14 +188,35 @@ are read from the mapping.
 2. **Qwen2-MoE shared-router gating is implemented-unverified.** MiniCPM5's
    shared expert was run, but it has no `ffn_gate_inp_shexp` router, so the
    sigmoid-gated shared-router branch still lacks a real checkpoint.
-3. **Performance.** MiniCPM5 IQ2_S decodes at 0.84 tok/s versus 6.11 tok/s for
-   llama.cpp on the same 5 threads. `IQ3_S`/`IQ4_XS` currently use the scalar
-   dequantising GEMV fallback; only the IQ2 family has fused Q8 kernels.
-4. **Quant types not in the Q8 fused kernels.** `IQ3_S` and `IQ4_XS` dequantise
-   correctly (tested against hand-computed block layouts and end-to-end output)
-   but are not part of the AVX2 fused-dot path.
+3. **Performance.** MiniCPM5 IQ2_S is now **~2.0 prefill / 2.25 decode tok/s**
+   versus 6.33 / 6.11 for llama.cpp on the same 5 threads. The remaining gap is
+   the sparse expert gather plus the 35 W package ceiling, not row decoding.
+4. **Quant types in the fused kernels.** `IQ3_S` and `IQ4_XS` have scalar and
+   AVX2 fused row dots. The Q8-activation integer path (`FERRISRES_Q8=1`) is
+   opt-in and wins in a high-clock window but not reliably in a throttled one,
+   so f32 activations stay the default.
 5. **Vulkan does not cover MoE or these IQ types.** MoE runs on the CPU path.
 
+
+## Engine backend classification (KV cache)
+
+Measured on MiniCPM5-1B on gw; see [`engine-scorecard.md`](engine-scorecard.md) for the
+row-per-backend table and [`adr-pluggable-engine.md`](adr-pluggable-engine.md) for the
+contract. `--engine auto` never selects a lossy backend.
+
+| backend | classification | evidence |
+|---|---|---|
+| `dense` | **exact, default** | reference f32 layout |
+| `basic` | **exact, bit-identical to dense** | max-abs logit diff `0.0` |
+| `turboquant` | **lossy, selectable** | **9.14× less KV** (49,152 → 5,376 B/token); max-abs logit divergence ~7–8, so it is not a default |
+| `recurrent` | **not drop-in** | reuses the TurboQuant recent window; block summaries are not consumed by standard causal attention; refuses `--prefix-cache` |
+| `hull` | **not usable as a KV store** | stores projected 2-D hull points, not per-position K/V |
+| `two_phase` | **not usable as a KV store** | owns wgpu GPU buffers; no CPU K/V view |
+| `paged` | **attention-layer building block** | `BlockAllocator` stores block metadata, not K/V values |
+
+Prefix snapshots are stored as f32 and re-inserted through the selected backend.
+`dense`, `basic` and `turboquant` support `--prefix-cache`; `recurrent`, `hull`,
+`two_phase` and `paged` refuse it at startup.
 
 ## Vulkan GGUF (Intel HD 530, verified)
 
@@ -210,12 +234,15 @@ are read from the mapping.
 - **Conformance:** max-abs logit diff vs CPU **8.7e-4** (prefill) / **7.1e-4**
   (decode), inside the documented 1e-2 bound; greedy output identical
   (`" Paris, a city"`).
-- **Measured (release, noisy shared host):** 6-token prompt 1.63 prefill /
-  1.67 decode tok/s; 128 tokens **1.73 / 1.26**, TTFT 74.1 s; 512 tokens
-  **1.71 / 1.21**, TTFT 299.7 s. CPU reference 2.70 / 1.50; old hybrid Vulkan
-  1.63 / 1.68. The iGPU still does not beat CPU: the Intel driver needs a
-  per-layer submission barrier for deterministic results, which removes
-  CPU/GPU overlap. A discrete GPU is unmeasured (Kaggle queue).
+- **Measured (release, noisy shared host):** resident Vulkan 6-token prompt
+  **1.63 prefill / 1.67 decode** tok/s; 128 tokens **1.73 / 1.26**, TTFT 74.1 s;
+  512 tokens **1.71 / 1.21**, TTFT 299.7 s. CPU reference **2.70 / 1.50**;
+  old hybrid Vulkan **1.63 / 1.68**. The iGPU still does not beat CPU: the Intel
+  driver needs a per-layer submission barrier for deterministic results, which
+  removes CPU/GPU overlap. Because resident decode is *slower* than hybrid on
+  this integrated GPU (1.26 vs 1.68), integrated and software adapters default
+  to the hybrid path; only a discrete GPU defaults to resident. A discrete GPU
+  is unmeasured (Kaggle queue).
 - **Prefix / tool-prefix cache:** supported on Vulkan GGUF. K/V is GPU-resident;
   a hit uploads the restored host prefix once, a persist reads back only new
   rows once. 256-token exact repeat on HD 530 release: 148,513 ms full prefill
@@ -228,7 +255,7 @@ are read from the mapping.
   booleans for cluster placement.
 
 
-## Not supported
+## Blocked / not implemented
 
 | Feature | Why |
 |---|---|
@@ -237,6 +264,20 @@ are read from the mapping.
 | Arbitrary projection biases | Only Q/K/V projection biases (Qwen2/2.5) and MiniCPM5's `attn_gate`/`exp_probs_b`. No O-projection or dense-FFN biases. |
 | Quant types beyond the mmap path | F32 / F16 / BF16 / Q4_0 / Q8_0 / Q2_K / Q4_K / Q5_K / Q6_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS. Other GGML types (e.g. Q3_K, Q5_0) still need the f32 loader or are unsupported. |
 | Qwen2.5 with untested tokenizers | A real HF `tokenizer.json` should work, but the only Qwen2.5 run here used the GGUF-derived tokenizer described above. |
+| Vulkan MoE / Qwen4 / Gemma sandwich / PLE / shared-KV | The resident Vulkan GGUF branch requires the dense-LLaMA KV stack. MoE stays on CPU; Qwen4 (SSM/QSA/MoE) is unsupported on Vulkan. |
+| Vulkan Q5_K / Q4_0 / Q2_K / IQ quant types | The Vulkan uploader refuses them rather than zero-filling; they run on CPU only. |
+| MTP on the `serve` path | `serve` loads through `ModelTeacher`, which has no MTP head; `serve --mtp` refuses at startup. `infer --mtp` is the supported path. |
+| Qwen4 `nextn` / exact Qwen4 logits parity | Qwen4 MTP tensors are mapped but not wired to the native MTP head; teacher-forced top-1 is 9/11, not exact. |
+| Cluster TLS / mTLS | Phase 1 uses one shared Bearer token over a trusted network or a TLS reverse proxy; there is no node identity or transport encryption. |
+
+## What is not done
+
+- Real Mixtral 8x7B and Qwen3-30B-A3B runs (still implemented-unverified).
+- MTP speculation on the server path (only `infer --mtp`).
+- Qwen4 `nextn` and exact Qwen4 logits parity.
+- A T4 / discrete-GPU measurement of the Vulkan resident pipeline.
+- Cluster TLS/mTLS and per-node identity.
+- Shipping a validated 111M checkpoint (the gate run is verified; the corpus is not).
 
 ## What changed for Qwen2.5 bias
 

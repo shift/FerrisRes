@@ -22,9 +22,10 @@ after canonicalisation. Without it, `infer` behaves exactly as before and the
 generic per-token prefix cache is used.
 
 The same tool-prefix trie runs on `--device gpu --model-format gguf`: the
-snapshot is restored into the CPU-visible f32 `DenseKvCache` and only the
-changed tail is projected on Vulkan. Capability reporting is
-`tool_prefix_cache=true` for both CPU and Vulkan GGUF.
+snapshot is restored into the CPU-visible f32 `DenseKvCache` (the resident path
+keeps its GPU mirror in sync from that cache) and only the changed tail is
+projected on Vulkan. Capability reporting is `tool_prefix_cache=true` for both
+CPU and Vulkan GGUF.
 
 ## Canonical ordering contract (for agentic-loop)
 
