@@ -510,6 +510,14 @@ impl QuantTensor {
         // far more than the packed kernel it replaced. Reusing the packed row
         // keeps the per-token arithmetic identical to decode (same top-1) and
         // removes the repeated DRAM read of the weight matrix.
+        //
+        // IQ2_XXS decodes a packed 32-value group (grid and sign lookups) inside
+        // every token dot. Reusing that decode across the token batch is the
+        // same optimisation one level down; the arithmetic stays identical.
+        #[cfg(target_arch = "x86_64")]
+        if self.ggml_type == GgmlType::IQ2xxxs && cols % 256 == 0 && has_avx2_fma() {
+            return self.matmul_iq2_xxs_multirow(a, m);
+        }
         let mut row_major = vec![0.0f32; rows * m];
         let compute = |r: usize, dst: &mut [f32]| {
             for (t, d) in dst.iter_mut().enumerate() {
@@ -527,6 +535,47 @@ impl QuantTensor {
             }
         }
         // QuantTensor matmul is token-major: out[t, r].
+        for t in 0..m {
+            for r in 0..rows {
+                out[t * rows + r] = row_major[r * m + t];
+            }
+        }
+        out
+    }
+
+    /// IQ2_XXS prefill path: one packed-row decode per token batch.
+    ///
+    /// Rows are parallelised exactly like the generic row-outer schedule, and
+    /// each token's dot uses the same accumulation order as the single-row
+    /// kernel, so this is bit-identical to `dot_row` and keeps top-1 parity.
+    #[cfg(target_arch = "x86_64")]
+    fn matmul_iq2_xxs_multirow(&self, a: &[f32], m: usize) -> Vec<f32> {
+        let rows = self.rows;
+        let cols = self.cols;
+        debug_assert!((2..=8).contains(&m));
+        let mut out = vec![0.0f32; m * rows];
+        let mut row_major = vec![0.0f32; rows * m];
+        let compute = |r: usize, dst: &mut [f32]| {
+            let raw = self.row_raw(r);
+            let mut xs = [std::ptr::null(); 8];
+            for (t, p) in xs.iter_mut().enumerate().take(m) {
+                // SAFETY: t < m and the caller asserted a.len() >= m * cols.
+                *p = unsafe { a.as_ptr().add(t * cols) };
+            }
+            // SAFETY: AVX2/FMA was checked by the caller, cols is a multiple of
+            // 256, and m <= 8. Each pointer is valid for `cols` f32 values.
+            unsafe { dot_iq2_xxs_avx2_multirow(raw, &xs[..m], cols, dst) };
+        };
+        if rows.saturating_mul(cols).saturating_mul(m) >= (1 << 16) {
+            row_major
+                .par_chunks_mut(m)
+                .enumerate()
+                .for_each(|(r, dst)| compute(r, dst));
+        } else {
+            for (r, dst) in row_major.chunks_mut(m).enumerate() {
+                compute(r, dst);
+            }
+        }
         for t in 0..m {
             for r in 0..rows {
                 out[t * rows + r] = row_major[r * m + t];
@@ -1246,8 +1295,21 @@ fn sign_mask_table() -> &'static [[i32; 8]; 256] {
     })
 }
 
-/// Expand eight packed grid bytes into signed f32 lanes and multiply them by
-/// the eight activations at `xp`. `signs` uses bit `j` for lane `j`.
+/// Expand one 8-value grid entry into eight signed f32 lanes.
+///
+/// Split out of [`iq_group_avx2`] so a multi-row kernel can expand a weight
+/// group once and reuse it for several token activations.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn iq_grid_avx2(grid: u64, sign_mask: *const i32) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let g = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(grid as i64));
+    let gf = _mm256_cvtepi32_ps(g);
+    let sm = _mm256_loadu_si256(sign_mask as *const __m256i);
+    _mm256_xor_ps(gf, _mm256_castsi256_ps(sm))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -1257,10 +1319,7 @@ unsafe fn iq_group_avx2(
     xp: *const f32,
 ) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
-    let g = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(grid as i64));
-    let gf = _mm256_cvtepi32_ps(g);
-    let sm = _mm256_loadu_si256(sign_mask as *const __m256i);
-    let signed = _mm256_xor_ps(gf, _mm256_castsi256_ps(sm));
+    let signed = iq_grid_avx2(grid, sign_mask);
     _mm256_mul_ps(signed, _mm256_loadu_ps(xp))
 }
 
@@ -1296,6 +1355,67 @@ unsafe fn dot_iq2_xxs_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
         }
     }
     sum
+}
+
+/// Multi-row IQ2_XXS dot: expand each weight group once, then run the same
+/// per-token accumulation for every activation row.
+///
+/// The weight is packed, so decoding a 32-value group (two `aux` words, four
+/// grid lookups and four sign lookups) is repeated for every token on the
+/// single-row path. Prefill usually calls this kernel with 2–8 tokens of the
+/// same matrix, so sharing the decode removes that repetition without changing
+/// any token's arithmetic: each `acc` still adds `signed * x` in the same
+/// order as [`dot_iq2_xxs_avx2`].
+///
+/// `out[t]` is the dot for `xs[t]`; the caller zeroes `out` first.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_iq2_xxs_avx2_multirow(raw: &[u8], xs: &[*const f32], cols: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    const BS: usize = 256;
+    const MAX_ROWS: usize = 8;
+    let m = xs.len();
+    assert!(m <= MAX_ROWS, "multi-row IQ2_XXS supports at most 8 rows");
+    assert!(out.len() >= m, "multi-row IQ2_XXS output too short");
+    let nblocks = cols / BS;
+    let stable = sign_mask_table();
+    let mut totals = [0.0f32; MAX_ROWS];
+    for b in 0..nblocks {
+        let bs = b * 66;
+        let d = f16_at(raw, bs);
+        for ib32 in 0..8 {
+            let qs = bs + 2 + 8 * ib32;
+            let aux0 = u32::from_le_bytes([raw[qs], raw[qs + 1], raw[qs + 2], raw[qs + 3]]);
+            let aux1 = u32::from_le_bytes([raw[qs + 4], raw[qs + 5], raw[qs + 6], raw[qs + 7]]);
+            let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+            let aux8 = aux0.to_le_bytes();
+            // Decode the four grid/sign table indices once for the whole token
+            // batch; each token then runs the same `iq_group_avx2` call as the
+            // single-row kernel, so the arithmetic is literally shared code.
+            let mut grids = [0u64; 4];
+            let mut sign_rows = [0u8; 4];
+            for l in 0..4 {
+                grids[l] = IQ2XXS_GRID[aux8[l] as usize];
+                let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                sign_rows[l] = signs;
+            }
+            for (t, &xp) in xs.iter().enumerate() {
+                let mut acc = _mm256_setzero_ps();
+                for l in 0..4 {
+                    acc = _mm256_add_ps(
+                        acc,
+                        iq_group_avx2(
+                            grids[l],
+                            stable[sign_rows[l] as usize].as_ptr(),
+                            xp.add(b * BS + ib32 * 32 + l * 8),
+                        ),
+                    );
+                }
+                totals[t] += db * hsum256(acc);
+            }
+        }
+    }
+    out[..m].copy_from_slice(&totals[..m]);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2663,6 +2783,98 @@ mod tests {
                     worst
                 );
             }
+        }
+    }
+
+    /// IQ2_XXS prefill must reuse the packed-group decode without changing any
+    /// token's result: the multi-row kernel is bit-identical to the per-token
+    /// dot, so top-1 parity against the reference cannot move.
+    #[test]
+    fn iq2_xxs_multi_row_is_bit_identical_to_single_row() {
+        let mut rng = Rng(0xa4093822299f31d0);
+        let ty = GgmlType::IQ2xxxs;
+        let bs = ty.bytes_per_block();
+        let cols = ty.block_size() * 2;
+        let rows = 3usize;
+        let mut data = Vec::new();
+        for _ in 0..rows * 2 {
+            let mut blk = vec![0u8; bs];
+            rng.fill(&mut blk[2..]);
+            blk[0..2].copy_from_slice(&D_BITS);
+            data.extend(blk);
+        }
+        let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+        for m in 2..=8usize {
+            let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+            let got = t.matmul(&a, m);
+            for tok in 0..m {
+                for r in 0..rows {
+                    let want = t.dot_row(r, &a[tok * cols..(tok + 1) * cols]);
+                    assert_eq!(
+                        got[tok * rows + r].to_bits(),
+                        want.to_bits(),
+                        "IQ2_XXS m={} tok={} row={}: multi-row {} single-row {}",
+                        m,
+                        tok,
+                        r,
+                        got[tok * rows + r],
+                        want
+                    );
+                }
+            }
+        }
+    }
+
+    /// Throughput A/B for the IQ2_XXS multi-row window.
+    ///
+    /// Ignored by default because it is a measurement, not an assertion. Run:
+    /// `cargo test --release --lib iq2_xxs_multirow_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn iq2_xxs_multirow_throughput() {
+        let mut rng = Rng(0x243f6a8885a308d3);
+        let ty = GgmlType::IQ2xxxs;
+        let bs = ty.bytes_per_block();
+        let cols = ty.block_size() * 8; // 8 super-blocks
+        let rows = 512usize;
+        let mut data = Vec::with_capacity(rows * cols / ty.block_size() * bs);
+        for _ in 0..rows * cols / ty.block_size() {
+            let mut blk = vec![0u8; bs];
+            rng.fill(&mut blk[2..]);
+            blk[0..2].copy_from_slice(&D_BITS);
+            data.extend(blk);
+        }
+        let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+        for m in [2usize, 4, 8] {
+            let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+            let iters = 40;
+            let t0 = std::time::Instant::now();
+            let mut sink = 0.0f32;
+            for _ in 0..iters {
+                let out = t.matmul(&a, m);
+                sink += out[0];
+            }
+            let multi = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                for tok in 0..m {
+                    let x = &a[tok * cols..(tok + 1) * cols];
+                    for r in 0..rows {
+                        sink += t.dot_row(r, x);
+                    }
+                }
+            }
+            let single = t1.elapsed();
+            let gmacs =
+                |d: std::time::Duration| (iters * m * rows * cols) as f64 / d.as_secs_f64() / 1e9;
+            eprintln!(
+                "m={} multirow={:.3} GMAC/s single={:.3} GMAC/s speedup={:.2}x (sink {:.1})",
+                m,
+                gmacs(multi),
+                gmacs(single),
+                gmacs(multi) / gmacs(single),
+                sink % 7.0
+            );
         }
     }
 
