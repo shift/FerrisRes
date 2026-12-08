@@ -445,6 +445,7 @@ fn build_model() -> CpuBlockAttnResModel {
             attn_res_norm: vec![1.0; h],
         },
         lora_manager: None,
+        mtp: None,
     }
 }
 

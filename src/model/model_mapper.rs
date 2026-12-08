@@ -3611,6 +3611,20 @@ impl crate::inference::cached_kv::CachedKv for DenseKvCache {
         self.clear();
     }
 
+    fn truncate(&mut self, len: usize) -> Result<(), crate::inference::cached_kv::KvCacheError> {
+        if len > self.len {
+            return Err(crate::inference::cached_kv::KvCacheError(format!(
+                "KV truncate to {} exceeds current length {}",
+                len, self.len
+            )));
+        }
+        for n in &mut self.layer_len {
+            *n = len;
+        }
+        self.len = len;
+        Ok(())
+    }
+
     fn memory_bytes(&self) -> usize {
         // Report occupied positions, not the preallocated capacity, so the
         // scorecard's KV bytes/token is comparable across backends.

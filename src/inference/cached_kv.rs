@@ -69,6 +69,18 @@ pub trait CachedKv {
     /// Drop every stored position.
     fn reset(&mut self);
 
+    /// Truncate every layer to `len` positions.
+    ///
+    /// Speculative decoding appends a draft block, then rolls back to the
+    /// accepted prefix. Backends that cannot rewind exactly (recurrent
+    /// summaries, non-position caches) refuse instead of returning a
+    /// different sequence.
+    fn truncate(&mut self, _len: usize) -> Result<(), KvCacheError> {
+        Err(KvCacheError(
+            "this KV backend cannot truncate to an accepted speculative prefix".into(),
+        ))
+    }
+
     /// Total bytes held by the cache (approximate for compressed backends).
     fn memory_bytes(&self) -> usize;
 }
@@ -366,6 +378,11 @@ impl CachedKv for BasicKVCache {
         KVCacheBackend::reset(self)
     }
 
+    fn truncate(&mut self, len: usize) -> Result<(), KvCacheError> {
+        BasicKVCache::truncate(self, len);
+        Ok(())
+    }
+
     fn memory_bytes(&self) -> usize {
         KVCacheBackend::memory_bytes(self)
     }
@@ -447,6 +464,11 @@ impl CachedKv for TurboQuantKVCache {
 
     fn reset(&mut self) {
         TurboQuantKVCache::reset(self)
+    }
+
+    fn truncate(&mut self, len: usize) -> Result<(), KvCacheError> {
+        TurboQuantKVCache::truncate_to(self, len);
+        Ok(())
     }
 
     fn memory_bytes(&self) -> usize {
@@ -595,6 +617,28 @@ mod tests {
                 err.to_string().contains("unsupported for exact decode"),
                 "{kind:?}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn speculative_rollback_truncates_exact_backends() {
+        for kind in [KvCacheKind::Basic, KvCacheKind::Turboquant] {
+            let mut cache = backend(kind);
+            for i in 0..4usize {
+                let k = [i as f32, 1.0, 2.0, 3.0];
+                let v = [i as f32, 4.0, 5.0, 6.0];
+                cache.append(0, &k, &v);
+                cache.append(1, &k, &v);
+            }
+            assert_eq!(cache.len(), 4, "{kind:?}");
+            cache.truncate(2).expect("exact backend must roll back");
+            assert_eq!(cache.len(), 2, "{kind:?}");
+            let (k, _) = cache.get_range(0, 0, 2);
+            assert_eq!(k.len(), 8, "{kind:?}");
+            // The accepted prefix must survive; only the tail is dropped.
+            if kind == KvCacheKind::Basic {
+                assert!((k[4] - 1.0).abs() < 1e-5, "{kind:?}: {k:?}");
+            }
         }
     }
 
