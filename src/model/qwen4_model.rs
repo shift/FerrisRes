@@ -542,13 +542,17 @@ impl Qwen4ExpModel {
                 let mut masks = Vec::with_capacity(t);
                 if let (Some(qsa), Some(_)) = (cache.qsa.as_mut(), layer.attn.as_ref()) {
                     let mut queries = Vec::with_capacity(t);
+                    // Batch the indexer K/Q projections across the prompt; each
+                    // row is then appended and prepared in token order.
+                    let k_raw_all =
+                        Qwen4Matrix::Quant(&attn_w.indexer_k).matmul(&attn_mix.mixed, t);
+                    let q_all = Qwen4Matrix::Quant(&attn_w.indexer_q).matmul(&attn_mix.mixed, t);
+                    let q_dim = self.qsa_cfg.n_heads * self.qsa_cfg.head_dim;
                     for j in 0..t {
-                        let cur = &attn_mix.mixed[j * n_embd..(j + 1) * n_embd];
-                        let mut k_raw = vec![0.0f32; self.qsa_cfg.head_dim];
-                        Qwen4Matrix::Quant(&attn_w.indexer_k).gemv_into(cur, &mut k_raw);
-                        let token = qsa.append(0, positions[j], &k_raw, &attn_w.indexer_k_norm)?;
-                        let mut q = vec![0.0f32; self.qsa_cfg.n_heads * self.qsa_cfg.head_dim];
-                        Qwen4Matrix::Quant(&attn_w.indexer_q).gemv_into(cur, &mut q);
+                        let k_raw =
+                            &k_raw_all[j * self.qsa_cfg.head_dim..(j + 1) * self.qsa_cfg.head_dim];
+                        let token = qsa.append(0, positions[j], k_raw, &attn_w.indexer_k_norm)?;
+                        let mut q = q_all[j * q_dim..(j + 1) * q_dim].to_vec();
                         prepare_query(
                             &mut q,
                             self.qsa_cfg.n_heads,

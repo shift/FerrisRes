@@ -62,6 +62,41 @@ impl<'a> Qwen4Matrix<'a> {
         out
     }
 
+    /// `out[m, rows] = A[m, cols] · Wᵀ` (token-major), matching
+    /// [`QuantTensor::matmul`].
+    ///
+    /// `m == 1` keeps the decode GEMV path. `m >= 4` reuses each dequantised
+    /// weight row across all token activations; the quantised variant applies
+    /// its own small-batch fallback below that threshold.
+    pub fn matmul(&self, a: &[f32], m: usize) -> Vec<f32> {
+        let rows = self.rows();
+        let cols = self.cols();
+        assert!(a.len() >= m * cols, "matmul: activation too short");
+        match self {
+            Self::F32 { data, .. } => {
+                let mut out = vec![0.0f32; m * rows];
+                if m == 1 {
+                    self.gemv_into(a, &mut out);
+                    return out;
+                }
+                // One weight row serves every token, then scatter token-major.
+                for o in 0..rows {
+                    let row = &data[o * cols..(o + 1) * cols];
+                    for t in 0..m {
+                        let mut acc = 0.0f32;
+                        let x = &a[t * cols..(t + 1) * cols];
+                        for i in 0..cols {
+                            acc += row[i] * x[i];
+                        }
+                        out[t * rows + o] = acc;
+                    }
+                }
+                out
+            }
+            Self::Quant(t) => t.matmul(a, m),
+        }
+    }
+
     pub fn validate(&self, rows: usize, cols: usize) -> bool {
         self.rows() == rows && self.cols() == cols
     }
@@ -159,6 +194,28 @@ impl<'a> Qwen4ExpertMatrix<'a> {
             Self::Quant { tensor, .. } => {
                 tensor.gemv_rows_into_serial(x, out, expert * rows, rows);
             }
+        }
+    }
+
+    /// Batched expert projection: `out[m, rows] = A[m, cols] · W_eᵀ`.
+    ///
+    /// Only the requested expert's row slice is touched, so inactive experts
+    /// are never dequantised. The quantised multi-row kernel (and its
+    /// small-batch fallback) lives in [`QuantTensor::matmul`].
+    pub fn matmul_expert(&self, expert: usize, a: &[f32], m: usize) -> Vec<f32> {
+        assert!(expert < self.n_expert(), "expert index out of range");
+        let rows = self.rows();
+        let cols = self.cols();
+        assert!(a.len() >= m * cols, "expert matmul: activation too short");
+        match self {
+            Self::F32 { data, .. } => {
+                let base = expert * rows * cols;
+                Qwen4Matrix::f32(&data[base..base + rows * cols], rows, cols).matmul(a, m)
+            }
+            Self::Quant { tensor, .. } => tensor
+                .slice_rows(expert * rows, rows)
+                .expect("validated expert slice")
+                .matmul(a, m),
         }
     }
 

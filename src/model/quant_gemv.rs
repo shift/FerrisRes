@@ -475,10 +475,18 @@ impl QuantTensor {
             self.gemv_into(a, &mut out);
             return out;
         }
-        // Small expert batches (2-3 tokens) lose: the scalar block dequant is
-        // not amortised, so the fused per-token dot is cheaper.
-        const MULTIROW_MIN_TOKENS: usize = 4;
-        if m < MULTIROW_MIN_TOKENS || !multirow_enabled() {
+        // Small expert batches (2-3 tokens) used to fall back to one fused dot
+        // per token, but the row-outer schedule reuses the packed row even for
+        // two tokens and measured slightly faster on every Qwen4 type. Only
+        // decode (m == 1, handled above) keeps the plain GEMV path.
+        const MULTIROW_MIN_TOKENS: usize = 2;
+        // Row-outer reuse only pays while all token activations stay in cache.
+        // Past this many tokens the activation working set (m * cols * 4 bytes)
+        // spills and per-row activation reads dominate, so the token-outer
+        // schedule (each dot claims its own output) is faster. Long-prompt
+        // dense projections therefore keep the plain per-token fused dot.
+        const MULTIROW_MAX_TOKENS: usize = 8;
+        if m < MULTIROW_MIN_TOKENS || m > MULTIROW_MAX_TOKENS || !multirow_enabled() {
             if self.rows.saturating_mul(self.cols).saturating_mul(m) >= (1 << 16) {
                 out.par_iter_mut().enumerate().for_each(|(i, ov)| {
                     let t = i / rows;
@@ -496,15 +504,16 @@ impl QuantTensor {
             return out;
         }
 
-        // Prefill: one weight row serves all `m` token activations. Dequantise
-        // each row once into a small f32 tile and reuse it instead of reading
-        // (and decoding) the same quantised bytes m times.
+        // Prefill: walk weight rows outermost so each packed row stays hot in
+        // L1 while the fused dot runs once per token. Dequantising the row into
+        // an f32 tile first loses on these block formats: the f32 dot then costs
+        // far more than the packed kernel it replaced. Reusing the packed row
+        // keeps the per-token arithmetic identical to decode (same top-1) and
+        // removes the repeated DRAM read of the weight matrix.
         let mut row_major = vec![0.0f32; rows * m];
         let compute = |r: usize, dst: &mut [f32]| {
-            let mut tile = vec![0.0f32; cols];
-            self.row_f32_into(r, &mut tile);
             for (t, d) in dst.iter_mut().enumerate() {
-                *d = dot_f32(&tile, &a[t * cols..(t + 1) * cols], cols);
+                *d = self.dot_row(r, &a[t * cols..(t + 1) * cols]);
             }
         };
         if rows.saturating_mul(cols).saturating_mul(m) >= (1 << 16) {
@@ -2393,8 +2402,8 @@ mod tests {
         t.gemv_rows_into(&x, &mut off, 1, 3);
         assert_eq!(off, sub);
 
-        // Prefill matmul with 1, 2 and 3 tokens.
-        for m in 1..=3usize {
+        // Prefill matmul with 1, 2 and 3 tokens plus the row-reuse window.
+        for m in 1..=8usize {
             let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
             let got = t.matmul(&a, m);
             for tok in 0..m {
@@ -2632,7 +2641,7 @@ mod tests {
             }
             let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
             let deq = t.dequantize();
-            for m in 2..=4usize {
+            for m in 2..=8usize {
                 let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
                 let got = t.matmul(&a, m);
                 let mut worst = 0.0f32;

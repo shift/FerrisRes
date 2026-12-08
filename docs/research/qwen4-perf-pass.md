@@ -71,12 +71,80 @@ effective). MoE is the remaining compute-bound phase: the IQ kernels reach
   and readable.
 - MiniCPM5/teacher code paths are untouched.
 
-## Remaining gaps
+## Prefill batching pass
 
-- **Prefill batching.** Qwen4 primitives still do one GEMV per token; llama.cpp
-  batches the prompt into a matmul (pp ~5.5-7.9 vs our ~1.3-2.9). A register-
-  blocked multi-row kernel (weight block reused across tokens) is the next
-  large win.
+Branch `feat/qwen4-batch-prefill`, measured on the same `gw` box with the
+IQ2_XXS model, greedy, `--threads 5`, one decoded token per run. Each run has a
+15 s cooldown; the 35 W package limit still makes absolute numbers vary by
+~10-15% between windows, so treat the ratios as the signal.
+
+### What is batched now
+
+- **Dense projections** (`qwen4_matrix::Qwen4Matrix::matmul` +
+  `Qwen4ExpertMatrix::matmul_expert`). Q/K/V/O, the HC down/up/inject mixes,
+  SSM `attn_qkv_gate` / `ssm_beta_alpha` / `ssm_out`, the QSA indexer K/Q and
+  the shared expert run one matmul over the chunk instead of one GEMV per
+  token. Decode (`n = 1`) still takes the existing GEMV, so one-step behaviour
+  is unchanged.
+- **Multi-row schedule** (`quant_gemv::QuantTensor::matmul`). For 2-8 tokens
+  the weight row is walked outermost and its packed bytes stay hot in L1 while
+  the fused dot runs once per token. Expanding the row to an f32 tile first was
+  measured and removed: it is 2-4x slower on Q6_K/Q5_K/IQ2. Above 8 tokens the
+  activation working set spills, so the token-outer schedule is used.
+  `FERRISRES_MULTIROW=0` still forces the old per-token schedule.
+- **MoE** (`qwen4_moe::forward_with_scratch`). For `n >= 4` tokens the router
+  is one matmul, tokens are grouped by routed expert, and each active expert
+  runs gate/up/down as batched matmuls; inactive experts are never touched.
+  The shared expert is batched across the chunk. Below 4 tokens (and always
+  for decode) the original per-token path is kept.
+  `FERRISRES_MOE_BATCH_MIN` overrides the threshold for experiments; the
+  default is deterministic (`4`).
+- **SSM** (`qwen4_ssm::forward`). The chunk's qkv/beta-alpha projections run
+  before the recurrence and the gated output projection runs once after it.
+  The per-token state update stays sequential, so the state after a chunk is
+  identical to stepping the same tokens (covered by the existing test).
+- **Attention** (`qwen4_attention::forward`). Q+gate, K and V are one matmul
+  and `attn_output` is one matmul over the chunk; masks, RoPE and KV append stay
+  per-token.
+
+### Before / after (prefill tok/s)
+
+| prompt tokens | before | after | change |
+| ------------: | -----: | ----: | -----: |
+| 5             | 2.34   | 3.10  | +32%   |
+| 11            | 2.81   | 2.67* | ~0     |
+| 61            | 2.61   | 3.27  | +25%   |
+| 121           | 2.74   | 3.39  | +24%   |
+
+`*` one throttled window; a repeat of the 11-token pair measured 3.07-3.14
+after the change vs 2.81 before. Batching starts to win clearly by ~16 tokens
+and holds through 120+. Decode (one step, `n = 1`) is unchanged at ~2.9 tok/s
+in the high-clock windows; the run-to-run 1.0-2.9 tok/s spread is the 35 W
+power cliff, not the code. Peak RSS is unchanged (3.2 GiB at 5 tokens,
+5.4 GiB at 121).
+
+Profile at 81 tokens (before -> after): SSM 14.9 s -> 9.0 s, MoE 14.3 s ->
+12.0 s, HC mix 4.4 s -> 4.0 s, attention 3.0 s -> 2.0 s; total 36.8 s ->
+27.7 s for the same chunk.
+
+### Correctness
+
+- `cargo test -p ferrisres --lib model::` — 497 passed, 0 failed, 1 ignored.
+- Full lib suite — 2065 passed, 0 failed, 5 ignored.
+- Teacher-forced top-1 vs llama.cpp (`llama-batched`, raw completion) on the
+  11-token reference continuation from `The capital of France is`:
+  **9/11**, the same as `main`. Output stays finite and readable.
+- MiniCPM5/dense paths are untouched; only `quant_gemv::matmul` changed and its
+  K-quant/IQ tests now cover the 2-8 token row-reuse window.
+
+
+
+- **Prefill.** The batching pass above lifts long-prompt prefill ~25% (2.7 ->
+  3.4 tok/s) but the IQ2 MoE kernels are now the largest prefill phase (~43%)
+  and remain compute-bound at ~2.4 GB/s effective. Q8 activations or a
+  multi-row integer kernel (`vpmaddubsw`) is the next large prefill win. SSM
+  (~33%) is next: its chunk projections are batched, but the sequential
+  DeltaNet state update still dominates that phase.
 - **MoE IQ kernels.** The per-8-value grid/sign table work leaves them at
   ~2.4 GB/s effective. llama.cpp uses Q8_K activations plus `vpmaddubsw`;
   our opt-in version did not win because the package is power-limited, but a

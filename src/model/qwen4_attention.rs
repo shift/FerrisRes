@@ -284,32 +284,24 @@ pub fn forward(
     let start_cell = cache.len();
     let total_cells = start_cell + n_tokens;
 
-    let mut qg = vec![0.0f32; cfg.q_gate_width()];
-    let mut k = vec![0.0f32; cfg.kv_width()];
-    let mut v = vec![0.0f32; cfg.kv_width()];
+    // Project Q+gate, K, V for the whole prompt in one batched matmul. Decode
+    // (n_tokens == 1) falls back to the unchanged GEMV path inside matmul.
+    let qg_all = w.wq.matmul(x, n_tokens);
+    let mut k_all = w.wk.matmul(x, n_tokens);
+    let v_all = w.wv.matmul(x, n_tokens);
 
-    // Project Q+gate, K, V; normalise heads and append K/V.
     let mut q = vec![0.0f32; n_tokens * cfg.q_width()];
     let mut gate = vec![0.0f32; n_tokens * cfg.q_width()];
-    let mut k_all = vec![0.0f32; n_tokens * cfg.kv_width()];
-    let mut v_all = vec![0.0f32; n_tokens * cfg.kv_width()];
 
     for t in 0..n_tokens {
-        let xt = &x[t * cfg.n_embd..(t + 1) * cfg.n_embd];
-        w.wq.gemv_into(xt, &mut qg);
-        w.wk.gemv_into(xt, &mut k);
-        w.wv.gemv_into(xt, &mut v);
-
+        let qg = &qg_all[t * cfg.q_gate_width()..(t + 1) * cfg.q_gate_width()];
         for h in 0..cfg.n_head {
             let q_dst = t * cfg.q_width() + h * cfg.head_dim;
-            let g_dst = t * cfg.q_width() + h * cfg.head_dim;
             let src = h * 2 * cfg.head_dim;
             q[q_dst..q_dst + cfg.head_dim].copy_from_slice(&qg[src..src + cfg.head_dim]);
-            gate[g_dst..g_dst + cfg.head_dim]
+            gate[q_dst..q_dst + cfg.head_dim]
                 .copy_from_slice(&qg[src + cfg.head_dim..src + 2 * cfg.head_dim]);
         }
-        k_all[t * cfg.kv_width()..(t + 1) * cfg.kv_width()].copy_from_slice(&k);
-        v_all[t * cfg.kv_width()..(t + 1) * cfg.kv_width()].copy_from_slice(&v);
     }
 
     for t in 0..n_tokens {
@@ -425,13 +417,7 @@ pub fn forward(
         }
     }
 
-    let mut out = vec![0.0f32; n_tokens * cfg.n_embd];
-    for t in 0..n_tokens {
-        w.wo.gemv_into(
-            &ctx[t * cfg.q_width()..(t + 1) * cfg.q_width()],
-            &mut out[t * cfg.n_embd..(t + 1) * cfg.n_embd],
-        );
-    }
+    let out = w.wo.matmul(&ctx, n_tokens);
 
     if cache.len() != total_cells {
         return Err(FerrisResError::Shape(
