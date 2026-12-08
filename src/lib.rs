@@ -7,6 +7,7 @@ pub mod error;
 pub mod inference;
 pub mod model;
 pub mod multi_gpu;
+pub mod netguard;
 pub mod tensor;
 pub mod tokenizer;
 pub mod training;

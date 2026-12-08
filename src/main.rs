@@ -658,6 +658,10 @@ enum Commands {
         /// Optional Bearer token required by /v1/* endpoints.
         #[arg(long)]
         api_key: Option<String>,
+        /// Permit a non-loopback bind without --api-key. Without this and
+        /// without a key, startup refuses. Trusted networks only.
+        #[arg(long)]
+        allow_insecure_bind: bool,
         /// Reuse the attention K/V of an unchanged prompt prefix, persisted in
         /// this directory. Only the dense-LLaMA GGUF path uses it; entries are
         /// keyed by the model artefact, the tokenizer bytes, the rendered chat
@@ -717,6 +721,10 @@ enum ClusterCommand {
         /// $FERRISRES_CLUSTER_TOKEN.
         #[arg(long)]
         token: Option<String>,
+        /// Permit a non-loopback bind without a shared token. Trusted
+        /// networks only.
+        #[arg(long)]
+        allow_insecure_bind: bool,
     },
     /// Start a cluster node around the existing serve path.
     Node {
@@ -740,6 +748,10 @@ enum ClusterCommand {
         /// Shared token. Defaults to $FERRISRES_CLUSTER_TOKEN.
         #[arg(long)]
         token: Option<String>,
+        /// Permit a non-loopback bind without a shared token. Trusted
+        /// networks only.
+        #[arg(long)]
+        allow_insecure_bind: bool,
         /// Model artifact. Omit to register an empty node that reports
         /// missing_model clearly.
         #[arg(long)]
@@ -1143,6 +1155,7 @@ async fn main() -> anyhow::Result<()> {
             stop_sequences,
             chat_template,
             api_key,
+            allow_insecure_bind,
             prefix_cache,
             cache_budget_bytes,
             kv_cache,
@@ -1150,6 +1163,13 @@ async fn main() -> anyhow::Result<()> {
             mtp,
             mtp_draft_tokens,
         } => {
+            ferrisres::netguard::require_token_for_public_bind(
+                &format!("{}:{}", host, port),
+                api_key.as_deref().unwrap_or(""),
+                allow_insecure_bind,
+                "the OpenAI server",
+            )
+            .map_err(anyhow::Error::msg)?;
             cmd_serve(
                 model_path,
                 config,
@@ -1179,6 +1199,7 @@ async fn main() -> anyhow::Result<()> {
                 listen,
                 config,
                 token,
+                allow_insecure_bind,
             } => {
                 use ferrisres::cluster::controller::{load_config, ControllerConfig};
                 let mut config = match config {
@@ -1192,6 +1213,13 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(token) = token {
                     config.token = token;
                 }
+                ferrisres::netguard::require_token_for_public_bind(
+                    &config.listen,
+                    &config.token,
+                    allow_insecure_bind,
+                    "the cluster controller",
+                )
+                .map_err(anyhow::Error::msg)?;
                 ferrisres::cluster::controller::run(config).await
             }
             ClusterCommand::Node {
@@ -1201,6 +1229,7 @@ async fn main() -> anyhow::Result<()> {
                 backend,
                 threads,
                 token,
+                allow_insecure_bind,
                 model_path,
                 node_id,
                 model_id,
@@ -1220,6 +1249,13 @@ async fn main() -> anyhow::Result<()> {
                 let token = token
                     .or_else(|| std::env::var("FERRISRES_CLUSTER_TOKEN").ok())
                     .unwrap_or_default();
+                ferrisres::netguard::require_token_for_public_bind(
+                    &listen,
+                    &token,
+                    allow_insecure_bind,
+                    "the cluster node",
+                )
+                .map_err(anyhow::Error::msg)?;
                 let config = NodeConfig {
                     controller,
                     listen,
