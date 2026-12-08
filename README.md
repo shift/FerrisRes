@@ -1,38 +1,82 @@
 # FerrisRes
 
-FerrisRes implements a **110.7M-parameter language model** with ternary weights, 8 stored
-layers arranged as 2 looped blocks (2–4 passes at inference), 2 routed experts with top-1
-selection, and a 32k context window extended with YaRN. A single Rust binary handles training
-over packed shards, export and inference on [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan,
-Metal, DX12, WebGPU) with no Python or PyTorch in the loop.
+FerrisRes is a pure-Rust inference and training engine for small language models, built on
+[wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12, WebGPU). It runs GGUF checkpoints
+from other ecosystems, trains a native 111M research model, and exposes an agentic tool loop,
+an OpenAI-style server and a phase-1 inference cluster. There is no Python or PyTorch in the
+runtime path.
 
-Kernels include barrier-free tiled attention (a 64-key tile, one lane per key's dot, replacing
-a barrier per key) and a blocked GEMM for the tied output head, which was previously one
-invocation per logit. A packed 2-bit ternary matmul, which removes the multiplies entirely,
-is in progress and not yet on the training path.
+> **Status: 2026-12-08.** "Verified" below means a real checkpoint was loaded, tokenised and
+> decoded **by this build**, with the evidence linked. It is not a claim of parity with
+> llama.cpp, and it does not promote presets that have only synthetic tests. The full
+> verified / implemented-unverified / blocked split is in
+> [`docs/feature-matrix.md`](docs/feature-matrix.md); measured numbers are in
+> [`docs/performance-this-host.md`](docs/performance-this-host.md).
 
-> ⚠️ **Status: experimental. No validated checkpoint exists.**
-> The most recent training run produced a checkpoint at step 500 with training loss 0.98, but
-> that run's data sampler advanced one window per step while averaging four, so it saw ~0.5M
-> unique tokens replayed 4× from a single highly templated slice. Its **held-out perplexity was
-> 57,495 against a uniform baseline of 32,768** — better than chance only at memorising that
-> slice. The sampler was fixed on 2026-12-01 and validation loss is now measured during
-> training, so the next run will report both numbers. Until then, treat every loss figure in
-> this repository as training loss on a corpus with 11% distinct 32-token shingles in the
-> region that was actually trained.
+## Verified today
 
-### What is implemented, and what is not
-
-| area | state |
+| path | state |
 |---|---|
-| training (CPU f32 reference, GPU wgpu) | works; 34 tok/s measured on a T4 for this shape |
-| looped 3:1 hybrid linear attention | **CPU forward/backward only**; GPU, decode and export **refuse it by name** |
-| ternary export | writes **f32** today (445–483 MB); packed ~21 MiB export is not built |
-| inference | CPU generator for the looped shape; GPU decode is correct only at `visits = 1` |
-| attention | quadratic in the default configuration; the linear-time claim this README used to make was false |
-| context | 32k via YaRN; 128k is a documented ladder, not a delivered feature |
-| multimodal, vision, audio, cognitive layers | modules exist and are tested; none are exercised by training or served |
-| weights | personal use; not distributed |
+| **Native 111M (`frs-s`)** | verified **gate run**: 977 steps, loss 7.87→3.50, 460 tok/s on a T4, MTP + RiRoPE, FRTRAIN1 v6 resume. **No validated shipping checkpoint yet.** See [`docs/research/111m-real-run.md`](docs/research/111m-real-run.md). |
+| **MiniCPM5-1B** | verified GGUF decode (Q4_K_M). Greedy `The capital of France is` → ` Paris, a city …`; short-context decode **9.89 tok/s**, prefill **12.94 tok/s**, warm-cache prefill **0.122 s**, peak RSS ~648 MiB on `gw`. |
+| **MiniCPM5-2B** | verified GGUF decode (Q4_K_M); peak RSS **1,478,464 KB**. |
+| **Qwen2.5-Coder-7B-Instruct** | verified Q6_K GGUF with **Q/K/V projection biases**. Greedy first token **12095** (` Paris`), then ` Paris. The capital of Spain is Madrid. …`. |
+| **MiniCPM5-15B-A2.5B MoE** | verified IQ2_S. Greedy output is an **exact match to llama.cpp** (` Paris, which is also the largest city`); **~2.0 prefill / 2.25 decode tok/s**, ~3.1 GiB RSS (llama.cpp: 6.33 / 6.11) on `gw`. |
+| **Qwen4-35B-A3B** | **experimental**, IQ2_XXS. **9/11** teacher-forced top-1 vs llama.cpp; **2.9 prefill / 2.8 decode tok/s** at 3.7 GiB RSS. Not exact logits parity. |
+| Mixtral 8x7B, Qwen3-30B-A3B | **implemented-unverified.** Mapping and synthetic tests only; no checkpoint was run. **Do not call these supported.** |
+
+### Try the verified GGUF paths
+
+```bash
+nix develop
+cargo build --release -p ferrisres
+
+# MiniCPM5-1B (also: --config minicpm5-2b for the 2B file)
+target/release/ferrisres infer \
+  --model-path ~/models/MiniCPM5-1B-Q4_K_M.gguf \
+  --model-format gguf --config minicpm5-1b --tokenizer gguf \
+  --prompt "The capital of France is" --max-tokens 32 --temperature 0
+
+# Qwen2.5-Coder-7B: Q/K/V biases are part of the verified loader path
+target/release/ferrisres infer \
+  --model-path ~/models/unsloth-Qwen2.5-Coder-7B-Instruct-Q6_K.gguf \
+  --model-format gguf --config qwen2-5-7b --tokenizer gguf \
+  --prompt "The capital of France is" --max-tokens 16 --temperature 0
+
+# MiniCPM5-15B-A2.5B MoE (CPU; Vulkan does not cover MoE yet)
+target/release/ferrisres infer \
+  --model-path ~/models/MiniCPM5-15B-A2.5B-IQ2_S.gguf \
+  --model-format gguf --config minicpm5-15b-a2.5b --tokenizer gguf \
+  --prompt "The capital of France is" --max-tokens 8 --threads 5 --temperature 0
+
+# Qwen4-35B-A3B experimental path (both shards in one directory name pattern)
+target/release/ferrisres infer \
+  --model-path ~/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --model-format gguf --config qwen4exp \
+  --prompt "The capital of France is" --max-tokens 8 --threads 5 --temperature 0
+```
+
+The native 111M model is exercised through the training/export gate rather than a shipped
+checkpoint; see [`docs/model-card-frs-s.md`](docs/model-card-frs-s.md) and
+[`docs/research/111m-real-run.md`](docs/research/111m-real-run.md).
+
+## Security defaults
+
+- `serve`, `cluster controller` and `cluster node` **refuse to start** on a non-loopback
+  bind with no token. Pass `--api-key` (server) or `--token` /
+  `$FERRISRES_CLUSTER_TOKEN` (cluster).
+- Loopback bind is allowed without a key; `--allow-insecure-bind` is for a trusted LAN only.
+- The server does not terminate TLS. Put a TLS reverse proxy in front of it.
+- The cluster sends a shared Bearer token but has **no TLS and no mTLS**. Run it over
+  Tailscale/WireGuard or another trusted network. See [`docs/security.md`](docs/security.md).
+
+## What is not done
+
+- Real Mixtral 8x7B and Qwen3-30B-A3B checkpoints (still implemented-unverified).
+- MTP speculative decoding on the `serve` path (`infer --mtp` works; `serve --mtp` refuses).
+- Qwen4 `nextn`/MTP draft head and exact Qwen4 logits parity (currently 9/11 top-1).
+- A T4 (discrete-GPU) measurement of the Vulkan resident pipeline.
+- Cluster TLS or mTLS; phase 1 trusts the network and the shared token.
 
 ---
 
@@ -75,11 +119,11 @@ FerrisRes is a **Multimodal City of Experts** — many input encoders, many outp
 
 | Problem | FerrisRes approach |
 |---|---|
-| Quadratic attention cost at long context | Block AttnRes: linear-time with intra- and inter-block attention |
+| Quadratic attention cost at long context | Block AttnRes: a two-level design; the default LLaMA-compatible path is still quadratic |
 | Python-only ML ecosystem | Pure Rust — no Python runtime, no C extension chain |
 | Fixed hardware assumptions | `DeviceProfile` auto-tunes for integrated GPU through data-centre |
 | Training only on high-end GPUs | Gradient checkpointing + CPU offload for 8 GB iGPUs and below |
-| KV cache memory blowout | TurboQuant 2-bit compression: 16× memory reduction |
+| KV cache memory blowout | TurboQuant 3-bit KV: **9.14× less KV**, lossy; never selected by `--engine auto` |
 | Rigid inference pipeline | Composable: LoRA hot-swap, YaRN context extension, RAG, tool-calling |
 | Single-modality only | Vision, audio, video with streaming I/O and cross-modal attention |
 | Single-GPU bottleneck | Tensor parallelism, pipeline parallelism, RDMA/NVLink, cloud orchestration |
@@ -88,7 +132,7 @@ FerrisRes is a **Multimodal City of Experts** — many input encoders, many outp
 
 ## Architecture: Block AttnRes
 
-Standard transformers apply full self-attention over every token, giving O(n²) cost in sequence length. Block AttnRes reduces this to **O(n)** through a two-level attention hierarchy:
+Standard transformers apply full self-attention over every token, giving O(n²) cost in sequence length. Block AttnRes is designed to reduce this to O(n) through a two-level attention hierarchy. **Caveat:** the default LLaMA-compatible decode path is still quadratic today; the linear-time design is not a delivered guarantee on that path (see [`docs/guarantees.md`](docs/guarantees.md)).
 
 ### Intra-block attention
 
@@ -124,13 +168,22 @@ The `TokenGenerator` orchestrates both phases and exposes `generate_stream` for 
 - **HullKVCache** — 2D convex hull attention with O(log n) lookups
 - **LLM-Computer** — CALM virtual machine: LookUp → Compute → BranchIf instruction set
 - **Speculative decoding** — n-gram draft model + rejection sampling verification
-- **Speculative Block Decoding** — tiny BlockDraftModel predicts block summaries, 8x throughput
+- **Speculative Block Decoding** — tiny BlockDraftModel predicts block summaries (experimental; no throughput claim)
 - **Host tools** — web_fetch, math_eval, file_read/write, shell_exec, search, code_interpreter
 - **WASM sandbox** — wasmi runtime for zero-trust tool execution with fuel limits
 - **LSP tools** — Language Server Protocol client for deterministic code validation
 - **Mirror Test** — recursive self-verification: code → test → execute → loss
 - **Concept Memory** — persistent learned patterns with embedding-based retrieval
 - **PagedAttention** — vLLM-style block management, copy-on-write, prefix sharing
+
+### Runtime backends and serving (2026-12)
+
+- **Pluggable KV backends** — `--kv-cache dense|basic|turboquant|recurrent`, resolved by `--engine auto|agentic|speed|memory`. `dense` and `basic` are exact; `turboquant` is 9.14× smaller but lossy; `recurrent`/`hull`/`two_phase`/`paged` are not drop-in KV stores. See [`docs/adr-pluggable-engine.md`](docs/adr-pluggable-engine.md) and [`docs/engine-scorecard.md`](docs/engine-scorecard.md).
+- **Vulkan GGUF** — resident layer pipeline for Q4_K/Q6_K/Q8_0/F16/F32, with zero per-layer readbacks, CPU-vs-GPU conformance inside 1e-2, and the same prefix/tool-prefix cache. Integrated GPUs default to the hybrid path. See [`docs/vulkan-gguf.md`](docs/vulkan-gguf.md).
+- **Prefix / tool-prefix cache** — `--prefix-cache <dir>` reuses exact token prefixes and canonical leading tool lists, on CPU and Vulkan GGUF. See [`docs/prefix-cache-gguf.md`](docs/prefix-cache-gguf.md) and [`docs/tool-prefix-cache.md`](docs/tool-prefix-cache.md).
+- **Native MTP speculative decoding** — `infer --mtp --mtp-draft-tokens K` drafts with a trained MTP head and verifies with the main model; greedy output is unchanged. `serve --mtp` is not wired yet. See [`docs/mtp-inference.md`](docs/mtp-inference.md).
+- **Inference cluster** — `cluster controller|node` routes whole OpenAI requests by measured per-backend capability. No cross-node sharding. See [`docs/adr-inference-cluster.md`](docs/adr-inference-cluster.md) and [`docs/inference-cluster-operator-guide.md`](docs/inference-cluster-operator-guide.md).
+- **Bind guard** — public binds refuse without a token; see [Security defaults](#security-defaults) and [`docs/security.md`](docs/security.md).
 
 ### Cognitive Architecture
 
@@ -420,16 +473,18 @@ let output = generator.generate_with_rag(
 FerrisRes includes an OpenAI-compatible HTTP API server with real model inference:
 
 ```
-# Start with a real GGUF model (serves real generation)
-cargo run -- serve \
-  --model-path gemma-4-E2B-it-Q4_K_M.gguf \
-  --model-format gguf \
-  --config e2b \
-  --port 8080 \
-  --cognitive
+# Start with a real GGUF model on loopback (no token needed there)
+cargo run --release -- serve \
+  --model-path ~/models/MiniCPM5-1B-Q4_K_M.gguf \
+  --model-format gguf --config minicpm5-1b \
+  --tokenizer /path/to/tokenizer.json \
+  --host 127.0.0.1 --port 8080
+
+# Public bind: a token is required or startup refuses
+cargo run --release -- serve --host 0.0.0.0 --port 8080 --api-key "$FERRISRES_API_KEY"
 
 # Or without a model (returns placeholder responses)
-cargo run -- serve --port 8080
+cargo run --release -- serve --host 127.0.0.1 --port 8080
 ```
 
 Endpoints:
@@ -501,9 +556,16 @@ See [docs/distillation.md](docs/distillation.md) for the full guide.
 | Guide | Description |
 |---|---|
 | [Quick Start](docs/quickstart.md) | Get running in 5 minutes |
+| [Feature matrix](docs/feature-matrix.md) | Verified vs implemented-unverified vs blocked models |
+| [Performance on this host](docs/performance-this-host.md) | Measured prefill/decode, host caveats, iGPU comparison |
 | [Architecture](docs/architecture.md) | Block AttnRes deep dive |
 | [Distillation](docs/distillation.md) | Gemma 4 → Block AttnRes conversion |
-| [Security](docs/security.md) | FerrisRes Armor: 4-layer security proxy |
+| [Security](docs/security.md) | Bind guard, server auth, cluster trust boundary |
+| [Vulkan GGUF](docs/vulkan-gguf.md) | Resident pipeline, quant kernels, conformance |
+| [Prefix cache](docs/prefix-cache-gguf.md) / [tool prefix](docs/tool-prefix-cache.md) | KV reuse for prompts and tool lists |
+| [MTP inference](docs/mtp-inference.md) | Native multi-token speculative decoding |
+| [Inference cluster](docs/adr-inference-cluster.md) | Placement, probes, capabilities, limits |
+| [Engine scorecard](docs/engine-scorecard.md) | KV backend measurements and classifications |
 | [API Reference](docs/api-reference.md) | Public API, stability tiers, CLI |
 | [Deployment](docs/deployment.md) | systemd, Docker, NixOS, security |
 
@@ -534,7 +596,7 @@ FerrisRes requires a working Vulkan driver. On Linux the recommended path is thr
 ```bash
 nix develop          # enters the dev shell with Rust + Vulkan layers
 cargo build
-cargo test            # 1574 tests
+cargo test            # latest measured full lib suite: 2065 passed
 cargo bench
 ```
 
@@ -704,7 +766,7 @@ src/
 | 26 | 📝 Planned | Elastic Inference: dynamic E2B/E4B path switching per DeviceProfile |
 | 27 | 📝 Planned | GPU BlockAttnResLayer: all 10 Gemma 4 features on GPU, LoRA backward, matmul/RoPE/softmax/RMSNorm backward kernels |
 
-**1574 tests passing. 484 tasks done, 0 in progress, 1 planned (blocked on external dependency).**
+**Latest measured full lib suite: 2065 passed, 0 failed, 5 ignored (2026-12-08; see [`docs/research/qwen4-perf-pass.md`](docs/research/qwen4-perf-pass.md)). The roadmap phases below predate the 2026-12 model work — use the status table at the top for current model support.**
 
 See [ROADMAP.md](ROADMAP.md) for full technical details.
 

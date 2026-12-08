@@ -1,22 +1,24 @@
 # Documentation index
 
-Start here. The current state is `status-2026-11.md`; the decisions are
-`adr-index.md`; the vocabulary is `glossary.md`.
+Start here. Current model support is `feature-matrix.md`; measured throughput is
+`performance-this-host.md`; the decisions are `adr-index.md`; the vocabulary is
+`glossary.md`.
 
 ## If you only read three
 
-1. **`status-2026-11.md`** — what is verified, what is broken, what is next.
-2. **`model-tiers.md`** — the shapes and why they are sized that way.
-3. **`hardware-matrix.md`** — what actually runs, and what is only designed.
+1. **`feature-matrix.md`** — verified, implemented-unverified, and blocked.
+2. **`performance-this-host.md`** — measured prefill/decode with host caveats.
+3. **`security.md`** — bind guard, server auth, cluster trust boundary.
 
 ## By role
 
 **Operator / user**
-`quickstart.md` → `deployment.md` → `troubleshooting.md` → `hardware-matrix.md`.
+`quickstart.md` → `deployment.md` → `security.md` → `troubleshooting.md` →
+`hardware-matrix.md`.
 
 **Model developer**
 `model-tiers.md` → `hardware-shapes.md` → `molt.md` → `embedding-head.md` →
-`tokenizer.md` → `train-and-export.md` → `training-runbook.md`.
+`tokenizer.md` → `training-runbook.md`.
 
 **Data and licensing**
 `source-index.md` → `corpus-manifest.md` → `corpus-builder.md` →
@@ -44,14 +46,15 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | identity and modes | `model-identity.md`, `persona-and-principals.md`, `response-modes.md` |
 | data | `source-index.md`, `corpus-manifest.md`, `corpus-builder.md`, `dataset-formats.md`, `data-plan.md` |
 | tokenizer | `tokenizer.md` |
-| training | `train-and-export.md`, `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
-| runtime | `runtime-caches.md`, `long-running.md`, `subagents.md`, `quantization.md`, `vulkan-gguf.md`, `feature-matrix.md` |
+| training | `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
+| runtime | `runtime-caches.md`, `long-running.md`, `subagents.md`, `quantization.md`, `vulkan-gguf.md`, `prefix-cache-gguf.md`, `tool-prefix-cache.md`, `mtp-inference.md`, `feature-matrix.md`, `performance-this-host.md`, `engine-scorecard.md`, `adr-pluggable-engine.md` |
+| serving and cluster | `adr-inference-cluster.md`, `inference-cluster-operator-guide.md`, `api-reference.md` |
 | evaluation | `eval-plan.md`, `eval-runner.md`, `token-economics.md` |
 | release | `release-runbook.md`, `model-card-template.md`, `naming.md`, `model-licensing.md`, `provenance-register.md` |
-| safety | `model-safety-card.md`, `security.md` |
+| safety | `model-safety-card.md`, `security.md`, `security-training.md` |
 | operations | `deployment.md`, `troubleshooting.md`, `kaggle-runbook.md`, `hardware-matrix.md` |
 | harness fit | `harness-integration.md`, `tool-generalization.md`, `model-catalogue.md` |
-| reference | `glossary.md`, `cli-surface.md`, `api-reference.md` |
+| reference | `glossary.md`, `cli-surface.md`, `api-reference.md`, `adr-index.md` |
 
 ## Every document, one line
 
@@ -60,6 +63,8 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `Brief.md` | the project brief |
 | `TurboQuant_Engine_Specification.md` | the quantisation engine spec |
 | `adr-index.md` | FR-001…FR-027: decision, status, owner |
+| `adr-inference-cluster.md` | phase-1 cluster: placement, probes, capabilities, security limits |
+| `adr-pluggable-engine.md` | engine axes, numerical contract, backend evaluation matrix |
 | `api-reference.md` | the Rust module/API reference (older than the CLI surface) |
 | `architecture.md` | the engine's structure |
 | `cli-surface.md` | commands and flags by branch; release vs planned |
@@ -74,6 +79,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `design-patterns.md` | pattern vocabulary, Rust idioms, anti-ceremony gate |
 | `distillation.md` | the teacher→student path |
 | `embedding-head.md` | a 768→256 head for an embedding mode |
+| `engine-scorecard.md` | measured KV backend rows on MiniCPM5-1B |
 | `eval-plan.md` | the suites, metrics and thresholds |
 | `eval-runner.md` | the command, record and CI hook |
 | `glossary.md` | the vocabulary |
@@ -82,6 +88,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `hardware-shapes.md` | shape levers per device bottleneck |
 | `harness-integration.md` | tool-result resistance, evidence, protocol |
 | `implementation-handoff.md` | delegate-ready task index and stop rules |
+| `inference-cluster-operator-guide.md` | running `cluster controller` / `cluster node` |
 | `kaggle-readiness.md` | GPU-only smoke vs real-run blockers |
 | `kaggle-runbook.md` | notebooks, quota, datasets |
 | `learning-theory.md` | child tutor: learning science, hint ladder, integrity |
@@ -94,13 +101,15 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `model-safety-card.md` | what the model is not trusted with |
 | `model-tiers.md` | Nano/Small/Base/Large |
 | `multi-gpu-training.md` | process-per-GPU local-SGD, flags, exchange sizing, Kaggle 2×T4 |
+| `mtp-inference.md` | native MTP speculative decode, metrics, rollback and gaps |
 | `molt.md` | Mixture-of-Loops assessment and clean-room rule |
 | `naming.md` | ids, versions, artefacts, specialists |
-| `performance-this-host.md` | decode, prefill and training expectations |
+| `performance-this-host.md` | measured prefill/decode/context curve with host caveats |
 | `vulkan-gguf.md` | Vulkan GGUF quant kernels, conformance and the measured CPU-vs-GPU matrix |
 | `feature-matrix.md` | verified CPU vs Vulkan feature states per model family |
 | `persona-and-principals.md` | souls, principals, child rules |
 | `prefill-performance.md` | prefill levers and the roofline |
+| `prefix-cache-gguf.md` | on-disk prefix KV cache for the dense-Llama GGUF path |
 | `principal-awareness.md` | who is in the conversation, and what may never be inferred |
 | `provenance-register.md` | third-party licences and clean-room notes |
 | `quantization.md` | ternary, NF4, KV precision |
@@ -112,7 +121,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `response-modes.md` | instant/balanced/deliberate |
 | `runtime-caches.md` | what to cache and how to invalidate |
 | `security-training.md` | secure development and vuln finding as theory + tools |
-| `security.md` | the harness threat model |
+| `security.md` | network security posture: bind guard, auth, cluster trust |
 | `self-generated-data.md` | harness-generated verified trajectories |
 | `soul-training.md` | the soul corpus and behaviour |
 | `source-index.md` | per-source licence, revision, status |
@@ -123,6 +132,7 @@ Start here. The current state is `status-2026-11.md`; the decisions are
 | `token-economics.md` | AST tools, tokens per verified change |
 | `tokenizer.md` | the 32k code-aware BPE |
 | `tool-generalization.md` | tool discovery and cross-harness claims |
+| `tool-prefix-cache.md` | canonical leading tool-prefix KV reuse and L1 limits |
 | `weight-trial.md` | reversible A/B before a merge: sidecar, probes, shipping rule |
 | `training-runbook.md` | corpus → run → resume → export → eval |
 | `troubleshooting.md` | symptom → cause → fix |

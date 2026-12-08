@@ -22,21 +22,26 @@ This gives you Rust, Vulkan layers, and all dependencies.
 
 ```bash
 cargo build --release
-cargo test --lib           # 742 tests
+cargo test --lib           # latest measured full lib suite: 2065 passed
 ```
 
 ## 3. Run inference
 
-```bash
-# Skeleton model (random weights, for testing)
-cargo run --release -- infer --prompt "Explain transformers" --max-tokens 64
+The verified dense GGUF path is MiniCPM5-1B. Other verified models and their
+exact presets are in [feature-matrix.md](feature-matrix.md).
 
+```bash
 # Real model from GGUF (actual CPU inference)
 cargo run --release -- infer \
-  --model-path gemma-4-E2B-it-Q4_K_M.gguf \
+  --model-path ~/models/MiniCPM5-1B-Q4_K_M.gguf \
   --model-format gguf \
-  --config e2b \
-  --prompt "Explain transformers"
+  --config minicpm5-1b \
+  --tokenizer gguf \
+  --prompt "The capital of France is" \
+  --temperature 0 --max-tokens 32
+
+# Skeleton model (random weights, for testing the plumbing)
+cargo run --release -- infer --prompt "Explain transformers" --max-tokens 64
 
 # With a template
 cargo run --release -- infer --prompt "What is attention?" --template chatml
@@ -47,16 +52,21 @@ cargo run --release -- infer --prompt "Describe this" --image photo.jpg
 
 ## 4. Start the API server
 
+Loopback is allowed without a token. A non-loopback bind refuses to start unless
+you pass `--api-key` (or `--allow-insecure-bind` for a trusted LAN); see
+[security.md](security.md).
+
 ```bash
-# With a real model (serves actual generation)
+# With a real model on loopback (serves actual generation)
 cargo run --release -- serve \
-  --model-path gemma-4-E2B-it-Q4_K_M.gguf \
+  --model-path ~/models/MiniCPM5-1B-Q4_K_M.gguf \
   --model-format gguf \
-  --config e2b \
-  --port 8080
+  --config minicpm5-1b \
+  --tokenizer /path/to/tokenizer.json \
+  --host 127.0.0.1 --port 8080
 
 # Without a model (placeholder responses)
-cargo run --release -- serve --port 8080
+cargo run --release -- serve --host 127.0.0.1 --port 8080
 ```
 
 Then call it like OpenAI:
@@ -83,7 +93,6 @@ cargo run --release -- distill \
   --steps 1000 \
   --tokenizer ./tokenizer.json \
   --data training_data.txt \
-  
   --converge 0.001 \
   --converge-patience 100
 
@@ -112,8 +121,11 @@ println!("Generated token: {}", token_id);
 
 ## Next steps
 
+- [Feature matrix](feature-matrix.md)
+- [Performance on this host](performance-this-host.md)
 - [Architecture deep dive](architecture.md)
 - [Distillation guide](distillation.md)
+- [Security defaults](security.md)
 - [API reference](api-reference.md)
 - [Deployment guide](deployment.md)
 
