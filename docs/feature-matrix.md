@@ -196,27 +196,34 @@ are read from the mapping.
 
 ## Vulkan GGUF (Intel HD 530, verified)
 
-- **On GPU:** Q/K/V/O, gate/up/down and the 130k-row LM head, for
-  **Q4_K/Q6_K/Q8_0/F16/F32**. Weights are uploaded verbatim once and decoded
-  from the exact GGUF block layout. Unsupported types refuse and fall back to
-  CPU rather than zero-filling.
-- **On CPU:** token embedding gather, RMSNorm, RoPE, attention, SwiGLU,
-  residuals. KV-cached decode and batched prefill both run.
-- **Conformance:** max-abs logit diff vs CPU **3.9e-5** (prefill) / **3.2e-5**
-  (decode); greedy output identical on CPU, Intel Vulkan and llvmpipe
+- **Resident on GPU:** Q/K/V/O, gate/up/down and the 130k-row LM head, plus
+  weighted RMSNorm, RoPE, causal GQA attention, SwiGLU/GeGLU, residual adds and
+  the KV mirror. Weights are uploaded verbatim once and decoded from the exact
+  GGUF block layout for **Q4_K/Q6_K/Q8_0/F16/F32**. Unsupported types refuse and
+  fall back to CPU rather than zero-filling.
+- **On CPU:** token embedding gather (one row per token, uploaded once per
+  forward), the final LM-head logits readback, and the once-per-forward KV-row
+  readback that keeps the f32 `DenseKvCache` snapshots authoritative.
+- **Readbacks:** **0 per layer** (was one blocking submit/readback per
+  projection). One logits readback and one KV-row readback per forward, or per
+  128-token prefill chunk.
+- **Conformance:** max-abs logit diff vs CPU **8.7e-4** (prefill) / **7.1e-4**
+  (decode), inside the documented 1e-2 bound; greedy output identical
   (`" Paris, a city"`).
-- **Measured (6-token prompt, 4 generated):** CPU 2.70 prefill / 1.50 decode
-  tok/s; Intel HD 530 Vulkan 1.63 / **1.68**; llvmpipe 0.141 / 0.144. On this
-  integrated GPU Vulkan wins decode slightly and loses prefill; a discrete GPU
-  is unmeasured (Kaggle queue).
-- **Prefix / tool-prefix cache:** supported on Vulkan GGUF. K/V already lives
-  in the CPU-visible f32 `DenseKvCache`; the snapshot is restored there and only
-  the suffix runs through the GPU projection path. 256-token exact repeat on
-  HD 530 (debug, noisy host): 230,083 ms full prefill vs **1,653 ms** warm
-  (139×, 0 tokens prefilled, bit-identical logits). Reports
-  `prefix_cache=true` / `tool_prefix_cache=true`.
+- **Measured (release, noisy shared host):** 6-token prompt 1.63 prefill /
+  1.67 decode tok/s; 128 tokens **1.73 / 1.26**, TTFT 74.1 s; 512 tokens
+  **1.71 / 1.21**, TTFT 299.7 s. CPU reference 2.70 / 1.50; old hybrid Vulkan
+  1.63 / 1.68. The iGPU still does not beat CPU: the Intel driver needs a
+  per-layer submission barrier for deterministic results, which removes
+  CPU/GPU overlap. A discrete GPU is unmeasured (Kaggle queue).
+- **Prefix / tool-prefix cache:** supported on Vulkan GGUF. K/V is GPU-resident;
+  a hit uploads the restored host prefix once, a persist reads back only new
+  rows once. 256-token exact repeat on HD 530 release: 148,513 ms full prefill
+  vs **313 ms** warm (474×, 0 tokens prefilled, bit-identical logits).
+  Reports `prefix_cache=true` / `tool_prefix_cache=true`.
 - **Not on Vulkan GGUF yet:** MoE, Gemma sandwich/PLE/shared-KV, Qwen4, and
-  Q5_K/Q4_0/Q2_K/IQ quant types.
+  Q5_K/Q4_0/Q2_K/IQ quant types; models with LoRA, biases, QK-norm or PLE use
+  the old hybrid projection-only branch.
 - `ferrisres capabilities --json` reports per-backend quant types and feature
   booleans for cluster placement.
 

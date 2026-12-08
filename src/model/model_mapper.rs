@@ -3763,6 +3763,25 @@ impl ModelTeacher {
             self.model.quant_weights.is_some(),
             "GPU GGUF decode requires quantised GGUF weights"
         );
+        // Fully-resident is the default only on a discrete GPU. The integrated
+        // HD 530 measures slower with resident decode than the hybrid path, so
+        // it stays on hybrid unless explicitly forced. `FERRISRES_GPU_RESIDENT`
+        // (0/1) overrides for T4 measurements.
+        let resident = match std::env::var("FERRISRES_GPU_RESIDENT").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => gpu.discrete,
+        };
+        if resident && gpu.supports_full(&self.model) {
+            let mut logits = gpu.forward_cached(&self.model, token_ids, cache);
+            sanitize_logits(&mut logits, "gpu_resident_path");
+            if let Some(cap) = self.model.config.final_logit_softcapping {
+                for l in logits.iter_mut() {
+                    *l = (*l / cap).tanh() * cap;
+                }
+            }
+            return logits;
+        }
         self.run_llama_tokens(token_ids, cache, false, false, Some(gpu))
             .logits
     }

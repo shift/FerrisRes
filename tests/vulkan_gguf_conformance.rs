@@ -138,7 +138,11 @@ fn vulkan_gguf_prefix_cache_reuses_an_exact_prompt() {
     let text = "You are a careful assistant. Answer with one short sentence and cite no sources. "
         .repeat(24);
     let mut ids = tokenizer.encode(&text);
-    ids.truncate(256);
+    let trunc = std::env::var("FERRISRES_PREFIX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256usize);
+    ids.truncate(trunc);
     assert!(ids.len() >= 128, "prompt only {} tokens", ids.len());
     eprintln!("prompt_tokens={}", ids.len());
 
@@ -151,6 +155,14 @@ fn vulkan_gguf_prefix_cache_reuses_an_exact_prompt() {
     let t0 = std::time::Instant::now();
     let full = teacher.forward_cached_gpu(&ids, &mut full_cache, &gpu);
     let uncached_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Optional determinism probe: a second independent full prefill.
+    if std::env::var("FERRISRES_PREFIX_DETERMINISM").is_ok() {
+        let mut probe_cache = teacher.new_kv_cache(ids.len() + 32);
+        let probe = teacher.forward_cached_gpu(&ids, &mut probe_cache, &gpu);
+        let (max_probe, _mean_probe, same_probe) = logits_close(&probe, &full);
+        eprintln!("probe max_abs_vs_full={max_probe:e} greedy_equal={same_probe}");
+    }
 
     // Cached: open a cold session, prefill once, then repeat exactly.
     let dir = std::env::temp_dir().join(format!(
@@ -182,6 +194,19 @@ fn vulkan_gguf_prefix_cache_reuses_an_exact_prompt() {
 
     let (max_cold, _mean_cold, same_cold) = logits_close(&cold.logits, &full);
     let (max_warm, _mean_warm, same_warm) = logits_close(&warm.logits, &full);
+    let arg = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+    eprintln!(
+        "full_argmax={} cold_argmax={} warm_argmax={} max_cold={max_cold:e} max_warm={max_warm:e}",
+        arg(&full),
+        arg(&cold.logits),
+        arg(&warm.logits)
+    );
     assert!(
         same_cold && same_warm,
         "greedy token changed with the cache"
@@ -205,4 +230,120 @@ fn vulkan_gguf_prefix_cache_reuses_an_exact_prompt() {
         max_warm,
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn peak_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Honest 128/512-token benchmark of the fully-resident Vulkan path.
+///
+/// ```text
+/// cargo test --release --test vulkan_gguf_conformance -- --ignored --nocapture \
+///   vulkan_gguf_resident_benchmark
+/// ```
+#[test]
+#[ignore = "loads MiniCPM5 and uploads weights; run in release for timings"]
+fn vulkan_gguf_resident_benchmark() {
+    let path = std::path::Path::new("/tmp/minicpm5_full.gguf");
+    let tok_path = std::path::Path::new("/tmp/tok_openbmb_MiniCPM5-1B.json");
+    if !path.exists() || !tok_path.exists() {
+        eprintln!("skipping: checkpoint or tokenizer not present");
+        return;
+    }
+
+    let t0 = std::time::Instant::now();
+    let model = load_gguf_model(path, ModelConfig::minicpm5_1b()).expect("load MiniCPM5 GGUF");
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let teacher = ModelTeacher::new(model);
+
+    let t1 = std::time::Instant::now();
+    let gpu = QuantGpuModel::from_model(teacher.model(), 512).expect("upload to Vulkan");
+    let upload_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let tokenizer =
+        ferrisres::model::tokenizer::HfTokenizer::from_tokenizer_json(tok_path).expect("tokenizer");
+    let text = "You are a careful assistant. Answer with one short sentence and cite no sources. "
+        .repeat(48);
+    let all_ids = tokenizer.encode(&text);
+
+    eprintln!(
+        "adapter={} software={} load_ms={:.1} upload_ms={:.1} resident_mb={} peak_rss_mb={}",
+        gpu.adapter_name(),
+        gpu.software,
+        load_ms,
+        upload_ms,
+        gpu.resident_bytes / (1024 * 1024),
+        peak_rss_kb() / 1024,
+    );
+
+    // First-use shader compilation / pipeline warmup is real but not part of a
+    // steady-state tok/s number; run a short prefill first and report it apart.
+    {
+        let warm_ids: Vec<u32> = all_ids.iter().copied().take(4).collect();
+        let mut warm_cache = teacher.new_kv_cache(64);
+        let tw = std::time::Instant::now();
+        let _ = teacher.forward_cached_gpu(&warm_ids, &mut warm_cache, &gpu);
+        eprintln!("warmup_ms={:.1}", tw.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let lengths: Vec<usize> = std::env::var("FERRISRES_BENCH_N")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|v| v.trim().parse::<usize>().ok())
+                .collect()
+        })
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![128, 512]);
+    for &n in &lengths {
+        let ids: Vec<u32> = all_ids.iter().copied().take(n).collect();
+        assert_eq!(
+            ids.len(),
+            n,
+            "tokenizer produced only {} tokens",
+            all_ids.len()
+        );
+        let mut cache = teacher.new_kv_cache(n + 32);
+
+        let t = std::time::Instant::now();
+        let logits = teacher.forward_cached_gpu(&ids, &mut cache, &gpu);
+        let prefill_s = t.elapsed().as_secs_f64();
+        assert!(logits.iter().all(|v| v.is_finite()));
+
+        let mut next = [logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+            .map(|(i, _)| i)
+            .unwrap() as u32];
+        let decode_steps = 8usize;
+        let td = std::time::Instant::now();
+        for _ in 0..decode_steps {
+            let out = teacher.forward_cached_gpu(&next, &mut cache, &gpu);
+            next = [out
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(i, _)| i)
+                .unwrap() as u32];
+        }
+        let decode_s = td.elapsed().as_secs_f64();
+        eprintln!(
+            "tokens={} prefill_tok_s={:.3} ttft_ms={:.1} decode_tok_s={:.3} decode_ms_per_tok={:.1} peak_rss_mb={}",
+            n,
+            n as f64 / prefill_s.max(1e-9),
+            prefill_s * 1000.0,
+            decode_steps as f64 / decode_s.max(1e-9),
+            decode_s * 1000.0 / decode_steps as f64,
+            peak_rss_kb() / 1024,
+        );
+    }
 }
