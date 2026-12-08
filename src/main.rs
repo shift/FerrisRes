@@ -417,6 +417,14 @@ enum Commands {
         /// explicit --kv-cache always wins; auto never selects a lossy backend.
         #[arg(long, value_enum, default_value = "auto")]
         engine: EnginePreset,
+        /// Enable native MTP speculative decoding (off by default). Requires a
+        /// checkpoint exported from an MTP-trained (`--mtp-loss-weight`)
+        /// FRTRAIN1 v6 run; a checkpoint without the head is refused.
+        #[arg(long)]
+        mtp: bool,
+        /// Draft tokens per MTP speculative round (K). Ignored unless --mtp.
+        #[arg(long, default_value_t = 4, value_name = "K")]
+        mtp_draft_tokens: usize,
         /// Load as FerrisRes student model (Block AttnRes + MoE with ternary weights).
         /// Converts Gemma 4 weights to student architecture on load.
         #[arg(long)]
@@ -667,6 +675,13 @@ enum Commands {
         /// Engine preset; an explicit --kv-cache always wins.
         #[arg(long, value_enum, default_value = "auto")]
         engine: EnginePreset,
+        /// Enable native MTP speculative decoding (off by default). The loaded
+        /// model must carry an MTP head; otherwise startup refuses.
+        #[arg(long)]
+        mtp: bool,
+        /// Draft tokens per MTP speculative round (K). Ignored unless --mtp.
+        #[arg(long, default_value_t = 4, value_name = "K")]
+        mtp_draft_tokens: usize,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -971,6 +986,8 @@ async fn main() -> anyhow::Result<()> {
             cache_budget_bytes,
             kv_cache,
             engine,
+            mtp,
+            mtp_draft_tokens,
             student,
             moe_experts,
             lora_path,
@@ -1016,6 +1033,8 @@ async fn main() -> anyhow::Result<()> {
                 cache_budget_bytes,
                 kv_cache,
                 engine,
+                mtp,
+                mtp_draft_tokens,
                 student,
                 moe_experts,
                 lora_path,
@@ -1128,6 +1147,8 @@ async fn main() -> anyhow::Result<()> {
             cache_budget_bytes,
             kv_cache,
             engine,
+            mtp,
+            mtp_draft_tokens,
         } => {
             cmd_serve(
                 model_path,
@@ -1147,6 +1168,8 @@ async fn main() -> anyhow::Result<()> {
                 cache_budget_bytes,
                 kv_cache,
                 engine,
+                mtp,
+                mtp_draft_tokens,
             )
             .await
         }
@@ -2122,6 +2145,8 @@ async fn cmd_infer(
     cache_budget_bytes: usize,
     kv_cache: Option<KvCacheKind>,
     engine: EnginePreset,
+    mtp: bool,
+    mtp_draft_tokens: usize,
     student: bool,
     moe_experts: usize,
     lora_path: Option<String>,
@@ -2412,6 +2437,13 @@ async fn cmd_infer(
 
         // FerrisRes-native artefact exported from a training checkpoint.
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
+        if mtp && native_checkpoint_prefix(model_path).is_none() {
+            anyhow::bail!(
+                "--mtp requires a FerrisRes native checkpoint exported from an MTP-trained \
+                 FRTRAIN1 v6 run (a .safetensors with a sibling BlockMoeResConfig .json); \
+                 this model path has no MTP head"
+            );
+        }
         if let Some(prefix) = native_checkpoint_prefix(model_path) {
             info!(
                 event = "native_checkpoint_inference_path",
@@ -2453,6 +2485,11 @@ async fn cmd_infer(
 
             if model.kv_sharing == ferrisres::model::cpu_block_attn_res::KvSharing::FirstVisitShared
             {
+                anyhow::ensure!(
+                    !mtp,
+                    "--mtp is not supported on the shared-KV decode path; export a plain \
+                     per-visit checkpoint"
+                );
                 anyhow::ensure!(
                     prefix_session.is_none(),
                     "--prefix-cache is not supported with --kv-sharing first_visit_shared: the \
@@ -2514,6 +2551,11 @@ async fn cmd_infer(
             // --visits override the CpuTokenGenerator path takes.
             if let Some(session) = prefix_session.as_mut() {
                 anyhow::ensure!(
+                    !mtp,
+                    "--mtp cannot run on the --prefix-cache decode path (it uses the \
+                     forward_prefill/forward_decode cache, not CpuTokenGenerator)"
+                );
+                anyhow::ensure!(
                     effective_visits == checkpoint_visits,
                     "--prefix-cache decodes with the checkpoint's saved visits ({}); \
                      --visits {} cannot be applied on the prefix-cached path",
@@ -2574,6 +2616,8 @@ async fn cmd_infer(
                 effective_visits,
                 &stop_sequences,
                 &stop_token_sequences,
+                mtp,
+                mtp_draft_tokens,
             )?;
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -2812,6 +2856,8 @@ async fn cmd_infer(
                     effective_visits,
                     &stop_sequences,
                     &stop_token_sequences,
+                    mtp,
+                    mtp_draft_tokens,
                 )?
             } else {
                 if visits.is_some() {
@@ -5247,6 +5293,8 @@ async fn cmd_serve(
     cache_budget_bytes: usize,
     kv_cache: Option<KvCacheKind>,
     engine: EnginePreset,
+    mtp: bool,
+    mtp_draft_tokens: usize,
 ) -> anyhow::Result<()> {
     let engine_cfg = resolve_engine(engine, kv_cache)?;
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
@@ -5288,6 +5336,16 @@ async fn cmd_serve(
         );
         None
     };
+
+    if mtp {
+        anyhow::bail!(
+            "--mtp is not available on the serve path yet (K={}): this server loads \
+             HuggingFace/GGUF models through ModelTeacher, which has no MTP head. Use \
+             `infer --model-path <exported>.safetensors --mtp` on an MTP-exported FerrisRes \
+             checkpoint, or serve without --mtp.",
+            mtp_draft_tokens
+        );
+    }
 
     // Build the tokenizer used for BOTH prompt encoding and output decoding.
     // The byte-level fallback is reserved for byte-tokenizer models; a real
@@ -6399,6 +6457,8 @@ fn generate_cpu_generator(
     visits: usize,
     stop_sequences: &[String],
     stop_token_sequences: &[Vec<u32>],
+    mtp: bool,
+    mtp_draft_tokens: usize,
 ) -> anyhow::Result<Vec<u32>> {
     use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
 
@@ -6423,6 +6483,7 @@ fn generate_cpu_generator(
             Some(stop_sequences.to_vec())
         },
         stop_token_sequences: Some(stop_token_sequences.to_vec()),
+        mtp_draft_tokens: if mtp { mtp_draft_tokens.max(1) } else { 0 },
         ..Default::default()
     };
     info!(
@@ -6435,6 +6496,20 @@ fn generate_cpu_generator(
     let tokens = generator
         .generate(prompt_tokens, &config)
         .map_err(|e| anyhow::anyhow!("CPU generator decode failed: {}", e))?;
+    if let Some(stats) = generator.mtp_stats() {
+        info!(
+            event = "mtp_decode_stats",
+            draft_tokens = stats.draft_tokens,
+            rounds = stats.rounds,
+            proposed = stats.proposed,
+            accepted = stats.accepted,
+            acceptance_rate = stats.acceptance_rate(),
+            tokens_per_step = stats.tokens_per_step(),
+            decode_tokens_per_sec = stats.tokens_per_sec(),
+            generated_tokens = tokens.len(),
+            "MTP speculative decode metrics"
+        );
+    }
     info!(
         event = "cpu_generator_complete",
         generated_tokens = tokens.len(),

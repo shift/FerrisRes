@@ -316,6 +316,7 @@ mod tests {
                 attn_res_norm: vec![1.0; hd],
             },
             lora_manager: None,
+            mtp: None,
         }
     }
 

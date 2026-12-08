@@ -622,7 +622,7 @@ impl CpuBlockAttnResLayer {
             // short-lived vectors per layer.
             use rayon::prelude::*;
             attn_out.par_chunks_mut(q_dim).enumerate().for_each_init(
-                || vec![0.0f32; q_len],
+                || vec![0.0f32; kv_len],
                 |scores, (t, out_row)| {
                     let q_pos = kv_len - q_len + t;
                     for h in 0..num_heads {
@@ -865,6 +865,29 @@ pub struct CpuBlockAttnResModel {
 
     // LoRA adapters (wired from src/training/lora.rs)
     pub lora_manager: Option<crate::training::lora::LoraManager>,
+
+    /// Native multi-token-prediction head (DMTP), exported alongside the
+    /// weights. `None` means the checkpoint has no MTP module, and `--mtp`
+    /// refuses instead of drafting from an untrained head.
+    pub mtp: Option<MtpHead>,
+}
+
+/// Inference-side copy of the trained native MTP module.
+///
+/// At position `t` it consumes `concat(h_t, emb(x_{t+1}))`, where `h_t` is the
+/// post-final-norm hidden state, RMSNorms the `[2h]` concatenation, projects
+/// it to `[h]`, and applies the same (tied or detached) LM head used by the
+/// main model. It was trained to predict `x_{t+2}`; that is exactly the first
+/// speculative draft token after `x_{t+1}`.
+#[derive(Clone, Debug)]
+pub struct MtpHead {
+    /// RMSNorm weight over the concatenated `[2h]` input.
+    pub norm_w: Vec<f32>,
+    /// Projection `[2h, h]`, row-major `[in, out]`.
+    pub proj: Vec<f32>,
+    /// Auxiliary-loss weight retained for logging/round-trip; inference does
+    /// not scale anything by it.
+    pub loss_weight: f32,
 }
 
 /// Block partitioning configuration.
@@ -929,6 +952,40 @@ impl CpuBlockAttnResModel {
             }
         }
         out
+    }
+
+    /// Whether this checkpoint carries a trained MTP head.
+    pub fn supports_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Run one MTP step and return `(logits, mtp_hidden)`.
+    ///
+    /// `h_last` is the **post-final-norm** hidden state at the position that
+    /// produced `next_token`. The returned logits predict the token after
+    /// `next_token`. `mtp_hidden` is the projected `[h]` vector; chaining it as
+    /// the `h_last` of the next step is a cheap way to draft more than one
+    /// token from a single-module head, but only the first step is exactly the
+    /// function the module was trained for.
+    pub fn mtp_step(&self, h_last: &[f32], next_token: u32) -> Option<(Vec<f32>, Vec<f32>)> {
+        let mtp = self.mtp.as_ref()?;
+        let h = self.hidden_dim;
+        if h_last.len() != h || next_token as usize >= self.vocab_size {
+            return None;
+        }
+        let tok = next_token as usize;
+        let mut concat = vec![0.0f32; 2 * h];
+        concat[..h].copy_from_slice(h_last);
+        concat[h..].copy_from_slice(&self.embed_tokens[tok * h..(tok + 1) * h]);
+        let normed = crate::model::model_mapper::rms_norm(&concat, &mtp.norm_w, 2 * h, 1e-6);
+        let hidden = crate::model::model_mapper::matmul(&normed, &mtp.proj, 1, 2 * h, h);
+        let mut logits = self.head_logits(&hidden, 1);
+        if let Some(cap) = self.final_logit_softcapping {
+            for l in logits.iter_mut() {
+                *l = (*l / cap).tanh() * cap;
+            }
+        }
+        Some((logits, hidden))
     }
 
     /// Number of [`LayerKVCache`] slots this model's loop mode needs.
@@ -4685,6 +4742,7 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
 
         // LoRA: initialized to None. Call attach_lora() to add adapters.
         lora_manager: None,
+        mtp: None,
     }
 }
 
@@ -5177,6 +5235,7 @@ mod tests {
                 attn_res_norm: vec![1.0; hd],
             },
             lora_manager: None,
+            mtp: None,
         }
     }
 

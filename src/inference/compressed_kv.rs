@@ -77,6 +77,16 @@ impl BasicKVCache {
     pub fn layer_values(&self, layer: usize) -> &[f32] {
         &self.values[layer]
     }
+
+    /// Truncate every layer to `len` positions (speculative rollback).
+    pub fn truncate(&mut self, len: usize) {
+        assert!(len <= self.seq_len, "KV truncate past current length");
+        for (k, v) in self.keys.iter_mut().zip(self.values.iter_mut()) {
+            k.truncate(len * self.kv_dim);
+            v.truncate(len * self.kv_dim);
+        }
+        self.seq_len = len;
+    }
 }
 
 impl KVCacheBackend for BasicKVCache {

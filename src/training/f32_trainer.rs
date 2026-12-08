@@ -3316,6 +3316,7 @@ mod tests {
                 attn_res_norm: rand_norm(&mut rng, h),
             },
             lora_manager: None,
+            mtp: None,
         }
     }
 

@@ -122,6 +122,7 @@ fn tiny_model() -> CpuBlockAttnResModel {
             attn_res_norm: vec![1.0f32; hd],
         },
         lora_manager: None,
+        mtp: None,
     }
 }
 

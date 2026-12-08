@@ -66,6 +66,13 @@ pub struct BlockMoeResConfig {
     /// stored. Set by `export` for a checkpoint trained with `--tie-embeddings`.
     #[serde(default)]
     pub tie_embeddings: bool,
+    /// Checkpoint carries the native MTP (`mtp.norm`/`mtp.proj`) tensors.
+    /// Defaults to false so every pre-MTP checkpoint loads unchanged.
+    #[serde(default)]
+    pub mtp_present: bool,
+    /// Auxiliary MTP loss weight from training, retained for reporting.
+    #[serde(default)]
+    pub mtp_loss_weight: Option<f32>,
     // Per-layer config (compressed — only stores deviations from defaults)
     pub layer_configs: Vec<LayerConfig>,
 }
@@ -334,6 +341,21 @@ pub fn save_model(model: &CpuBlockAttnResModel, path: &str) -> Result<()> {
         });
     }
 
+    if let Some(ref mtp) = model.mtp {
+        tensors.push(TensorToWrite {
+            name: "mtp.norm".into(),
+            shape: vec![mtp.norm_w.len()],
+            dtype: SafeDtype::BF16,
+            data_f32: mtp.norm_w.clone(),
+        });
+        tensors.push(TensorToWrite {
+            name: "mtp.proj".into(),
+            shape: vec![mtp.proj.len() / model.hidden_dim.max(1), model.hidden_dim],
+            dtype: SafeDtype::BF16,
+            data_f32: mtp.proj.clone(),
+        });
+    }
+
     // Write weights
     write_safetensors(Path::new(&st_path), &tensors)?;
 
@@ -591,6 +613,27 @@ fn load_model_impl(
         });
     }
 
+    let mtp = if config.mtp_present {
+        let norm_w = load("mtp.norm")?;
+        let proj = load("mtp.proj")?;
+        Some(crate::model::cpu_block_attn_res::MtpHead {
+            norm_w,
+            proj,
+            loss_weight: config.mtp_loss_weight.unwrap_or(0.0),
+        })
+    } else {
+        // A config that forgot to set the flag must not silently drop the
+        // head: presence of either tensor is enough to load it.
+        match (try_load("mtp.norm"), try_load("mtp.proj")) {
+            (Some(norm_w), Some(proj)) => Some(crate::model::cpu_block_attn_res::MtpHead {
+                norm_w,
+                proj,
+                loss_weight: config.mtp_loss_weight.unwrap_or(0.0),
+            }),
+            _ => None,
+        }
+    };
+
     let model = CpuBlockAttnResModel {
         embed_tokens,
         lm_head,
@@ -617,6 +660,7 @@ fn load_model_impl(
         ple_projection_norm,
         embed_tokens_per_layer: None,
         lora_manager: None,
+        mtp,
     };
 
     tracing::info!(
@@ -676,6 +720,8 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         kv_sharing: model.kv_sharing,
         local_window: model.local_window,
         tie_embeddings: model.lm_head.is_empty(),
+        mtp_present: model.mtp.is_some(),
+        mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight),
         layer_configs,
     }
 }
@@ -702,6 +748,8 @@ mod tests {
             kv_sharing: KvSharing::PerVisit,
             local_window: 0,
             tie_embeddings: false,
+            mtp_present: false,
+            mtp_loss_weight: None,
             layer_configs: vec![],
         };
         let json = serde_json::to_string(&config).unwrap();

@@ -72,6 +72,13 @@ impl CpuLayerKVCache {
         self.current_len == 0
     }
 
+    /// Truncate the cache to `len` positions, dropping rejected speculative
+    /// tokens. Panics when `len` exceeds the current length (never valid).
+    pub fn truncate(&mut self, len: usize) {
+        assert!(len <= self.current_len, "KV truncate past current length");
+        self.current_len = len;
+    }
+
     pub fn reset(&mut self) {
         self.current_len = 0;
     }
@@ -141,6 +148,19 @@ impl CpuModelKVCache {
         }
     }
 
+    /// Truncate every layer to `len` positions. Speculative decoding uses it
+    /// to roll back rejected draft tokens while keeping the accepted prefix.
+    pub fn truncate_all(&mut self, len: usize) {
+        for layer in &mut self.layers {
+            layer.truncate(len);
+        }
+    }
+
+    /// Length of layer 0 (all layers share the decode position in this cache).
+    pub fn len(&self) -> usize {
+        self.layers.first().map(|layer| layer.len()).unwrap_or(0)
+    }
+
     pub fn num_layers(&self) -> usize {
         self.layers.len()
     }
@@ -182,6 +202,10 @@ pub struct CpuGenerateConfig {
     /// step % num_layers }`, so decode must do the same or it generates from a
     /// distribution the model was never trained on. `0` is rejected.
     pub visits: usize,
+    /// Native MTP speculative draft length K. `0` disables speculation and is
+    /// byte-identical to the historical decode loop. When non-zero the model
+    /// must carry a trained MTP head; otherwise `generate` refuses.
+    pub mtp_draft_tokens: usize,
 }
 
 impl Default for CpuGenerateConfig {
@@ -201,6 +225,7 @@ impl Default for CpuGenerateConfig {
             seed: None,
             max_kv_len: 4096,
             visits: 1,
+            mtp_draft_tokens: 0,
         }
     }
 }
@@ -276,6 +301,54 @@ pub struct CpuTokenGenerator {
     /// A looped model keys this per visit so a later visit cannot read an
     /// earlier visit's K/V.
     shared_kv: HashMap<usize, (Vec<f32>, Vec<f32>)>,
+    /// Metrics from the most recent MTP speculative `generate` call.
+    mtp_stats: Option<MtpStats>,
+}
+
+/// Metrics for one MTP speculative decode run.
+#[derive(Clone, Debug, Default)]
+pub struct MtpStats {
+    /// Draft tokens requested per speculative round.
+    pub draft_tokens: usize,
+    /// Speculative rounds executed.
+    pub rounds: u64,
+    /// Draft tokens proposed across all rounds.
+    pub proposed: u64,
+    /// Draft tokens accepted by the main model.
+    pub accepted: u64,
+    /// Tokens committed (including main-model correction/bonus tokens).
+    pub committed: u64,
+    /// Wall-clock seconds spent in the decode loop (excluding tokenization).
+    pub decode_secs: f64,
+}
+
+impl MtpStats {
+    /// Accepted / proposed drafts; `0.0` when nothing was proposed.
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.proposed == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.proposed as f64
+        }
+    }
+
+    /// Emitted tokens per main-model forward (a standard step emits one).
+    pub fn tokens_per_step(&self) -> f64 {
+        if self.rounds == 0 {
+            0.0
+        } else {
+            self.committed as f64 / self.rounds as f64
+        }
+    }
+
+    /// Decode throughput in tokens/second.
+    pub fn tokens_per_sec(&self) -> f64 {
+        if self.decode_secs <= 0.0 {
+            0.0
+        } else {
+            self.committed as f64 / self.decode_secs
+        }
+    }
 }
 
 impl CpuTokenGenerator {
@@ -300,12 +373,18 @@ impl CpuTokenGenerator {
             partial_count: 0,
             visits,
             shared_kv: HashMap::new(),
+            mtp_stats: None,
         }
     }
 
     /// Access the underlying model.
     pub fn model(&self) -> &CpuBlockAttnResModel {
         &self.model
+    }
+
+    /// Metrics from the most recent MTP speculative decode, if any.
+    pub fn mtp_stats(&self) -> Option<&MtpStats> {
+        self.mtp_stats.as_ref()
     }
 
     /// Access the KV cache.
@@ -353,6 +432,29 @@ impl CpuTokenGenerator {
 
         // Reset state
         self.reset_state(visits);
+        self.mtp_stats = None;
+
+        if config.mtp_draft_tokens > 0 {
+            if !self.model.supports_mtp() {
+                return Err(FerrisResError::Unsupported(format!(
+                    "--mtp requested but this checkpoint has no MTP head; export it from an \
+                     FRTRAIN1 v6 checkpoint trained with --mtp-loss-weight"
+                )));
+            }
+            // Exact speculative *sampling* (rejection + residual) is only
+            // defined here for plain temperature sampling. Penalty/top-k/top-p
+            // filtering changes the target distribution, so fall back to the
+            // standard loop rather than verifying against a different rule.
+            if config.temperature > 0.0 && !speculative_sampling_is_plain(config) {
+                tracing::warn!(
+                    event = "mtp_sampling_fallback",
+                    "--mtp with penalties/top-k/top-p falls back to standard sampling; \
+                     speculative verification currently supports greedy and plain temperature"
+                );
+            } else {
+                return self.generate_mtp(prompt_tokens, config, visits);
+            }
+        }
 
         let mut logit_processor = LogitProcessor::new(config.to_logit_config());
         logit_processor.record_prompt(prompt_tokens);
@@ -454,6 +556,16 @@ impl CpuTokenGenerator {
     /// runs `visits` times in order, block prefix sums accumulate across
     /// visits, and each visit owns its KV slots.
     fn prefill_impl(&mut self, token_ids: &[u32], visits: usize) -> Result<Vec<f32>> {
+        Ok(self.prefill_impl_with_hidden(token_ids, visits)?.0)
+    }
+
+    /// Same as [`Self::prefill_impl`], also returning the post-final-norm
+    /// hidden states `[seq, hidden]` (the MTP head consumes the last row).
+    fn prefill_impl_with_hidden(
+        &mut self,
+        token_ids: &[u32],
+        visits: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let seq = token_ids.len();
         let hd = self.model.hidden_dim;
         self.kv_cache.ensure_layers(self.model.num_layers * visits);
@@ -570,7 +682,8 @@ impl CpuTokenGenerator {
         }
 
         // 5. Final norm + LM head
-        Ok(self.compute_logits(&hidden, seq))
+        let normed = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
+        Ok((self.logits_from_normed(&normed, seq), normed))
     }
 
     /// Decode a single token using cached K/V.
@@ -712,7 +825,360 @@ impl CpuTokenGenerator {
         Ok(self.compute_logits(&hidden, 1))
     }
 
-    /// Single-layer decode forward: compute attention with cached K/V.
+    /// MTP-drafted speculative decode.
+    ///
+    /// Requires a plain full-attention checkpoint with no block boundaries and
+    /// no shared-KV layers: those carry auxiliary recurrent state whose exact
+    /// rollback is not implemented, so refusing is safer than silently
+    /// decoding a different function.
+    fn generate_mtp(
+        &mut self,
+        prompt_tokens: &[u32],
+        config: &CpuGenerateConfig,
+        visits: usize,
+    ) -> Result<Vec<u32>> {
+        let started = std::time::Instant::now();
+        if !self.model.block_config.boundary_layers.is_empty() {
+            return Err(FerrisResError::Unsupported(
+                "--mtp requires a checkpoint without block boundaries; exact rollback of \
+                 inter-block summaries is not implemented"
+                    .to_string(),
+            ));
+        }
+        if self.model.num_kv_shared_layers > 0 {
+            return Err(FerrisResError::Unsupported(
+                "--mtp does not support shared-KV checkpoints; their per-layer rings cannot be \
+                 rolled back exactly"
+                    .to_string(),
+            ));
+        }
+        let mtp_head = match &self.model.mtp {
+            Some(head) => head,
+            None => {
+                return Err(FerrisResError::Unsupported(
+                    "--mtp requested but this checkpoint has no MTP head".to_string(),
+                ))
+            }
+        };
+        if mtp_head.norm_w.len() != 2 * self.model.hidden_dim
+            || mtp_head.proj.len() != 2 * self.model.hidden_dim * self.model.hidden_dim
+        {
+            return Err(FerrisResError::Shape(
+                "MTP head tensor shapes do not match the model's hidden size".to_string(),
+            ));
+        }
+
+        let vs = self.model.vocab_size;
+        let hd = self.model.hidden_dim;
+        let greedy = config.temperature == 0.0;
+        let mut rng = match config.seed {
+            Some(seed) => {
+                use rand::SeedableRng;
+                rand::rngs::StdRng::seed_from_u64(seed)
+            }
+            None => {
+                use rand::SeedableRng;
+                rand::rngs::StdRng::from_entropy()
+            }
+        };
+
+        let mut logit_processor = LogitProcessor::new(config.to_logit_config());
+        logit_processor.record_prompt(prompt_tokens);
+
+        // --- Prefill ---
+        let (logits, hidden_states) = self.prefill_impl_with_hidden(prompt_tokens, visits)?;
+        let prompt_len = prompt_tokens.len();
+        let mut last_logits = logits[(prompt_len - 1) * vs..prompt_len * vs].to_vec();
+        let mut next_token = if greedy {
+            logit_processor.process_and_sample(&mut last_logits) as u32
+        } else {
+            sample_probabilities(
+                &softmax_temperature(&last_logits, config.temperature),
+                &mut rng,
+            )
+        };
+        if greedy {
+            logit_processor.record_token(next_token);
+        }
+        let mut h_last = hidden_states[(prompt_len - 1) * hd..prompt_len * hd].to_vec();
+
+        let mut output_tokens = vec![next_token];
+        let stop_sequences: &[Vec<u32>] = config.stop_token_sequences.as_deref().unwrap_or(&[]);
+        let mut stats = MtpStats {
+            draft_tokens: config.mtp_draft_tokens,
+            ..Default::default()
+        };
+        let mut finished = false;
+
+        if let Some(stop_len) = matched_stop_len(&output_tokens, stop_sequences) {
+            output_tokens.truncate(output_tokens.len() - stop_len);
+            finished = true;
+        }
+        if config.eos_token == Some(next_token) || output_tokens.len() >= config.max_tokens {
+            finished = true;
+        }
+
+        while !finished {
+            // --- Draft K tokens with the MTP head ---
+            let mut drafts: Vec<u32> = Vec::with_capacity(config.mtp_draft_tokens);
+            let mut draft_logits: Vec<Vec<f32>> = Vec::with_capacity(config.mtp_draft_tokens);
+            let mut h = h_last.clone();
+            let mut cur = next_token;
+            for _ in 0..config.mtp_draft_tokens {
+                let Some((logits, mtp_hidden)) = self.model.mtp_step(&h, cur) else {
+                    break;
+                };
+                let token = if greedy {
+                    crate::inference::sampling::sample_argmax(&logits) as u32
+                } else {
+                    sample_probabilities(
+                        &softmax_temperature(&logits, config.temperature),
+                        &mut rng,
+                    )
+                };
+                drafts.push(token);
+                draft_logits.push(logits);
+                h = mtp_hidden;
+                cur = token;
+            }
+            if drafts.is_empty() {
+                return Err(FerrisResError::Unsupported(
+                    "MTP head produced no draft token; refusing to loop".to_string(),
+                ));
+            }
+
+            // --- One batched main-model forward over the draft prefix ---
+            let base_len = self.kv_cache.len();
+            let mut batch_tokens = Vec::with_capacity(drafts.len() + 1);
+            batch_tokens.push(next_token);
+            batch_tokens.extend(drafts.iter().copied());
+            let (batch_logits, batch_hidden) =
+                self.forward_batch_with_cache(&batch_tokens, visits)?;
+
+            // --- Verify, accepting the longest matching prefix ---
+            let mut accepted = 0usize;
+            let mut replacement: Option<u32> = None;
+            for (j, &draft) in drafts.iter().enumerate() {
+                let main_logits = &batch_logits[j * vs..(j + 1) * vs];
+                if greedy {
+                    let mut processed = main_logits.to_vec();
+                    let predicted = logit_processor.process_and_sample(&mut processed) as u32;
+                    if predicted == draft {
+                        accepted += 1;
+                        logit_processor.record_token(draft);
+                    } else {
+                        logit_processor.record_token(predicted);
+                        replacement = Some(predicted);
+                        break;
+                    }
+                } else {
+                    let p = softmax_temperature(main_logits, config.temperature);
+                    let q = softmax_temperature(&draft_logits[j], config.temperature);
+                    let p_draft = p[draft as usize];
+                    let q_draft = q[draft as usize];
+                    let accept_prob = if q_draft > 0.0 {
+                        (p_draft / q_draft).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    let u: f32 = rand::Rng::gen_range(&mut rng, 0.0..1.0);
+                    if u <= accept_prob {
+                        accepted += 1;
+                    } else {
+                        replacement = Some(sample_residual(&p, &q, &mut rng));
+                        break;
+                    }
+                }
+            }
+
+            // If every draft matched, the main model's next distribution
+            // contributes one bonus token, exactly as in standard speculative
+            // decoding.
+            if replacement.is_none() {
+                let bonus_logits = &batch_logits[drafts.len() * vs..(drafts.len() + 1) * vs];
+                if greedy {
+                    let mut processed = bonus_logits.to_vec();
+                    let bonus = logit_processor.process_and_sample(&mut processed) as u32;
+                    logit_processor.record_token(bonus);
+                    replacement = Some(bonus);
+                } else {
+                    let p = softmax_temperature(bonus_logits, config.temperature);
+                    replacement = Some(sample_probabilities(&p, &mut rng));
+                }
+            }
+
+            // Keep `next_token` plus the accepted drafts in the KV cache and
+            // drop every rejected draft. The replacement/bonus token was never
+            // forwarded, so it stays pending for the next round.
+            self.kv_cache.truncate_all(base_len + 1 + accepted);
+            h_last = batch_hidden[accepted * hd..(accepted + 1) * hd].to_vec();
+
+            // --- Commit accepted drafts and the main-model token ---
+            let mut committed = 0usize;
+            for &draft in drafts.iter().take(accepted) {
+                if output_tokens.len() >= config.max_tokens {
+                    finished = true;
+                    break;
+                }
+                output_tokens.push(draft);
+                committed += 1;
+                if config.eos_token == Some(draft) {
+                    finished = true;
+                    break;
+                }
+                if matched_stop_len(&output_tokens, stop_sequences).is_some() {
+                    finished = true;
+                    break;
+                }
+            }
+            if !finished {
+                let token = replacement.expect("verification always yields a token");
+                if output_tokens.len() < config.max_tokens {
+                    output_tokens.push(token);
+                    committed += 1;
+                    if config.eos_token == Some(token)
+                        || matched_stop_len(&output_tokens, stop_sequences).is_some()
+                    {
+                        finished = true;
+                    }
+                } else {
+                    finished = true;
+                }
+                next_token = token;
+            }
+
+            stats.rounds += 1;
+            stats.proposed += drafts.len() as u64;
+            stats.accepted += accepted as u64;
+            stats.committed += committed as u64;
+            tracing::debug!(
+                event = "mtp_round",
+                round = stats.rounds,
+                draft_tokens = drafts.len(),
+                accepted,
+                committed,
+                "MTP speculative round"
+            );
+        }
+
+        if let Some(stop_len) = matched_stop_len(&output_tokens, stop_sequences) {
+            output_tokens.truncate(output_tokens.len() - stop_len);
+        }
+        stats.decode_secs = started.elapsed().as_secs_f64();
+        tracing::info!(
+            event = "mtp_decode_complete",
+            draft_tokens = stats.draft_tokens,
+            rounds = stats.rounds,
+            proposed = stats.proposed,
+            accepted = stats.accepted,
+            acceptance_rate = stats.acceptance_rate(),
+            tokens_per_step = stats.tokens_per_step(),
+            decode_tokens_per_sec = stats.tokens_per_sec(),
+            generated_tokens = output_tokens.len(),
+            "MTP speculative decode complete"
+        );
+        self.mtp_stats = Some(stats);
+        Ok(output_tokens)
+    }
+
+    /// Batched forward over `token_ids` against the existing KV cache.
+    ///
+    /// Used only by the MTP path, which refuses checkpoints with block
+    /// boundaries or shared K/V, so this is the plain-transformer incremental
+    /// batch: one attention pass per layer over the whole draft prefix, with
+    /// the same absolute RoPE offsets as sequential decode. Returns logits
+    /// `[seq, vocab]` and post-final-norm hidden states `[seq, hidden]`.
+    fn forward_batch_with_cache(
+        &mut self,
+        token_ids: &[u32],
+        visits: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let seq = token_ids.len();
+        let hd = self.model.hidden_dim;
+        let num_layers = self.model.num_layers;
+        self.kv_cache.ensure_layers(num_layers * visits);
+        let pos = self.kv_cache.len();
+        if pos + seq > self.kv_cache.layer_ref(0).max_seq_len() {
+            return Err(FerrisResError::Shape(
+                "KV cache overflow during MTP draft verification".to_string(),
+            ));
+        }
+
+        let mut hidden = self.embed_tokens(token_ids);
+        let ple_dim = self.model.hidden_size_per_layer_input;
+        let ple_precomputed = self
+            .model
+            .precompute_ple(&hidden, token_ids, seq, hd, ple_dim);
+
+        for visit in 0..visits {
+            for layer_idx in 0..num_layers {
+                let cache_idx = visit * num_layers + layer_idx;
+                let ple_slice = ple_precomputed.as_ref().map(|pre| {
+                    let mut slice = vec![0.0f32; seq * ple_dim];
+                    for t in 0..seq {
+                        let src = t * self.model.num_layers * ple_dim + layer_idx * ple_dim;
+                        let dst = t * ple_dim;
+                        slice[dst..dst + ple_dim].copy_from_slice(&pre[src..src + ple_dim]);
+                    }
+                    slice
+                });
+
+                let layer = &self.model.layers[layer_idx];
+                let nh = layer.num_heads;
+                let nkv = layer.num_kv_heads;
+                let head_d = layer.head_dim;
+                let q_dim = nh * head_d;
+                let kv_dim = nkv * head_d;
+
+                let residual = hidden.clone();
+                let normed = layer.attn_norm.forward(&hidden);
+                let mut q = layer.q_proj.forward(&normed, seq);
+                q = per_head_rms_norm(&q, layer.q_norm.weight(), seq, nh, head_d);
+                apply_rope(
+                    &mut q,
+                    seq,
+                    nh,
+                    head_d,
+                    pos,
+                    layer.rope_theta,
+                    layer.partial_rotary_factor,
+                );
+
+                let mut k = layer.k_proj.forward(&normed, seq);
+                let v_raw = layer.v_proj.forward(&normed, seq);
+                k = per_head_rms_norm(&k, layer.k_norm.weight(), seq, nkv, head_d);
+                let v = per_head_rms_norm_no_scale(&v_raw, seq, nkv, head_d);
+                apply_rope_gqa(
+                    &mut k,
+                    seq,
+                    nkv,
+                    head_d,
+                    pos,
+                    layer.rope_theta,
+                    layer.partial_rotary_factor,
+                );
+
+                self.kv_cache.layer(cache_idx).append(&k, &v, seq);
+                let (all_k, all_v, total_len) = {
+                    let cache = self.kv_cache.layer_ref(cache_idx);
+                    (cache.keys().to_vec(), cache.values().to_vec(), cache.len())
+                };
+                let attn_out = layer.cpu_attention(
+                    &q, &all_k, &all_v, seq, total_len, nh, nkv, head_d, q_dim, kv_dim,
+                );
+                let attn_out = layer.post_attn_norm.forward(&attn_out);
+                for i in 0..seq * hd {
+                    hidden[i] = residual[i] + attn_out[i];
+                }
+                layer.forward_ffn(&mut hidden, ple_slice.as_deref());
+            }
+        }
+
+        self.partial_count = pos + seq;
+        let normed = rms_norm(&hidden, &self.model.final_norm, hd, 1e-6);
+        Ok((self.logits_from_normed(&normed, seq), normed))
+    }
+
     ///
     /// This is the core decode hot path. For seq=1:
     /// - Compute Q, new K, new V for the single token
@@ -927,7 +1393,12 @@ impl CpuTokenGenerator {
         let hd = self.model.hidden_dim;
 
         let normed = rms_norm(hidden, &self.model.final_norm, hd, 1e-6);
-        let mut logits = self.model.head_logits(&normed, seq);
+        self.logits_from_normed(&normed, seq)
+    }
+
+    /// LM head over already-final-normed hidden states `[seq, hidden]`.
+    fn logits_from_normed(&self, normed: &[f32], seq: usize) -> Vec<f32> {
+        let mut logits = self.model.head_logits(normed, seq);
 
         if let Some(cap) = self.model.final_logit_softcapping {
             for l in logits.iter_mut() {
@@ -946,6 +1417,61 @@ fn validate_visits(visits: usize) -> Result<usize> {
         ));
     }
     Ok(visits)
+}
+
+/// True when the only sampling knob is temperature (plus seed), i.e. the
+/// standard speculative-sampling rejection rule applies unchanged.
+fn speculative_sampling_is_plain(config: &CpuGenerateConfig) -> bool {
+    config.top_k == 0
+        && config.top_p >= 1.0
+        && config.repetition_penalty == 1.0
+        && config.frequency_penalty == 0.0
+        && config.presence_penalty == 0.0
+}
+
+/// Softmax of `logits` with temperature `t > 0`.
+fn softmax_temperature(logits: &[f32], temperature: f32) -> Vec<f32> {
+    let inv_t = 1.0 / temperature.max(1e-6);
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut out: Vec<f32> = logits.iter().map(|&v| ((v - max) * inv_t).exp()).collect();
+    let sum: f32 = out.iter().sum();
+    if sum > 0.0 {
+        for p in out.iter_mut() {
+            *p /= sum;
+        }
+    }
+    out
+}
+
+fn sample_probabilities(probs: &[f32], rng: &mut impl rand::Rng) -> u32 {
+    let mut r: f32 = rng.gen_range(0.0..1.0);
+    for (i, &p) in probs.iter().enumerate() {
+        r -= p;
+        if r <= 0.0 {
+            return i as u32;
+        }
+    }
+    probs.len().saturating_sub(1) as u32
+}
+
+/// Sample from `normalise(max(0, p - q))` — the standard speculative-decoding
+/// correction distribution, which makes the accepted token distribution equal
+/// to the target `p`.
+fn sample_residual(p: &[f32], q: &[f32], rng: &mut impl rand::Rng) -> u32 {
+    let mut residual: Vec<f32> = p
+        .iter()
+        .zip(q.iter())
+        .map(|(&pi, &qi)| (pi - qi).max(0.0))
+        .collect();
+    let sum: f32 = residual.iter().sum();
+    if sum <= 0.0 {
+        // Numerical degeneracy: fall back to the target distribution.
+        return sample_probabilities(p, rng);
+    }
+    for r in residual.iter_mut() {
+        *r /= sum;
+    }
+    sample_probabilities(&residual, rng)
 }
 
 #[cfg(test)]
@@ -1417,6 +1943,7 @@ mod tests {
                 attn_res_norm: rng.norm(hd),
             },
             lora_manager: None,
+            mtp: None,
         }
     }
 
@@ -1666,5 +2193,122 @@ mod tests {
             .prefill_logits(&[0, 1], &decode_config(0, 1))
             .expect_err("visits = 0 must fail");
         assert!(format!("{err}").contains("visits must be > 0"), "got {err}");
+    }
+
+    /// Give a tiny model a deterministic synthetic MTP head. The projection
+    /// copies the first `h` inputs (the hidden half of the concatenation), so
+    /// drafts are correlated with the main model even though it was never
+    /// trained; that exercises both acceptance and rejection.
+    fn with_synthetic_mtp(mut model: CpuBlockAttnResModel) -> CpuBlockAttnResModel {
+        // The MTP path refuses block boundaries (exact inter-block summary
+        // rollback is not implemented); the f32 trainer export is plain too.
+        model.block_config.boundary_layers.clear();
+        model.block_config.num_blocks = 0;
+        model.block_config.layers_per_block = 1;
+        let h = model.hidden_dim;
+        let mut proj = vec![0.0f32; 2 * h * h];
+        for d in 0..h {
+            // [2h, h] row-major [in, out]; rows h..2h are the embedding half.
+            proj[(h + d) * h + d] = 1.0;
+        }
+        model.mtp = Some(crate::model::cpu_block_attn_res::MtpHead {
+            norm_w: vec![1.0; 2 * h],
+            proj,
+            loss_weight: 0.5,
+        });
+        model
+    }
+
+    fn plain_tiny_model(seed: u64) -> CpuBlockAttnResModel {
+        let mut model = tiny_model(seed, 1, false);
+        model.block_config.boundary_layers.clear();
+        model.block_config.num_blocks = 0;
+        model.block_config.layers_per_block = 1;
+        model
+    }
+
+    #[test]
+    fn mtp_greedy_matches_standard_decode() {
+        let prompt = vec![1u32, 2, 3, 4];
+        let base = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 12,
+            visits: 1,
+            ..Default::default()
+        };
+
+        let mut standard = CpuTokenGenerator::new(plain_tiny_model(0x5EED_1234), 64);
+        let expected = standard.generate(&prompt, &base).expect("standard decode");
+
+        let mtp_model = with_synthetic_mtp(plain_tiny_model(0x5EED_1234));
+        let mut speculative = CpuTokenGenerator::new(mtp_model, 64);
+        let cfg = CpuGenerateConfig {
+            mtp_draft_tokens: 4,
+            ..base
+        };
+        let actual = speculative
+            .generate(&prompt, &cfg)
+            .expect("MTP speculative decode");
+
+        assert_eq!(
+            actual, expected,
+            "temperature-0 MTP decode must equal standard greedy decode"
+        );
+        let stats = speculative.mtp_stats().expect("MTP stats recorded");
+        assert_eq!(stats.draft_tokens, 4);
+        assert!(stats.rounds > 0);
+        assert!(stats.proposed >= stats.accepted);
+        assert!(stats.tokens_per_step() >= 1.0);
+    }
+
+    #[test]
+    fn mtp_missing_head_is_refused() {
+        let mut gen = CpuTokenGenerator::new(tiny_model(0xBAD_4EAD, 1, false), 32);
+        let cfg = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 4,
+            visits: 1,
+            mtp_draft_tokens: 2,
+            ..Default::default()
+        };
+        let err = gen
+            .generate(&[1, 2, 3], &cfg)
+            .expect_err("a checkpoint without MTP must be refused");
+        let text = format!("{err}");
+        assert!(text.contains("no MTP head"), "unexpected error: {text}");
+    }
+
+    #[test]
+    fn kv_rollback_truncates_to_accepted_length() {
+        let mut cache = CpuModelKVCache::new(2, 16, 1, 4);
+        for i in 0..6usize {
+            let k = vec![i as f32; 4];
+            let v = vec![(i + 10) as f32; 4];
+            cache.layer(0).append(&k, &v, 1);
+            cache.layer(1).append(&k, &v, 1);
+        }
+        assert_eq!(cache.len(), 6);
+        // Simulate verifying a 4-token draft block and keeping 2 of it.
+        cache.truncate_all(3);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.layer_ref(0).keys().len(), 3 * 4);
+        assert_eq!(cache.layer_ref(1).len(), 3);
+        assert!((cache.layer_ref(0).keys()[2 * 4] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mtp_decode_terminates_and_respects_max_tokens() {
+        let mut gen = CpuTokenGenerator::new(with_synthetic_mtp(plain_tiny_model(0x10C0_DE01)), 64);
+        let cfg = CpuGenerateConfig {
+            temperature: 0.0,
+            max_tokens: 5,
+            visits: 1,
+            mtp_draft_tokens: 8,
+            ..Default::default()
+        };
+        let tokens = gen.generate(&[1, 2], &cfg).expect("decode must finish");
+        assert!(tokens.len() <= 5, "max_tokens overrun: {tokens:?}");
+        let stats = gen.mtp_stats().unwrap();
+        assert!(stats.rounds <= 5, "rounds must be bounded: {stats:?}");
     }
 }

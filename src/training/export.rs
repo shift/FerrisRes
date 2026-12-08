@@ -66,6 +66,8 @@ pub struct TrainedCheckpoint {
     pub step: u64,
     pub config: F32Config,
     pub block_config: F32BlockConfig,
+    /// Auxiliary MTP loss weight when the checkpoint carries `mtp.norm`/`mtp.proj`.
+    pub mtp_loss_weight: Option<f32>,
     /// Tensors in the checkpoint's declared order, with flat f32 data.
     pub tensors: Vec<(String, Vec<f32>)>,
 }
@@ -166,13 +168,12 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
     // Version 6 feature block: MTP presence + loss weight and the RiRoPE
     // spec. The MTP tensors follow the normal tensor section; this header is
     // what tells the layout to expect them.
-    let mut has_mtp = false;
+    let mut mtp_loss_weight = None;
     if version >= 6 {
         match read_u32(&mut r)? {
             0 => {}
             1 => {
-                has_mtp = true;
-                let _loss_weight = read_f32(&mut r)?;
+                mtp_loss_weight = Some(read_f32(&mut r)?);
             }
             other => {
                 return Err(export_error(
@@ -215,7 +216,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
     }
 
     let mut layout = tensor_layout(&config);
-    if has_mtp {
+    if mtp_loss_weight.is_some() {
         layout.push(("mtp.norm".to_string(), 2 * config.hidden));
         layout.push(("mtp.proj".to_string(), 2 * config.hidden * config.hidden));
     }
@@ -265,6 +266,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         step,
         config,
         block_config,
+        mtp_loss_weight,
         tensors,
     })
 }
@@ -360,6 +362,20 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
         vec![cfg.hidden, cfg.hidden],
         &identity,
     )?;
+
+    // Optional native MTP head. The trainer stores the projection as
+    // `[2h, h]` (row-major `[in, out]`), which is exactly what the inference
+    // side consumes, so no transpose is needed.
+    if checkpoint.mtp_loss_weight.is_some() {
+        consumed.insert("mtp.norm".to_string());
+        push("mtp.norm".into(), vec![2 * cfg.hidden], take("mtp.norm")?)?;
+        consumed.insert("mtp.proj".to_string());
+        push(
+            "mtp.proj".into(),
+            vec![2 * cfg.hidden, cfg.hidden],
+            take("mtp.proj")?,
+        )?;
+    }
 
     // Per-layer weights. Every linear weight is `[in_features, out_features]`
     // in the trainer and in `CpuLinear::from_weight`.
@@ -531,18 +547,6 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
 
 fn validate_mapping(checkpoint: &TrainedCheckpoint) -> Result<()> {
     let cfg = &checkpoint.config;
-    if checkpoint
-        .tensors
-        .iter()
-        .any(|(name, _)| name.starts_with("mtp."))
-    {
-        return Err(export_error(
-            "mtp_not_exportable",
-            "checkpoint contains an MTP module (`mtp.norm`/`mtp.proj`); the CPU inference \
-             checkpoint has no speculative MTP head, so export would silently drop it"
-                .into(),
-        ));
-    }
     if cfg.visits == 0 {
         return Err(export_error(
             "visits_zero",
@@ -667,6 +671,8 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
         local_window: 0,
         tie_embeddings: cfg.tie_embeddings,
+        mtp_present: checkpoint.mtp_loss_weight.is_some(),
+        mtp_loss_weight: checkpoint.mtp_loss_weight,
         layer_configs,
     })
 }

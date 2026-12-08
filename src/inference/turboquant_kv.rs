@@ -358,6 +358,25 @@ impl TurboQuantKVCache {
         }
     }
 
+    /// Drop positions from the tail until the cache is exactly `target_len`
+    /// long. This is the speculative-decoding rollback (evict_to drops the
+    /// oldest positions instead).
+    pub fn truncate_to(&mut self, target_len: usize) {
+        assert!(
+            target_len <= self.current_len,
+            "KV truncate past current length"
+        );
+        while self.current_len > target_len {
+            for layer in 0..self.num_layers {
+                self.k_cache[layer].pop();
+                self.v_cache[layer].pop();
+                self.k_scales[layer].pop();
+                self.v_scales[layer].pop();
+            }
+            self.current_len -= 1;
+        }
+    }
+
     /// Memory usage in bytes (approximate).
     pub fn memory_bytes(&self) -> usize {
         let per_pos_data = self.bytes_per_pos * 2; // K + V
