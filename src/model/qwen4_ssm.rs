@@ -306,22 +306,24 @@ pub fn forward(
     let hist_rows = d_conv - 1;
     let scale = 1.0 / (d_state as f32).sqrt();
 
-    let mut out = vec![0.0f32; n_tokens * n_embd];
-    let mut qkvz = vec![0.0f32; cfg.qkv_rows()];
-    let mut beta_alpha = vec![0.0f32; cfg.beta_alpha_rows()];
+    let qkv_rows = cfg.qkv_rows();
+    let ba_rows = cfg.beta_alpha_rows();
+    // Project the whole chunk: one dequantised weight row serves every token.
+    // Decode (n_tokens == 1) stays on the existing GEMV inside matmul.
+    let qkvz_all = w.wqkv_gate.matmul(x, n_tokens);
+    let mut beta_alpha_all = w.w_beta_alpha.matmul(x, n_tokens);
+    let mut normed_all = vec![0.0f32; n_tokens * cfg.d_inner];
     let mut gate = vec![0.0f32; n_v];
     let mut conv = vec![0.0f32; conv_dim];
     let mut q = vec![0.0f32; key_dim];
     let mut k = vec![0.0f32; key_dim];
     let mut v = vec![0.0f32; cfg.value_dim()];
     let mut z = vec![0.0f32; cfg.d_inner];
-    let mut normed = vec![0.0f32; cfg.d_inner];
 
     for t in 0..n_tokens {
-        let xt = &x[t * n_embd..(t + 1) * n_embd];
-
-        w.wqkv_gate.gemv_into(xt, &mut qkvz);
-        w.w_beta_alpha.gemv_into(xt, &mut beta_alpha);
+        let qkvz = &qkvz_all[t * qkv_rows..(t + 1) * qkv_rows];
+        let beta_alpha = &mut beta_alpha_all[t * ba_rows..(t + 1) * ba_rows];
+        let normed = &mut normed_all[t * cfg.d_inner..(t + 1) * cfg.d_inner];
 
         for h in 0..n_v {
             let beta = sigmoid(beta_alpha[h]);
@@ -392,8 +394,6 @@ pub fn forward(
                 normed[j] *= sigmoid(z[j]);
             }
         }
-        w.w_out
-            .gemv_into(&normed, &mut out[t * n_embd..(t + 1) * n_embd]);
 
         // Commit the current pre-conv row to the history.
         if hist_rows > 0 {
@@ -402,6 +402,9 @@ pub fn forward(
             state.conv[dst..dst + conv_dim].copy_from_slice(&qkvz[..conv_dim]);
         }
     }
+
+    // Output projection over the whole chunk (GEMV when n_tokens == 1).
+    let out = w.w_out.matmul(&normed_all, n_tokens);
 
     Ok(out)
 }

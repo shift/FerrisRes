@@ -198,12 +198,7 @@ fn softmax_in_place(x: &mut [f32]) {
     }
 }
 
-fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRouting> {
-    let mut logits = vec![0.0f32; cfg.n_expert];
-    w.router.gemv_into(x, &mut logits);
-    let mut probs = logits.clone();
-    softmax_in_place(&mut probs);
-
+fn topk_weights(cfg: &MoeConfig, probs: &[f32]) -> (Vec<usize>, Vec<f32>) {
     let mut order: Vec<usize> = (0..cfg.n_expert).collect();
     order.sort_by(|&a, &b| {
         probs[b]
@@ -225,6 +220,16 @@ fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRout
     for wt in &mut weights {
         *wt = (*wt / sum) * scale;
     }
+    (order, weights)
+}
+
+fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRouting> {
+    let mut logits = vec![0.0f32; cfg.n_expert];
+    w.router.gemv_into(x, &mut logits);
+    let mut probs = logits.clone();
+    softmax_in_place(&mut probs);
+
+    let (experts, weights) = topk_weights(cfg, &probs);
 
     let mut shared_gate_buf = [0.0f32; 1];
     w.gate_inp_shexp.gemv_into(x, &mut shared_gate_buf);
@@ -233,7 +238,7 @@ fn route_token(cfg: &MoeConfig, w: &MoeWeights<'_>, x: &[f32]) -> Result<MoeRout
     Ok(MoeRouting {
         logits,
         probs,
-        experts: order,
+        experts,
         weights,
         shared_gate,
     })
@@ -294,6 +299,78 @@ pub fn forward_with_scratch(
     let mut out = vec![0.0f32; x.len()];
     let n_embd = cfg.n_embd;
     let n_ff = cfg.n_ff_exp;
+
+    // Grouping routes every token first, then runs one multi-row matmul per
+    // active expert. That only pays off once the multi-row kernel amortises the
+    // per-expert gather and most routing fans out to more than one token; below
+    // this, route and run the original token-at-a-time path. Decode
+    // (n_tokens == 1) always stays on that path. `FERRISRES_MOE_BATCH_MIN`
+    // overrides the threshold for benchmarking; the count is deterministic, so
+    // behaviour does not depend on wall-clock time.
+    const MOE_BATCH_MIN_TOKENS: usize = 4;
+    let moe_batch_min = std::env::var("FERRISRES_MOE_BATCH_MIN")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(MOE_BATCH_MIN_TOKENS);
+    if n_tokens >= moe_batch_min {
+        // One router matmul for the whole chunk.
+        let logits_all = w.router.matmul(x, n_tokens);
+        let shared_gate_all = w.gate_inp_shexp.matmul(x, n_tokens);
+        let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); cfg.n_expert];
+        for t in 0..n_tokens {
+            let mut probs = logits_all[t * cfg.n_expert..(t + 1) * cfg.n_expert].to_vec();
+            softmax_in_place(&mut probs);
+            let (experts, weights) = topk_weights(cfg, &probs);
+            for (j, &e) in experts.iter().enumerate() {
+                groups[e].push((t, weights[j]));
+            }
+        }
+
+        // Routed experts: gather each active expert's tokens, run gate/up/down
+        // as batched matmuls and scatter the weighted down rows back. Inactive
+        // experts have an empty group and are never touched.
+        for (e, group) in groups.iter().enumerate() {
+            let count = group.len();
+            if count == 0 {
+                continue;
+            }
+            let mut xg = vec![0.0f32; count * n_embd];
+            for (j, &(t, _)) in group.iter().enumerate() {
+                xg[j * n_embd..(j + 1) * n_embd].copy_from_slice(&x[t * n_embd..(t + 1) * n_embd]);
+            }
+            let gate = w.gate_exps.matmul_expert(e, &xg, count);
+            let up = w.up_exps.matmul_expert(e, &xg, count);
+            let mut act = vec![0.0f32; count * n_ff];
+            for i in 0..count * n_ff {
+                act[i] = silu(gate[i]) * up[i];
+            }
+            let down = w.down_exps.matmul_expert(e, &act, count);
+            for (j, &(t, wt)) in group.iter().enumerate() {
+                let dst = &mut out[t * n_embd..(t + 1) * n_embd];
+                for (o, &d) in down[j * n_embd..(j + 1) * n_embd].iter().enumerate() {
+                    dst[o] += wt * d;
+                }
+            }
+        }
+
+        // Shared expert, also batched across the chunk.
+        let s_gate = w.gate_shexp.matmul(x, n_tokens);
+        let s_up = w.up_shexp.matmul(x, n_tokens);
+        let mut s_act = vec![0.0f32; n_tokens * cfg.n_ff_shexp];
+        for i in 0..s_act.len() {
+            s_act[i] = silu(s_gate[i]) * s_up[i];
+        }
+        let s_down = w.down_shexp.matmul(&s_act, n_tokens);
+        for t in 0..n_tokens {
+            let gate = sigmoid(shared_gate_all[t]);
+            let dst = &mut out[t * n_embd..(t + 1) * n_embd];
+            let src = &s_down[t * n_embd..(t + 1) * n_embd];
+            for (o, &d) in dst.iter_mut().zip(src) {
+                *o += gate * d;
+            }
+        }
+        return Ok(out);
+    }
 
     for t in 0..n_tokens {
         let xt = &x[t * n_embd..(t + 1) * n_embd];
@@ -531,6 +608,34 @@ mod tests {
         let mut stepped = forward(&c, &ws, &x[..3]).unwrap();
         stepped.extend(forward(&c, &ws, &x[3..]).unwrap());
         assert_close(&batch, &stepped);
+    }
+
+    #[test]
+    fn grouped_batch_equals_per_token() {
+        let c = cfg();
+        let w = weights();
+        let ws = weights_struct(&w);
+        // Four tokens crosses MOE_BATCH_MIN_TOKENS and exercises the grouped
+        // expert + batched shared-expert path.
+        let tokens = [
+            [0.5, -0.25, 0.75],
+            [-0.3, 0.6, 0.1],
+            [0.2, 0.15, -0.4],
+            [-0.1, -0.5, 0.35],
+        ];
+        let x: Vec<f32> = tokens.iter().flatten().copied().collect();
+        let batch = forward(&c, &ws, &x).unwrap();
+        let mut stepped = Vec::new();
+        for t in 0..tokens.len() {
+            stepped.extend(forward(&c, &ws, &tokens[t]).unwrap());
+        }
+        assert_close(&batch, &stepped);
+
+        // The grouped path must also agree with the residual wrapper.
+        let residual = forward_residual(&c, &ws, &x).unwrap();
+        for (i, r) in residual.iter().enumerate() {
+            assert!((r - x[i] - batch[i]).abs() < 3e-6);
+        }
     }
 
     #[test]

@@ -173,14 +173,16 @@ pub fn mix_mat(
 
     let xn = grouped_rms_norm(x, norm_gamma, n_embd, streams, n_tokens, eps)?;
 
+    // Both projections run as one batched matmul over the chunk; n_tokens == 1
+    // stays on the decode GEMV inside matmul.
+    let down_out = down_inject.matmul(&xn, n_tokens);
     let mut lo = vec![0.0f32; low_rank * n_tokens];
     let mut inject = vec![0.0f32; streams * n_tokens];
     let scale = 1.0 / streams as f32;
-    let mut lo_inject = vec![0.0f32; down_rows];
     for t in 0..n_tokens {
-        down_inject.gemv_into(&xn[t * hc_dim..(t + 1) * hc_dim], &mut lo_inject);
+        let row = &down_out[t * down_rows..(t + 1) * down_rows];
         for o in 0..down_rows {
-            let v = lo_inject[o] * scale;
+            let v = row[o] * scale;
             if o < low_rank {
                 lo[t * low_rank + o] = v;
             } else {
@@ -192,13 +194,7 @@ pub fn mix_mat(
         *v = silu(*v);
     }
 
-    let mut gate = vec![0.0f32; hc_dim * n_tokens];
-    for t in 0..n_tokens {
-        up.gemv_into(
-            &lo[t * low_rank..(t + 1) * low_rank],
-            &mut gate[t * hc_dim..(t + 1) * hc_dim],
-        );
-    }
+    let gate = up.matmul(&lo, n_tokens);
 
     let mut mixed = vec![0.0f32; n_embd * n_tokens];
     for t in 0..n_tokens {
@@ -272,23 +268,16 @@ pub fn mix_final_mat(
 
     let xn = grouped_rms_norm(x, norm_gamma, n_embd, streams, n_tokens, eps)?;
 
+    let down_out = down.matmul(&xn, n_tokens);
     let mut lo = vec![0.0f32; low_rank * n_tokens];
     let scale = 1.0 / streams as f32;
-    let mut lo_row = vec![0.0f32; low_rank];
     for t in 0..n_tokens {
-        down.gemv_into(&xn[t * hc_dim..(t + 1) * hc_dim], &mut lo_row);
         for o in 0..low_rank {
-            lo[t * low_rank + o] = silu(lo_row[o] * scale);
+            lo[t * low_rank + o] = silu(down_out[t * low_rank + o] * scale);
         }
     }
 
-    let mut gate = vec![0.0f32; hc_dim * n_tokens];
-    for t in 0..n_tokens {
-        up.gemv_into(
-            &lo[t * low_rank..(t + 1) * low_rank],
-            &mut gate[t * hc_dim..(t + 1) * hc_dim],
-        );
-    }
+    let gate = up.matmul(&lo, n_tokens);
 
     let mut mixed = vec![0.0f32; n_embd * n_tokens];
     for t in 0..n_tokens {
