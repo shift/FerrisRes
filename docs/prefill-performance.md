@@ -67,3 +67,50 @@ the core count recorded. Without the breakdown, "prefill is slow" is an opinion.
   exact token prefix; a mismatch is a wrong answer, not a slow one.
 - **Optimising before the cache.** A fast prefill of a prompt you could have
   cached is wasted work.
+
+## Measured: row-outer ternary prefill and IQ2 multi-row (2026-12-09)
+
+Host: 4-core Skylake-class, 4 rayon threads, idle. Model: the Small-shaped
+benchmark in `benches/prefill.rs` (8 layers, hidden 768, 8/2 heads,
+head_dim 96, 4-expert top-2 MoE, intermediate 1024, vocab 1024), no-default-features.
+
+Command:
+
+```
+CARGO_TARGET_DIR=/tmp/opencode/target-q8 cargo bench --bench prefill --no-default-features
+```
+
+| seq | before | after | change | after GFLOP/s |
+|---:|---:|---:|---:|---:|
+| 512 | 15.37 tok/s | **46.66 tok/s** | 3.04× | 4.70 |
+| 2048 | 14.71 tok/s | **38.47 tok/s** | 2.61× | 3.87 |
+
+Stage split after the change: FFN 7.76 s / 30.9 s (70.7 % / 58.1 %),
+attention 3.06 s / 21.7 s (27.9 % / 40.8 %). FFN time fell 3.2×; attention is
+now the long-prompt bottleneck and is still the untiled two-pass kernel.
+
+Cause and fix: `ternary_matmul_parallel` walked tokens outermost, so every
+token re-read the whole weight matrix; at prefill sizes it does not fit in
+cache. It now walks output rows outermost, loops tokens inside, then transposes
+once. The arithmetic is unchanged, so the output is bit-identical to the
+previous schedule (`test_ternary_matmul_parallel_matches_token_outer`).
+
+### IQ2_XXS multi-row decode sharing
+
+`QuantTensor::matmul` now decodes each packed 32-value group once per `ib32`
+and replays `iq_group_avx2` for the 2–8 token batch. Kernel A/B (512 rows,
+2048 cols, release):
+
+| tokens | single-row | multi-row | speedup |
+|---:|---:|---:|---:|
+| 2 | 2.38 GMAC/s | 9.48 GMAC/s | 3.98× |
+| 4 | 2.36 GMAC/s | 12.16 GMAC/s | 5.16× |
+| 8 | 2.35 GMAC/s | 18.16 GMAC/s | 7.72× |
+
+Bit-identical to the single-row kernel by construction
+(`iq2_xxs_multi_row_is_bit_identical_to_single_row`), so teacher-forced top-1
+against the reference cannot move. End-to-end Qwen4 numbers still need a run on
+a host with the IQ2_XXS model; this host cannot reach `gw`.
+
+Full suite at the change: `cargo test --lib` — **2073 passed, 0 failed,
+6 ignored**.
