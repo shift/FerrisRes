@@ -18,6 +18,243 @@ use crate::model::gguf::{f16_to_f32, GgmlType, KVALUES_IQ4NL};
 use crate::model::iq2_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
 use crate::model::iq3s_tables::IQ3S_GRID;
 
+/// Opt-in per-shape matmul accounting (`FERRISRES_SHAPE_TRACE=1`).
+///
+/// One aggregate table is printed at process exit, keyed by
+/// `(ggml_type, rows, cols, m, path)`: call count, wall time and effective
+/// GMAC/s. It exists to decide which geometries belong on the row-outer
+/// schedule; it is compiled in but does nothing unless the variable is set.
+/// When `FERRISRES_SHAPE_TRACE_PATH` is set the same aggregates are written as
+/// JSONL to that path.
+mod shape_trace {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    use crate::model::gguf::GgmlType;
+
+    type Key = (GgmlType, usize, usize, usize, &'static str);
+
+    #[derive(Default)]
+    struct Entry {
+        calls: u64,
+        total_ns: u128,
+    }
+
+    static TABLE: OnceLock<Option<Mutex<HashMap<Key, Entry>>>> = OnceLock::new();
+
+    fn trace_on() -> bool {
+        std::env::var("FERRISRES_SHAPE_TRACE").is_ok_and(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | ""
+            )
+        })
+    }
+
+    pub fn enabled() -> bool {
+        TABLE
+            .get_or_init(|| {
+                if !trace_on() {
+                    return None;
+                }
+                #[cfg(unix)]
+                // SAFETY: `report` only touches process-static state and is
+                // safe to run during exit. Failure to register is non-fatal.
+                unsafe {
+                    register_exit_report();
+                }
+                Some(Mutex::new(HashMap::new()))
+            })
+            .is_some()
+    }
+
+    #[inline]
+    pub fn start() -> Option<Instant> {
+        if enabled() {
+            Some(Instant::now())
+        } else {
+            None
+        }
+    }
+
+    pub fn record(
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        m: usize,
+        path: &'static str,
+        start: Option<Instant>,
+    ) {
+        let Some(t0) = start else { return };
+        let Some(table) = TABLE.get().and_then(|t| t.as_ref()) else {
+            return;
+        };
+        // Never let tracing poison the model: a lock failure loses a sample.
+        let Ok(mut table) = table.lock() else { return };
+        let entry = table.entry((ty, rows, cols, m, path)).or_default();
+        entry.calls += 1;
+        entry.total_ns += t0.elapsed().as_nanos();
+    }
+
+    fn report() {
+        let Some(table) = TABLE.get().and_then(|t| t.as_ref()) else {
+            return;
+        };
+        let Ok(table) = table.lock() else { return };
+        let mut rows: Vec<(Key, u64, u128)> = table
+            .iter()
+            .map(|(&k, e)| (k, e.calls, e.total_ns))
+            .collect();
+        // Slowest first: the shapes worth a special rule are at the top.
+        rows.sort_by(|a, b| b.2.cmp(&a.2));
+
+        let tiling = std::env::var("FERRISRES_TILING").unwrap_or_else(|_| "auto".into());
+        eprintln!(
+            "shape_trace tiling={} shapes={} (type rows cols m path calls total_ms GMAC/s)",
+            tiling,
+            rows.len()
+        );
+        for ((ty, r, c, m, path), calls, ns) in &rows {
+            let secs = *ns as f64 / 1e9;
+            let gmacs = if secs > 0.0 {
+                (*calls as f64 * *r as f64 * *c as f64 * *m as f64) / secs / 1e9
+            } else {
+                0.0
+            };
+            eprintln!(
+                "{:?} {} {} {} {} {} {:.3} {:.3}",
+                ty,
+                r,
+                c,
+                m,
+                path,
+                calls,
+                *ns as f64 / 1e6,
+                gmacs
+            );
+        }
+
+        if let Ok(path) = std::env::var("FERRISRES_SHAPE_TRACE_PATH") {
+            use std::io::Write;
+            match std::fs::File::create(&path) {
+                Ok(mut f) => {
+                    for ((ty, r, c, m, path), calls, ns) in &rows {
+                        let secs = *ns as f64 / 1e9;
+                        let gmacs = if secs > 0.0 {
+                            (*calls as f64 * *r as f64 * *c as f64 * *m as f64) / secs / 1e9
+                        } else {
+                            0.0
+                        };
+                        let _ = writeln!(
+                            f,
+                            "{{\"type\":\"{:?}\",\"rows\":{},\"cols\":{},\"m\":{},\"path\":\"{}\",\"calls\":{},\"total_ms\":{:.3},\"gmacs\":{:.3}}}",
+                            ty, r, c, m, path, calls, *ns as f64 / 1e6, gmacs
+                        );
+                    }
+                }
+                Err(e) => eprintln!("shape_trace: cannot write {}: {}", path, e),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe fn register_exit_report() {
+        extern "C" {
+            fn atexit(cb: extern "C" fn()) -> i32;
+        }
+        extern "C" fn report_hook() {
+            // A panic across the FFI boundary aborts the process; suppress it.
+            let _ = std::panic::catch_unwind(report);
+        }
+        let _ = atexit(report_hook);
+    }
+}
+
+/// Which prefill schedule `QuantTensor::matmul` uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TilingMode {
+    /// Use the measured shape rule in [`should_tile`].
+    Auto,
+    /// Always tile long prompts and use the multi-row kernels from m >= 2.
+    On,
+    /// Always use the per-token `dot_row` path (the pre-tiling schedule).
+    Off,
+}
+
+/// `FERRISRES_TILING=auto|on|off`; `FERRISRES_MULTIROW=0` still forces off.
+fn tiling_mode() -> TilingMode {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<TilingMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !env_flag("FERRISRES_MULTIROW", true) {
+            return TilingMode::Off;
+        }
+        match std::env::var("FERRISRES_TILING") {
+            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => TilingMode::On,
+                "off" | "0" | "false" => TilingMode::Off,
+                _ => TilingMode::Auto,
+            },
+            Err(_) => TilingMode::Auto,
+        }
+    })
+}
+
+/// Shape rule for `TilingMode::Auto`, derived from the 2026-12-10 gw trace.
+///
+/// Conditions, all measured:
+///
+/// 1. **Only types with a shared-decode multi-row kernel.** IQ2_XXS and the
+///    K-quants decode each packed block once for the token batch. For every
+///    other type (IQ2_XS, IQ2_S, F32, Bf16) `matmul_row_outer` falls through to
+///    the generic row loop, which still calls `dot_row` per token: it pays the
+///    row-major transpose and a worse parallel split for no decode reuse. On gw
+///    at 126 tokens that path was 1.1–2.0× slower than token-outer, and at 5
+///    tokens 1.2–1.9× slower.
+/// 2. **Large matrices need a batch of six.** A 5-token prefill is faster on
+///    the token-outer path end to end: the 35 W package loses more in the
+///    phases after a row-outer burst over the dense matrices than the kernel
+///    gains (5-token A/B: token-outer 1.67 s vs tiled 1.91 s, mostly MoE). From
+///    56 tokens the tiles win, so large matrices require `m >= 6`. Small
+///    expert/shared-expert slices (≤ 1 Mi weights) are exempt: they are a tiny
+///    fraction of the burst and still gain from the shared decode at m=2–5.
+/// 3. **Enough outputs per row pass.** With `rows * min(m, 8)` below 1024 the
+///    rayon split and transpose dominate; Q6K 64×2048 at 126 tokens (8-token
+///    tiles) measured 1.31× slower than token-outer, and m=5 at 5 tokens
+///    1.36× slower.
+///
+/// Q8_0 is deliberately excluded: the shared-decode kernel exists, but the
+/// synthetic sweep measured it neutral-to-slower at every tested shape.
+fn should_tile(ty: GgmlType, rows: usize, cols: usize, m: usize) -> bool {
+    let shared_decode = matches!(
+        ty,
+        GgmlType::IQ2xxxs | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+    );
+    if !shared_decode || m < 2 {
+        return false;
+    }
+    // Expert and shared-expert slices are 512×2048 / 2048×512 (1 Mi weights).
+    let small_matrix = rows.saturating_mul(cols) <= (1 << 20);
+    if m < 6 && !small_matrix {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !(cols % 256 == 0 && has_avx2_fma()) {
+            return false;
+        }
+        let pass = m.min(8);
+        rows.saturating_mul(pass) >= 1024
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (cols, rows, m);
+        false
+    }
+}
+
+
 #[derive(Clone)]
 enum Storage {
     Mmap(Arc<Mmap>),
@@ -472,7 +709,9 @@ impl QuantTensor {
         let cols = self.cols;
         if m == 1 {
             // Decode: parallelise over output rows, not over the single token.
+            let trace = shape_trace::start();
             self.gemv_into(a, &mut out);
+            shape_trace::record(self.ggml_type, rows, cols, m, "gemv", trace);
             return out;
         }
         // Small expert batches (2-3 tokens) used to fall back to one fused dot
@@ -480,7 +719,14 @@ impl QuantTensor {
         // two tokens and measured slightly faster on every Qwen4 type. Only
         // decode (m == 1, handled above) keeps the plain GEMV path.
         const MULTIROW_MIN_TOKENS: usize = 2;
-        if m < MULTIROW_MIN_TOKENS || !multirow_enabled() {
+        let tile = m >= MULTIROW_MIN_TOKENS
+            && match tiling_mode() {
+                TilingMode::On => true,
+                TilingMode::Off => false,
+                TilingMode::Auto => should_tile(self.ggml_type, rows, cols, m),
+            };
+        if !tile {
+            let trace = shape_trace::start();
             if self.rows.saturating_mul(self.cols).saturating_mul(m) >= (1 << 16) {
                 out.par_iter_mut().enumerate().for_each(|(i, ov)| {
                     let t = i / rows;
@@ -495,6 +741,7 @@ impl QuantTensor {
                     }
                 }
             }
+            shape_trace::record(self.ggml_type, rows, cols, m, "token_outer", trace);
             return out;
         }
 
@@ -525,14 +772,16 @@ impl QuantTensor {
     fn matmul_row_outer(&self, a: &[f32], m: usize) -> Vec<f32> {
         let rows = self.rows;
         let cols = self.cols;
-        let mut out = vec![0.0f32; m * rows];
 
         // IQ2_XXS decodes a packed 32-value group (grid and sign lookups) inside
         // every token dot. Reusing that decode across the token batch is the
         // same optimisation one level down; the arithmetic stays identical.
         #[cfg(target_arch = "x86_64")]
         if self.ggml_type == GgmlType::IQ2xxxs && cols % 256 == 0 && has_avx2_fma() {
-            return self.matmul_iq2_xxs_multirow(a, m);
+            let trace = shape_trace::start();
+            let out = self.matmul_iq2_xxs_multirow(a, m);
+            shape_trace::record(self.ggml_type, rows, cols, m, "iq2_multirow", trace);
+            return out;
         }
         // K-quants Qwen4 uses decode the same 32-value sub-block for every
         // token; the multi-row kernels do it once per batch.
@@ -547,9 +796,14 @@ impl QuantTensor {
                     _ => None,
                 };
             if let Some(kernel) = kernel {
-                return self.matmul_k_quant_multirow(a, m, kernel);
+                let trace = shape_trace::start();
+                let out = self.matmul_k_quant_multirow(a, m, kernel);
+                shape_trace::record(self.ggml_type, rows, cols, m, "kquant_multirow", trace);
+                return out;
             }
         }
+        let trace = shape_trace::start();
+        let mut out = vec![0.0f32; m * rows];
         let mut row_major = vec![0.0f32; rows * m];
         let compute = |r: usize, dst: &mut [f32]| {
             for (t, d) in dst.iter_mut().enumerate() {
@@ -572,6 +826,7 @@ impl QuantTensor {
                 out[t * rows + r] = row_major[r * m + t];
             }
         }
+        shape_trace::record(self.ggml_type, rows, cols, m, "row_outer", trace);
         out
     }
 
@@ -2538,14 +2793,6 @@ fn q8_enabled() -> bool {
     *ON.get_or_init(|| env_flag("FERRISRES_Q8", false))
 }
 
-/// Multi-row prefill GEMV is on by default; `FERRISRES_MULTIROW=0` restores
-/// the per-token fused path for A/B measurement.
-fn multirow_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_flag("FERRISRES_MULTIROW", true))
-}
-
 /// Parse a boolean environment flag. A set variable is not automatically
 /// true: `FERRISRES_Q8=0` must disable the path, otherwise an A/B run that
 /// passes `0` silently measures the feature it meant to turn off.
@@ -3180,6 +3427,85 @@ mod tests {
         }
     }
 
+    /// Synthetic shape sweep for the shape-aware tiling rule.
+    ///
+    /// Ignored by default because it is a measurement. Run once per arm:
+    /// `FERRISRES_TILING=on  cargo test --release --lib shape_aware_sweep -- --ignored --nocapture`
+    /// `FERRISRES_TILING=off cargo test --release --lib shape_aware_sweep -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn shape_aware_sweep() {
+        let mut rng = Rng(0x243f6a8885a308d3);
+        let cases: Vec<(GgmlType, usize, usize, Vec<usize>)> = vec![
+            // HC up projection (Qwen4: 8192 x 256), HC down/inject (260 x 8192).
+            (GgmlType::IQ2xxxs, 8192, 256, vec![1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 126]),
+            (GgmlType::IQ2xxxs, 260, 8192, vec![1, 2, 3, 5, 8, 16, 32, 64, 126]),
+            // Routed expert slice (512 x 2048 gate/up, 2048 x 512 down).
+            (GgmlType::IQ2xxxs, 512, 2048, vec![1, 2, 3, 4, 5, 6, 8, 16]),
+            (GgmlType::IQ2xxxs, 2048, 512, vec![1, 2, 3, 4, 5, 6, 8, 16]),
+            // Dense projection (8192 x 2048).
+            (GgmlType::IQ2xxxs, 8192, 2048, vec![1, 2, 3, 5, 8, 16, 32]),
+            // K-quant variants of the narrow HC-up shape and an expert slice.
+            (GgmlType::Q4K, 8192, 256, vec![1, 2, 3, 4, 5, 6, 8, 16]),
+            (GgmlType::Q4K, 512, 2048, vec![1, 2, 3, 4, 5, 6, 8]),
+            (GgmlType::Q5K, 8192, 256, vec![1, 2, 3, 4, 5, 6, 8]),
+            (GgmlType::Q6K, 8192, 256, vec![1, 2, 3, 4, 5, 6, 8]),
+            (GgmlType::Q8_0, 8192, 256, vec![1, 2, 3, 4, 5, 6, 8]),
+            (GgmlType::Q8_0, 512, 2048, vec![1, 2, 3, 4, 5, 6, 8]),
+        ];
+        let mode = std::env::var("FERRISRES_TILING").unwrap_or_else(|_| "auto".into());
+        eprintln!("shape_aware_sweep tiling={}", mode);
+        eprintln!("type rows cols m GMAC/s");
+        for (ty, rows, cols, ms) in cases {
+            let bs = ty.bytes_per_block();
+            let be = ty.block_size();
+            let mut data = Vec::with_capacity(rows * cols / be * bs);
+            for _ in 0..rows * cols / be {
+                let mut blk = vec![0u8; bs];
+                rng.fill(&mut blk);
+                match ty {
+                    GgmlType::Q6K => blk[bs - 2..].copy_from_slice(&D_BITS),
+                    GgmlType::Q8_0 => blk[0..2].copy_from_slice(&D_BITS),
+                    GgmlType::IQ2xxxs => blk[0..2].copy_from_slice(&D_BITS),
+                    _ => {
+                        blk[0..2].copy_from_slice(&D_BITS);
+                        blk[2..4].copy_from_slice(&DMIN_BITS);
+                    }
+                }
+                data.extend(blk);
+            }
+            let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+            for m in ms {
+                let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+                let macs = (rows * cols * m) as u64;
+                let iters: u32 = if macs >= 400_000_000 {
+                    1
+                } else if macs >= 80_000_000 {
+                    3
+                } else {
+                    10
+                };
+                let mut sink = 0.0f32;
+                sink += t.matmul(&a, m)[0]; // warm-up
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    sink += t.matmul(&a, m)[0];
+                }
+                let secs = t0.elapsed().as_secs_f64();
+                let gmacs = (iters as f64 * macs as f64) / secs / 1e9;
+                eprintln!(
+                    "{:?} {} {} {} {:.3} (sink {:.3})",
+                    ty,
+                    rows,
+                    cols,
+                    m,
+                    gmacs,
+                    sink % 7.0
+                );
+            }
+        }
+    }
+
     /// Throughput A/B for the IQ2_XXS multi-row window.
     ///
     /// Ignored by default because it is a measurement, not an assertion. Run:
@@ -3278,6 +3604,86 @@ mod tests {
                             r,
                             got[tok * rows + r],
                             want
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The auto rule must reproduce the measured geometry, not a guess: types
+    /// without a shared-decode kernel and tiny row passes stay token-outer.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn auto_tiling_rule_matches_measured_geometry() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Losing shapes measured on gw.
+        assert!(!should_tile(GgmlType::IQ2xs, 512, 2048, 8));
+        assert!(!should_tile(GgmlType::IQ2xs, 2048, 512, 4));
+        assert!(!should_tile(GgmlType::IQ2s, 2048, 512, 4));
+        assert!(!should_tile(GgmlType::F32, 256, 2048, 8));
+        assert!(!should_tile(GgmlType::Bf16, 512, 2048, 8));
+        assert!(!should_tile(GgmlType::Q6K, 64, 2048, 8));
+        assert!(!should_tile(GgmlType::Q6K, 64, 2048, 126));
+        // A 5-token batch keeps the large matrices on token-outer; small
+        // expert slices may still tile.
+        assert!(!should_tile(GgmlType::IQ2xxxs, 8192, 2048, 5));
+        assert!(should_tile(GgmlType::Q6K, 512, 2048, 5));
+        assert!(should_tile(GgmlType::Q6K, 2048, 512, 3));
+        // Q8_0 has a kernel but measured no gain.
+        assert!(!should_tile(GgmlType::Q8_0, 8192, 256, 8));
+        // Winning shapes: shared decode, enough outputs per pass, m >= 6.
+        assert!(should_tile(GgmlType::IQ2xxxs, 512, 2048, 8));
+        assert!(should_tile(GgmlType::Q6K, 512, 2048, 6));
+        assert!(should_tile(GgmlType::Q5K, 260, 8192, 8));
+        assert!(should_tile(GgmlType::Q6K, 12288, 2048, 126));
+        assert!(should_tile(GgmlType::Q5K, 8192, 256, 126));
+        // Column counts that do not reach the multi-row kernel stay token-outer.
+        assert!(!should_tile(GgmlType::Q4K, 8192, 100, 8));
+    }
+
+    /// The auto rule must still be bit-identical to the single-row path.
+    #[test]
+    fn auto_tiling_is_bit_identical_to_single_row() {
+        let mut rng = Rng(0x452821e638d01377);
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::IQ2xxxs] {
+            let bs = ty.bytes_per_block();
+            let block_elems = ty.block_size();
+            let cols = 512usize;
+            let rows = 128usize;
+            let mut data = Vec::new();
+            for _ in 0..rows * cols / block_elems {
+                let mut blk = vec![0u8; bs];
+                rng.fill(&mut blk);
+                match ty {
+                    GgmlType::Q6K => blk[bs - 2..].copy_from_slice(&D_BITS),
+                    GgmlType::Q8_0 | GgmlType::IQ2xxxs => {
+                        blk[0..2].copy_from_slice(&D_BITS)
+                    }
+                    _ => {
+                        blk[0..2].copy_from_slice(&D_BITS);
+                        blk[2..4].copy_from_slice(&DMIN_BITS);
+                    }
+                }
+                data.extend(blk);
+            }
+            let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+            for m in [2usize, 5, 8, 16, 24] {
+                let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+                let got = t.matmul(&a, m);
+                for tok in 0..m {
+                    for r in 0..rows {
+                        let want = t.dot_row(r, &a[tok * cols..(tok + 1) * cols]);
+                        assert_eq!(
+                            got[tok * rows + r].to_bits(),
+                            want.to_bits(),
+                            "{:?} m={} tok={} row={}",
+                            ty,
+                            m,
+                            tok,
+                            r
                         );
                     }
                 }

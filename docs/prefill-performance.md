@@ -231,3 +231,100 @@ straightforward and still a measured win, not because it is the fast path.
 
 Full suite at the change: `cargo test --lib` — **2074 passed, 0 failed,
 8 ignored**.
+
+## Measured: shape-aware tiling (2026-12-10)
+
+Branch `perf/shape-aware-tiling`, based on `int/qwen4-perf` (`2774d77`).
+Host: `gw`, i5-8400T, 6 cores, 35 W package limit, `--threads 5`.
+
+`QuantTensor::matmul` gained opt-in accounting (`FERRISRES_SHAPE_TRACE=1`,
+one aggregate table at exit keyed by `(ggml_type, rows, cols, m, path)`), and
+`FERRISRES_TILING=auto|on|off` selects the prefill schedule. The 126-token
+prompt was run twice per arm with trace on, arms reversed on the second run.
+
+### Per-shape wall time, 126-token prompt (trace)
+
+Aggregated over all calls at every `m`; `on` tiles long prompts into 8-token
+passes, `off` is one `dot_row` per token.
+
+| type | rows × cols | on (ms) | off (ms) | on/off | path on |
+|---|---:|---:|---:|---:|---|
+| Q6K | 12288 × 2048 | 4885 | 6953 | 0.70 | kquant multirow |
+| Q6K | 2048 × 4096 | 2500 | 2877 | 0.87 | kquant multirow |
+| Q6K | 8192 × 2048 | 953 | 1589 | 0.60 | kquant multirow |
+| Q6K | 512 × 2048 | 421 | 802 | 0.52 | kquant multirow |
+| Q6K | 2048 × 512 | 158 | 332 | 0.48 | kquant multirow |
+| Q6K | 64 × 2048 | 73 | 56 | **1.31** | kquant multirow |
+| Q5K | 8192 × 256 | 1798 | 2300 | 0.78 | kquant multirow |
+| Q5K | 260 × 8192 | 1407 | 1967 | 0.72 | kquant multirow |
+| IQ2_XXS | 512 × 2048 | 3551 | 6015 | 0.59 | IQ2 multirow |
+| IQ2_XS | 512 × 2048 | 2679 | 2265 | **1.18** | generic row-outer |
+| IQ2_XS | 2048 × 512 | 4146 | 3769 | **1.10** | generic row-outer |
+| IQ2_S | 2048 × 512 | 1222 | 1056 | **1.16** | generic row-outer |
+| F32 | 256 × 2048 | 1524 | 749 | **2.04** | generic row-outer |
+| Bf16 | 512 × 2048 | 617 | 401 | **1.54** | generic row-outer |
+| Bf16 | 128 × 2048 | 205 | 108 | **1.90** | generic row-outer |
+
+The losing rows share one cause: those types have no shared-decode multi-row
+kernel, so `matmul_row_outer` falls through to a per-token `dot_row` loop and
+pays a row-major transpose plus a worse rayon split for no decode reuse. At 5
+tokens the same shapes lose by 1.2–1.9×. Q6K 64×2048 loses because one 8-token
+pass is only 512 outputs, too little work to amortise the split.
+
+### Synthetic kernel sweep (this host, 4 cores)
+
+`FERRISRES_TILING=on` vs `off`, GMAC/s, release. Representative rows:
+
+| type | shape | m=2 | m=4 | m=6 | m=8 |
+|---|---|---:|---:|---:|---:|
+| IQ2_XXS | 8192 × 256 | 7.02 / 6.48 | 11.28 / 6.82 | 15.65 / 7.87 | 11.44 / 7.63 |
+| IQ2_XXS | 512 × 2048 | 12.44 / 6.54 | 13.73 / 5.82 | 19.64 / 9.22 | 20.78 / 9.25 |
+| Q4K | 8192 × 256 | 15.80 / 13.01 | 20.95 / 11.62 | 23.49 / 13.35 | 15.70 / 12.22 |
+| Q6K | 8192 × 256 | 11.85 / 8.56 | 19.73 / 10.96 | 21.56 / 9.98 | 28.58 / 10.88 |
+| Q8_0 | 8192 × 256 | 2.70 / 3.14 | 3.44 / 2.97 | 4.10 / 3.05 | 4.12 / 3.23 |
+
+Q8_0 is neutral-to-slower against the *parallel* token-outer path even though
+its multi-row kernel beats a serial single-row loop; it is therefore not in the
+auto rule. (`k_quant_multirow_throughput` still reports 2.5–3.6× for Q8_0
+because its baseline is serial per token.)
+
+### The rule
+
+`should_tile(ty, rows, cols, m)` is true only when all hold:
+
+1. the type has a shared-decode kernel: `IQ2xxxs`, `Q4K`, `Q5K`, `Q6K`;
+2. `m >= 6` **or** the matrix is ≤ 1 Mi weights (expert and shared-expert
+   slices, 512×2048 / 2048×512);
+3. `cols % 256 == 0` on AVX2/FMA, and `rows * min(m, 8) >= 1024`.
+
+The `m >= 6` clause exists for the large matrices only. A 5-token prefill is
+faster with no row-outer burst: forcing token-at-a-time MoE reproduces the same
+5-token MoE regression (≈1.2 s vs ≈0.7 s) with every MoE call on the untouched
+GEMV path, so the loss is in the phases after a dense row-outer burst, not in
+the multi-row kernel itself. Small expert slices stay tiled because they are a
+small fraction of that burst and still win at m=2–5.
+
+### End-to-end A/B (3 reps, arms rotated)
+
+Prefill seconds, mean of three runs; tok/s is the mean of the per-run values.
+
+| prompt | auto s | on s | off s | auto tok/s | on tok/s | off tok/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 | **1.73** | 1.93 | **1.63** | **2.88** | 2.62 | **3.08** |
+| 56 | **15.43** | 15.89 | 16.36 | **3.63** | 3.53 | 3.43 |
+| 126 | **31.83** | 32.60 | 36.14 | **3.96** | 3.87 | 3.49 |
+
+5-token MoE phase: auto 0.73 s, on 1.04 s, off 0.73 s (three-run means), so the
+on-arm regression is gone. Auto matches off at 5 (off is 0.1 s faster on this
+run) and beats both arms at 56 and 126, which is why it is the default.
+
+Generated text was byte-identical across the three arms at all three prompts.
+`cargo test --release --lib`: **2077 passed, 0 failed, 10 ignored**.
+`auto_tiling_is_bit_identical_to_single_row` covers m=5/8/16/24 for Q4_K, Q6_K
+and IQ2_XXS.
+
+**Unverified:** the mechanism behind the post-burst slowdown is inferred
+(power/rayon state), not proven; it was reproduced with MoE on its GEMV path but
+not instrumented per core. Q4_K does not appear in this model's trace, so its
+auto branch is tested only synthetically. Q8_0's exclusion is a kernel-sweep
+result, not an end-to-end one.
