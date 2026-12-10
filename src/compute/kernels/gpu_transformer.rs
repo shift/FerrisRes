@@ -1118,7 +1118,10 @@ mod tests {
                     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                         label: Some("test"),
                         required_features: wgpu::Features::empty(),
-                        required_limits: wgpu::Limits::default(),
+                        required_limits: crate::compute::pipeline::device_limits(
+                            &adapter.limits(),
+                            wgpu::Features::empty(),
+                        ),
                         memory_hints: wgpu::MemoryHints::default(),
                         trace: wgpu::Trace::Off,
                         experimental_features: wgpu::ExperimentalFeatures::disabled(),

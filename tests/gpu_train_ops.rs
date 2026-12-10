@@ -493,6 +493,79 @@ fn attention_causal_mask_and_gradients_match_cpu() {
     assert!(e1 < TOL && e2 < TOL && e3 < TOL && e4 < TOL);
 }
 
+/// Head-chunked attention backward must equal one full-head dispatch.
+///
+/// The trainer now allocates `probs`/`ds` for one head at a time (64 MiB at
+/// seq 4096 instead of 1 GiB per head-block). This is the GPU gate that the
+/// chunking is numerically transparent: the same dq/dk/dv as the old path.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn attention_backward_head_chunks_match_full_dispatch() {
+    let (device, queue) = setup();
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+    let (seq, heads, head_dim) = (17usize, 4usize, 8usize);
+    let dim = seq * heads * head_dim;
+    let q = values(dim, 71);
+    let k = values(dim, 72);
+    let v = values(dim, 73);
+    let dout = values(dim, 74);
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    let qb = buf(&device, &queue, &q);
+    let kb = buf(&device, &queue, &k);
+    let vb = buf(&device, &queue, &v);
+    let doutb = buf(&device, &queue, &dout);
+
+    let run = |head_chunk: u32| {
+        let dqb = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq")).unwrap();
+        let dkb = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk")).unwrap();
+        let dvb = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv")).unwrap();
+        let scratch = head_chunk as usize * seq * seq * 4;
+        let probsb = GpuBuffer::zeros(&device, &queue, scratch, Some("p")).unwrap();
+        let dsb = GpuBuffer::zeros(&device, &queue, scratch, Some("ds")).unwrap();
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        ops.attention_backward_block(
+            &mut enc,
+            &doutb,
+            &qb,
+            &kb,
+            &vb,
+            &dqb,
+            &dkb,
+            &dvb,
+            &probsb,
+            &dsb,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+            head_chunk,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        (
+            read(&device, &queue, &dqb, dim),
+            read(&device, &queue, &dkb, dim),
+            read(&device, &queue, &dvb, dim),
+        )
+    };
+
+    let (fdq, fdk, fdv) = run(heads as u32);
+    let (cdq, cdk, cdv) = run(1);
+    eprintln!(
+        "chunk vs full dq={:.3e} dk={:.3e} dv={:.3e}",
+        max_abs(&fdq, &cdq),
+        max_abs(&fdk, &cdk),
+        max_abs(&fdv, &cdv)
+    );
+    assert!(max_abs(&fdq, &cdq) < 1e-6, "dq differs");
+    assert!(max_abs(&fdk, &cdk) < 1e-6, "dk differs");
+    assert!(max_abs(&fdv, &cdv) < 1e-6, "dv differs");
+}
+
 /// The 64-lane backward shaders at shapes that exercise both branches of the
 /// head-dimension stride: one warp per head (64), and the two chunked cases
 /// (128, 256). Sequence lengths 1, 2, 17 and 64 cover an empty `s` range, a

@@ -180,7 +180,14 @@ impl GpuMatmulAccelerator {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("FerrisRes GPU"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            // Start from the adapter's limits, not `Limits::default()`: the
+            // defaults cap max_buffer_size at 256 MiB, too small for the
+            // trainer's seq-4096 logits block (512 MiB). See
+            // `compute::pipeline::device_limits`.
+            required_limits: crate::compute::pipeline::device_limits(
+                &limits,
+                wgpu::Features::empty(),
+            ),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -189,9 +196,12 @@ impl GpuMatmulAccelerator {
 
         let device = Arc::new(device);
         let queue = Arc::new(queue);
-        let max_buffer_bytes = limits
+        // Use the limits the device was actually granted, not the adapter's
+        // advertised numbers, so the probe and the allocator agree.
+        let granted = device.limits();
+        let max_buffer_bytes = granted
             .max_storage_buffer_binding_size
-            .max(limits.max_buffer_size);
+            .max(granted.max_buffer_size);
 
         // Detect profile
         let profile = DeviceProfile::from_env().unwrap_or_else(|| {

@@ -946,7 +946,11 @@ fn create_device() -> Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String, bool,
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("FerrisRes GGUF"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        // The adapter's real limits, not the 256 MiB `Limits::default()`.
+        required_limits: crate::compute::pipeline::device_limits(
+            &adapter.limits(),
+            wgpu::Features::empty(),
+        ),
         memory_hints: wgpu::MemoryHints::default(),
         trace: wgpu::Trace::Off,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),

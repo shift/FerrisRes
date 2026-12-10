@@ -1,0 +1,19 @@
+{
+  "id": "sectionme/ferrisres-oom-4096-smoke",
+  "title": "FerrisRes OOM 4096 smoke",
+  "code_file": "train_frs_oom_4096_smoke.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}
