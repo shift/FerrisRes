@@ -827,3 +827,389 @@ fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 768-wide divergence diagnostic (gap #c in docs/training-gaps.md)
+// ---------------------------------------------------------------------------
+
+/// The shape from the field report: 768 hidden, one stored layer, 32 tokens,
+/// 20-30 Adam steps at lr=3e-3. The CPU oracle converges at 1e-4 and diverges at
+/// 3e-3; the GPU was reported to diverge at 3e-3. This test does not assert a
+/// fix — it prints the per-step losses, the first divergence step, and the
+/// gradient/parameter/Adam-moment differences, so the cause can be named.
+#[test]
+#[ignore = "diagnostic; needs a Vulkan/WGPU device"]
+fn diagnostic_768_wide_divergence_against_cpu_oracle() {
+    let cfg = F32Config {
+        hidden: 768,
+        num_layers: 1,
+        num_heads: 8,
+        num_kv_heads: 2,
+        head_dim: 96,
+        intermediate: 1024,
+        vocab: 1024,
+        max_seq: 32,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+    };
+    let seed = 0x7680_5EEDu64;
+    let seq = cfg.max_seq;
+    let toks = tokens(cfg.vocab, seq, 0x768);
+    let (dev, queue) = device();
+
+    let lr = 3e-3f32;
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let steps = 25usize;
+
+    let mut cpu = F32Model::new_random(cfg, seed);
+    let mut adam = Adam::new(&cpu);
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+
+    // CPU Adam offsets, in the exact tensor order `Adam::step` walks.
+    let mut cpu_offsets: Vec<(String, usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    for (name, values) in cpu.tensors() {
+        cpu_offsets.push((name.clone(), off, values.len()));
+        off += values.len();
+    }
+
+    let mut first_divergence: Option<(usize, f32, f32)> = None;
+    for step in 1..=steps {
+        // ---- CPU oracle ----
+        let (cpu_logits, cache) = cpu.forward(&toks);
+        let (cpu_loss, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+        let cpu_grads = cpu.backward(&cache, &d_logits);
+
+        // ---- GPU path ----
+        let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+        let gpu_logits = gpu
+            .read_logits(logits_node, seq * cfg.vocab)
+            .expect("read logits");
+        let gpu_loss = F32Model::cross_entropy(&gpu_logits, &toks, cfg.vocab).0;
+        gpu.backward(loss_node).expect("gpu backward");
+
+        // ---- gradients, before the step ----
+        let mut grad_worst_rel = 0.0f32;
+        let mut grad_worst_rel_name = String::new();
+        let mut grad_worst_abs = 0.0f32;
+        let mut grad_worst_abs_name = String::new();
+        for (name, want) in cpu_grads.tensors() {
+            let got = gpu.read_grad(&name).expect("read grad");
+            let rel = rel_err(&got, want);
+            let abs = max_abs(&got, want);
+            if rel > grad_worst_rel {
+                grad_worst_rel = rel;
+                grad_worst_rel_name = name.clone();
+            }
+            if abs > grad_worst_abs {
+                grad_worst_abs = abs;
+                grad_worst_abs_name = name.clone();
+            }
+        }
+
+        let pre_cpu: Vec<(String, Vec<f32>)> = cpu
+            .tensors()
+            .iter()
+            .map(|(n, v)| (n.clone(), v.to_vec()))
+            .collect();
+        let pre_gpu: Vec<(String, Vec<f32>)> = cpu
+            .tensors()
+            .iter()
+            .map(|(n, _)| (n.clone(), gpu.read_param(n).expect("read param")))
+            .collect();
+
+        // ---- one Adam step on each ----
+        adam.step(&mut cpu, &cpu_grads, lr, b1, b2, eps);
+        gpu.accumulate_grads().expect("accumulate");
+        gpu.step_accumulated(lr, 1).expect("adam step");
+
+        // ---- post-step parameters and update magnitudes ----
+        let mut param_worst_abs = 0.0f32;
+        let mut param_worst_abs_name = String::new();
+        let mut update_worst_rel = 0.0f32;
+        let mut update_worst_rel_name = String::new();
+        let mut largest_cpu_update = 0.0f32;
+        let mut largest_gpu_update = 0.0f32;
+        for ((name, want), (gname, gpre)) in
+            cpu.tensors().iter().zip(pre_gpu.iter())
+        {
+            assert_eq!(name, gname);
+            let got = gpu.read_param(name).expect("read param after step");
+            let abs = max_abs(&got, want);
+            if abs > param_worst_abs {
+                param_worst_abs = abs;
+                param_worst_abs_name = name.clone();
+            }
+            let cpu_before = pre_cpu
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v)
+                .expect("cpu pre-step tensor");
+            let cpu_update = max_abs(want, cpu_before);
+            let gpu_update = max_abs(&got, gpre);
+            let rel = (gpu_update - cpu_update).abs() / cpu_update.max(1e-12);
+            if rel > update_worst_rel {
+                update_worst_rel = rel;
+                update_worst_rel_name = name.clone();
+            }
+            largest_cpu_update = largest_cpu_update.max(cpu_update);
+            largest_gpu_update = largest_gpu_update.max(gpu_update);
+        }
+
+        // ---- Adam moments at steps 1-3 ----
+        if step <= 3 {
+            let mut worst_m = 0.0f32;
+            let mut worst_m_name = String::new();
+            let mut worst_v = 0.0f32;
+            let mut worst_v_name = String::new();
+            for (name, offset, len) in &cpu_offsets {
+                let (gm, gv) = gpu.adam.read_state(name, *len).expect("read adam state");
+                let m = rel_err(&gm, &adam.m[*offset..*offset + len]);
+                let v = rel_err(&gv, &adam.v[*offset..*offset + len]);
+                if m > worst_m {
+                    worst_m = m;
+                    worst_m_name = name.clone();
+                }
+                if v > worst_v {
+                    worst_v = v;
+                    worst_v_name = name.clone();
+                }
+            }
+            eprintln!(
+                "DIAG step={step} adam m worst_rel={worst_m:.3e} ({worst_m_name}) \
+                 v worst_rel={worst_v:.3e} ({worst_v_name})"
+            );
+        }
+
+        eprintln!(
+            "DIAG step={step} loss_cpu={cpu_loss:.6} loss_gpu={gpu_loss:.6} \
+             dloss={:.3e} grad_rel={grad_worst_rel:.3e} ({grad_worst_rel_name}) \
+             grad_abs={grad_worst_abs:.3e} ({grad_worst_abs_name}) \
+             param_abs={param_worst_abs:.3e} ({param_worst_abs_name}) \
+             update_rel={update_worst_rel:.3e} ({update_worst_rel_name}) \
+             max_update_cpu={largest_cpu_update:.3e} max_update_gpu={largest_gpu_update:.3e}",
+            (cpu_loss - gpu_loss).abs()
+        );
+
+        if first_divergence.is_none() && (cpu_loss - gpu_loss).abs() > 1e-2 {
+            first_divergence = Some((step, cpu_loss, gpu_loss));
+        }
+
+        gpu.reset_accumulators().expect("reset accumulators");
+    }
+
+    match first_divergence {
+        Some((step, cpu_loss, gpu_loss)) => eprintln!(
+            "DIAG RESULT: first loss divergence at step {step}: cpu={cpu_loss:.6} gpu={gpu_loss:.6}"
+        ),
+        None => eprintln!(
+            "DIAG RESULT: no loss divergence > 1e-2 over {steps} steps at lr={lr}"
+        ),
+    }
+}
+
+/// Time a 768-wide x 256-token GPU forward, matching the shape that lost the
+/// iGPU in the field report. lavapipe has no watchdog, so a pass here does not
+/// clear the device-loss report; it only records what the software device did.
+#[test]
+#[ignore = "diagnostic; needs a Vulkan/WGPU device"]
+fn diagnostic_768_wide_256_token_forward_timing() {
+    let cfg = F32Config {
+        hidden: 768,
+        num_layers: 1,
+        num_heads: 8,
+        num_kv_heads: 2,
+        head_dim: 96,
+        intermediate: 1024,
+        vocab: 1024,
+        max_seq: 256,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+    };
+    let toks = tokens(cfg.vocab, cfg.max_seq, 0x768);
+    let (dev, queue) = device();
+    let cpu = F32Model::new_random(cfg, 0x7680_5EED);
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+
+    let started = std::time::Instant::now();
+    match gpu.forward(&toks) {
+        Ok((logits_node, _loss)) => {
+            let elapsed = started.elapsed();
+            let read = gpu.read_logits(logits_node, toks.len() * cfg.vocab);
+            eprintln!(
+                "DIAG 768x256 forward ok: {:.3}s, logits_read={:?}",
+                elapsed.as_secs_f64(),
+                read.map(|v| v.len())
+            );
+        }
+        Err(err) => eprintln!("DIAG 768x256 forward FAILED: {err}"),
+    }
+}
+
+/// Localise the step-1 discrepancy the divergence diagnostic showed: with the
+/// same gradients the GPU's post-step parameter differs from the CPU's by up to
+/// `2 * lr`, which means some individual element was updated with the opposite
+/// sign. This prints the offending tensor, index, pre/post value, gradient and
+/// Adam moments on both sides, plus whether the disagreement is a contiguous
+/// range (a buffer-layout/offset bug) or scattered (a numerics bug).
+#[test]
+#[ignore = "diagnostic; needs a Vulkan/WGPU device"]
+fn diagnostic_768_step1_tensor_misalignment() {
+    let cfg = F32Config {
+        hidden: 768,
+        num_layers: 1,
+        num_heads: 8,
+        num_kv_heads: 2,
+        head_dim: 96,
+        intermediate: 1024,
+        vocab: 1024,
+        max_seq: 32,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 1,
+        experts: 1,
+        tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+    };
+    let seed = 0x7680_5EEDu64;
+    let toks = tokens(cfg.vocab, cfg.max_seq, 0x768);
+    let (dev, queue) = device();
+    let lr = 3e-3f32;
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+
+    let mut cpu = F32Model::new_random(cfg, seed);
+    let mut adam = Adam::new(&cpu);
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+
+    let mut cpu_offsets: Vec<(String, usize, usize)> = Vec::new();
+    let mut off = 0usize;
+    for (name, values) in cpu.tensors() {
+        cpu_offsets.push((name.clone(), off, values.len()));
+        off += values.len();
+    }
+
+    let (cpu_logits, cache) = cpu.forward(&toks);
+    let (cpu_loss, d_logits) = F32Model::cross_entropy(&cpu_logits, &toks, cfg.vocab);
+    let cpu_grads = cpu.backward(&cache, &d_logits);
+    let (_logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    gpu.backward(loss_node).expect("gpu backward");
+    eprintln!("DIAG cpu_loss={cpu_loss:.6}");
+
+    let pre_params: Vec<(String, Vec<f32>)> = cpu
+        .tensors()
+        .iter()
+        .map(|(n, v)| (n.clone(), v.to_vec()))
+        .collect();
+    let mut grad_map: std::collections::HashMap<String, Vec<f32>> =
+        std::collections::HashMap::new();
+    let mut cpu_grad_map: std::collections::HashMap<String, Vec<f32>> =
+        std::collections::HashMap::new();
+    for (name, want) in cpu_grads.tensors() {
+        cpu_grad_map.insert(name.clone(), want.to_vec());
+        let got = gpu.read_grad(&name).expect("read grad");
+        let mut worst = 0.0f32;
+        let mut worst_i = 0usize;
+        let mut over = 0usize;
+        for i in 0..want.len() {
+            let d = (got[i] - want[i]).abs();
+            if d > worst {
+                worst = d;
+                worst_i = i;
+            }
+            if d > 1e-4 {
+                over += 1;
+            }
+        }
+        eprintln!(
+            "GRAD {name} n={} max_abs={worst:.3e} idx={worst_i} over1e-4={over} \
+             gpu={:.6e} cpu={:.6e}",
+            want.len(),
+            got[worst_i],
+            want[worst_i]
+        );
+        grad_map.insert(name, got);
+    }
+
+    adam.step(&mut cpu, &cpu_grads, lr, b1, b2, eps);
+    gpu.accumulate_grads().expect("accumulate");
+    gpu.step_accumulated(lr, 1).expect("adam step");
+
+    for (name, want) in cpu.tensors() {
+        let got = gpu.read_param(&name).expect("read param");
+        let pre = pre_params
+            .iter()
+            .find(|(n, _)| n == &name)
+            .map(|(_, v)| v)
+            .expect("pre");
+        let mut worst = 0.0f32;
+        let mut worst_i = 0usize;
+        let mut over = 0usize;
+        let mut first_over = usize::MAX;
+        let mut last_over = 0usize;
+        let mut sign_flip = 0usize;
+        for i in 0..want.len() {
+            let d = (got[i] - want[i]).abs();
+            let cpu_step = want[i] - pre[i];
+            let gpu_step = got[i] - pre[i];
+            if d > worst {
+                worst = d;
+                worst_i = i;
+            }
+            if d > 1e-4 {
+                over += 1;
+                first_over = first_over.min(i);
+                last_over = last_over.max(i);
+            }
+            if cpu_step.abs() > 1e-5 && gpu_step.signum() != cpu_step.signum() {
+                sign_flip += 1;
+            }
+        }
+        if worst < 1e-5 {
+            continue;
+        }
+        let (off, len) = cpu_offsets
+            .iter()
+            .find(|(n, _, _)| n == &name)
+            .map(|(_, o, l)| (*o, *l))
+            .expect("offset");
+        let (gm, gv) = gpu
+            .adam
+            .read_state(&name, len)
+            .expect("read adam state");
+        let g = &grad_map[&name];
+        eprintln!(
+            "PARAM {name} n={} max_abs={worst:.3e} idx={worst_i} over1e-4={over} \
+             range=[{first_over}..{last_over}] sign_flips={sign_flip}",
+            want.len()
+        );
+        eprintln!(
+            "  at idx {worst_i}: pre={:.6e} cpu_post={:.6e} gpu_post={:.6e} \
+             cpu_step={:.6e} gpu_step={:.6e}",
+            pre[worst_i],
+            want[worst_i],
+            got[worst_i],
+            want[worst_i] - pre[worst_i],
+            got[worst_i] - pre[worst_i]
+        );
+        eprintln!(
+            "  grad: cpu={:.6e} gpu={:.6e}; adam cpu m={:.6e} v={:.6e} | gpu m={:.6e} v={:.6e}",
+            cpu_grad_map[&name][worst_i],
+            g[worst_i],
+            adam.m[off + worst_i],
+            adam.v[off + worst_i],
+            gm[worst_i],
+            gv[worst_i]
+        );
+    }
+}
