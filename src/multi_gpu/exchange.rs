@@ -175,12 +175,18 @@ impl WeightExchange {
     /// One local-SGD exchange: publish, barrier, rank 0 averages, read back.
     ///
     /// The returned vector is identical on every rank, or the call fails.
+    ///
+    /// Non-zero ranks wait for the average, not for the rank weight files.
+    /// Rank 0's `average_step` already waits for every rank file before it
+    /// writes the average, so the average is the barrier's completion signal.
+    /// A rank must not keep polling rank 0's weight file: `round_and_cleanup`
+    /// removes that file as soon as rank 0 has read the average, and a rank
+    /// that is descheduled past that point would otherwise wait for a file
+    /// that can never reappear even though the round succeeded.
     pub fn round(&self, step: u64, local: &[f32]) -> Result<Vec<f32>, MultiGpuError> {
         self.publish(step, local)?;
         if self.rank == 0 {
             self.average_step(step, local.len())?;
-        } else {
-            self.wait_for_step(step)?;
         }
         self.wait_for_average(step)?;
         self.load_average(step, local.len())
@@ -438,7 +444,7 @@ fn encode_header(
 
 #[cfg(test)]
 mod tests {
-    use super::WeightExchange;
+    use super::{WeightExchange, DEFAULT_EXCHANGE_TIMEOUT};
     use crate::multi_gpu::error::MultiGpuError;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -491,7 +497,10 @@ mod tests {
                     let weights = &local[rank];
                     let dir = temp.path();
                     scope.spawn(move || {
-                        exchange(dir, world_size, rank, Duration::from_secs(10))
+                        // Correctness test, not a latency test: the production
+                        // deadline leaves room for four threads to start on a
+                        // loaded runner.
+                        exchange(dir, world_size, rank, DEFAULT_EXCHANGE_TIMEOUT)
                             .round(3, weights)
                             .expect("exchange round")
                     })
@@ -525,26 +534,30 @@ mod tests {
     fn a_missing_rank_times_out_and_is_named() {
         let temp = TempDir::new("missing");
         let world_size = 3;
-        let rank0 = exchange(temp.path(), world_size, 0, Duration::from_millis(150));
+        let timeout = Duration::from_millis(150);
+        let rank0 = exchange(temp.path(), world_size, 0, timeout);
+        // Publish rank 1 before rank 0's deadline starts. The rank that must
+        // be named missing (rank 2) never publishes, so nothing here depends
+        // on a thread being scheduled inside the 150 ms window.
+        let rank1 = exchange(temp.path(), world_size, 1, timeout);
+        rank1.publish(0, &[1.0, 2.0]).expect("rank 1 publish");
 
-        std::thread::scope(|scope| {
-            let dir = temp.path();
-            scope.spawn(move || {
-                let rank1 = exchange(dir, world_size, 1, Duration::from_millis(150));
-                rank1.publish(0, &[1.0, 2.0]).expect("rank 1 publish");
-            });
-
-            let started = Instant::now();
-            let err = rank0.round(0, &[0.5, 0.5]).unwrap_err();
-            let elapsed = started.elapsed();
-            assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-            match err {
-                MultiGpuError::BarrierTimeout { missing, .. } => {
-                    assert_eq!(missing, vec![2], "must name only the missing rank");
-                }
-                other => panic!("wrong refusal: {other}"),
+        let started = Instant::now();
+        let err = rank0.round(0, &[0.5, 0.5]).unwrap_err();
+        let elapsed = started.elapsed();
+        // The deadline is the behaviour under test: it must be honoured, and
+        // the call must not hang.
+        assert!(
+            elapsed >= timeout,
+            "returned before the {timeout:?} deadline: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+        match err {
+            MultiGpuError::BarrierTimeout { missing, .. } => {
+                assert_eq!(missing, vec![2], "must name only the missing rank");
             }
-        });
+            other => panic!("wrong refusal: {other}"),
+        }
     }
 
     #[test]
@@ -622,7 +635,10 @@ mod tests {
             for rank in 0..world_size {
                 let dir = temp.path();
                 scope.spawn(move || {
-                    let exchange = exchange(dir, world_size, rank, Duration::from_secs(10));
+                    // The assertion is about leftover files, not exchange
+                    // latency; use the production deadline so a loaded runner
+                    // cannot fail this test by delaying a rank thread.
+                    let exchange = exchange(dir, world_size, rank, DEFAULT_EXCHANGE_TIMEOUT);
                     exchange
                         .round_and_cleanup(5, &[rank as f32, 2.0])
                         .expect("round and cleanup");
@@ -638,6 +654,31 @@ mod tests {
         assert!(leftovers.is_empty(), "weight files left: {leftovers:?}");
     }
 
+    /// Regression: a non-zero rank that is scheduled late must complete from
+    /// the average alone. It must not require rank 0's weight file, because
+    /// rank 0's own cleanup may already have removed it after a successful
+    /// round. This is the ordering that produced
+    /// `BarrierTimeout { step: 5, missing: [0] }` on a loaded CI runner.
+    #[test]
+    fn a_nonzero_rank_does_not_need_rank_zeros_weight_file() {
+        let temp = TempDir::new("late-reader");
+        let world_size = 2;
+        let step = 5;
+        let rank0 = exchange(temp.path(), world_size, 0, Duration::from_secs(2));
+        let rank1 = exchange(temp.path(), world_size, 1, Duration::from_secs(2));
+        rank0.publish(step, &[0.0, 2.0]).unwrap();
+        rank1.publish(step, &[1.0, 2.0]).unwrap();
+        rank0.average_step(step, 2).unwrap();
+
+        // Rank 0 has read the average and removes its own weight file before
+        // rank 1 gets scheduled. The average stays until every rank is done.
+        fs::remove_file(rank0.rank_path(step, 0)).unwrap();
+
+        let average = rank1.round(step, &[1.0, 2.0]).expect("rank 1 round");
+        assert_eq!(average, vec![0.5, 2.0]);
+        assert!(!rank0.rank_path(step, 0).exists());
+    }
+
     #[test]
     fn finish_step_times_out_when_a_rank_never_acknowledges() {
         let temp = TempDir::new("finish-timeout");
@@ -646,10 +687,12 @@ mod tests {
         let rank1 = exchange(temp.path(), world_size, 1, Duration::from_millis(150));
         rank0.publish(3, &[1.0]).unwrap();
         rank1.publish(3, &[1.0]).unwrap();
-        assert!(matches!(
-            rank0.finish_step(3),
-            Err(MultiGpuError::CleanupTimeout { .. })
-        ));
+        match rank0.finish_step(3) {
+            Err(MultiGpuError::CleanupTimeout { remaining, .. }) => {
+                assert_eq!(remaining, vec![1], "must name the rank that never acked");
+            }
+            other => panic!("wrong result: {other:?}"),
+        }
     }
 
     /// The documented 111M f32 exchange: 442.9 MB per rank file plus rank 0's
