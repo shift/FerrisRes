@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
-"""Bounded T4 smoke: train at seq_len 4096 after requesting adapter limits.
+"""Bounded T4 smoke: train at seq_len 4096 after the memory fixes.
 
 The production pretrain died *before step 1* at seq_len 4096 with
-`wgpu error: Out of Memory`, while seq 1024 passed. A 4096 x 32768 f32 logits
-block is 512 MiB, twice `wgpu::Limits::default().max_buffer_size` (256 MiB) and
-four times its `max_storage_buffer_binding_size` (128 MiB). This kernel:
+`wgpu error: Out of Memory`, while seq 1024 passed. The adapter is not the
+cause: a T4 grants max_buffer=4292870144 and max_storage_buffer_binding=2147483644,
+far more than the 512 MiB logits block. The trace showed two costs:
+
+  * attention backward materialised full `[heads, seq, seq]` probs/ds blocks
+    (1 GiB each at seq 4096) for every layer application;
+  * both visits' activations were held at once, so the 512 MiB logits
+    allocation after them exhausted a 16 GB card.
+
+The branch chunks/reuses the attention scratch (64 MiB cap, one pair) and
+enables visit checkpointing automatically for seq_len >= 2048 with >1 visit.
+This kernel:
 
   1. clones `fix/wgpu-seq4096-buffer` at FERRISRES_COMMIT;
   2. builds the release binary;
-  3. prints `devices --json` (adapter, max_buffer);
-  4. generates a tiny harmless text corpus, tokenises it with the pinned 0.2.0
+  3. runs the GPU gates: `gpu_train_parity` and the head-chunked attention
+     backward equality test;
+  4. prints `devices --json` (adapter, max_buffer);
+  5. generates a tiny harmless text corpus, tokenises it with the pinned 0.2.0
      tokenizer and runs `corpus build` (no secret-bearing dataset is attached);
-  5. trains 3 steps, batch 1, seq_len 4096, f32, MTP + RiRoPE;
-  6. logs the device limits from the trainer, loss, tok/s and peak GPU.
+  6. trains 3 steps, batch 1, seq_len 4096, f32, MTP + RiRoPE;
+  7. logs the device limits from the trainer, loss, tok/s and peak GPU.
 
 It fails the kernel on OOM or on zero loss lines, so the status is evidence.
+A second attempt with FERRISRES_CHECKPOINT_VISITS=1 is kept as a fallback.
 This is not the 5.5 h run and exports no checkpoint.
 """
 

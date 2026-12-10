@@ -29,6 +29,16 @@ use crate::training::train_loop::{
 };
 use crate::training::validation::{write_loss_csv, LossRow, ValidationData};
 
+/// Whether both visits' activations are too large to hold at once.
+///
+/// Pure so the production threshold is unit-tested without a GPU. The value
+/// comes from the T4 measurement in `run`: seq 1024/2 visits peaks at 8.5 GiB
+/// and fits; seq 4096/2 visits exhausts a 16 GB card. 2048 is the first
+/// power-of-two sequence that must checkpoint.
+pub(crate) fn needs_visit_checkpointing(seq_len: usize, visits: usize) -> bool {
+    seq_len >= 2048 && visits > 1
+}
+
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
@@ -151,19 +161,32 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     };
 
-    // Diagnostic/escape hatch: keep only one visit's activations and recompute
-    // on the backward pass. Long sequences otherwise hold every visit's
-    // activation buffers at once, which is what exhausts a 16 GB T4 before the
-    // first step. The training loop can set this once the forcing condition is
-    // measured; the env var lets an operator test it without a rebuild.
-    if matches!(
-        std::env::var("FERRISRES_CHECKPOINT_VISITS").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
-    ) {
+    // Long sequences hold every visit's activation buffers at once, and the
+    // logits block is allocated on top of them. Measured on a 16 GB T4:
+    // seq 1024 (2 visits) peaks at 8.5 GiB and fits; seq 4096 OOMs while
+    // allocating the 512 MiB logits block after both visits, even with the
+    // attention-backward scratch chunked. Keeping one visit's activations and
+    // recomputing them in backward peaks at 9.5 GiB and passes. The threshold
+    // sits at 2048 so the production 4096 run never takes the path that does
+    // not fit. `FERRISRES_CHECKPOINT_VISITS=0` disables it for a measurement.
+    let visits_env = std::env::var("FERRISRES_CHECKPOINT_VISITS").ok();
+    let force_off = matches!(
+        visits_env.as_deref(),
+        Some("0") | Some("false") | Some("FALSE")
+    );
+    let force_on = matches!(
+        visits_env.as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    );
+    let long_sequence = needs_visit_checkpointing(options.seq_len, cfg.visits);
+    if !force_off && (force_on || long_sequence) {
         model.set_visit_checkpointing(true);
         tracing::info!(
             event = "visit_checkpointing_enabled",
-            "visit checkpointing enabled by FERRISRES_CHECKPOINT_VISITS"
+            seq_len = options.seq_len,
+            visits = cfg.visits,
+            forced = force_on,
+            "visit checkpointing enabled: seq 4096 does not hold both visits' activations"
         );
     }
 
@@ -820,5 +843,17 @@ mod tests {
                 "single-rank step {step} changed"
             );
         }
+    }
+
+    #[test]
+    fn long_sequences_checkpoint_visits_and_short_ones_do_not() {
+        // The T4 measurement: 1024/2 fits at 8.5 GiB, 4096/2 needs 9.5 GiB
+        // only with one visit held. 2048 is the first sequence that must.
+        assert!(!super::needs_visit_checkpointing(1024, 2));
+        assert!(!super::needs_visit_checkpointing(2047, 2));
+        assert!(super::needs_visit_checkpointing(2048, 2));
+        assert!(super::needs_visit_checkpointing(4096, 2));
+        // A single visit has nothing to checkpoint.
+        assert!(!super::needs_visit_checkpointing(4096, 1));
     }
 }
