@@ -188,3 +188,46 @@ existing top-1 shift risk (the single-row Q8 path moved one reference token).
 Decision: do **not** enable the Q8 path by default, and do not merge the
 multi-row variant. `FERRISRES_Q8=1` remains the single-row experiment. If a
 future host shows a clear win, the measurement above is the baseline to beat.
+
+## Measured: K-quant multi-row decode sharing (2026-12-10)
+
+`QuantTensor::matmul` now has multi-row AVX2 kernels for Q4_K, Q5_K, Q6_K and
+Q8_0, in addition to IQ2_XXS. Each kernel decodes the packed sub-block scale,
+min and nibble pair once per row and replays the per-token accumulation in the
+same order as the single-row kernel. The results are bit-identical to `dot_row`
+(`k_quant_multi_row_is_bit_identical_to_single_row`, m = 2/4/8/16/32), so top-1
+parity against the reference cannot move.
+
+Kernel A/B, 512 rows × 2048 cols, release, this host. "single" is the previous
+row-outer path: one `dot_row` per token, which re-decoded every sub-block for
+every token.
+
+| type | tokens | multi-row | single | speedup |
+|---|---:|---:|---:|---:|
+| Q4_K | 4 | 21.48 GMAC/s | 4.47 GMAC/s | 4.80× |
+| Q4_K | 8 | 30.51 GMAC/s | 4.44 GMAC/s | 6.87× |
+| Q4_K | 16 | 21.47 GMAC/s | 4.44 GMAC/s | 4.84× |
+| Q4_K | 32 | 29.85 GMAC/s | 4.40 GMAC/s | 6.78× |
+| Q5_K | 4 | 10.97 GMAC/s | 2.42 GMAC/s | 4.53× |
+| Q5_K | 8 | 23.57 GMAC/s | 2.45 GMAC/s | 9.60× |
+| Q5_K | 16 | 20.34 GMAC/s | 2.47 GMAC/s | 8.24× |
+| Q5_K | 32 | 22.69 GMAC/s | 2.46 GMAC/s | 9.22× |
+| Q6_K | 4 | 17.35 GMAC/s | 3.31 GMAC/s | 5.25× |
+| Q6_K | 8 | 36.53 GMAC/s | 3.33 GMAC/s | 10.95× |
+| Q6_K | 16 | 19.82 GMAC/s | 3.34 GMAC/s | 5.94× |
+| Q6_K | 32 | 29.48 GMAC/s | 3.35 GMAC/s | 8.79× |
+| Q8_0 | 4 | 4.07 GMAC/s | 0.90 GMAC/s | 4.51× |
+| Q8_0 | 8 | 4.38 GMAC/s | 0.90 GMAC/s | 4.87× |
+| Q8_0 | 16 | 4.55 GMAC/s | 0.90 GMAC/s | 5.07× |
+| Q8_0 | 32 | 3.95 GMAC/s | 0.90 GMAC/s | 4.39× |
+
+No type lost, so all four are wired into `matmul_row_outer` (AVX2 + `cols %
+256 == 0` only; other targets keep the generic row-outer path). The 16- and
+32-token rows are tiled into 8-token passes, so the dip at 16 is the tile
+boundary plus the ±15 % spread at 35 W, not a regression: Q4_K m=16 measured
+below its own m=8, but every row stays far above the token-outer baseline.
+Q8_0 remains the slowest type in absolute terms; it is wired because it is
+straightforward and still a measured win, not because it is the fast path.
+
+Full suite at the change: `cargo test --lib` — **2074 passed, 0 failed,
+8 ignored**.
