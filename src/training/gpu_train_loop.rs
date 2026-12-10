@@ -50,6 +50,10 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     let compute = WgpuCompute::new()
         .await
         .map_err(|e| FerrisResError::Device(format!("GPU device for --device gpu: {}", e)))?;
+    // Refuse before any allocation or step: a 4096×32768 f32 logits block is
+    // 512 MiB and must fit one buffer and one storage binding. Without this the
+    // teacher fails as an opaque `wgpu error: Out of Memory` after step 0.
+    compute.ensure_logits_fit(options.seq_len, cfg.vocab)?;
     let info = compute.adapter_info();
     tracing::info!(
         event = "gpu_train_device",

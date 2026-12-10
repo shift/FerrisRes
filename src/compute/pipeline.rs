@@ -244,6 +244,41 @@ pub(crate) fn device_limits(adapter: &wgpu::Limits, features: wgpu::Features) ->
     limits
 }
 
+/// Bytes one `[seq_len, vocab]` f32 logits block occupies.
+///
+/// The trainer allocates exactly this as one storage buffer: tied-head logits
+/// are `seq × vocab × 4`, and the loss reads the same buffer. At the production
+/// shape (4096 × 32768) that is 512 MiB, twice `Limits::default().max_buffer_size`
+/// and four times `max_storage_buffer_binding_size`.
+pub fn logits_buffer_bytes(seq_len: usize, vocab: usize) -> u64 {
+    (seq_len as u64)
+        .saturating_mul(vocab as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64)
+}
+
+/// Refuse a device whose limits cannot hold `bytes` in one buffer *and* bind
+/// it as a storage buffer.
+///
+/// `max_buffer_size` caps the allocation; `max_storage_buffer_binding_size`
+/// caps the slice a bind group may expose. A logits buffer is both, so the
+/// smaller of the two is the real requirement. The error names both limits and
+/// the requirement so a failed run says which one to raise instead of an
+/// opaque `wgpu error: Out of Memory` after step 0.
+pub fn ensure_allocation_fits(limits: &wgpu::Limits, bytes: u64, what: &str) -> Result<()> {
+    let buffer = limits.max_buffer_size;
+    let binding = limits.max_storage_buffer_binding_size;
+    let effective = buffer.min(binding);
+    if bytes > effective {
+        return Err(FerrisResError::OOM(format!(
+            "{what} needs {bytes} bytes in one storage buffer, but this device \
+             allows at most {effective} bytes \
+             (max_buffer_size={buffer}, max_storage_buffer_binding_size={binding}); \
+             lower seq_len/vocab, or use an adapter that reports larger limits"
+        )));
+    }
+    Ok(())
+}
+
 impl WgpuCompute {
     pub async fn new() -> Result<Self> {
         let instance = new_instance();
@@ -323,12 +358,37 @@ impl WgpuCompute {
             .await
             .map_err(|e| FerrisResError::Device(format!("Failed to request device: {}", e)))?;
 
+        let adapter_limits = adapter.limits();
+        let granted = device.limits();
+        tracing::info!(
+            event = "device_limits",
+            adapter_max_buffer = adapter_limits.max_buffer_size,
+            adapter_max_binding = adapter_limits.max_storage_buffer_binding_size,
+            device_max_buffer = granted.max_buffer_size,
+            device_max_binding = granted.max_storage_buffer_binding_size,
+            "GPU limits: adapter max_buffer={} binding={} -> device max_buffer={} binding={}",
+            adapter_limits.max_buffer_size,
+            adapter_limits.max_storage_buffer_binding_size,
+            granted.max_buffer_size,
+            granted.max_storage_buffer_binding_size,
+        );
+
         Ok(Self {
             device,
             queue,
             adapter,
             pipeline: None,
         })
+    }
+
+    /// Fail before allocating when this device cannot hold the trainer's
+    /// `[seq_len, vocab]` f32 logits block in one buffer and binding.
+    pub fn ensure_logits_fit(&self, seq_len: usize, vocab: usize) -> Result<()> {
+        ensure_allocation_fits(
+            &self.device.limits(),
+            logits_buffer_bytes(seq_len, vocab),
+            "logits",
+        )
     }
 
     pub fn device(&self) -> &Device {
@@ -452,7 +512,10 @@ impl WgpuCompute {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_limits, pick_adapter, sort_order, WgpuCompute};
+    use super::{
+        device_limits, ensure_allocation_fits, logits_buffer_bytes, pick_adapter, sort_order,
+        WgpuCompute,
+    };
     use wgpu::DeviceType;
 
     /// The regression this module exists for: `Limits::default()` reports no
@@ -503,6 +566,71 @@ mod tests {
         );
         // And the defaults really are the bottleneck this test guards.
         assert_eq!(wgpu::Limits::default().max_buffer_size, 256 * 1024 * 1024);
+    }
+
+    /// The production shape is seq 4096 × vocab 32768 in f32.
+    #[test]
+    fn production_logits_block_is_512_mib() {
+        assert_eq!(
+            logits_buffer_bytes(4096, 32768),
+            512 * 1024 * 1024,
+            "4096 × 32768 × 4 bytes"
+        );
+        // seq 1024 is exactly the default binding limit; the historical pass
+        // depended on that coincidence.
+        assert_eq!(
+            logits_buffer_bytes(1024, 32768),
+            wgpu::Limits::default().max_storage_buffer_binding_size
+        );
+    }
+
+    #[test]
+    fn default_limits_reject_the_production_logits_block() {
+        let err = ensure_allocation_fits(
+            &wgpu::Limits::default(),
+            logits_buffer_bytes(4096, 32768),
+            "logits",
+        )
+        .expect_err("default limits cannot hold 512 MiB");
+        let msg = err.to_string();
+        // The named failure must say which limits are too small and by how
+        // much, not surface as an anonymous wgpu OOM after step 0.
+        assert!(msg.contains("536870912"), "missing requirement: {msg}");
+        assert!(
+            msg.contains("max_buffer_size"),
+            "missing buffer limit: {msg}"
+        );
+        assert!(
+            msg.contains("max_storage_buffer_binding_size"),
+            "missing binding limit: {msg}"
+        );
+        assert!(matches!(err, crate::error::FerrisResError::OOM(_)));
+    }
+
+    #[test]
+    fn adapter_limits_cover_the_production_logits_block() {
+        // What a T4 Vulkan adapter reports (>= 4 GiB buffer, ~2 GiB binding).
+        let adapter = wgpu::Limits {
+            max_buffer_size: 4 * 1024 * 1024 * 1024,
+            max_storage_buffer_binding_size: 2 * 1024 * 1024 * 1024,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits(&adapter, wgpu::Features::empty());
+        ensure_allocation_fits(&limits, logits_buffer_bytes(4096, 32768), "logits")
+            .expect("adapter limits must cover 512 MiB in one binding");
+        // The 8k target, 1 GiB, also fits a 2 GiB binding.
+        ensure_allocation_fits(&limits, logits_buffer_bytes(8192, 32768), "logits")
+            .expect("8k target must fit");
+    }
+
+    /// Needs a real adapter; run explicitly on the GPU host.
+    #[test]
+    #[ignore = "needs a GPU adapter; run with a Vulkan ICD on the GPU host"]
+    fn real_device_limits_cover_the_production_logits_block() {
+        let compute = pollster::block_on(WgpuCompute::new()).expect("create device");
+        compute
+            .ensure_logits_fit(4096, 32768)
+            .expect("device limits must cover the production logits block");
     }
 
     #[test]
