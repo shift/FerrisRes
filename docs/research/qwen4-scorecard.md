@@ -32,28 +32,45 @@ Measured on `perf/qwen4-infer` and `feat/qwen4-batch-prefill` (see
 Per-token decode split at 5 threads (~0.35 s/token): SSM 34 %, MoE 36 %,
 HC mix 13 %, head 9 %, attention 7 %.
 
-### Pending: `perf/iq2-multrow-q8`
+### Measured on gw: single branch (`b719356`)
 
-Branch `perf/iq2-multrow-q8` adds 8-token tiling of the quantized matmul, an
-IQ2_XXS f32 multi-row kernel, and a tiled one-pass attention kernel. Its
-end-to-end A/B has **not** been run yet:
+One binary; only `FERRISRES_MULTIROW` differs. Prompts printed 5 / 56 / 126
+tokens, 8 generated, 5 threads, greedy, means of 4–5 samples. Generated text was
+byte-identical across arms.
 
-| prompt tok | default (tiled) | `FERRISRES_MULTIROW=0` | status |
-|---:|---:|---:|---|
-| 5 | pending | pending | pending |
-| 61 | pending | pending | pending |
-| 121 | pending | pending | pending |
+| prompt tok | on (tiled) | off (token-outer) | delta |
+|---:|---:|---:|---:|
+| 5 | 3.03 | 2.96 | +2.3 % |
+| 56 | 3.38 | 3.37 | +0.5 % |
+| 126 | 3.51 | 3.39 | +3.7 % |
 
-Expected directions, explicitly **calculated**: tiling gives 6.5–7.3× on the
-dense matmul kernel at 16–64 tokens, and dense projections are a large share of
-prefill, so Amdahl puts prefill at 6–8 tok/s. Decode should move only slightly
-(MoE is the only phase the multi-row kernel touches; SSM and head dominate).
+At 126 tokens: HC mix **6.21 vs 5.05 s (+23 %)**, MoE 13.66 vs 15.57 (−12 %),
+SSM 13.08 vs 13.64 (−4 %), attention 3.00 vs 3.09 (−3 %), total ~0. The kernel
+gain did not translate; the row-outer schedule lost on HC-mix shapes.
 
-The combined candidate `int/qwen4-perf` (`perf/iq2-multrow-q8` +
-`perf/kquant-multirow`) also carries the K-quant multi-row kernels and the fused
-SSM state update. Its end-to-end A/B is pending and is the run that decides the
-6–8 tok/s projection; the single-branch A/B above isolates the tiling and IQ2
-changes.
+### Measured on gw: combined `int/qwen4-perf` (`2774d77`)
+
+Same prompts, 3 reps, arm order reversed on one repeat. The combined branch adds
+the K-quant multi-row kernels and the fused DeltaNet update.
+
+| prompt tok | on | off | delta |
+|---:|---:|---:|---:|
+| 5 | 2.58 | 3.01 | **−14.3 %** |
+| 56 | 3.54 | 3.48 | +1.6 % |
+| 126 | 3.92 | 3.65 | **+7.5 %** |
+
+Phase at 126 tokens (s): HC 4.61 vs 4.78 (−3.5 %, the +23 % regression is gone),
+MoE 13.62 vs 14.80 (−8.0 %), SSM 10.76 vs 11.66 (−7.7 %), attention 2.87 vs 3.04
+(−5.6 %), total 32.18 vs 34.57.
+
+At 56 tokens MoE is 7.33 vs 7.17 (**+2.1 %, worse**); at 5 tokens MoE is 1.030 vs
+0.764 (**+34.8 %**). The inferred cause is the K-quant multi-row kernels on tiny
+per-expert MoE groups (1–5 tokens per group): the row-outer setup/transpose is
+not amortised. This is the target of the shape-aware scheduling work.
+
+**Consequence:** the tiling/IQ2 changes alone are neutral; the combined branch is
++7.5 % at long prompts but −14.3 % at 5 tokens. The PR is held until short
+prompts are fixed or the tiling is gated off for them.
 
 ## 2. Kernel-level measurements
 
@@ -172,7 +189,7 @@ Boolean env flags parse `0/false/off/no/empty` as false; `=0` disables.
 
 ## 5. What is not measured
 
-- The end-to-end `perf/iq2-multrow-q8` A/B (section 1).
+- Short-prompt behaviour after the shape-aware fix (the 5-token regression above).
 - The tiled attention kernel's speed on a real GPU.
 - Decode beyond 121-token contexts; the phase split changes with KV size.
 - Any batch/concurrent-request path; all rows are single-user.
