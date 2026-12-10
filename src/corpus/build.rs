@@ -18,6 +18,12 @@ pub const SUPPORTED_EXTENSIONS: [&str; 5] = ["jsonl", "md", "nix", "rs", "txt"];
 pub const BOUNDARY_POLICY: &str = "no_cross_document";
 pub const REMAINDER_POLICY: &str = "drop_partial_window";
 
+/// Raw text (`.txt`, `.md`, `.rs`, `.nix`) is split into independent documents
+/// of at most this many bytes, grouped at blank-line paragraph boundaries.
+/// 64 KiB keeps a secret hit or an invalid UTF-8 sequence local to one chunk
+/// instead of discarding a whole multi-hundred-megabyte file.
+pub const TEXT_DOCUMENT_MAX_BYTES: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------------
 // Manifest / index records
 // ---------------------------------------------------------------------------
@@ -97,7 +103,10 @@ pub struct CountsRecord {
 pub struct SecretScanRecord {
     pub patterns: Vec<String>,
     pub findings: u64,
-    pub files_dropped: u64,
+    /// Documents (chunks) dropped because they contained a secret. One hit
+    /// drops only its own chunk, never the file it came from.
+    #[serde(alias = "files_dropped")]
+    pub documents_dropped: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,62 +394,77 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
     let mut seen_hashes: BTreeSet<String> = BTreeSet::new();
     let mut drop_reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut secret_findings = 0u64;
-    let mut secret_files_dropped = 0u64;
+    let mut secret_documents_dropped = 0u64;
 
     for raw in raw_files {
-        let text = if raw.extension == "jsonl" {
+        // One JSONL file is one document. Raw text is split into bounded,
+        // independent chunks before scanning, so one secret paragraph or one
+        // invalid UTF-8 sequence drops only its own chunk.
+        let chunks: Vec<Vec<u8>> = if raw.extension == "jsonl" {
             match jsonl_text(&raw.bytes) {
-                Ok(text) => text,
+                Ok(text) => vec![text.into_bytes()],
                 Err(reason) => {
                     *drop_reasons.entry(reason.to_string()).or_insert(0) += 1;
                     continue;
                 }
             }
         } else {
-            match String::from_utf8(raw.bytes.clone()) {
+            split_text_documents(&raw.bytes)
+                .into_iter()
+                .map(|chunk| chunk.to_vec())
+                .collect()
+        };
+
+        if chunks.is_empty() {
+            *drop_reasons.entry("empty".to_string()).or_insert(0) += 1;
+            continue;
+        }
+
+        for chunk in chunks {
+            let text = match String::from_utf8(chunk) {
                 Ok(text) => text,
                 Err(_) => {
                     *drop_reasons.entry("invalid_utf8".to_string()).or_insert(0) += 1;
                     continue;
                 }
+            };
+
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                *drop_reasons.entry("empty".to_string()).or_insert(0) += 1;
+                continue;
             }
-        };
 
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            *drop_reasons.entry("empty".to_string()).or_insert(0) += 1;
-            continue;
+            let hits = secret::scan(&text);
+            if !hits.is_empty() {
+                secret_findings += hits.len() as u64;
+                secret_documents_dropped += 1;
+                *drop_reasons.entry("secret".to_string()).or_insert(0) += 1;
+                continue;
+            }
+
+            let dedupe_hash = sha256_hex(trimmed.as_bytes());
+            if !seen_hashes.insert(dedupe_hash.clone()) {
+                *drop_reasons.entry("duplicate".to_string()).or_insert(0) += 1;
+                continue;
+            }
+
+            let split = classify_split(&dedupe_hash, plan.split.val, plan.split.heldout);
+            let tokens: Vec<u16> = tokenizer
+                .encode(&text)
+                .into_iter()
+                .map(|id| id as u16)
+                .collect();
+
+            docs.push(Doc {
+                source_id: raw.source_id.clone(),
+                rel_path: raw.rel_path.clone(),
+                raw_sha256: raw.sha256.clone(),
+                bytes: text.len() as u64,
+                tokens,
+                split,
+            });
         }
-
-        let hits = secret::scan(&text);
-        if !hits.is_empty() {
-            secret_findings += hits.len() as u64;
-            secret_files_dropped += 1;
-            *drop_reasons.entry("secret".to_string()).or_insert(0) += 1;
-            continue;
-        }
-
-        let dedupe_hash = sha256_hex(trimmed.as_bytes());
-        if !seen_hashes.insert(dedupe_hash.clone()) {
-            *drop_reasons.entry("duplicate".to_string()).or_insert(0) += 1;
-            continue;
-        }
-
-        let split = classify_split(&dedupe_hash, plan.split.val, plan.split.heldout);
-        let tokens: Vec<u16> = tokenizer
-            .encode(&text)
-            .into_iter()
-            .map(|id| id as u16)
-            .collect();
-
-        docs.push(Doc {
-            source_id: raw.source_id,
-            rel_path: raw.rel_path,
-            raw_sha256: raw.sha256,
-            bytes: raw.bytes.len() as u64,
-            tokens,
-            split,
-        });
     }
 
     let mut documents_by_split: BTreeMap<String, u64> = BTreeMap::new();
@@ -593,7 +617,7 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
         secret_scan: SecretScanRecord {
             patterns: secret::pattern_names(),
             findings: secret_findings,
-            files_dropped: secret_files_dropped,
+            documents_dropped: secret_documents_dropped,
         },
         shards: shards.clone(),
     };
@@ -699,6 +723,96 @@ fn path_extension(rel_path: &str) -> String {
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// Split raw text bytes into bounded documents. Paragraphs (blank lines) are
+/// grouped up to [`TEXT_DOCUMENT_MAX_BYTES`]; a single over-long paragraph is
+/// cut at a UTF-8 lead byte, never inside a multi-byte sequence. Each returned
+/// slice is scanned and tokenised independently, so a drop is local.
+fn split_text_documents(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut chunks = Vec::new();
+    let mut current: Option<(usize, usize)> = None;
+
+    for (start, end) in paragraph_ranges(bytes) {
+        if end - start > TEXT_DOCUMENT_MAX_BYTES {
+            if let Some((chunk_start, chunk_end)) = current.take() {
+                chunks.push(&bytes[chunk_start..chunk_end]);
+            }
+            chunks.extend(split_long_paragraph(&bytes[start..end]));
+            continue;
+        }
+        match current {
+            Some((chunk_start, chunk_end))
+                if chunk_end - chunk_start + (end - start) > TEXT_DOCUMENT_MAX_BYTES =>
+            {
+                chunks.push(&bytes[chunk_start..chunk_end]);
+                current = Some((start, end));
+            }
+            Some((chunk_start, _)) => current = Some((chunk_start, end)),
+            None => current = Some((start, end)),
+        }
+    }
+    if let Some((chunk_start, chunk_end)) = current {
+        chunks.push(&bytes[chunk_start..chunk_end]);
+    }
+    chunks
+}
+
+/// Byte ranges of each paragraph, including its trailing blank-line separator.
+/// Separators are ASCII (LF and CR), so a range never starts inside a
+/// multi-byte UTF-8 sequence.
+fn paragraph_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let boundary = if bytes[index] == b'\n' {
+            if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                Some(index + 2)
+            } else if index + 2 < bytes.len()
+                && bytes[index + 1] == b'\r'
+                && bytes[index + 2] == b'\n'
+            {
+                Some(index + 3)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(end) = boundary {
+            ranges.push((start, end));
+            start = end;
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    if start < bytes.len() {
+        ranges.push((start, bytes.len()));
+    }
+    ranges
+}
+
+fn split_long_paragraph(mut paragraph: &[u8]) -> Vec<&[u8]> {
+    let mut pieces = Vec::new();
+    while paragraph.len() > TEXT_DOCUMENT_MAX_BYTES {
+        let mut end = TEXT_DOCUMENT_MAX_BYTES;
+        while end > 0 && paragraph[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+        if end == 0 {
+            // No UTF-8 lead byte in the window: split at the bound anyway; the
+            // chunk fails UTF-8 validation and is dropped on its own.
+            end = TEXT_DOCUMENT_MAX_BYTES;
+        }
+        pieces.push(&paragraph[..end]);
+        paragraph = &paragraph[end..];
+    }
+    if !paragraph.is_empty() {
+        pieces.push(paragraph);
+    }
+    pieces
 }
 
 /// Extract the `text` field from every non-empty JSONL line. One file is one
@@ -848,5 +962,167 @@ mod tests {
         assert_eq!(byte_manifest.tokenizer.kind, "byte");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_custom_plan(root: &Path, seq_len: usize, files: &[(&str, &[u8])]) -> PathBuf {
+        let source_dir = root.join("source");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+        for (name, bytes) in files {
+            fs::write(source_dir.join(name), bytes).expect("write source document");
+        }
+        let plan = serde_json::json!({
+            "name": "chunk-granularity",
+            "version": "0.1.0",
+            "seq_len": seq_len,
+            "seed": 17,
+            "tokenizer": {"kind": "byte"},
+            "sources": [{
+                "id": "fixture",
+                "path": source_dir.to_string_lossy(),
+                "licence": "MIT OR Apache-2.0",
+                "revision": "abc123",
+                "weight": 1.0
+            }],
+            "split": {"val": 0.0, "heldout": 0.0}
+        });
+        let plan_path = root.join("plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        plan_path
+    }
+
+    fn paragraph(index: usize, filler: &str) -> String {
+        format!("paragraph {index}: {} {} {}\n\n", filler, filler, filler)
+    }
+
+    #[test]
+    fn secret_chunk_drops_only_that_chunk() {
+        let root = temp_root("secret-chunk");
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        let filler = "ordinary clean prose without credentials ".repeat(700);
+        let mut body = String::new();
+        for index in 0..9 {
+            if index == 4 {
+                body.push_str("credentials\nAWS_ACCESS_KEY=");
+                body.push_str(key);
+                body.push('\n');
+                body.push_str(&"leak padding ".repeat(2_000));
+                body.push_str("\n\n");
+            } else {
+                body.push_str(&paragraph(index, &filler));
+            }
+        }
+        let plan = write_custom_plan(&root, 64, &[("mixed.txt", body.as_bytes())]);
+        let out = root.join("out");
+        let summary = build(&plan, &out, false).expect("build");
+
+        assert_eq!(summary.drop_reasons.get("secret"), Some(&1));
+        assert!(summary.tokens > 0, "clean chunks must still produce tokens");
+        let manifest = read_manifest(&out);
+        assert_eq!(manifest.secret_scan.documents_dropped, 1);
+        assert!(manifest.secret_scan.findings >= 1);
+        assert!(
+            manifest.counts.tokens > 0,
+            "clean chunks must still produce tokens"
+        );
+        assert!(
+            manifest.counts.documents >= 2,
+            "the file must keep several clean documents, got {}",
+            manifest.counts.documents
+        );
+        assert!(manifest.counts.bytes > 0, "clean bytes must be counted");
+
+        for shard in &manifest.shards {
+            let bytes = fs::read(out.join(&shard.file)).expect("read shard");
+            assert!(
+                !bytes
+                    .windows(key.len())
+                    .any(|window| window == key.as_bytes()),
+                "secret bytes must be absent from {}",
+                shard.file
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn secret_only_text_yields_no_tokens() {
+        let root = temp_root("secret-only");
+        let body = "private note\nAWS_ACCESS_KEY=AKIAIOSFODNN7EXAMPLE\n";
+        let plan = write_custom_plan(&root, 16, &[("leak.txt", body.as_bytes())]);
+        let out = root.join("out");
+        let summary = build(&plan, &out, false).expect("build");
+
+        assert_eq!(summary.tokens, 0);
+        assert_eq!(summary.documents, 0);
+        assert_eq!(summary.drop_reasons.get("secret"), Some(&1));
+        let manifest = read_manifest(&out);
+        assert_eq!(manifest.counts.documents, 0);
+        assert_eq!(manifest.counts.tokens, 0);
+        assert_eq!(manifest.secret_scan.documents_dropped, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_utf8_drops_only_its_chunk() {
+        let root = temp_root("invalid-utf8");
+        let filler = "valid utf8 prose that can still be trained on ".repeat(700);
+        let mut body: Vec<u8> = Vec::new();
+        for index in 0..9 {
+            if index == 4 {
+                body.extend_from_slice(b"broken paragraph: \xff\xfe invalid bytes\n\n");
+            } else {
+                body.extend_from_slice(paragraph(index, &filler).as_bytes());
+            }
+        }
+        let plan = write_custom_plan(&root, 32, &[("mixed.txt", &body)]);
+        let out = root.join("out");
+        build(&plan, &out, false).expect("build");
+        let manifest = read_manifest(&out);
+
+        assert_eq!(manifest.drop_reasons.get("invalid_utf8"), Some(&1));
+        assert!(
+            manifest.counts.tokens > 0,
+            "valid chunks must survive one invalid chunk"
+        );
+        assert!(manifest.counts.documents >= 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_and_whitespace_chunks_are_counted() {
+        let root = temp_root("empty");
+        let plan = write_custom_plan(&root, 16, &[("blank.txt", b"\n\n\n\n"), ("empty.txt", b"")]);
+        let out = root.join("out");
+        build(&plan, &out, false).expect("build");
+        let manifest = read_manifest(&out);
+
+        assert!(
+            manifest.drop_reasons.get("empty").copied().unwrap_or(0) >= 1,
+            "empty chunks must be counted: {:?}",
+            manifest.drop_reasons
+        );
+        assert_eq!(manifest.counts.tokens, 0);
+        assert_eq!(manifest.counts.documents, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_chunks_are_bounded_at_utf8_boundaries() {
+        // No blank line: one 200 KB paragraph of two-byte characters.
+        let text = "é".repeat(100_000);
+        let chunks = split_text_documents(text.as_bytes());
+        assert!(chunks.len() > 1, "an over-long paragraph must be cut");
+        for chunk in &chunks {
+            assert!(chunk.len() <= TEXT_DOCUMENT_MAX_BYTES);
+            std::str::from_utf8(chunk).expect("chunk boundary is a UTF-8 boundary");
+        }
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.len()).sum::<usize>(),
+            text.len()
+        );
     }
 }
