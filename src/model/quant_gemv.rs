@@ -201,11 +201,43 @@ fn tiling_mode() -> TilingMode {
     })
 }
 
-/// Shape rule for `TilingMode::Auto`.
+/// Shape rule for `TilingMode::Auto`, derived from the 2026-12-10 gw trace.
 ///
-/// PLACEHOLDER: starts equal to `On`; replaced with the measured geometry.
-fn should_tile(_ty: GgmlType, _rows: usize, _cols: usize, _m: usize) -> bool {
-    true
+/// Two conditions, both measured:
+///
+/// 1. **Only types with a shared-decode multi-row kernel.** IQ2_XXS and the
+///    K-quants decode each packed block once for the token batch. For every
+///    other type (IQ2_XS, IQ2_S, F32, Bf16) `matmul_row_outer` falls through to
+///    the generic row loop, which still calls `dot_row` per token: it pays the
+///    row-major transpose and a worse parallel split for no decode reuse. On gw
+///    at 126 tokens that path was 1.1–2.0× slower than token-outer, and at 5
+///    tokens 1.2–1.9× slower.
+/// 2. **Enough outputs per row pass.** With `rows * m` below 1024 the rayon
+///    split and transpose dominate; Q6K 64×2048 at m=8 measured 1.31× slower
+///    than token-outer at 126 tokens (m=5: 1.36× at 5 tokens).
+///
+/// Q8_0 is deliberately excluded: the shared-decode kernel exists, but the
+/// synthetic sweep measured it neutral-to-slower at every tested shape.
+fn should_tile(ty: GgmlType, rows: usize, cols: usize, m: usize) -> bool {
+    let shared_decode = matches!(
+        ty,
+        GgmlType::IQ2xxxs | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+    );
+    if !shared_decode {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !(cols % 256 == 0 && has_avx2_fma()) {
+            return false;
+        }
+        rows.saturating_mul(m) >= 1024
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (cols, rows, m);
+        false
+    }
 }
 
 
@@ -3558,6 +3590,79 @@ mod tests {
                             r,
                             got[tok * rows + r],
                             want
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The auto rule must reproduce the measured geometry, not a guess: types
+    /// without a shared-decode kernel and tiny row passes stay token-outer.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn auto_tiling_rule_matches_measured_geometry() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Losing shapes measured on gw.
+        assert!(!should_tile(GgmlType::IQ2xs, 512, 2048, 8));
+        assert!(!should_tile(GgmlType::IQ2xs, 2048, 512, 4));
+        assert!(!should_tile(GgmlType::IQ2s, 2048, 512, 4));
+        assert!(!should_tile(GgmlType::F32, 256, 2048, 8));
+        assert!(!should_tile(GgmlType::Bf16, 512, 2048, 8));
+        assert!(!should_tile(GgmlType::Q6K, 64, 2048, 8));
+        // Q8_0 has a kernel but measured no gain.
+        assert!(!should_tile(GgmlType::Q8_0, 8192, 256, 8));
+        // Winning shapes: shared decode, enough outputs per pass.
+        assert!(should_tile(GgmlType::IQ2xxxs, 512, 2048, 2));
+        assert!(should_tile(GgmlType::Q6K, 512, 2048, 2));
+        assert!(should_tile(GgmlType::Q5K, 260, 8192, 5));
+        assert!(should_tile(GgmlType::Q6K, 12288, 2048, 8));
+        // Column counts that do not reach the multi-row kernel stay token-outer.
+        assert!(!should_tile(GgmlType::Q4K, 8192, 100, 8));
+    }
+
+    /// The auto rule must still be bit-identical to the single-row path.
+    #[test]
+    fn auto_tiling_is_bit_identical_to_single_row() {
+        let mut rng = Rng(0x452821e638d01377);
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::IQ2xxxs] {
+            let bs = ty.bytes_per_block();
+            let block_elems = ty.block_size();
+            let cols = 512usize;
+            let rows = 128usize;
+            let mut data = Vec::new();
+            for _ in 0..rows * cols / block_elems {
+                let mut blk = vec![0u8; bs];
+                rng.fill(&mut blk);
+                match ty {
+                    GgmlType::Q6K => blk[bs - 2..].copy_from_slice(&D_BITS),
+                    GgmlType::Q8_0 | GgmlType::IQ2xxxs => {
+                        blk[0..2].copy_from_slice(&D_BITS)
+                    }
+                    _ => {
+                        blk[0..2].copy_from_slice(&D_BITS);
+                        blk[2..4].copy_from_slice(&DMIN_BITS);
+                    }
+                }
+                data.extend(blk);
+            }
+            let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+            for m in [2usize, 5, 8, 16, 24] {
+                let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+                let got = t.matmul(&a, m);
+                for tok in 0..m {
+                    for r in 0..rows {
+                        let want = t.dot_row(r, &a[tok * cols..(tok + 1) * cols]);
+                        assert_eq!(
+                            got[tok * rows + r].to_bits(),
+                            want.to_bits(),
+                            "{:?} m={} tok={} row={}",
+                            ty,
+                            m,
+                            tok,
+                            r
                         );
                     }
                 }
