@@ -480,13 +480,7 @@ impl QuantTensor {
         // two tokens and measured slightly faster on every Qwen4 type. Only
         // decode (m == 1, handled above) keeps the plain GEMV path.
         const MULTIROW_MIN_TOKENS: usize = 2;
-        // Row-outer reuse only pays while all token activations stay in cache.
-        // Past this many tokens the activation working set (m * cols * 4 bytes)
-        // spills and per-row activation reads dominate, so the token-outer
-        // schedule (each dot claims its own output) is faster. Long-prompt
-        // dense projections therefore keep the plain per-token fused dot.
-        const MULTIROW_MAX_TOKENS: usize = 8;
-        if m < MULTIROW_MIN_TOKENS || m > MULTIROW_MAX_TOKENS || !multirow_enabled() {
+        if m < MULTIROW_MIN_TOKENS || !multirow_enabled() {
             if self.rows.saturating_mul(self.cols).saturating_mul(m) >= (1 << 16) {
                 out.par_iter_mut().enumerate().for_each(|(i, ov)| {
                     let t = i / rows;
@@ -504,13 +498,35 @@ impl QuantTensor {
             return out;
         }
 
-        // Prefill: walk weight rows outermost so each packed row stays hot in
-        // L1 while the fused dot runs once per token. Dequantising the row into
-        // an f32 tile first loses on these block formats: the f32 dot then costs
-        // far more than the packed kernel it replaced. Reusing the packed row
-        // keeps the per-token arithmetic identical to decode (same top-1) and
-        // removes the repeated DRAM read of the weight matrix.
-        //
+        // Long prompts are tiled rather than dropped back to one weight scan per
+        // token. Row-outer reuse only pays while the token activations fit in
+        // cache, so each pass covers at most eight rows; tiling gives both:
+        // bounded activation working set and one packed-row decode per tile
+        // instead of one per token.
+        const MULTIROW_TILE: usize = 8;
+        if m > MULTIROW_TILE {
+            for t0 in (0..m).step_by(MULTIROW_TILE) {
+                let t = (m - t0).min(MULTIROW_TILE);
+                let tile = self.matmul_row_outer(&a[t0 * cols..(t0 + t) * cols], t);
+                out[t0 * rows..(t0 + t) * rows].copy_from_slice(&tile);
+            }
+            return out;
+        }
+        self.matmul_row_outer(a, m)
+    }
+
+    /// Prefill for 2–8 tokens: walk weight rows outermost so each packed row is
+    /// decoded once for the whole batch.
+    ///
+    /// Dequantising the row into an f32 tile first loses on these block formats:
+    /// the f32 dot then costs far more than the packed kernel it replaced.
+    /// Reusing the packed row keeps the per-token arithmetic identical to decode
+    /// (same top-1) and removes the repeated read of the weight matrix.
+    fn matmul_row_outer(&self, a: &[f32], m: usize) -> Vec<f32> {
+        let rows = self.rows;
+        let cols = self.cols;
+        let mut out = vec![0.0f32; m * rows];
+
         // IQ2_XXS decodes a packed 32-value group (grid and sign lookups) inside
         // every token dot. Reusing that decode across the token batch is the
         // same optimisation one level down; the arithmetic stays identical.
@@ -1389,26 +1405,26 @@ unsafe fn dot_iq2_xxs_avx2_multirow(raw: &[u8], xs: &[*const f32], cols: usize, 
             let aux1 = u32::from_le_bytes([raw[qs + 4], raw[qs + 5], raw[qs + 6], raw[qs + 7]]);
             let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
             let aux8 = aux0.to_le_bytes();
-            // Decode the four grid/sign table indices once for the whole token
-            // batch; each token then runs the same `iq_group_avx2` call as the
-            // single-row kernel, so the arithmetic is literally shared code.
-            let mut grids = [0u64; 4];
-            let mut sign_rows = [0u8; 4];
-            for l in 0..4 {
-                grids[l] = IQ2XXS_GRID[aux8[l] as usize];
+            // Expand the four 8-value grids once for the whole token batch.
+            // The sign/sign-mask tables are random-access loads and the
+            // expand is three vector ops, so repeating it per token was most
+            // of the remaining per-token cost after the table decode was
+            // hoisted.
+            let mut groups = [_mm256_setzero_ps(); 4];
+            for (l, group) in groups.iter_mut().enumerate() {
+                let grid = IQ2XXS_GRID[aux8[l] as usize];
                 let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
-                sign_rows[l] = signs;
+                *group = iq_grid_avx2(grid, stable[signs as usize].as_ptr());
             }
             for (t, &xp) in xs.iter().enumerate() {
                 let mut acc = _mm256_setzero_ps();
-                for l in 0..4 {
+                for (l, &group) in groups.iter().enumerate() {
+                    // Same mul-then-add as iq_group_avx2, with the signed
+                    // grid computed once above. FP contraction is the same on
+                    // both paths, so the result stays bit-identical.
                     acc = _mm256_add_ps(
                         acc,
-                        iq_group_avx2(
-                            grids[l],
-                            stable[sign_rows[l] as usize].as_ptr(),
-                            xp.add(b * BS + ib32 * 32 + l * 8),
-                        ),
+                        _mm256_mul_ps(group, _mm256_loadu_ps(xp.add(b * BS + ib32 * 32 + l * 8))),
                     );
                 }
                 totals[t] += db * hsum256(acc);
@@ -2804,7 +2820,7 @@ mod tests {
             data.extend(blk);
         }
         let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
-        for m in 2..=8usize {
+        for m in [2usize, 4, 8, 16, 32] {
             let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
             let got = t.matmul(&a, m);
             for tok in 0..m {
@@ -2845,9 +2861,9 @@ mod tests {
             data.extend(blk);
         }
         let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
-        for m in [2usize, 4, 8] {
+        for m in [2usize, 4, 8, 16, 32, 64] {
             let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
-            let iters = 40;
+            let iters = if m <= 8 { 40 } else { 10 };
             let t0 = std::time::Instant::now();
             let mut sink = 0.0f32;
             for _ in 0..iters {

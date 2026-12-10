@@ -114,3 +114,50 @@ a host with the IQ2_XXS model; this host cannot reach `gw`.
 
 Full suite at the change: `cargo test --lib` — **2073 passed, 0 failed,
 6 ignored**.
+
+## Measured: long-prompt tiling (2026-12-10)
+
+The row-outer schedule is only useful while the token activations fit in cache,
+so the first change kept token-outer above 8 tokens. That gave up the weight
+reuse entirely for long prompts. `QuantTensor::matmul` now tiles long prompts
+into 8-token passes: each pass is row-outer (one packed-row decode per eight
+tokens), and the pass outputs are copied into the token-major result.
+
+Kernel A/B, IQ2_XXS, 512 rows × 2048 cols, release, this host:
+
+| tokens | multi-row tiled | token-outer | speedup |
+|---:|---:|---:|---:|
+| 2 (no tile) | ~11.8 GMAC/s | 2.34 GMAC/s | 5.0× |
+| 4 (no tile) | ~13.4 GMAC/s | 2.36 GMAC/s | 5.7× |
+| 8 (one tile) | ~17.1 GMAC/s | 2.34 GMAC/s | 7.3× |
+| 16 | ~17.0 GMAC/s | 2.35 GMAC/s | 7.3× |
+| 32 | ~15.7 GMAC/s | 2.35 GMAC/s | 6.5× |
+| 64 | ~15.9 GMAC/s | 2.36 GMAC/s | 6.7× |
+
+Run-to-run spread at 35 W is ±15 %; the 6.5–7.3× band across 16–64 tokens is
+the signal. This covers the dense projections (Q/K/V/O, HC mix, SSM
+projections, shared expert, indexer) that previously scanned the matrix once
+per token above 8 tokens. Routed MoE expert groups (2–8 tokens) were already
+on the tiled path.
+
+Bit-identical check extended to m=16 and m=32 in
+`iq2_xxs_multi_row_is_bit_identical_to_single_row`; the full suite is
+2073 passed, 0 failed, 7 ignored.
+
+## Tiled one-pass attention (GPU inference)
+
+`prefill_attn` gained a tiled kernel: one workgroup per (head, 16-query tile),
+K/V staged in 8-key workgroup tiles, online softmax in one pass. It removes the
+old kernel's second dot-product pass and reads K/V once per query tile instead
+of once per query. Selected when `seq_len >= 32` and `head_dim <= 128`; the
+original two-pass kernel remains the fallback.
+
+Parity on lavapipe, three shapes (seq 64/37, heads 4/3, head_dim 96/128):
+
+```
+tiled-vs-cpu=1.490e-7  untiled-vs-cpu=1.192e-7  tiled-vs-untiled=1.490e-7
+```
+
+Performance is **not** measured: lavapipe is a software device and the real
+target is the T4 or an Intel iGPU. This kernel is the GPU inference path, not
+the Qwen4 CPU path, so it does not change the Qwen4 numbers above.
