@@ -32,28 +32,44 @@ Measured on `perf/qwen4-infer` and `feat/qwen4-batch-prefill` (see
 Per-token decode split at 5 threads (~0.35 s/token): SSM 34 %, MoE 36 %,
 HC mix 13 %, head 9 %, attention 7 %.
 
-### Pending: `perf/iq2-multrow-q8`
+### Measured on gw: `perf/iq2-multrow-q8` is neutral end-to-end
 
-Branch `perf/iq2-multrow-q8` adds 8-token tiling of the quantized matmul, an
-IQ2_XXS f32 multi-row kernel, and a tiled one-pass attention kernel. Its
-end-to-end A/B has **not** been run yet:
+One binary at `b719356`; the only difference between arms is `FERRISRES_MULTIROW`.
+Prompts printed 5 / 56 / 126 tokens (the neutral sentence is 14 tokens), 8
+generated, 5 threads, greedy. Means of 4–5 samples; per-cell spread 1–22 %, worst
+at 5 tokens where one 2.59 outlier dominates. Generated text was byte-identical
+across arms.
 
-| prompt tok | default (tiled) | `FERRISRES_MULTIROW=0` | status |
-|---:|---:|---:|---|
-| 5 | pending | pending | pending |
-| 61 | pending | pending | pending |
-| 121 | pending | pending | pending |
+| prompt tok | on (tiled) | off (token-outer) | delta |
+|---:|---:|---:|---:|
+| 5 | 3.03 | 2.96 | +2.3 % |
+| 56 | 3.38 | 3.37 | +0.5 % |
+| 126 | 3.51 | 3.39 | +3.7 % |
 
-Expected directions, explicitly **calculated**: tiling gives 6.5–7.3× on the
-dense matmul kernel at 16–64 tokens, and dense projections are a large share of
-prefill, so Amdahl puts prefill at 6–8 tok/s. Decode should move only slightly
-(MoE is the only phase the multi-row kernel touches; SSM and head dominate).
+Decode measured 2.22 / 2.27 / 1.99 (on) versus 2.55 / 2.46 / 2.59 (off), but the
+flag cannot reach the `m == 1` path: `matmul` returns to `gemv_into` before the
+`multirow_enabled()` check. Treat this as power/heap state, not a causal decode
+regression.
 
-The combined candidate `int/qwen4-perf` (`perf/iq2-multrow-q8` +
-`perf/kquant-multirow`) also carries the K-quant multi-row kernels and the fused
-SSM state update. Its end-to-end A/B is pending and is the run that decides the
-6–8 tok/s projection; the single-branch A/B above isolates the tiling and IQ2
-changes.
+Phase split at 126 tokens (2 reps): HC mix **6.21 s vs 5.05 s (+23 %)**,
+MoE 13.66 vs 15.57 (−12 %), SSM 13.08 vs 13.64 (−4 %), attention 3.00 vs 3.09
+(−3 %), total 36.2 vs 37.6 s (~0). The effect persists with the arm order
+reversed.
+
+**Conclusion: the kernel-level 6–8× does not translate.** The row-outer schedule
+loses on HC-mix shapes and wins in MoE, and the two cancel. This is the measured
+lesson that a kernel A/B is not an end-to-end result. The combined candidate
+below is the next test, because its K-quant kernels target exactly the HC/SSM/
+head types that regressed.
+
+### Pending: combined `int/qwen4-perf`
+
+`int/qwen4-perf` (`2774d77`) merges `perf/iq2-multrow-q8` and
+`perf/kquant-multirow`: tiling + IQ2 multi-row, multi-row AVX2 kernels for
+Q4_K/Q5_K/Q6_K/Q8_0, and the fused DeltaNet state update. Its end-to-end A/B is
+running on gw at the same 5/56/126 prompts, default versus
+`FERRISRES_MULTIROW=0`, with arm order reversed once. That run decides whether
+the combined kernels beat the neutral single-branch result.
 
 ## 2. Kernel-level measurements
 
@@ -172,7 +188,7 @@ Boolean env flags parse `0/false/off/no/empty` as false; `=0` disables.
 
 ## 5. What is not measured
 
-- The end-to-end `perf/iq2-multrow-q8` A/B (section 1).
+- The combined `int/qwen4-perf` A/B (running on gw at the time of writing).
 - The tiled attention kernel's speed on a real GPU.
 - Decode beyond 121-token contexts; the phase split changes with KV size.
 - Any batch/concurrent-request path; all rows are single-user.
