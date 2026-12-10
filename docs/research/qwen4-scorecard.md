@@ -49,6 +49,12 @@ dense matmul kernel at 16–64 tokens, and dense projections are a large share o
 prefill, so Amdahl puts prefill at 6–8 tok/s. Decode should move only slightly
 (MoE is the only phase the multi-row kernel touches; SSM and head dominate).
 
+The combined candidate `int/qwen4-perf` (`perf/iq2-multrow-q8` +
+`perf/kquant-multirow`) also carries the K-quant multi-row kernels and the fused
+SSM state update. Its end-to-end A/B is pending and is the run that decides the
+6–8 tok/s projection; the single-branch A/B above isolates the tiling and IQ2
+changes.
+
 ## 2. Kernel-level measurements
 
 Measured on a 4-core Skylake-class host, release, 4 rayon threads. These are
@@ -77,6 +83,37 @@ kernel for this path.
 | 16 | 18.8 | 2.35 | 8.0× |
 | 32 | 14.3 | 2.35 | 6.1× |
 | 64 | 16.9 | 2.36 | 7.2× |
+
+### K-quant multi-row (measured, kernel A/B)
+
+`perf/kquant-multirow` (`61fb0b8`): Q4_K/Q5_K/Q6_K/Q8_0 decode the packed
+sub-block scale/min/nibble once per row and replay the per-token accumulation.
+Bit-identical to `dot_row` at m = 2/4/8/16/32, so top-1 cannot move. All four
+types measured faster, so all four are wired (AVX2 + `cols % 256 == 0`):
+
+| type | speedup range, m=4..32 |
+|---|---:|
+| Q4_K | 4.8–6.9× |
+| Q5_K | 4.5–9.6× |
+| Q6_K | 5.3–11.0× |
+| Q8_0 | 4.4–5.1× |
+
+Absolute Q6_K at m=8 was 36.5 GMAC/s vs 3.33 for the per-token path.
+
+### SSM DeltaNet state update (measured, synthetic)
+
+`perf/kquant-multirow` (`4dafd9e`): the four per-`d_state` passes (decay store,
+prediction dot, update store, read-out dot) are fused into two passes with four
+independent accumulators.
+
+| | ms/token |
+|---|---:|
+| old serial loop | 1.578–1.589 |
+| fused `delta_net_head` | 1.257–1.276 (1.25×) |
+
+State and output match the serial reference within 1e-5 relative at
+`d_state` 2/6/128. This is the state-update kernel, not the whole SSM phase; the
+real-model share depends on the projection/conv/norm mix.
 
 ### Rejected: multi-row Q8 activations
 
