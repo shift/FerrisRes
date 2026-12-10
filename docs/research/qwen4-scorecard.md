@@ -69,8 +69,37 @@ per-expert MoE groups (1–5 tokens per group): the row-outer setup/transpose is
 not amortised. This is the target of the shape-aware scheduling work.
 
 **Consequence:** the tiling/IQ2 changes alone are neutral; the combined branch is
-+7.5 % at long prompts but −14.3 % at 5 tokens. The PR is held until short
-prompts are fixed or the tiling is gated off for them.
++7.5 % at long prompts but −14.3 % at 5 tokens. That short-prompt regression is
+what the shape-aware rule below fixes.
+
+### Measured on gw: shape-aware `auto` (`7a9c512`)
+
+`FERRISRES_TILING=auto` tiles only when the type has a shared-decode multi-row
+kernel (IQ2_XXS, Q4_K, Q5_K, Q6_K), the batch is ≥6 tokens for large matrices,
+or the matrix is ≤1 Mi weights, and `rows * min(m, 8) ≥ 1024` on AVX2. Q8_0 and
+types without that kernel stay on the token path. Trace-driven geometry at 126
+tokens showed the losers precisely where no shared-decode kernel exists
+(`Q6K 64×2048` 1.31×, `F32` 2.04×, `Bf16` 1.54–1.90×).
+
+3 reps, arms rotated, no trace:
+
+| prompt | auto s | on s | off s | auto tok/s | on | off |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 1.73 | 1.93 | 1.63 | **2.88** | 2.62 | **3.08** |
+| 56 | **15.43** | 15.89 | 16.36 | **3.63** | 3.53 | 3.43 |
+| 126 | **31.83** | 32.60 | 36.14 | **3.96** | 3.87 | 3.49 |
+
+5-token MoE is 0.73 s auto vs 0.73 off vs 1.04 on, so the on-arm regression is
+gone. Auto matches off at 5 (off is 0.1 s faster on this run) and beats both at
+56 and 126. Generated text is byte-identical across all three arms.
+`cargo test --release --lib`: **2077 passed, 0 failed, 10 ignored**;
+`auto_tiling_is_bit_identical_to_single_row` covers m=5/8/16/24.
+
+**Consequence:** auto is the default and the PR can land: it keeps the long-prompt
+gain and removes the 5-token regression (the residual 0.1 s at 5 tokens is inside
+the 35 W spread). The post-burst slowdown mechanism is inferred, not instrumented
+per core; Q4_K never appears in this model's trace, so its auto branch is
+synthetic-only.
 
 ## 2. Kernel-level measurements
 
@@ -189,7 +218,8 @@ Boolean env flags parse `0/false/off/no/empty` as false; `=0` disables.
 
 ## 5. What is not measured
 
-- Short-prompt behaviour after the shape-aware fix (the 5-token regression above).
+- The mechanism behind the 5-token post-burst slowdown (inferred, not instrumented
+  per core).
 - The tiled attention kernel's speed on a real GPU.
 - Decode beyond 121-token contexts; the phase split changes with KV size.
 - Any batch/concurrent-request path; all rows are single-user.
