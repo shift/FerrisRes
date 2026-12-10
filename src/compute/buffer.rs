@@ -19,9 +19,27 @@ impl Clone for GpuBuffer {
 }
 
 impl GpuBuffer {
+    /// Env-gated allocation trace. A T4 OOM before step 1 has no label, so an
+    /// operator can set `FERRISRES_ALLOC_TRACE=1` and read the last
+    /// `gpu_alloc` line to see which buffer the device refused.
+    fn trace_alloc(size: usize, label: Option<&str>) {
+        if matches!(
+            std::env::var("FERRISRES_ALLOC_TRACE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        ) {
+            tracing::info!(
+                event = "gpu_alloc",
+                "gpu_alloc label={} bytes={}",
+                label.unwrap_or("<none>"),
+                size
+            );
+        }
+    }
+
     /// Create a GPU buffer with STORAGE + COPY_SRC + COPY_DST.
     /// Note: may end up in host-visible memory on some drivers.
     pub fn new(device: &wgpu::Device, size: usize, label: Option<&str>) -> Result<Self> {
+        Self::trace_alloc(size, label);
         let buffer = device.create_buffer(&BufferDescriptor {
             label,
             size: size as u64,
@@ -41,6 +59,7 @@ impl GpuBuffer {
         label: Option<&str>,
     ) -> Result<Self> {
         let size = data.len();
+        Self::trace_alloc(size, label);
 
         // Staging buffer: host-visible, temporary
         let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -80,6 +99,7 @@ impl GpuBuffer {
         size: usize,
         label: Option<&str>,
     ) -> Result<Self> {
+        Self::trace_alloc(size, label);
         let buffer = device.create_buffer(&BufferDescriptor {
             label,
             size: size as u64,

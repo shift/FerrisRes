@@ -151,6 +151,22 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     };
 
+    // Diagnostic/escape hatch: keep only one visit's activations and recompute
+    // on the backward pass. Long sequences otherwise hold every visit's
+    // activation buffers at once, which is what exhausts a 16 GB T4 before the
+    // first step. The training loop can set this once the forcing condition is
+    // measured; the env var lets an operator test it without a rebuild.
+    if matches!(
+        std::env::var("FERRISRES_CHECKPOINT_VISITS").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    ) {
+        model.set_visit_checkpointing(true);
+        tracing::info!(
+            event = "visit_checkpointing_enabled",
+            "visit checkpointing enabled by FERRISRES_CHECKPOINT_VISITS"
+        );
+    }
+
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
     if let Some(val) = &options.val_data {
         if options.val_every == 0 {

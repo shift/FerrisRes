@@ -77,6 +77,7 @@ LIMITS_RE = re.compile(
     r"GPU limits: adapter max_buffer=(\d+) binding=(\d+) -> device max_buffer=(\d+) binding=(\d+)"
 )
 FIELDS = ["total", "fwd", "bwd", "acc", "adam", "reset", "refresh", "ckpt"]
+ALLOC_RE = re.compile(r"gpu_alloc label=.*? bytes=(\d+)")
 
 
 def log(message):
@@ -128,6 +129,9 @@ log(smi.strip())
 if "T4" not in smi:
     fail("host", f"no T4 in this session: {smi!r}")
 STATE["gpus"] = [line for line in smi.splitlines() if line.strip()]
+mem = run(["bash", "-lc", "nvidia-smi --query-gpu=memory.total,memory.used,memory.free --format=csv,noheader"]).stdout
+log("gpu memory (total, used, free MiB): " + mem.strip())
+STATE["gpu_memory_start"] = mem.strip().splitlines()
 
 r = run(
     [
@@ -154,6 +158,8 @@ ENV["VK_DRIVER_FILES"] = icds[0]
 ENV["VK_ICD_FILENAMES"] = icds[0]
 ENV["RUST_LOG"] = "info"
 ENV["WGPU_BACKEND"] = "vulkan"
+# Name every allocation so a pre-step OOM reports the buffer the T4 refused.
+ENV["FERRISRES_ALLOC_TRACE"] = "1"
 
 if subprocess.run(["bash", "-lc", "command -v cargo"]).returncode != 0:
     r = run(
@@ -322,7 +328,7 @@ if not train_path.exists():
 
 # --- bounded training at 4096 ---------------------------------------------
 
-cmd = [
+BASE_CMD = [
     str(BIN), "train",
     "--data", str(train_path),
     "--data-format", "tokens",
@@ -352,15 +358,6 @@ cmd = [
     "--mtp-loss-weight", MTP_WEIGHT,
     "--rirope-block-size", RIROPE_BLOCK,
 ]
-STATE["train_command"] = cmd
-log("TRAIN " + " ".join(cmd))
-
-losses, timings = [], []
-limits = None
-peak = {"rss_kb": 0, "gpu_mib": 0}
-proc_ref = [None]
-stop = threading.Event()
-started = time.time()
 
 
 def read_peak_rss_kb(pid):
@@ -386,94 +383,143 @@ def read_gpu_mib():
         return 0
 
 
-def sampler():
-    while not stop.is_set():
-        proc = proc_ref[0]
-        if proc is not None:
-            peak["rss_kb"] = max(peak["rss_kb"], read_peak_rss_kb(proc.pid))
-            peak["gpu_mib"] = max(peak["gpu_mib"], read_gpu_mib())
-        stop.wait(1.0)
+def train_once(label, extra_env):
+    env = ENV.copy()
+    env.update(extra_env)
+    cmd = list(BASE_CMD)
+    if "--output" in cmd:
+        cmd[cmd.index("--output") + 1] = f"/tmp/frs-oom-4096-{label}.ckpt"
+    log(f"TRAIN[{label}] " + " ".join(cmd))
+    losses, timings = [], []
+    limits = None
+    peak = {"rss_kb": 0, "gpu_mib": 0}
+    proc_ref = [None]
+    stop = threading.Event()
+    started = time.time()
+
+    def sampler():
+        while not stop.is_set():
+            proc = proc_ref[0]
+            if proc is not None:
+                peak["rss_kb"] = max(peak["rss_kb"], read_peak_rss_kb(proc.pid))
+                peak["gpu_mib"] = max(peak["gpu_mib"], read_gpu_mib())
+            stop.wait(1.0)
+
+    sampler_thread = threading.Thread(target=sampler, daemon=True)
+    sampler_thread.start()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env
+    )
+    proc_ref[0] = proc
+    log_path = LOG_DIR / f"train-{label}.log"
+    allocs = 0
+    alloc_bytes = 0
+    tail = []
+    with log_path.open("w") as lf:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = clean(raw.rstrip("\n"))
+            lf.write(line + "\n")
+            lf.flush()
+            print(line, flush=True)
+            tail.append(line)
+            tail = tail[-200:]
+            lm = LOSS_RE.search(line)
+            if lm:
+                losses.append({"step": int(lm.group(1)), "total": int(lm.group(2)),
+                               "loss": float(lm.group(3))})
+            tm = TIMING_RE.search(line)
+            if tm:
+                timings.append({k: float(v) for k, v in zip(FIELDS, tm.groups())})
+            lm2 = LIMITS_RE.search(line)
+            if lm2:
+                limits = {
+                    "adapter_max_buffer": int(lm2.group(1)),
+                    "adapter_max_binding": int(lm2.group(2)),
+                    "device_max_buffer": int(lm2.group(3)),
+                    "device_max_binding": int(lm2.group(4)),
+                }
+            am = ALLOC_RE.search(line)
+            if am:
+                allocs += 1
+                alloc_bytes += int(am.group(1))
+    try:
+        proc.wait(timeout=900)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=60)
+    stop.set()
+    sampler_thread.join(timeout=10)
+    train_seconds = time.time() - started
+    log(f"TRAIN[{label}] rc={proc.returncode} in {train_seconds:.0f}s, "
+        f"{len(losses)} loss lines, peak GPU {peak['gpu_mib']} MiB")
+
+    median_total = statistics.median(s["total"] for s in timings) if timings else None
+    tokens_per_s = (
+        (BATCH_SIZE * SEQ_LEN) / (median_total / 1000.0) if median_total else None
+    )
+    summary = {
+        "label": label,
+        "env": extra_env,
+        "command": cmd,
+        "returncode": proc.returncode,
+        "device_limits": limits,
+        "logits_bytes": SEQ_LEN * VOCAB * 4,
+        "steps_logged": len(timings),
+        "steps_with_loss": len(losses),
+        "losses": losses,
+        "loss_first": losses[0] if losses else None,
+        "loss_last": losses[-1] if losses else None,
+        "median_step_ms": round(median_total, 3) if median_total else None,
+        "tokens_per_s": round(tokens_per_s, 2) if tokens_per_s else None,
+        "train_seconds": round(train_seconds, 1),
+        "peak_rss_mib": round(peak["rss_kb"] / 1024.0, 1) if peak["rss_kb"] else None,
+        "peak_gpu_mib": peak["gpu_mib"] or None,
+        "allocations_logged": allocs,
+        "allocated_bytes_logged": alloc_bytes,
+        "last_lines": tail[-60:],
+        "log": str(log_path),
+        "succeeded": proc.returncode == 0 and bool(losses),
+    }
+    STATE.setdefault("attempts", []).append(
+        {k: v for k, v in summary.items() if k != "last_lines"}
+    )
+    write_state()
+    return summary
 
 
-sampler_thread = threading.Thread(target=sampler, daemon=True)
-sampler_thread.start()
-proc = subprocess.Popen(
-    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=ENV
-)
-proc_ref[0] = proc
-log_path = LOG_DIR / "train.log"
-oom_lines = []
-with log_path.open("w") as lf:
-    assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = clean(raw.rstrip("\n"))
-        lf.write(line + "\n")
-        lf.flush()
-        print(line, flush=True)
-        lm = LOSS_RE.search(line)
-        if lm:
-            losses.append({"step": int(lm.group(1)), "total": int(lm.group(2)),
-                           "loss": float(lm.group(3))})
-        tm = TIMING_RE.search(line)
-        if tm:
-            timings.append({k: float(v) for k, v in zip(FIELDS, tm.groups())})
-        lm2 = LIMITS_RE.search(line)
-        if lm2:
-            limits = {
-                "adapter_max_buffer": int(lm2.group(1)),
-                "adapter_max_binding": int(lm2.group(2)),
-                "device_max_buffer": int(lm2.group(3)),
-                "device_max_binding": int(lm2.group(4)),
-            }
-        if re.search(r"out of memory|OOM|max_buffer_size|max_storage_buffer_binding", line, re.I):
-            oom_lines.append(line)
-try:
-    proc.wait(timeout=900)
-except subprocess.TimeoutExpired:
-    proc.kill()
-    proc.wait(timeout=60)
-stop.set()
-sampler_thread.join(timeout=10)
-train_seconds = time.time() - started
-log(f"train rc={proc.returncode} in {train_seconds:.0f}s")
+def print_failure(label):
+    log_path = LOG_DIR / f"train-{label}.log"
+    text = log_path.read_text(errors="replace") if log_path.exists() else ""
+    print(text[-8000:], flush=True)
 
-steady = timings  # only 3-5 steps; median of all
-median_total = statistics.median(s["total"] for s in steady) if steady else None
-tokens_per_s = (
-    (BATCH_SIZE * SEQ_LEN) / (median_total / 1000.0) if median_total else None
-)
-summary = {
-    "returncode": proc.returncode,
-    "device_limits": limits,
-    "logits_bytes": SEQ_LEN * VOCAB * 4,
-    "required_bytes": SEQ_LEN * VOCAB * 4,
-    "steps_logged": len(timings),
-    "steps_with_loss": len(losses),
-    "losses": losses,
-    "loss_first": losses[0] if losses else None,
-    "loss_last": losses[-1] if losses else None,
-    "median_step_ms": round(median_total, 3) if median_total else None,
-    "tokens_per_s": round(tokens_per_s, 2) if tokens_per_s else None,
-    "train_seconds": round(train_seconds, 1),
-    "peak_rss_mib": round(peak["rss_kb"] / 1024.0, 1) if peak["rss_kb"] else None,
-    "peak_gpu_mib": peak["gpu_mib"] or None,
-    "oom_or_limit_lines": oom_lines[-20:],
-    "log": str(log_path),
-}
-STATE["train"] = summary
-write_state()
 
-if proc.returncode != 0 or not losses:
-    fail("train", f"train rc={proc.returncode}, {len(losses)} loss lines",
-         log_path.read_text(errors="replace"))
+baseline = train_once("baseline", {})
+if not baseline["succeeded"]:
+    print_failure("baseline")
+    log("baseline OOM/failed; retrying with visit checkpointing")
+    fallback = train_once("visit-checkpoint", {"FERRISRES_CHECKPOINT_VISITS": "1"})
+    if not fallback["succeeded"]:
+        print_failure("visit-checkpoint")
+        STATE["status"] = "failed"
+        STATE["failed_stage"] = "train"
+        STATE["failure"] = "both baseline and visit-checkpoint failed at seq 4096"
+        write_state()
+        sys.exit(1)
+    chosen = fallback
+else:
+    chosen = baseline
 
 STATE["status"] = "ok"
+STATE["chosen"] = chosen["label"]
+STATE["train"] = chosen
 STATE["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 STATE["wall_clock_seconds"] = round(time.time() - T0, 1)
 write_state()
 log(
-    f"OK: {len(losses)} loss lines, loss {summary['loss_first']['loss']} -> "
-    f"{summary['loss_last']['loss']}, {summary['tokens_per_s']} tok/s, "
-    f"GPU {summary['peak_gpu_mib']} MiB, limits {limits}"
+    f"OK[{chosen['label']}]: {chosen['steps_with_loss']} loss lines, loss "
+    f"{chosen['loss_first']['loss']} -> {chosen['loss_last']['loss']}, "
+    f"{chosen['tokens_per_s']} tok/s, GPU {chosen['peak_gpu_mib']} MiB, "
+    f"limits {chosen['device_limits']}"
 )
 log("This is a bounded smoke, not the 5.5 h run; no checkpoint was exported.")
