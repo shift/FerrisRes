@@ -240,6 +240,43 @@ for flag in ("--mtp-loss-weight", "--rirope-block-size", "--precision", "--devic
     if flag not in help_text:
         fail("build", f"binary has no {flag} in `train --help`", help_text)
 
+# --- GPU gates: train parity + head-chunked attention backward -------------
+
+parity_env = {
+    **build_env,
+    **{k: ENV[k] for k in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "WGPU_BACKEND", "RUST_LOG")},
+}
+r = run(
+    ["cargo", "test", "--release", "--test", "gpu_train_parity", "--", "--ignored", "--nocapture"],
+    cwd=str(REPO),
+    env=parity_env,
+    timeout=2400,
+)
+parity_text = clean(r.stdout + r.stderr)
+(LOG_DIR / "parity.log").write_text(parity_text)
+log(f"gpu_train_parity rc={r.returncode}")
+print(parity_text[-3000:], flush=True)
+STATE["parity_rc"] = r.returncode
+if r.returncode != 0:
+    fail("parity", "gpu_train_parity failed on the T4", parity_text)
+
+r = run(
+    [
+        "cargo", "test", "--release", "--test", "gpu_train_ops",
+        "attention_backward_head_chunks", "--", "--ignored", "--nocapture",
+    ],
+    cwd=str(REPO),
+    env=parity_env,
+    timeout=1800,
+)
+chunk_text = clean(r.stdout + r.stderr)
+(LOG_DIR / "attention-chunks.log").write_text(chunk_text)
+log(f"attention head-chunk parity rc={r.returncode}")
+print(chunk_text[-3000:], flush=True)
+STATE["attention_chunk_parity_rc"] = r.returncode
+if r.returncode != 0:
+    fail("parity", "head-chunked attention backward differs from full dispatch", chunk_text)
+
 # --- adapter --------------------------------------------------------------
 
 probe = run([str(BIN), "devices", "--json"], env=ENV)

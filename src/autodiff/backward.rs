@@ -317,6 +317,11 @@ pub struct BackwardPass {
     loss_grad_layout: wgpu::BindGroupLayout,
     loss_stats_pipeline: wgpu::ComputePipeline,
     loss_stats_layout: wgpu::BindGroupLayout,
+    /// Reused `[head_chunk, seq, seq]` scratch for the attention backward.
+    /// Allocated once and grown, not per layer: at seq 4096 a full
+    /// `[heads, seq, seq]` block is 1 GiB, and 16 layer applications would
+    /// otherwise keep 16 pairs alive until the encoder is submitted.
+    attention_scratch: std::sync::Mutex<Option<(GpuBuffer, GpuBuffer, usize)>>,
     /// Transformer ops (RoPE, attention, SwiGLU, GQA, norms) added for the GPU
     /// training loop. Constructing them here keeps one set of pipelines per
     /// model, and the graph arms below just dispatch.
@@ -641,6 +646,7 @@ impl BackwardPass {
             loss_grad_layout,
             loss_stats_pipeline,
             loss_stats_layout,
+            attention_scratch: std::sync::Mutex::new(None),
             ops,
         }
     }
@@ -1785,15 +1791,44 @@ impl BackwardPass {
 
                 // Softmax probabilities and d(score) for the generic attention
                 // backward. Both are per-call scratch; only the attention op
-                // needs them and they do not belong in the tape.
-                let scratch_bytes = (*heads as usize)
-                    * (*seq as usize)
-                    * (*seq as usize)
-                    * std::mem::size_of::<f32>();
-                let probs =
-                    GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_probs"))?;
-                let ds =
-                    GpuBuffer::zeros(&self.device, &self.queue, scratch_bytes, Some("attn_ds"))?;
+                // needs them and they do not belong in the tape. They are
+                // chunked over heads and reused across layer applications: a
+                // full [heads, seq, seq] block is 1 GiB at seq 4096, and the
+                // backward encoder is submitted only at the end, so a fresh
+                // pair per layer kept 16 pairs (32 GiB) alive on the device.
+                const ATTENTION_SCRATCH_CAP: usize = 64 * 1024 * 1024;
+                let per_head = (*seq as usize) * (*seq as usize) * std::mem::size_of::<f32>();
+                let head_chunk =
+                    ((ATTENTION_SCRATCH_CAP / per_head.max(1)).max(1)).min(*heads as usize) as u32;
+                let scratch_bytes = head_chunk as usize * per_head;
+                let (probs, ds) = {
+                    let mut slot = self
+                        .attention_scratch
+                        .lock()
+                        .expect("attention scratch mutex");
+                    let grow = slot
+                        .as_ref()
+                        .map_or(true, |(_, _, allocated)| *allocated < scratch_bytes);
+                    if grow {
+                        *slot = Some((
+                            GpuBuffer::zeros(
+                                &self.device,
+                                &self.queue,
+                                scratch_bytes,
+                                Some("attn_probs"),
+                            )?,
+                            GpuBuffer::zeros(
+                                &self.device,
+                                &self.queue,
+                                scratch_bytes,
+                                Some("attn_ds"),
+                            )?,
+                            scratch_bytes,
+                        ));
+                    }
+                    let (probs, ds, _) = slot.as_ref().expect("attention scratch");
+                    (probs.clone(), ds.clone())
+                };
 
                 self.ops.attention_backward_block(
                     encoder,
@@ -1811,6 +1846,7 @@ impl BackwardPass {
                     *head_dim,
                     *scale,
                     *block_size,
+                    head_chunk,
                 )?;
             }
 

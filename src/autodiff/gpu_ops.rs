@@ -802,7 +802,7 @@ fn main(
 // matrix: same tile structure as the forward kernel, and it still writes the
 // probabilities and d(score) the dk/dv kernel transposes over.
 const ATTENTION_BWD_A: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -817,12 +817,13 @@ var<workgroup> red: array<f32, 64>;
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let t = wid.x;
-    let h = wid.y;
+    let hl = wid.y;
+    let h = hl + p.head_offset;
     let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
     let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
-    let row = (h * p.seq + t) * p.seq;
+    let row = (hl * p.seq + t) * p.seq;
 
     var k0 = 0u;
     if (p.block_size > 0u) { k0 = (t / p.block_size) * p.block_size; }
@@ -945,7 +946,7 @@ fn allowed(s: u32, t: u32) -> bool {
 //  * the final dq read waits on a workgroup barrier, not a storage barrier: the
 //    `ds` row is written and consumed by this same workgroup.
 const ATTENTION_BWD_A_SUBGROUP: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -996,12 +997,13 @@ fn main(
     @builtin(num_subgroups) n_sg: u32,
 ) {
     let t = wid.x;
-    let h = wid.y;
+    let hl = wid.y;
+    let h = hl + p.head_offset;
     let lane = lid.x;
     if (t >= p.seq || h >= p.heads) { return; }
     let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
-    let row = (h * p.seq + t) * p.seq;
+    let row = (hl * p.seq + t) * p.seq;
 
     // Q and dout are constant for the whole workgroup; stage them once so the
     // per-tile loops read shared memory instead of the full rows from global.
@@ -1089,7 +1091,7 @@ fn main(
 "#;
 
 const ATTENTION_BWD_B: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
 @group(0) @binding(2) var<storage, read> probs: array<f32>;
@@ -1100,7 +1102,8 @@ struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let s = wid.x;
-    let h = wid.y;
+    let hl = wid.y;
+    let h = hl + p.head_offset;
     let lane = lid.x;
     if (s >= p.seq || h >= p.heads) { return; }
     let base = (s * p.heads + h) * p.head_dim;
@@ -1114,7 +1117,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         var dv_acc = 0.0;
         for (var t = s; t < t_end; t = t + 1u) {
             let tb = (t * p.heads + h) * p.head_dim;
-            let row = (h * p.seq + t) * p.seq;
+            let row = (hl * p.seq + t) * p.seq;
             dk_acc = dk_acc + ds[row + s] * p.scale * q[tb + d];
             dv_acc = dv_acc + probs[row + s] * dout[tb + d];
         }
@@ -2162,7 +2165,7 @@ impl TrainOps {
                 "attention head_dim {head_dim} exceeds the 256 accumulator slots"
             )));
         }
-        let p = params_attn(seq, heads, head_dim, scale, block_size);
+        let p = params_attn(seq, heads, head_dim, scale, block_size, 0);
         let elements = seq * heads * head_dim;
         self.dispatch(
             &self.attention_fwd,
@@ -2200,12 +2203,18 @@ impl TrainOps {
         scale: f32,
     ) -> Result<()> {
         self.attention_backward_block(
-            enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale, 0,
+            enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale, 0, heads,
         )
     }
 
-    /// Attention backward with the optional block-local mask (see
-    /// [`TrainOps::attention_forward_block`]).
+    /// Backward for one attention block, split over `head_chunk` heads.
+    ///
+    /// `probs`/`ds` are caller-owned scratch sized for `head_chunk` heads, not
+    /// all `heads`: at seq 4096 a full `[heads, seq, seq]` block is 1 GiB each,
+    /// and materialising both per layer application exhausted a 16 GB T4. A
+    /// chunk writes only its own local rows, and every `(t, h)` row is
+    /// independent in A and every `(s, h)` output in B, so the result is
+    /// identical to one full-head dispatch.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_backward_block(
         &self,
@@ -2224,30 +2233,38 @@ impl TrainOps {
         head_dim: u32,
         scale: f32,
         block_size: u32,
+        head_chunk: u32,
     ) -> Result<()> {
         if head_dim == 0 {
             return Err(crate::error::FerrisResError::Device(
                 "attention head_dim must be non-zero".into(),
             ));
         }
-        let p = params_attn(seq, heads, head_dim, scale, block_size);
-        let elements = seq * heads * head_dim;
-        self.dispatch(
-            &self.attention_bwd_a,
-            enc,
-            &[dout, q, k, v, dq, probs, ds],
-            &p,
-            elements,
-            (seq, heads, 1),
-        )?;
-        self.dispatch(
-            &self.attention_bwd_b,
-            enc,
-            &[q, dout, probs, ds, dk, dv],
-            &p,
-            elements,
-            (seq, heads, 1),
-        )
+        let chunk = head_chunk.max(1);
+        let mut head_offset = 0;
+        while head_offset < heads {
+            let this_chunk = chunk.min(heads - head_offset);
+            let p = params_attn(seq, heads, head_dim, scale, block_size, head_offset);
+            let elements = seq * this_chunk * head_dim;
+            self.dispatch(
+                &self.attention_bwd_a,
+                enc,
+                &[dout, q, k, v, dq, probs, ds],
+                &p,
+                elements,
+                (seq, this_chunk, 1),
+            )?;
+            self.dispatch(
+                &self.attention_bwd_b,
+                enc,
+                &[q, dout, probs, ds, dk, dv],
+                &p,
+                elements,
+                (seq, this_chunk, 1),
+            )?;
+            head_offset += this_chunk;
+        }
+        Ok(())
     }
 
     pub fn embedding_forward(
@@ -2652,14 +2669,21 @@ fn params_gqa(seq: u32, heads: u32, kv_heads: u32, head_dim: u32, grid_x: u32) -
     .concat()
 }
 
-fn params_attn(seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32) -> Vec<u8> {
+fn params_attn(
+    seq: u32,
+    heads: u32,
+    head_dim: u32,
+    scale: f32,
+    block_size: u32,
+    head_offset: u32,
+) -> Vec<u8> {
     [
         seq.to_le_bytes(),
         heads.to_le_bytes(),
         head_dim.to_le_bytes(),
         scale.to_bits().to_le_bytes(),
         block_size.to_le_bytes(),
-        0u32.to_le_bytes(),
+        head_offset.to_le_bytes(),
         0u32.to_le_bytes(),
         0u32.to_le_bytes(),
     ]
