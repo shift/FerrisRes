@@ -2205,7 +2205,7 @@ fn dot_q6_k_dispatch(raw: &[u8], x: &[f32], cols: usize) -> f32 {
 fn q8_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FERRISRES_Q8").is_some())
+    *ON.get_or_init(|| env_flag("FERRISRES_Q8", false))
 }
 
 /// Multi-row prefill GEMV is on by default; `FERRISRES_MULTIROW=0` restores
@@ -2213,11 +2213,20 @@ fn q8_enabled() -> bool {
 fn multirow_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FERRISRES_MULTIROW")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    })
+    *ON.get_or_init(|| env_flag("FERRISRES_MULTIROW", true))
+}
+
+/// Parse a boolean environment flag. A set variable is not automatically
+/// true: `FERRISRES_Q8=0` must disable the path, otherwise an A/B run that
+/// passes `0` silently measures the feature it meant to turn off.
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | ""
+        ),
+        Err(_) => default,
+    }
 }
 
 /// Do the CPU support AVX2 + FMA? Cached per process.
