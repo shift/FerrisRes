@@ -40,8 +40,14 @@ problem; all four had to be fixed before a step of real training could run.
 |---|---|---|---|
 | a | `step_accumulated` used the last window's raw gradient | reading the loop after a CPU reference fell and the GPU rose | fixed `c5cd360` |
 | b | 32k vocabulary exceeded 65,535 dispatch groups (98,304) | the first real session panicking in `gpu_train_backward` | fixed `fa74d2f`, verified on lavapipe |
-| c | GPU diverges at `3e-3` where the CPU converges; falls at `1e-4` | LR sweep, same data and seed | **open** — effective step larger than the CPU's |
-| d | 768 wide at 256 tokens loses the iGPU device | seq bisect: 160 runs, 192 dies, superlinear | **open** — untiled attention past the watchdog |
+| c | GPU diverges at `3e-3` where the CPU converges; falls at `1e-4` | LR sweep, same data and seed | **open** — not reproduced at `3e-3` in the 2026-12-10 record; parameter drift isolated to Adam's `±lr` on gradients below the f32 floor |
+| d | 768 wide at 256 tokens loses the iGPU device | seq bisect: 160 runs, 192 dies, superlinear | **open** — a lavapipe 768×256 forward did not reproduce it; no iGPU watchdog test yet |
+
+The configurations, the measured loss/parameter tables, the batch/2D-fold checks
+and the bf16 embedding-gather question for (c) and (d) are in
+[`research/gpu-divergence-2026-12-10.md`](research/gpu-divergence-2026-12-10.md).
+Both rows stay open: a software Vulkan device has no watchdog, and the near-zero
+gradient signs have no f64 oracle.
 
 Two consequences worth keeping:
 
