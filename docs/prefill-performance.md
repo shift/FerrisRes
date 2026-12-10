@@ -161,3 +161,30 @@ tiled-vs-cpu=1.490e-7  untiled-vs-cpu=1.192e-7  tiled-vs-untiled=1.490e-7
 Performance is **not** measured: lavapipe is a software device and the real
 target is the T4 or an Intel iGPU. This kernel is the GPU inference path, not
 the Qwen4 CPU path, so it does not change the Qwen4 numbers above.
+
+## Tested and rejected: multi-row Q8 activations (2026-12-10)
+
+The deferred idea was a multi-row integer kernel: quantise the token batch to
+Q8 once, then share the packed grid/sign decode across tokens. It is
+implemented and bit-identical to the single-row Q8 kernel, but it is slower
+than the f32 multi-row path on this host.
+
+Same tensor and harness as the tiling table, release, 4 cores:
+
+| tokens | f32 multi-row | Q8 multi-row | f32 / Q8 |
+|---:|---:|---:|---:|
+| 4 | 12.07 GMAC/s | 11.00 GMAC/s | 1.10× |
+| 8 | 18.53 GMAC/s | 12.20 GMAC/s | 1.52× |
+| 16 | 18.82 GMAC/s | 12.41 GMAC/s | 1.52× |
+| 32 | 14.31 GMAC/s | 10.99 GMAC/s | 1.30× |
+| 64 | 16.94 GMAC/s | 10.27 GMAC/s | 1.65× |
+
+The f32 multi-row kernel already removes the per-token decode, so the extra
+gain the integer path offered is gone; Q8 then pays its activation
+quantisation and narrower integer window. This matches the earlier single-row
+finding that Q8 tied f32 under the 35 W package limit. It also carries the
+existing top-1 shift risk (the single-row Q8 path moved one reference token).
+
+Decision: do **not** enable the Q8 path by default, and do not merge the
+multi-row variant. `FERRISRES_Q8=1` remains the single-row experiment. If a
+future host shows a clear win, the measurement above is the baseline to beat.
