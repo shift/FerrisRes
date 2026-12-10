@@ -203,7 +203,7 @@ fn tiling_mode() -> TilingMode {
 
 /// Shape rule for `TilingMode::Auto`, derived from the 2026-12-10 gw trace.
 ///
-/// Three conditions, all measured:
+/// Conditions, all measured:
 ///
 /// 1. **Only types with a shared-decode multi-row kernel.** IQ2_XXS and the
 ///    K-quants decode each packed block once for the token batch. For every
@@ -212,11 +212,13 @@ fn tiling_mode() -> TilingMode {
 ///    row-major transpose and a worse parallel split for no decode reuse. On gw
 ///    at 126 tokens that path was 1.1–2.0× slower than token-outer, and at 5
 ///    tokens 1.2–1.9× slower.
-/// 2. **At least six tokens in the batch.** A 5-token prefill is faster on the
-///    token-outer path end to end: the 35 W package loses more in the phases
-///    after the row-outer burst than the kernel gains (5-token A/B: token-outer
-///    1.67 s vs tiled 1.91 s, mostly MoE). From 56 tokens the row-outer tiles
-///    win, so `m >= 6` separates the two regimes.
+/// 2. **Large matrices need a batch of six.** A 5-token prefill is faster on
+///    the token-outer path end to end: the 35 W package loses more in the
+///    phases after a row-outer burst over the dense matrices than the kernel
+///    gains (5-token A/B: token-outer 1.67 s vs tiled 1.91 s, mostly MoE). From
+///    56 tokens the tiles win, so large matrices require `m >= 6`. Small
+///    expert/shared-expert slices (≤ 1 Mi weights) are exempt: they are a tiny
+///    fraction of the burst and still gain from the shared decode at m=2–5.
 /// 3. **Enough outputs per row pass.** With `rows * min(m, 8)` below 1024 the
 ///    rayon split and transpose dominate; Q6K 64×2048 at 126 tokens (8-token
 ///    tiles) measured 1.31× slower than token-outer, and m=5 at 5 tokens
@@ -229,7 +231,12 @@ fn should_tile(ty: GgmlType, rows: usize, cols: usize, m: usize) -> bool {
         ty,
         GgmlType::IQ2xxxs | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
     );
-    if !shared_decode || m < 6 {
+    if !shared_decode || m < 2 {
+        return false;
+    }
+    // Expert and shared-expert slices are 512×2048 / 2048×512 (1 Mi weights).
+    let small_matrix = rows.saturating_mul(cols) <= (1 << 20);
+    if m < 6 && !small_matrix {
         return false;
     }
     #[cfg(target_arch = "x86_64")]
@@ -3620,9 +3627,11 @@ mod tests {
         assert!(!should_tile(GgmlType::Bf16, 512, 2048, 8));
         assert!(!should_tile(GgmlType::Q6K, 64, 2048, 8));
         assert!(!should_tile(GgmlType::Q6K, 64, 2048, 126));
-        // A 5-token batch stays token-outer end to end.
-        assert!(!should_tile(GgmlType::Q6K, 512, 2048, 5));
+        // A 5-token batch keeps the large matrices on token-outer; small
+        // expert slices may still tile.
         assert!(!should_tile(GgmlType::IQ2xxxs, 8192, 2048, 5));
+        assert!(should_tile(GgmlType::Q6K, 512, 2048, 5));
+        assert!(should_tile(GgmlType::Q6K, 2048, 512, 3));
         // Q8_0 has a kernel but measured no gain.
         assert!(!should_tile(GgmlType::Q8_0, 8192, 256, 8));
         // Winning shapes: shared decode, enough outputs per pass, m >= 6.
