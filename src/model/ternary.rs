@@ -491,18 +491,32 @@ pub fn ternary_matmul_parallel(
         return output;
     }
 
-    // Multi-token — parallelize across seq positions
-    let mut output = vec![0.0f32; seq * out_rows];
-    output
-        .par_chunks_mut(out_rows)
+    // Multi-token: walk output rows outermost so every weight row is read once
+    // for the whole batch. The previous token-outer schedule re-read the matrix
+    // once per token; a prefill-sized matrix (tens of MB) does not fit in cache,
+    // so that was one DRAM pass per token. Activation rows are now read once per
+    // weight row instead, but the activation matrix is small enough to stay in
+    // L2/L3 across the row loop. The arithmetic order per token is unchanged, so
+    // the result is bit-identical to the sequential kernel.
+    let mut row_major = vec![0.0f32; out_rows * seq];
+    row_major
+        .par_chunks_mut(seq)
         .enumerate()
-        .for_each(|(s, out_slice)| {
-            let input_row = &input[s * in_cols..(s + 1) * in_cols];
-            for r in 0..out_rows {
-                let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
-                out_slice[r] = scale * ternary_row_dot(weight_row, input_row);
+        .for_each(|(r, dst)| {
+            let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
+            for (s, d) in dst.iter_mut().enumerate() {
+                let input_row = &input[s * in_cols..(s + 1) * in_cols];
+                *d = scale * ternary_row_dot(weight_row, input_row);
             }
         });
+
+    // Callers expect token-major `[seq, out_rows]`; transpose once at the end.
+    let mut output = vec![0.0f32; seq * out_rows];
+    for s in 0..seq {
+        for r in 0..out_rows {
+            output[s * out_rows + r] = row_major[r * seq + s];
+        }
+    }
     output
 }
 
@@ -1351,6 +1365,45 @@ mod tests {
         assert!((output[1] - (-1.0)).abs() < 1e-6);
         assert!((output[2] - (-1.0)).abs() < 1e-6);
         assert!((output[3] - (-1.0)).abs() < 1e-6);
+    }
+
+    /// The row-outer prefill schedule must be bit-identical to the previous
+    /// token-outer schedule, including odd widths that miss every vector width.
+    #[test]
+    fn test_ternary_matmul_parallel_matches_token_outer() {
+        let out_rows = 37;
+        let in_cols = 23;
+        let seq = 5;
+        let ternary: Vec<i8> = (0..out_rows * in_cols)
+            .map(|i| ((i * 7 + 3) % 3) as i8 - 1)
+            .collect();
+        let input: Vec<f32> = (0..seq * in_cols)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let scale = 0.37f32;
+
+        // The previous schedule: one full weight scan per token.
+        let mut token_outer = vec![0.0f32; seq * out_rows];
+        for s in 0..seq {
+            for r in 0..out_rows {
+                let weight_row = &ternary[r * in_cols..(r + 1) * in_cols];
+                let input_row = &input[s * in_cols..(s + 1) * in_cols];
+                token_outer[s * out_rows + r] = scale * ternary_row_dot(weight_row, input_row);
+            }
+        }
+        let parallel = ternary_matmul_parallel(&ternary, scale, &input, out_rows, in_cols, seq);
+
+        assert_eq!(token_outer.len(), parallel.len());
+        for (i, (a, b)) in token_outer.iter().zip(parallel.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "index {}: token-outer {} row-outer {}",
+                i,
+                a,
+                b
+            );
+        }
     }
 
     #[test]

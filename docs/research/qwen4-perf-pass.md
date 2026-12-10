@@ -151,3 +151,33 @@ Profile at 81 tokens (before -> after): SSM 14.9 s -> 9.0 s, MoE 14.3 s ->
   multi-row q8 kernel could on a less constrained CPU.
 - **Power/thermal.** The i5-8400T throttles varies 0.8-3.2 GHz between runs;
   benchmark comparisons need long cooldowns or a fixed governor.
+
+## DeltaNet state update: fused passes, split reductions (2026-12-10)
+
+The per-token state update in `qwen4_ssm::forward` was four separate passes over
+each `d_state`-long state row (decay store, prediction dot, update store,
+read-out dot), each with a serial dependent-add chain. `delta_net_head` fuses
+the four passes into two and splits each reduction into four independent
+accumulators; only the floating-point association order changes, not the
+formula.
+
+Synthetic profile (`ssm_recurrence_profile`, ignored) with the real Qwen4
+shapes (`d_state` 128, 32 value heads) and `n_embd` 32 so the projections are
+negligible. Same binary times the kernel and a transcription of the old serial
+loop on identical inputs, release, this host, 5 runs:
+
+| | ms/token | notes |
+|---|---:|---|
+| serial loop | 1.578–1.589 | pre-change inner loop |
+| `delta_net_head` | 1.257–1.276 | **1.24–1.26×** |
+| full `forward` (synthetic) | 1.990–2.032 | was ~2.35 before; rest is projection/conv/norm |
+
+The gain is bounded by the state traffic: 32 heads × 128² f32 is 2 MiB per
+(layer, token) touched twice, so the loop is near single-thread bandwidth once
+the redundant passes are gone. Numerical check:
+`delta_net_head_matches_serial_reference` (d = 2/6/128, state and output within
+1e-5 relative) plus the existing golden-reference and prefill-equals-sequential
+tests.
+
+Full suite: `cargo test --lib` — **2075 passed, 0 failed, 9 ignored**. The
+end-to-end prefill share was **not** re-measured: this host has no Qwen4 GGUF.
