@@ -935,9 +935,7 @@ fn diagnostic_768_wide_divergence_against_cpu_oracle() {
         let mut update_worst_rel_name = String::new();
         let mut largest_cpu_update = 0.0f32;
         let mut largest_gpu_update = 0.0f32;
-        for ((name, want), (gname, gpre)) in
-            cpu.tensors().iter().zip(pre_gpu.iter())
-        {
+        for ((name, want), (gname, gpre)) in cpu.tensors().iter().zip(pre_gpu.iter()) {
             assert_eq!(name, gname);
             let got = gpu.read_param(name).expect("read param after step");
             let abs = max_abs(&got, want);
@@ -1007,9 +1005,7 @@ fn diagnostic_768_wide_divergence_against_cpu_oracle() {
         Some((step, cpu_loss, gpu_loss)) => eprintln!(
             "DIAG RESULT: first loss divergence at step {step}: cpu={cpu_loss:.6} gpu={gpu_loss:.6}"
         ),
-        None => eprintln!(
-            "DIAG RESULT: no loss divergence > 1e-2 over {steps} steps at lr={lr}"
-        ),
+        None => eprintln!("DIAG RESULT: no loss divergence > 1e-2 over {steps} steps at lr={lr}"),
     }
 }
 
@@ -1183,10 +1179,7 @@ fn diagnostic_768_step1_tensor_misalignment() {
             .find(|(n, _, _)| n == &name)
             .map(|(_, o, l)| (*o, *l))
             .expect("offset");
-        let (gm, gv) = gpu
-            .adam
-            .read_state(&name, len)
-            .expect("read adam state");
+        let (gm, gv) = gpu.adam.read_state(&name, len).expect("read adam state");
         let g = &grad_map[&name];
         eprintln!(
             "PARAM {name} n={} max_abs={worst:.3e} idx={worst_i} over1e-4={over} \
@@ -1666,8 +1659,8 @@ fn diagnostic_768_batch_step1_sign_flip_isolation() {
     let mut cpu = F32Model::new_random(cfg, seed);
     let mut adam = Adam::new(&cpu);
     let (dev, queue) = device();
-    let mut gpu = GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu)
-        .expect("upload model");
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
 
     let mut cpu_offsets: std::collections::HashMap<String, (usize, usize)> =
         std::collections::HashMap::new();
@@ -1706,10 +1699,7 @@ fn diagnostic_768_batch_step1_sign_flip_isolation() {
         let mut flips_near_zero = 0usize;
         let mut max_flip_abs = 0.0f32;
         for i in 0..want.len() {
-            if want[i].signum() != got[i].signum()
-                && want[i].abs() > 1e-9
-                && got[i].abs() > 1e-9
-            {
+            if want[i].signum() != got[i].signum() && want[i].abs() > 1e-9 && got[i].abs() > 1e-9 {
                 flips += 1;
                 max_flip_abs = max_flip_abs.max(want[i].abs().max(got[i].abs()));
                 if want[i].abs() < 1e-4 {

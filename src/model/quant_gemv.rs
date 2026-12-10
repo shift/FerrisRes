@@ -254,7 +254,6 @@ fn should_tile(ty: GgmlType, rows: usize, cols: usize, m: usize) -> bool {
     }
 }
 
-
 #[derive(Clone)]
 enum Storage {
     Mmap(Arc<Mmap>),
@@ -3438,8 +3437,18 @@ mod tests {
         let mut rng = Rng(0x243f6a8885a308d3);
         let cases: Vec<(GgmlType, usize, usize, Vec<usize>)> = vec![
             // HC up projection (Qwen4: 8192 x 256), HC down/inject (260 x 8192).
-            (GgmlType::IQ2xxxs, 8192, 256, vec![1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 126]),
-            (GgmlType::IQ2xxxs, 260, 8192, vec![1, 2, 3, 5, 8, 16, 32, 64, 126]),
+            (
+                GgmlType::IQ2xxxs,
+                8192,
+                256,
+                vec![1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 126],
+            ),
+            (
+                GgmlType::IQ2xxxs,
+                260,
+                8192,
+                vec![1, 2, 3, 5, 8, 16, 32, 64, 126],
+            ),
             // Routed expert slice (512 x 2048 gate/up, 2048 x 512 down).
             (GgmlType::IQ2xxxs, 512, 2048, vec![1, 2, 3, 4, 5, 6, 8, 16]),
             (GgmlType::IQ2xxxs, 2048, 512, vec![1, 2, 3, 4, 5, 6, 8, 16]),
@@ -3659,9 +3668,7 @@ mod tests {
                 rng.fill(&mut blk);
                 match ty {
                     GgmlType::Q6K => blk[bs - 2..].copy_from_slice(&D_BITS),
-                    GgmlType::Q8_0 | GgmlType::IQ2xxxs => {
-                        blk[0..2].copy_from_slice(&D_BITS)
-                    }
+                    GgmlType::Q8_0 | GgmlType::IQ2xxxs => blk[0..2].copy_from_slice(&D_BITS),
                     _ => {
                         blk[0..2].copy_from_slice(&D_BITS);
                         blk[2..4].copy_from_slice(&DMIN_BITS);
