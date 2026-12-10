@@ -25,7 +25,7 @@ pub struct Stats {
     pub drop_reasons: BTreeMap<String, u64>,
     pub drop_total: u64,
     pub secret_findings: u64,
-    pub secret_files_dropped: u64,
+    pub secret_documents_dropped: u64,
 }
 
 impl Stats {
@@ -79,7 +79,7 @@ impl Stats {
             drop_reasons: manifest.drop_reasons.clone(),
             drop_total,
             secret_findings: manifest.secret_scan.findings,
-            secret_files_dropped: manifest.secret_scan.files_dropped,
+            secret_documents_dropped: manifest.secret_scan.documents_dropped,
         }
     }
 
@@ -118,8 +118,8 @@ impl Stats {
             out.push_str(")\n");
         }
         out.push_str(&format!(
-            "secret scan: {} findings, {} files dropped\n",
-            self.secret_findings, self.secret_files_dropped
+            "secret scan: {} findings, {} documents dropped\n",
+            self.secret_findings, self.secret_documents_dropped
         ));
         out
     }

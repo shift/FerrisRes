@@ -320,7 +320,7 @@ fn secret_is_dropped_and_counted() {
 
     let report = stats(&out).expect("stats");
     assert_eq!(report.drop_reasons.get("secret"), Some(&1));
-    assert_eq!(report.secret_files_dropped, 1);
+    assert_eq!(report.secret_documents_dropped, 1);
     assert!(report.secret_findings >= 1);
     assert!(report.tokens > 0, "clean document must survive");
 
