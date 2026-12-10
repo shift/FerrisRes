@@ -175,12 +175,18 @@ impl WeightExchange {
     /// One local-SGD exchange: publish, barrier, rank 0 averages, read back.
     ///
     /// The returned vector is identical on every rank, or the call fails.
+    ///
+    /// Non-zero ranks wait for the average, not for the rank weight files.
+    /// Rank 0's `average_step` already waits for every rank file before it
+    /// writes the average, so the average is the barrier's completion signal.
+    /// A rank must not keep polling rank 0's weight file: `round_and_cleanup`
+    /// removes that file as soon as rank 0 has read the average, and a rank
+    /// that is descheduled past that point would otherwise wait for a file
+    /// that can never reappear even though the round succeeded.
     pub fn round(&self, step: u64, local: &[f32]) -> Result<Vec<f32>, MultiGpuError> {
         self.publish(step, local)?;
         if self.rank == 0 {
             self.average_step(step, local.len())?;
-        } else {
-            self.wait_for_step(step)?;
         }
         self.wait_for_average(step)?;
         self.load_average(step, local.len())
@@ -636,6 +642,31 @@ mod tests {
             .filter(|name| name.contains("weights-"))
             .collect();
         assert!(leftovers.is_empty(), "weight files left: {leftovers:?}");
+    }
+
+    /// Regression: a non-zero rank that is scheduled late must complete from
+    /// the average alone. It must not require rank 0's weight file, because
+    /// rank 0's own cleanup may already have removed it after a successful
+    /// round. This is the ordering that produced
+    /// `BarrierTimeout { step: 5, missing: [0] }` on a loaded CI runner.
+    #[test]
+    fn a_nonzero_rank_does_not_need_rank_zeros_weight_file() {
+        let temp = TempDir::new("late-reader");
+        let world_size = 2;
+        let step = 5;
+        let rank0 = exchange(temp.path(), world_size, 0, Duration::from_secs(2));
+        let rank1 = exchange(temp.path(), world_size, 1, Duration::from_secs(2));
+        rank0.publish(step, &[0.0, 2.0]).unwrap();
+        rank1.publish(step, &[1.0, 2.0]).unwrap();
+        rank0.average_step(step, 2).unwrap();
+
+        // Rank 0 has read the average and removes its own weight file before
+        // rank 1 gets scheduled. The average stays until every rank is done.
+        fs::remove_file(rank0.rank_path(step, 0)).unwrap();
+
+        let average = rank1.round(step, &[1.0, 2.0]).expect("rank 1 round");
+        assert_eq!(average, vec![0.5, 2.0]);
+        assert!(!rank0.rank_path(step, 0).exists());
     }
 
     #[test]
