@@ -105,3 +105,35 @@ than the base is a regression regardless of prose.
 - Do not claim orchestration quality from loss alone; run the gate.
 - Do not put the live model catalog in the weights; provide it in the system
   prompt/tool schema so it can change without retraining.
+
+## Teacher generation (local, VPN-only, never Kaggle)
+
+A teacher on Kaggle would either run on CPU (too slow) or consume the GPU quota
+the student needs, so generation runs on the host that has the endpoint.
+
+Configured and reachable from this host (2026-12-11):
+
+| field | value |
+|---|---|
+| base URL | `https://ai.cbrp3.c-base.org/ollama/v1` |
+| model | `Qwen4-35B-A3B` (also `Gemma-4-E4B-it-MTP-GGUF` for chat) |
+| auth | none required by the endpoint; `teach.py` still needs `AGENTIC_LOOP_TEACHER_KEY` set (any non-empty value) |
+| access | **VPN/tailnet only** |
+| limits | 40 requests/minute, concurrency 2, 1024 output tokens |
+
+```bash
+cd <agentic-loop>/scripts/distill
+python3 tasks.py --out /tmp/distill/corpus.jsonl
+AGENTIC_LOOP_TEACHER_KEY=local python3 teach.py \
+  --base-url https://ai.cbrp3.c-base.org/ollama/v1 \
+  --input /tmp/distill/corpus.jsonl --out /tmp/distill/traces.jsonl \
+  --model-tools Qwen4-35B-A3B --model-chat Qwen4-35B-A3B --concurrency 2
+```
+
+Verify with the harness. `--tool-list` is enough for tool/chat/refusal traces;
+`workflow` traces need `--agentic-loop <binary>` to parse the candidate. The 64
+shipped workflows are already verified separately, so a missing binary does not
+block the run.
+
+Upload the verified, rendered text as a private dataset and attach it to the
+training kernel. The training session never needs the VPN.
