@@ -18,6 +18,7 @@ pub mod rmsnorm;
 pub mod rope;
 pub mod sgemm;
 pub mod sgemm4;
+pub mod sgemm_tuned;
 pub mod softmax;
 pub mod sparse_ternary;
 pub mod ternary_matmul;
