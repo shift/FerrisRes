@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import statistics
+import threading
 import subprocess
 import sys
 import time
@@ -30,7 +31,7 @@ REPO_URL = "https://github.com/shift/ferrisres.git"
 BRANCH = os.environ.get("FERRISRES_BRANCH", "perf/t4-f32-sgemm")
 EXPECTED_COMMIT = os.environ.get("FERRISRES_COMMIT", "6067342")
 SEQ_LEN = int(os.environ.get("SEQ_LEN", "4096"))
-STEPS = int(os.environ.get("STEPS", "6"))
+STEPS = int(os.environ.get("STEPS", "5"))
 WARMUP = int(os.environ.get("WARMUP", "1"))
 BATCH = int(os.environ.get("BATCH_SIZE", "1"))
 VOCAB = 32768
@@ -320,9 +321,33 @@ order = [("off_a", False), ("on_a", True), ("on_b", True), ("off_b", False)]
 for label, tuned in order:
     env = ENV.copy()
     env["FERRISRES_SGEMM_TUNED"] = "1" if tuned else "0"
+    # The CLI logs `step timing` at INFO; without this the arms run but leave no
+    # per-step numbers.
+    env["RUST_LOG"] = "info"
     before = clocks(f"{label}_before")
+    live = []
+    stop = threading.Event()
+
+    def sample_clocks():
+        while not stop.wait(5.0):
+            line = run(
+                [
+                    "bash",
+                    "-lc",
+                    "nvidia-smi --query-gpu=clocks.sm,clocks.mem,power.draw,"
+                    "temperature.gpu,utilization.gpu --format=csv,noheader,nounits",
+                ]
+            ).stdout.strip().splitlines()
+            if line:
+                live.append(line[0].strip())
+                log(f"during {label}: {line[0].strip()}")
+
+    sampler = threading.Thread(target=sample_clocks, daemon=True)
+    sampler.start()
     t = time.time()
     r = subprocess.run(BASE, cwd=str(REPO), env=env, capture_output=True, text=True)
+    stop.set()
+    sampler.join(timeout=10)
     text = clean(r.stdout + r.stderr)
     (LOG_DIR / f"{label}.log").write_text(text)
     after = clocks(f"{label}_after")
@@ -336,6 +361,13 @@ for label, tuned in order:
             "rc": r.returncode,
             "clocks_before": before,
             "clocks_after": after,
+            "clocks_during": live,
+            "visit_checkpointing": [
+                line for line in text.splitlines() if "visit_checkpointing" in line
+            ],
+            "selection": [
+                line for line in text.splitlines() if line.startswith("sgemm selection:")
+            ],
             "steps": steps,
         }
     )
@@ -376,6 +408,7 @@ for label, tuned in (("profile_off", False), ("profile_on", True)):
     env = ENV.copy()
     env["FERRISRES_SGEMM_TUNED"] = "1" if tuned else "0"
     env["FERRISRES_KERNEL_PROFILE"] = "1"
+    env["RUST_LOG"] = "info"
     env.update(
         {
             "FERRISRES_BENCH_STEPS": "1",

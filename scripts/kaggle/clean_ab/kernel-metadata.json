@@ -1,6 +1,6 @@
 {
-  "id": "sectionme/ferrisres-sgemm-clean-ab",
-  "title": "FerrisRes SGEMM clean A/B",
+  "id": "sectionme/ferrisres-clean-ab-t4",
+  "title": "FerrisRes clean AB T4",
   "code_file": "train_clean_ab.py",
   "language": "python",
   "kernel_type": "script",
