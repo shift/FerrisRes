@@ -39,6 +39,8 @@ explicitly marked **inferred**.
 | Hidden build dependency | `cubecl-llvm`'s build script downloads a **315 MB prebuilt LLVM 23.1.0** from `github.com/tracel-ai/tracel-llvm` into `~/.local/share/tracel/` and runs its `llvm-config`. Builds therefore need network access and a glibc host. |
 | NixOS | **fails out of the box**: the downloaded `llvm-config` is a generic glibc binary, so the build stops with `Could not start dynamically linked executable … /bin/llvm-config`. Workaround used here: `patchelf --set-interpreter` + `--set-rpath` to the nix glibc/libstdc++, after which `cargo check` completes. This is a CI/packaging cost, not a correctness problem, and it is invisible on a normal glibc image (Kaggle, Ubuntu CI). |
 | Compile result | `cargo check` clean after one fix (a missing `+ Scalar` bound on a generic upload helper). Full dependency stack (cubecl, cubecl-core, cubecl-ir, cubecl-llvm, cubecl-cuda, cubek, cubek-matmul, cubek-attention) compiles. |
+| Release build | `cargo build --release` finished in **11 m 51 s** on 4 shared cores; 166 MB binary. It is the exact command the Kaggle kernel runs, so the build path is proven, not assumed. |
+| Runtime deps | The binary needs only the driver: on a GPU-less host it dies at `cudarc` load with *"Unable to dynamically load the `cuda` shared library"*, i.e. no `libcudart`/`libnvrtc`/`nvcc` requirement at start-up. |
 
 **T4 numbers (GFLOP/s, parity, JIT cold-start) are pending one GPU run.** Both
 GPU slots on the Kaggle account were held by two RUNNING FerrisRes kernels
