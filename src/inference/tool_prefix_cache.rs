@@ -145,14 +145,16 @@ pub fn prefix_sha256_with_scope(
 /// same `<tool>{json}</tool>` shape as the `Agentic` training template.
 ///
 /// Every tool line ends with `\n`, so the text for `tools[0..i]` is always a
-/// prefix of the text for `tools[0..i + 1]`. With a system prompt the text
-/// starts with the template's `<plan>...</plan>` block.
+/// prefix of the text for `tools[0..i + 1]`. With a system block the text
+/// starts with the template's v2 `<system>...</system>` span. `system` is the
+/// span body: callers that carry an agent identity prepend it as the first
+/// line, which keeps the hash and the rendered prompt in agreement.
 pub fn render_tool_prefix(system: Option<&str>, tools: &[Value]) -> String {
     let mut out = String::new();
     if let Some(system) = system {
-        out.push_str("<plan>\n");
+        out.push_str("<system>\n");
         out.push_str(system);
-        out.push_str("</plan>\n");
+        out.push_str("</system>\n");
     }
     for tool in tools {
         out.push_str("<tool>");
@@ -1272,6 +1274,8 @@ mod tests {
             ],
             tools: Some(Value::Array(canonical.clone())),
             reasoning: None,
+            agent: None,
+            principal: None,
             source: None,
             licence: None,
             redacted: None,
@@ -1293,6 +1297,8 @@ mod tests {
             ],
             tools: Some(Value::Array(canonical_tools(&shuffled))),
             reasoning: None,
+            agent: None,
+            principal: None,
             source: None,
             licence: None,
             redacted: None,

@@ -29,14 +29,16 @@ Where it is applied:
 |---|---|
 | `ferrisres infer` plain prompt | persona prepended as the first block |
 | `ferrisres infer --template` | persona carried as the system message (Mistral places it at the start of the instruction) |
-| `ferrisres infer --tools` | persona carried in the agentic `<plan>` system block |
+| `ferrisres infer --tools` | persona carried in the agentic `<system>` block, after the agent identity line |
 | native checkpoint, GGUF/teacher, student, Qwen4 infer paths | the same rendered prompt is tokenised |
 | `ferrisres serve` `/v1/chat/completions` | persona added only when the request has no `system` message |
 | `ferrisres serve` `/v1/completions` | unchanged: a raw completion is its own prompt |
 
-Training and evaluation prompt construction is deliberately unchanged. The
-persona is an inference default, not a training-data transform, and user
-messages are never reserialised.
+Training and evaluation prompt construction applies the same persona text. The
+agentic template's v2 renderer adds the principal/agent identity lines (see
+`docs/design/principal-identity.md`), but the persona itself is still an
+inference default, not a training-data transform, and user messages are never
+reserialised.
 
 ## The honest limitation
 

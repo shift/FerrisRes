@@ -30,7 +30,7 @@ pub use checkpointing::CheckpointStore;
 pub use cpu_offload::CpuGradientBuffer;
 pub use dataset::{
     load_dataset, load_dataset_with, ChatTemplate, DataFormat, DatasetError, DatasetIter,
-    DatasetOptions, DatasetStats, Message, TrainingExample,
+    DatasetOptions, DatasetStats, Identity, IdentityParseError, Message, Role, TrainingExample,
 };
 pub use lora::{LoraConfig, LoraLayer, LoraManager};
 pub use optimizer::{

@@ -393,6 +393,17 @@ enum Commands {
         /// `--system-prompt` still applies.
         #[arg(long)]
         no_default_persona: bool,
+        /// Principal the run acts for, as `nick!roles@project`, for example
+        /// `alice!approver+admin@ferrisres`. It becomes the first line of the
+        /// user turn and supplies the project for the default agent identity.
+        /// Roles are member, approver, admin and service.
+        #[arg(long)]
+        principal: Option<String>,
+        /// The model's own identity, as `nick!roles@project`. Defaults to
+        /// `ferrisres!service@<project>` when `--principal` is given. It is the
+        /// first line of the system turn and is never emitted by the model.
+        #[arg(long)]
+        agent: Option<String>,
         #[arg(long)]
         yarn_scale: Option<f32>,
         #[arg(long)]
@@ -768,6 +779,17 @@ enum Commands {
         /// chat request only when the request has no system message.
         #[arg(long)]
         no_default_persona: bool,
+        /// Principal applied to every request, as `nick!roles@project`. It is
+        /// the first line of every user turn. Requests cannot override it in
+        /// the OpenAI adapter; a per-request principal is a native-protocol
+        /// feature and is not implemented here.
+        #[arg(long)]
+        principal: Option<String>,
+        /// The model's own identity applied to every request, as
+        /// `nick!roles@project`. Defaults to `ferrisres!service@<project>` when
+        /// `--principal` is given.
+        #[arg(long)]
+        agent: Option<String>,
         /// Permit a non-loopback bind without --api-key. Without this and
         /// without a key, startup refuses. Trusted networks only.
         #[arg(long)]
@@ -1102,6 +1124,8 @@ async fn main() -> anyhow::Result<()> {
             tools,
             system_prompt,
             no_default_persona,
+            principal,
+            agent,
             yarn_scale,
             image,
             armor,
@@ -1150,6 +1174,8 @@ async fn main() -> anyhow::Result<()> {
                 tools,
                 system_prompt,
                 no_default_persona,
+                principal,
+                agent,
                 yarn_scale,
                 image,
                 armor,
@@ -1325,6 +1351,8 @@ async fn main() -> anyhow::Result<()> {
             chat_template,
             api_key,
             no_default_persona,
+            principal,
+            agent,
             allow_insecure_bind,
             prefix_cache,
             cache_budget_bytes,
@@ -1355,6 +1383,8 @@ async fn main() -> anyhow::Result<()> {
                 chat_template,
                 api_key,
                 no_default_persona,
+                principal,
+                agent,
                 prefix_cache,
                 cache_budget_bytes,
                 kv_cache,
@@ -2343,6 +2373,8 @@ fn build_infer_prompt(
     tools: Option<&serde_json::Value>,
     system_prompt: Option<&str>,
     no_default_persona: bool,
+    agent: Option<&ferrisres::training::Identity>,
+    principal: Option<&ferrisres::training::Identity>,
 ) -> String {
     use ferrisres::inference::persona;
     use ferrisres::training::{ChatTemplate, Message, TrainingExample};
@@ -2359,6 +2391,8 @@ fn build_infer_prompt(
             messages,
             tools: Some(tools.clone()),
             reasoning: None,
+            agent: agent.cloned(),
+            principal: principal.cloned(),
             source: None,
             licence: None,
             redacted: None,
@@ -2366,9 +2400,27 @@ fn build_infer_prompt(
         return example.render(ChatTemplate::Agentic);
     }
 
+    // Plain and templated prompts have no `<system>`/`<user>` spans, so the
+    // identity is carried as the first line of the corresponding block. It is
+    // never dropped silently: a supplied identity always reaches the prompt.
+    let system_with_identity = match (agent, system) {
+        (Some(agent), Some(system)) => Some(format!("{}\n{}", agent.render(), system)),
+        (Some(agent), None) => Some(agent.render()),
+        (None, Some(system)) => Some(system.to_string()),
+        (None, None) => None,
+    };
+    let prompt_with_identity = match principal {
+        Some(principal) => format!("{}\n{}", principal.render(), prompt),
+        None => prompt.to_string(),
+    };
+
     if let Some(template_name) = template {
         if let Some(format) = ferrisres::TemplateFormat::from_name(template_name) {
-            return persona::render_templated_prompt(prompt, format, system);
+            return persona::render_templated_prompt(
+                &prompt_with_identity,
+                format,
+                system_with_identity.as_deref(),
+            );
         }
         info!(
             event = "unknown_template",
@@ -2376,7 +2428,54 @@ fn build_infer_prompt(
         );
     }
 
-    persona::render_plain_prompt(prompt, system)
+    persona::render_plain_prompt(&prompt_with_identity, system_with_identity.as_deref())
+}
+
+/// Resolve `--principal` and `--agent`.
+///
+/// A supplied `--agent` always wins. When it is absent and `--principal` names
+/// a project, the agent defaults to `ferrisres!service@<project>`. With neither
+/// flag there is no identity line, which is the v1-compatible shape; the
+/// renderer still emits `<system>`/`<user>` (see the v2 contract).
+fn resolve_identities(
+    principal: Option<&str>,
+    agent: Option<&str>,
+) -> anyhow::Result<(
+    Option<ferrisres::training::Identity>,
+    Option<ferrisres::training::Identity>,
+)> {
+    use ferrisres::training::Identity;
+
+    let principal = principal
+        .map(Identity::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--principal: {e}"))?;
+    let agent = match agent {
+        Some(raw) => Some(Identity::parse(raw).map_err(|e| anyhow::anyhow!("--agent: {e}"))?),
+        None => principal
+            .as_ref()
+            .map(|principal| Identity::default_agent(principal.project()))
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("--agent default: {e}"))?,
+    };
+    Ok((agent, principal))
+}
+
+/// Compose the `<system>` span body used by the tool-prefix cache.
+///
+/// The cache hashes and renders this body; the agentic renderer builds the
+/// same bytes from the identity and persona separately. Keep the two in one
+/// place so a prefix hit can never describe a different prompt.
+fn tool_system_body(
+    system: Option<&str>,
+    agent: Option<&ferrisres::training::Identity>,
+) -> Option<String> {
+    match (system, agent) {
+        (Some(system), Some(agent)) => Some(format!("{}\n{}", agent.render(), system)),
+        (Some(system), None) => Some(system.to_string()),
+        (None, Some(agent)) => Some(agent.render()),
+        (None, None) => None,
+    }
 }
 
 async fn cmd_infer(
@@ -2397,6 +2496,8 @@ async fn cmd_infer(
     tools: Option<String>,
     system_prompt: Option<String>,
     no_default_persona: bool,
+    principal: Option<String>,
+    agent: Option<String>,
     yarn_scale: Option<f32>,
     image: Option<String>,
     armor: bool,
@@ -2423,6 +2524,16 @@ async fn cmd_infer(
         event = "initializing_inference_pipeline",
         "Initializing inference pipeline"
     );
+
+    let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
+    if let (Some(agent), Some(principal)) = (agent.as_ref(), principal.as_ref()) {
+        info!(
+            event = "principal_identity",
+            agent = %agent.render(),
+            principal = %principal.render(),
+            "Rendering identity lines on the system and user turns"
+        );
+    }
 
     let engine_cfg = resolve_engine(engine, kv_cache)?;
 
@@ -2463,6 +2574,8 @@ async fn cmd_infer(
                 None,
                 system_prompt.as_deref(),
                 no_default_persona,
+                agent.as_ref(),
+                principal.as_ref(),
             );
             return run_qwen4_infer(
                 path,
@@ -2503,10 +2616,14 @@ async fn cmd_infer(
         };
         // The prefix cache reconstructs the canonical tool boundary from the
         // same system block the prompt was rendered with, so pass the resolved
-        // persona rather than the raw flag.
-        let tool_system = ferrisres::inference::persona::effective_system_prompt(
-            system_prompt.as_deref(),
-            !no_default_persona,
+        // persona and the agent identity line, not the raw flags. The body is
+        // exactly the `<system>` span content the renderer produces.
+        let tool_system = tool_system_body(
+            ferrisres::inference::persona::effective_system_prompt(
+                system_prompt.as_deref(),
+                !no_default_persona,
+            ),
+            agent.as_ref(),
         );
         let tools_value = canonical_tool_defs
             .as_ref()
@@ -2520,6 +2637,8 @@ async fn cmd_infer(
             tools_value.as_ref(),
             system_prompt.as_deref(),
             no_default_persona,
+            agent.as_ref(),
+            principal.as_ref(),
         );
         if let Some(defs) = canonical_tool_defs.as_ref() {
             info!(
@@ -3218,7 +3337,7 @@ async fn cmd_infer(
                 &decoder,
                 armor_layer.as_mut(),
                 prefix_session.as_mut(),
-                tool_system,
+                tool_system.as_deref(),
                 canonical_tool_defs.as_deref(),
                 &*encode_text,
             ) {
@@ -3274,7 +3393,7 @@ async fn cmd_infer(
             None,
             &stop_token_sequences,
             prefix_session.as_mut(),
-            tool_system,
+            tool_system.as_deref(),
             canonical_tool_defs.as_deref(),
             &*encode_text,
             engine_cfg.kv_cache,
@@ -3328,6 +3447,8 @@ async fn cmd_infer(
         None,
         system_prompt.as_deref(),
         no_default_persona,
+        agent.as_ref(),
+        principal.as_ref(),
     );
 
     let tok = SimpleTokenizer::new();
@@ -5530,6 +5651,8 @@ async fn cmd_serve(
     chat_template_name: String,
     api_key: Option<String>,
     no_default_persona: bool,
+    principal: Option<String>,
+    agent: Option<String>,
     prefix_cache: Option<String>,
     cache_budget_bytes: usize,
     kv_cache: Option<KvCacheKind>,
@@ -5538,8 +5661,17 @@ async fn cmd_serve(
     mtp_draft_tokens: usize,
 ) -> anyhow::Result<()> {
     let engine_cfg = resolve_engine(engine, kv_cache)?;
+    let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
+    if let (Some(agent), Some(principal)) = (agent.as_ref(), principal.as_ref()) {
+        info!(
+            event = "principal_identity",
+            agent = %agent.render(),
+            principal = %principal.render(),
+            "Applying an identity to every request"
+        );
+    }
 
     // Load real model if provided
     let loaded_model = if let Some(ref path) = model_path {
@@ -5748,6 +5880,8 @@ async fn cmd_serve(
         stop_token_sequences,
         chat_template,
         default_persona: !no_default_persona,
+        agent,
+        principal,
         prefix_cache: prefix_cache_session,
         kv_cache_kind: engine_cfg.kv_cache,
     });
@@ -5791,6 +5925,12 @@ struct FerrisResApiHandler {
     /// Add the default British English persona when a chat request carries no
     /// system message.
     default_persona: bool,
+    /// The model's own identity applied to every rendered request.
+    agent: Option<ferrisres::training::Identity>,
+    /// The principal applied to every rendered user turn. A per-request
+    /// principal is a native-protocol feature, not part of this OpenAI
+    /// adapter, so this is fixed at startup.
+    principal: Option<ferrisres::training::Identity>,
     /// Opt-in GGUF teacher prefix KV cache. The server already serialises
     /// generation behind this handler's mutex, so the session lives here.
     prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
@@ -5900,10 +6040,12 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         &mut self,
         req: &ferrisres::server::ChatCompletionRequest,
     ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
-        let prompt = ferrisres::server::render_chat_request_with_persona(
+        let prompt = ferrisres::server::render_chat_request_with_identity(
             req,
             self.chat_template,
             self.default_persona,
+            self.agent.as_ref(),
+            self.principal.as_ref(),
         );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
@@ -5960,10 +6102,12 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
     ) -> Result<(), ferrisres::server::ApiError> {
         use ferrisres::server::StreamEvent;
 
-        let prompt = ferrisres::server::render_chat_request_with_persona(
+        let prompt = ferrisres::server::render_chat_request_with_identity(
             req,
             self.chat_template,
             self.default_persona,
+            self.agent.as_ref(),
+            self.principal.as_ref(),
         );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
@@ -7701,14 +7845,14 @@ mod cli_tests {
 
     #[test]
     fn infer_plain_prompt_gets_the_default_persona_once() {
-        let prompt = build_infer_prompt("Hello.", None, None, None, false);
+        let prompt = build_infer_prompt("Hello.", None, None, None, false, None, None);
         assert_persona_once(&prompt);
         assert!(prompt.contains("Hello."));
     }
 
     #[test]
     fn infer_template_prompt_gets_the_default_persona_once() {
-        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, None, false);
+        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, None, false, None, None);
         assert_persona_once(&prompt);
         assert!(prompt.contains("Hello."));
     }
@@ -7719,14 +7863,22 @@ mod cli_tests {
             "type": "function",
             "function": {"name": "math_eval", "parameters": {"type": "object"}}
         }]);
-        let prompt = build_infer_prompt("Hello.", None, Some(&tools), None, false);
+        let prompt = build_infer_prompt("Hello.", None, Some(&tools), None, false, None, None);
         assert_persona_once(&prompt);
         assert!(prompt.contains("math_eval"), "{prompt}");
     }
 
     #[test]
     fn infer_explicit_system_prompt_replaces_the_default_persona() {
-        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, Some("Be terse."), false);
+        let prompt = build_infer_prompt(
+            "Hello.",
+            Some("chatml"),
+            None,
+            Some("Be terse."),
+            false,
+            None,
+            None,
+        );
         assert!(prompt.contains("Be terse."), "{prompt}");
         assert!(
             !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
@@ -7736,12 +7888,131 @@ mod cli_tests {
 
     #[test]
     fn infer_no_default_persona_flag_removes_it() {
-        let prompt = build_infer_prompt("Hello.", None, None, None, true);
+        let prompt = build_infer_prompt("Hello.", None, None, None, true, None, None);
         assert!(
             !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
             "{prompt}"
         );
         assert!(prompt.contains("Hello."));
+    }
+
+    fn identity(nick: &str, roles: &str, project: &str) -> ferrisres::training::Identity {
+        ferrisres::training::Identity::parse(&format!("{nick}!{roles}@{project}")).unwrap()
+    }
+
+    #[test]
+    fn infer_identity_defaults_the_agent_from_the_principal_project() {
+        let (agent, principal) =
+            resolve_identities(Some("alice!approver+admin@ferrisres"), None).unwrap();
+        assert_eq!(
+            principal.unwrap().render(),
+            "alice!approver+admin@ferrisres"
+        );
+        assert_eq!(agent.unwrap().render(), "ferrisres!service@ferrisres");
+
+        let (agent, principal) =
+            resolve_identities(Some("bob!member@other"), Some("helper!service@other")).unwrap();
+        assert_eq!(principal.unwrap().render(), "bob!member@other");
+        assert_eq!(
+            agent.unwrap().render(),
+            "helper!service@other",
+            "an explicit --agent wins over the default"
+        );
+
+        let (agent, principal) = resolve_identities(None, None).unwrap();
+        assert!(agent.is_none() && principal.is_none());
+        assert!(resolve_identities(Some("Alice!admin@ferrisres"), None).is_err());
+        assert!(resolve_identities(None, Some("agent!wizard@ferrisres")).is_err());
+    }
+
+    #[test]
+    fn infer_tool_prompt_carries_identity_lines_in_v2_system_and_user_spans() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "math_eval", "parameters": {"type": "object"}}
+        }]);
+        let agent = identity("ferrisres", "service", "ferrisres");
+        let principal = identity("alice", "admin+approver", "ferrisres");
+        let prompt = build_infer_prompt(
+            "What is 2+3*4?",
+            None,
+            Some(&tools),
+            None,
+            false,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert!(
+            prompt.starts_with("<system>\nferrisres!service@ferrisres\n"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("<user>\nalice!approver+admin@ferrisres\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("<plan>"), "{prompt}");
+        assert!(prompt.contains("<tool>"), "{prompt}");
+    }
+
+    #[test]
+    fn infer_plain_and_templated_prompts_carry_identity_lines() {
+        let agent = identity("ferrisres", "service", "ferrisres");
+        let principal = identity("alice", "admin+approver", "ferrisres");
+
+        let plain = build_infer_prompt(
+            "What is 2+2?",
+            None,
+            None,
+            Some("Be terse."),
+            false,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert_eq!(
+            plain,
+            "ferrisres!service@ferrisres\nBe terse.\n\nalice!approver+admin@ferrisres\nWhat is 2+2?"
+        );
+
+        let templated = build_infer_prompt(
+            "What is 2+2?",
+            Some("chatml"),
+            None,
+            Some("Be terse."),
+            false,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert!(
+            templated
+                .contains("<|im_start|>system\nferrisres!service@ferrisres\nBe terse.<|im_end|>"),
+            "{templated}"
+        );
+        assert!(
+            templated.contains(
+                "<|im_start|>user\nalice!approver+admin@ferrisres\nWhat is 2+2?<|im_end|>"
+            ),
+            "{templated}"
+        );
+    }
+
+    #[test]
+    fn infer_parses_principal_and_agent_flags() {
+        let cli = Cli::try_parse_from(infer_args(&[
+            "--principal",
+            "alice!admin@ferrisres",
+            "--agent",
+            "ferrisres!service@ferrisres",
+        ]))
+        .unwrap();
+        match cli.command {
+            Commands::Infer {
+                principal, agent, ..
+            } => {
+                assert_eq!(principal.as_deref(), Some("alice!admin@ferrisres"));
+                assert_eq!(agent.as_deref(), Some("ferrisres!service@ferrisres"));
+            }
+            _ => panic!("expected infer"),
+        }
     }
 
     #[test]
