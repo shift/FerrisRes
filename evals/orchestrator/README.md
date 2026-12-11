@@ -19,7 +19,7 @@ pass is not a score and no case has been run against a model.
 | File | Contents |
 |---|---|
 | `gate-v1.jsonl` | 150 cases, 50 per family, one JSON object per line |
-| `allowlist.txt` | 116 canonical tool names from the registry registration path, with provenance in the header |
+| `allowlist.txt` | 120 canonical tool names from the registry registration path, with provenance in the header |
 | `held-out.json` | the 10 workflows excluded from training, one routing axis each, with the reason |
 | `lint_gate.py` | deterministic structural linter |
 | `test_lint_gate.py` | unit tests for every failure mode the linter claims |
@@ -121,7 +121,7 @@ reading is an assumption, recorded here so a validator can overturn it.
 ## Allowlist provenance
 
 `allowlist.txt` is the set of tool names the orchestrator's registry can return,
-not the set of string literals in one source file. 116 names, sorted, no
+not the set of string literals in one source file. 120 names, sorted, no
 duplicates, from `vincents-ai/agentic-loop` at commit
 `54ca2f3e68f1744a3f78a8946714c9963ca90160`.
 
@@ -193,7 +193,10 @@ No model was available, so this is a structural and semantic audit, not a score.
     does not.
   * `tool-035` used the American spelling `artifact-1` in prose; it now reads
     `artefact-1`.
-* The allowlist was widened from 84 to 116 on the evidence above. The one case
+* The allowlist was widened from 84 to 116 on the evidence above, then to 120
+  when the live store-free registry was measured: `profile_read`,
+  `profile_set`, `session_notebook` and `web_search` are callable but were
+  absent from the source-derived list. The one case
   that the widening made ambiguous was replaced, not waived.
 * `routing-045` is accepted on its step text although its held-out workflow's
   `Tools:` list omits `memory_query`; the defect is recorded in the routing

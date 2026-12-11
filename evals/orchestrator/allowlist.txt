@@ -40,6 +40,14 @@
 #     lib.rs and it is registered when the observation gate is on.
 #
 # Count: 116
+#
+# Addendum (measured, 2026-12-11): the live store-free registry reports 88
+# tools, and four of them were absent from the source-derived list:
+# profile_read, profile_set, session_notebook, web_search. A model calling
+# one of them would have been scored as inventing a tool, so they are part
+# of the surface. The 116 source-derived names remain: the run path
+# registers store-backed and skill tools that the store-free registry does
+# not list.
 artifact_inputs
 artifact_record
 artifact_uses
@@ -121,6 +129,8 @@ memory_store
 new_file
 operation_gate
 parse_test_output
+profile_read
+profile_set
 project_info
 quality_report
 recall_observations
@@ -132,6 +142,7 @@ run_tests
 schedule_list
 schedule_remove
 schedule_task
+session_notebook
 skill_create
 skill_history
 skill_list
@@ -148,6 +159,7 @@ web_fetch
 web_get_text
 web_navigate
 web_screenshot
+web_search
 web_type
 web_wait_for
 workflow_promote
