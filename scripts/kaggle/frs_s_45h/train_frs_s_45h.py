@@ -938,6 +938,42 @@ if chosen is None:
 STATE["chosen_batch_size"] = chosen
 log(f"chosen batch size {chosen}")
 
+def ensure_kaggle_credentials():
+    """Make the Kaggle CLI usable inside the kernel.
+
+    The 5.5 h run could not upload because the kernel had no credentials, so a
+    multi-session run could not resume. Kaggle injects no API token into a
+    script by default, but the notebook Secrets are reachable through
+    `kaggle_secrets`. Read `KAGGLE_USERNAME`/`KAGGLE_KEY` from the environment
+    first, then from Secrets, and write `~/.kaggle/kaggle.json` (0600).
+
+    Returns (ok, source). Never raises.
+    """
+    user = os.environ.get("KAGGLE_USERNAME")
+    key = os.environ.get("KAGGLE_KEY")
+    source = "environment"
+    if not (user and key):
+        try:
+            from kaggle_secrets import UserSecretsClient
+
+            client = UserSecretsClient()
+            user = client.get_secret("KAGGLE_USERNAME")
+            key = client.get_secret("KAGGLE_KEY")
+            source = "kaggle_secrets"
+        except Exception as exc:  # not on Kaggle, no secret, or no permission
+            STATE["kaggle_credentials_error"] = repr(exc)
+            return False, "missing"
+    if not (user and key):
+        return False, "missing"
+    path = Path.home() / ".kaggle" / "kaggle.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"username": user, "key": key}))
+    os.chmod(path, 0o600)
+    os.environ["KAGGLE_USERNAME"] = user
+    os.environ["KAGGLE_KEY"] = key
+    return True, source
+
+
 def maybe_publish_checkpoint():
     """Best-effort Kaggle dataset version so the next session can resume.
 
@@ -1009,6 +1045,16 @@ def maybe_publish_checkpoint():
     STATE["checkpoint_upload"] = upload
     write_state()
 
+
+# Make the CLI usable before the first checkpoint; without this a multi-session
+# run cannot persist and the next session starts from zero.
+KAGGLE_OK, KAGGLE_SOURCE = ensure_kaggle_credentials()
+STATE["kaggle_credentials"] = {"ok": KAGGLE_OK, "source": KAGGLE_SOURCE}
+if KAGGLE_OK:
+    log(f"kaggle credentials available (source={KAGGLE_SOURCE}); periodic upload enabled")
+else:
+    log("kaggle credentials missing; checkpoints will not upload and a later "
+        "session cannot resume. Add KAGGLE_USERNAME/KAGGLE_KEY in the kernel Secrets.")
 
 # --- long run -------------------------------------------------------------
 

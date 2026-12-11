@@ -36,9 +36,13 @@ commit. A session that cannot resume is worse than no session.
      that exact hash.
 3. The checkpoint dataset `sectionme/ferrisres-frs-s-pretrain-ckpt` exists and is
    attached to the kernel. The kernel reads any `/kaggle/input/**/frs-s-pretrain*.ckpt`.
-4. Kaggle secrets `KAGGLE_USERNAME` and `KAGGLE_KEY` are set on the kernel so the
-   periodic upload works. Without them the run still trains but cannot resume a
-   later session; the kernel logs the manual upload commands.
+4. Kaggle secrets **`KAGGLE_USERNAME`** and **`KAGGLE_KEY`** are set on the
+   kernel (Add-ons → Secrets). The kernel reads them with `kaggle_secrets` and
+   writes `~/.kaggle/kaggle.json`, so the periodic upload and `datasets create`
+   can run. This is the fix for the 5.5 h run, which had no credentials, did not
+   upload, and therefore could not resume. Without the secrets the run still
+   trains but logs that a later session cannot resume; that is a single session,
+   not a campaign.
 5. `TOTAL_BUDGET_SEC` stays at **11 h** (one session is 12 h).
 
 ## 3. Performance expectations (verified vs. not)
