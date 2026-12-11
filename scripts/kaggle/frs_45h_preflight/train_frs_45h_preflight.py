@@ -61,8 +61,10 @@ AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "5"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 TIMING_RE = re.compile(r"step timing: total=([0-9.]+)ms")
+CKPT_MS_RE = re.compile(r"ckpt=([0-9.]+)")
+EXCHANGE_MS_RE = re.compile(r"exchange=([0-9.]+)")
 LOSS_RE = re.compile(r"step (\d+)/\d+ loss=([0-9.eE+-]+)")
-RESUMED_RE = re.compile(r"[Rr]esumed .*?step[ =](\d+)")
+RESUMED_RE = re.compile(r"[Rr]esum(?:ed|ing)\b.*?step[ =](\d+)")
 CKPT_RE = re.compile(r"Checkpoint saved: step=(\d+) path=(.+)")
 T0 = time.time()
 STATE = {
@@ -329,13 +331,32 @@ def measure(label, argv, expected_steps=MEASURE_STEPS, budget=CONFIG_BUDGET_SEC)
     proc.wait()
     done.wait(timeout=5)
 
-    times = [float(m.group(1)) for ln in lines for m in [TIMING_RE.search(ln)] if m]
+    rows = []
+    for ln in lines:
+        m = TIMING_RE.search(ln)
+        if not m:
+            continue
+        ck = CKPT_MS_RE.search(ln)
+        ex = EXCHANGE_MS_RE.search(ln)
+        rows.append({
+            "total": float(m.group(1)),
+            "ckpt": float(ck.group(1)) if ck else 0.0,
+            "exchange": float(ex.group(1)) if ex else 0.0,
+        })
+    times = [r["total"] for r in rows]
     losses = [float(m.group(2)) for ln in lines for m in [LOSS_RE.search(ln)] if m]
     resumed = [int(m.group(1)) for ln in lines for m in [RESUMED_RE.search(ln)] if m]
     ckpts = [(int(m.group(1)), m.group(2).strip())
              for ln in lines for m in [CKPT_RE.search(ln)] if m]
-    steady = times[1:] if len(times) > 1 else times
+    # The interesting number is the step that is neither a checkpoint write
+    # (~10.6 s for 1.3 GB) nor a local-SGD exchange. Mixing those into the
+    # median is what made a BlockLocal run look like 191 tok/s.
+    steady = [r["total"] for r in rows[1:]
+              if r["ckpt"] < 500.0 and r["exchange"] < 1.0]
+    if not steady:
+        steady = [r["total"] for r in rows[1:]]
     median_ms = statistics.median(steady) if steady else None
+    exchange_ms = [r["total"] for r in rows if r["exchange"] >= 1.0]
     record = {
         "label": label,
         "rc": proc.returncode,
@@ -344,6 +365,10 @@ def measure(label, argv, expected_steps=MEASURE_STEPS, budget=CONFIG_BUDGET_SEC)
         "median_ms": round(median_ms, 1) if median_ms else None,
         "tokens_per_s": (round(SEQ_LEN * 1000.0 / median_ms, 2)
                          if median_ms else None),
+        "checkpoint_steps": sum(1 for r in rows if r["ckpt"] >= 500.0),
+        "exchange_steps": len(exchange_ms),
+        "exchange_step_median_ms": (round(statistics.median(exchange_ms), 1)
+                                    if exchange_ms else None),
         "first_loss": losses[0] if losses else None,
         "last_loss": losses[-1] if losses else None,
         "resumed_steps": resumed,
@@ -384,8 +409,8 @@ two_argv = [
     "--evidence-dir", str(WORK / "evidence"),
     "--",
     str(BIN),
-] + train_args(two, SEQ_LEN * (MEASURE_STEPS + 2), 2,
-               extra=["--average-every", str(AVERAGE_EVERY),
+] + train_args(two, SEQ_LEN * (MEASURE_STEPS + 2) * 2, 2,
+               extra=["--average-every", "2",
                       "--exchange-dir", str(exchange)])
 two_rec = measure("two_rank_seq4096_shm", two_argv,
                   expected_steps=MEASURE_STEPS * 2 + 2)
