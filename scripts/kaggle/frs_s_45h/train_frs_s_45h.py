@@ -1247,6 +1247,45 @@ if proc.poll() is None:
     except subprocess.TimeoutExpired:
         proc.kill()
 
+def read_loss_curve(path: Path):
+    """Read `<checkpoint>.loss_curve.csv` written every step.
+
+    stdout only carries a loss line when `--log-every` allows it; a short
+    session can therefore look like "no loss" even though the curve descended.
+    The CSV is the trainer's own record, so it is the fallback.
+    """
+    rows, curve_vals = [], []
+    if not path.is_file():
+        return rows, curve_vals
+    for line in path.read_text(errors="replace").splitlines()[1:]:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            step = int(parts[0])
+            loss = float(parts[1])
+        except ValueError:
+            continue
+        rows.append({"step": step, "loss": loss})
+        if len(parts) >= 3 and parts[2]:
+            try:
+                curve_vals.append({"step": step, "val_loss": float(parts[2])})
+            except ValueError:
+                pass
+    return rows, curve_vals
+
+
+curve_losses, curve_vals = read_loss_curve(Path(f"{CKPT}.loss_curve.csv"))
+if curve_losses:
+    by_step = {row["step"]: row for row in curve_losses}
+    by_step.update({row["step"]: row for row in losses})
+    losses = [by_step[step] for step in sorted(by_step)]
+    if not vals:
+        vals = curve_vals
+    STATE["loss_source"] = "stdout+loss_curve"
+else:
+    STATE["loss_source"] = "stdout"
+
 summary_train = summarise(losses, vals, timings, chosen)
 finite = bool(losses) and all(
     row["loss"] == row["loss"] and abs(row["loss"]) != float("inf") for row in losses
