@@ -54,3 +54,39 @@ every time.
 4. **Held-out honesty.** Keep a held-out split that was never trained on; the
    current val is carved from the training stream's tail, which is fine for a
    training curve but is not a clean benchmark.
+
+## Orchestrator mix (2026-12-11)
+
+The model is the agentic-loop orchestrator, so the procedure share rises from
+4% to **10%** (`AGENTIC_FRACTION=0.10`) and the template corpus is generated at
+16 MB instead of 8 MB. The sampler shuffles windows, so the agentic block
+appended after the general stream is still sampled proportionally; a ~21M-token
+run sees roughly one pass over the unique procedure data.
+
+Added this pass:
+
+- `sectionme/ferrisres-agentic-loop-workflow-pairs`: 64 shipped `.workflow`
+  files rendered as `task -> workflow_name` and `task -> full workflow` in the
+  agentic span order (128 rows, 114,688 tokens after the 0.2.0 tokenizer).
+  Source `agentic-loop` `int/latest-2026-11-26`, AGPL-3.0-or-later.
+- `scripts/agentic_corpus/render_workflow_pairs.py`: reproduces the Rust
+  `derive_task` and `ChatTemplate::Agentic` span order.
+
+Still missing, and it is the quality ceiling:
+
+- **Teacher-generated, harness-verified traces** (`scripts/distill` in
+  `agentic-loop`). The pipeline needs `AGENTIC_LOOP_TEACHER_KEY` and a
+  `TEACHER_BASE_URL`; neither is available here. Without them the procedure
+  data is synthetic templates plus 64 verified workflows, not thousands of
+  verified traces.
+- **The agentic-template renderer for `messages`/`tools`.** `corpus build`
+  accepts only `{"text": ...}`; the workflow pairs are already rendered, but
+  teacher traces are not. Emitting them as chat rows and rendering through the
+  trainer's own `ChatTemplate::Agentic` is the next integration step.
+- A **held-out orchestrator eval**. Use `agentic-loop/evals/` seeds and the
+  scenario runner (parse rate, tool choice, refusal, tokens/task), not CE.
+
+At 10% of a 21M-token run, the model sees ~2M procedure tokens. That shapes the
+format and the routing habit; it does not make the 111M a workflow generator.
+The 4B–8B harness model in `agentic-loop/docs/harness-model.md` remains the
+generator; this model routes to it.
