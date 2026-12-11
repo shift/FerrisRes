@@ -46,7 +46,7 @@ Validation performed by `ferrisres::eval_results`:
 | `dataset.task_id` | non-empty after trimming |
 | `value` | finite; `NaN`, `inf` and `-inf` are rejected |
 | `source.url` | non-empty whenever `source` is present |
-| `date` | exactly `YYYY-MM-DD` or an RFC 3339 datetime; anything else is rejected |
+| `date` | exactly `YYYY-MM-DD` or an RFC 3339 datetime; anything else is rejected. Emitted double-quoted, because YAML 1.1 parsers otherwise resolve a plain date to a timestamp rather than a string |
 | file name | plain name, no path separators; `.yaml` is appended when missing |
 
 Errors are returned as `EvalResultsError`; validation never panics.

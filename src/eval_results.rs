@@ -159,11 +159,49 @@ pub fn from_yaml(input: &str) -> Result<Vec<EvalResult>, EvalResultsError> {
 }
 
 /// Validate and serialise results as a top-level YAML sequence.
+///
+/// Dates are emitted as double-quoted strings. A plain `2025-01-15` scalar is
+/// valid YAML but YAML 1.1 parsers (including PyYAML) resolve it to a
+/// `datetime.date`, while the Hub schema says the field is a string.
 pub fn to_yaml(results: &[EvalResult]) -> Result<String, EvalResultsError> {
     for result in results {
         result.validate()?;
     }
-    Ok(serde_yaml_ng::to_string(results)?)
+    let yaml = serde_yaml_ng::to_string(results)?;
+    Ok(quote_date_fields(&yaml))
+}
+
+/// Force the entry-level `date:` scalar into double quotes.
+///
+/// Entry fields are emitted at two spaces of indentation; `dataset` fields are
+/// nested one level deeper, so this only rewrites the result's date. Validated
+/// dates contain no quotes or newlines, but the value is escaped as a JSON
+/// string to keep the pass safe if validation ever widens.
+fn quote_date_fields(yaml: &str) -> String {
+    let mut output = String::with_capacity(yaml.len() + 16);
+    for line in yaml.lines() {
+        if let Some(rest) = line.strip_prefix("  date: ") {
+            let value = rest.trim();
+            if (value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\''))
+            {
+                output.push_str(line);
+            } else {
+                output.push_str("  date: ");
+                match serde_json::to_string(value) {
+                    Ok(quoted) => output.push_str(&quoted),
+                    Err(_) => output.push_str(value),
+                }
+            }
+        } else {
+            output.push_str(line);
+        }
+        output.push('\n');
+    }
+    if !yaml.ends_with('\n') {
+        output.pop();
+    }
+    output
 }
 
 /// Write one result to `<out_dir>/.eval_results/<filename>`.
@@ -379,8 +417,51 @@ mod tests {
             "source.org must be emitted: {yaml}"
         );
         assert!(yaml.contains("verifyToken: token-from-hf-jobs"));
+        assert!(
+            yaml.contains("date: \"2025-01-15T10:30:00Z\""),
+            "date must be a quoted string: {yaml}"
+        );
         let parsed = from_yaml(&yaml).expect("reparse");
         assert_eq!(parsed, vec![result]);
+    }
+
+    #[test]
+    fn dates_are_quoted_so_yaml_1_1_parsers_return_a_string() {
+        for date in [
+            "2025-01-15",
+            "2025-01-15T10:30:00Z",
+            "2025-01-15T10:30:00+02:00",
+        ] {
+            let mut result = minimal_result();
+            result.date = Some(date.to_string());
+            let yaml = to_yaml(std::slice::from_ref(&result)).expect("serialise");
+            assert!(
+                yaml.contains(&format!("date: \"{date}\"")),
+                "date {date} was not double-quoted: {yaml}"
+            );
+            assert_eq!(from_yaml(&yaml).expect("reparse"), vec![result]);
+        }
+    }
+
+    #[test]
+    fn notes_and_source_name_with_yaml_special_characters_round_trip() {
+        let mut result = minimal_result();
+        result.notes = Some(
+            "tools: none # no chain-of-thought [experimental] \"quoted\" 'single' &anchor *alias"
+                .to_string(),
+        );
+        result.source = Some(EvalSource {
+            url: "https://example.test/report?x=1#section".to_string(),
+            name: Some(": leading colon # hash [bracket] \"quote\"".to_string()),
+            user: Some("user-name".to_string()),
+            org: Some("org-name".to_string()),
+        });
+
+        let yaml = to_yaml(std::slice::from_ref(&result)).expect("serialise");
+        let parsed = from_yaml(&yaml).expect("reparse special characters");
+        assert_eq!(parsed, vec![result]);
+        assert!(yaml.contains("notes:"), "notes missing: {yaml}");
+        assert!(yaml.contains("name:"), "source name missing: {yaml}");
     }
 
     #[test]
