@@ -1149,7 +1149,7 @@ else:
 # --- long run -------------------------------------------------------------
 
 deadline = T0 + TOTAL_BUDGET_SEC - EXPORT_RESERVE_SEC
-cmd = train_cmd(chosen, TRAIN_TOKENS, CKPT, CHECKPOINT_EVERY, 10, resume=RESUME)
+cmd = train_cmd(chosen, TRAIN_TOKENS, CKPT, CHECKPOINT_EVERY, 1, resume=RESUME)
 STATE["train_command"] = cmd
 log("TRAIN " + " ".join(cmd))
 
