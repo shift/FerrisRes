@@ -51,6 +51,10 @@ Validation performed by `ferrisres::eval_results`:
 
 Errors are returned as `EvalResultsError`; validation never panics.
 
+The module is **write-only**: it emits this fixed schema with a small built-in
+emitter rather than depending on a general YAML parser. The CLI only writes, so
+reading existing `.eval_results` files is not supported.
+
 ## CLI
 
 ```bash
@@ -113,21 +117,22 @@ several entries (one file or several entries in one sequence file).
    when the dataset has the Benchmark tag and an `eval.yaml`. Until then the
    file is just a well-formed record.
 2. **`verifyToken` is not produced by us.** The field exists in the schema and
-   is preserved on read/write, but FerrisRes cannot sign a Hub-verifiable run.
-   Results written here are unverified/community results.
+   the struct carries it, but FerrisRes cannot sign a Hub-verifiable run and the
+   CLI does not set it. Results written here are unverified/community results.
 3. **This is a format writer, not a benchmark harness.** The eval suite and
    record runner described in `eval-runner.md` is still a specification. There
    is no `ferrisres eval --suite` command yet, so a real suite run must be
    produced by other means and its score passed to `eval-results`.
 4. **`--out-dir` writes locally.** The command does not clone, commit or push a
    model repository, and it does not call the Hub API.
-5. **No Hub submission was tested.** The output is validated against the
-   documented schema and round-trips through the module; it has not been
-   uploaded to a real Benchmark leaderboard.
+5. **No Hub submission was tested.** The output is checked against the
+   documented schema with exact golden strings and a YAML 1.1 parser; it has
+   not been uploaded to a real Benchmark leaderboard.
 
 ## Tests
 
-The module's unit tests (`cargo test --lib eval_results`) cover the spec minimal
-example, a full entry including `source.org`, missing required fields,
-non-finite values, empty source URLs, valid and invalid dates, the top-level
-sequence shape, the stable default file name, and an atomic writer round trip.
+The module's unit tests (`cargo test --lib eval_results`) cover exact YAML for
+the minimal and full spec entries, date quoting, special characters in `notes`
+and `source.name`, strings that would resolve as non-strings, optional-field
+omission, non-finite values, empty source URLs, valid and invalid dates, the
+top-level sequence shape, the stable default file name, and the atomic writer.

@@ -5,9 +5,10 @@
 //! names a benchmark dataset and task, carries the metric value, and may add
 //! attribution and provenance fields.
 //!
-//! This module only produces and validates that file format. It does not run a
-//! benchmark, and it cannot mint the Hub's `verifyToken`. See
-//! `docs/eval-results.md` for the field mapping and caveats.
+//! This module is **write-only**. It validates values and emits the fixed
+//! schema with a small hand-written emitter, so it does not depend on a general
+//! YAML parser. It does not run a benchmark, and it cannot mint the Hub's
+//! `verifyToken`. See `docs/eval-results.md` for the field mapping and caveats.
 //!
 //! Reference:
 //! <https://huggingface.co/docs/hub/en/eval-results>
@@ -16,14 +17,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate};
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// One evaluation result in `.eval_results/*.yaml`.
 ///
-/// A file is a sequence of these entries, serialised as a top-level YAML
+/// A file is a sequence of these entries, emitted as a top-level YAML
 /// sequence (see [`to_yaml`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EvalResult {
     /// The benchmark dataset and task the score belongs to.
     pub dataset: EvalDataset,
@@ -31,21 +31,17 @@ pub struct EvalResult {
     pub value: f64,
     /// Optional Hub signature proving the evaluation ran in an auditable
     /// environment. FerrisRes does not produce this field.
-    #[serde(rename = "verifyToken", skip_serializing_if = "Option::is_none")]
     pub verify_token: Option<String>,
     /// Optional ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 datetime string.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
     /// Optional attribution for the result.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<EvalSource>,
     /// Optional free-form description of the evaluation setup.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
 
 /// The benchmark dataset and task an [`EvalResult`] refers to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalDataset {
     /// Hub dataset id. The Hub requires a registered Benchmark, conventionally
     /// `owner/name`; local dataset ids are accepted here and validated only for
@@ -54,27 +50,23 @@ pub struct EvalDataset {
     /// Task id declared by the dataset's `eval.yaml`.
     pub task_id: String,
     /// Optional dataset revision (usually a commit hash).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
 }
 
 /// Attribution for an [`EvalResult`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalSource {
     /// Link to the source, required whenever `source` is present.
     pub url: String,
     /// Optional display name.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Optional Hub user name.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// Optional Hub organisation name.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
 }
 
-/// Errors produced while validating, parsing, serialising or writing results.
+/// Errors produced while validating, serialising or writing results.
 #[derive(Debug, Error)]
 pub enum EvalResultsError {
     #[error("dataset.id must not be empty")]
@@ -94,9 +86,6 @@ pub enum EvalResultsError {
 
     #[error("filename {0:?} must be a plain file name without path separators")]
     InvalidFilename(String),
-
-    #[error("failed to parse or serialise eval-results YAML: {0}")]
-    Yaml(#[from] serde_yaml_ng::Error),
 
     #[error("I/O error at {path}: {source}")]
     Io {
@@ -149,59 +138,17 @@ impl EvalResult {
     }
 }
 
-/// Parse and validate a YAML sequence of results.
-pub fn from_yaml(input: &str) -> Result<Vec<EvalResult>, EvalResultsError> {
-    let results: Vec<EvalResult> = serde_yaml_ng::from_str(input)?;
-    for result in &results {
-        result.validate()?;
-    }
-    Ok(results)
-}
-
 /// Validate and serialise results as a top-level YAML sequence.
 ///
-/// Dates are emitted as double-quoted strings. A plain `2025-01-15` scalar is
-/// valid YAML but YAML 1.1 parsers (including PyYAML) resolve it to a
-/// `datetime.date`, while the Hub schema says the field is a string.
+/// Field order is the order used by the Hub documentation. Dates are always
+/// emitted as double-quoted strings: a plain `2025-01-15` is valid YAML but
+/// YAML 1.1 parsers (including PyYAML) resolve it to a `datetime.date`, while
+/// the Hub schema says the field is a string.
 pub fn to_yaml(results: &[EvalResult]) -> Result<String, EvalResultsError> {
     for result in results {
         result.validate()?;
     }
-    let yaml = serde_yaml_ng::to_string(results)?;
-    Ok(quote_date_fields(&yaml))
-}
-
-/// Force the entry-level `date:` scalar into double quotes.
-///
-/// Entry fields are emitted at two spaces of indentation; `dataset` fields are
-/// nested one level deeper, so this only rewrites the result's date. Validated
-/// dates contain no quotes or newlines, but the value is escaped as a JSON
-/// string to keep the pass safe if validation ever widens.
-fn quote_date_fields(yaml: &str) -> String {
-    let mut output = String::with_capacity(yaml.len() + 16);
-    for line in yaml.lines() {
-        if let Some(rest) = line.strip_prefix("  date: ") {
-            let value = rest.trim();
-            if (value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\''))
-            {
-                output.push_str(line);
-            } else {
-                output.push_str("  date: ");
-                match serde_json::to_string(value) {
-                    Ok(quoted) => output.push_str(&quoted),
-                    Err(_) => output.push_str(value),
-                }
-            }
-        } else {
-            output.push_str(line);
-        }
-        output.push('\n');
-    }
-    if !yaml.ends_with('\n') {
-        output.pop();
-    }
-    output
+    Ok(emit_results(results))
 }
 
 /// Write one result to `<out_dir>/.eval_results/<filename>`.
@@ -249,6 +196,189 @@ pub fn looks_like_hub_dataset_id(id: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn emit_results(results: &[EvalResult]) -> String {
+    if results.is_empty() {
+        return "[]\n".to_string();
+    }
+
+    let mut output = String::new();
+    for result in results {
+        emit_entry(&mut output, result);
+    }
+    output
+}
+
+fn emit_entry(output: &mut String, result: &EvalResult) {
+    output.push_str("- dataset:\n");
+    push_field(output, 4, "id", &scalar(&result.dataset.id));
+    push_field(output, 4, "task_id", &scalar(&result.dataset.task_id));
+    if let Some(revision) = &result.dataset.revision {
+        push_field(output, 4, "revision", &scalar(revision));
+    }
+
+    output.push_str("  value: ");
+    output.push_str(&result.value.to_string());
+    output.push('\n');
+
+    if let Some(token) = &result.verify_token {
+        push_field(output, 2, "verifyToken", &scalar(token));
+    }
+    if let Some(date) = &result.date {
+        // Always a quoted string, even though the value is already validated.
+        push_field(output, 2, "date", &quote(date));
+    }
+    if let Some(source) = &result.source {
+        output.push_str("  source:\n");
+        push_field(output, 4, "url", &scalar(&source.url));
+        if let Some(name) = &source.name {
+            push_field(output, 4, "name", &scalar(name));
+        }
+        if let Some(user) = &source.user {
+            push_field(output, 4, "user", &scalar(user));
+        }
+        if let Some(org) = &source.org {
+            push_field(output, 4, "org", &scalar(org));
+        }
+    }
+    if let Some(notes) = &result.notes {
+        push_field(output, 2, "notes", &scalar(notes));
+    }
+}
+
+fn push_field(output: &mut String, indent: usize, key: &str, value: &str) {
+    for _ in 0..indent {
+        output.push(' ');
+    }
+    output.push_str(key);
+    output.push_str(": ");
+    output.push_str(value);
+    output.push('\n');
+}
+
+/// Emit a string as a plain scalar when that is unambiguous, otherwise quote.
+fn scalar(value: &str) -> String {
+    if is_plain_safe(value) {
+        value.to_string()
+    } else {
+        quote(value)
+    }
+}
+
+/// Conservative plain-scalar test.
+///
+/// Plain style is used only for a value that cannot be mistaken for another
+/// YAML type and contains none of the characters the Hub examples quote. Any
+/// other value is emitted as a double-quoted string.
+fn is_plain_safe(value: &str) -> bool {
+    if value.is_empty() || value.trim() != value {
+        return false;
+    }
+    if value.chars().any(char::is_control) {
+        return false;
+    }
+
+    let first = match value.chars().next() {
+        Some(first) => first,
+        None => return false,
+    };
+    if first.is_ascii_digit()
+        || matches!(
+            first,
+            '-' | '?'
+                | ':'
+                | ','
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '\''
+                | '"'
+                | '%'
+                | '@'
+                | '`'
+                | '~'
+        )
+    {
+        return false;
+    }
+
+    if value.chars().any(|character| {
+        matches!(
+            character,
+            ':' | '#'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | '"'
+                | '\''
+                | '\\'
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '%'
+                | '@'
+                | '`'
+        )
+    }) {
+        return false;
+    }
+
+    !resolves_non_string(value)
+}
+
+fn resolves_non_string(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "null"
+            | "~"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "y"
+            | "n"
+            | ".nan"
+            | ".inf"
+            | "-.inf"
+            | "+.inf"
+    ) || value.parse::<f64>().is_ok()
+        || value.parse::<i64>().is_ok()
+}
+
+/// Emit a double-quoted YAML string with escapes for quotes and control bytes.
+fn quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            character if character.is_control() => {
+                quoted.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn validate_date(value: &str) -> Result<(), EvalResultsError> {
@@ -382,18 +512,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parses_the_spec_minimal_example() {
-        let yaml =
-            "- dataset:\n    id: Idavidrein/gpqa\n    task_id: gpqa_diamond\n  value: 0.412\n";
-        let results = from_yaml(yaml).expect("minimal example must parse");
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0], minimal_result());
-    }
-
-    #[test]
-    fn round_trips_a_full_entry_including_source_org() {
-        let result = EvalResult {
+    fn full_result() -> EvalResult {
+        EvalResult {
             dataset: EvalDataset {
                 id: "cais/hle".to_string(),
                 task_id: "default".to_string(),
@@ -409,24 +529,43 @@ mod tests {
                 org: Some("cais".to_string()),
             }),
             notes: Some("no-tools".to_string()),
-        };
-
-        let yaml = to_yaml(std::slice::from_ref(&result)).expect("serialise");
-        assert!(
-            yaml.contains("org: cais"),
-            "source.org must be emitted: {yaml}"
-        );
-        assert!(yaml.contains("verifyToken: token-from-hf-jobs"));
-        assert!(
-            yaml.contains("date: \"2025-01-15T10:30:00Z\""),
-            "date must be a quoted string: {yaml}"
-        );
-        let parsed = from_yaml(&yaml).expect("reparse");
-        assert_eq!(parsed, vec![result]);
+        }
     }
 
     #[test]
-    fn dates_are_quoted_so_yaml_1_1_parsers_return_a_string() {
+    fn emits_the_spec_minimal_example_exactly() {
+        let yaml = to_yaml(&[minimal_result()]).expect("serialise");
+        assert_eq!(
+            yaml,
+            "- dataset:\n    id: Idavidrein/gpqa\n    task_id: gpqa_diamond\n  value: 0.412\n"
+        );
+    }
+
+    #[test]
+    fn emits_the_full_spec_example_exactly() {
+        let yaml = to_yaml(&[full_result()]).expect("serialise");
+        assert_eq!(
+            yaml,
+            concat!(
+                "- dataset:\n",
+                "    id: cais/hle\n",
+                "    task_id: default\n",
+                "    revision: \"5503434ddd753f426f4b38109466949a1217c2bb\"\n",
+                "  value: 20.9\n",
+                "  verifyToken: token-from-hf-jobs\n",
+                "  date: \"2025-01-15T10:30:00Z\"\n",
+                "  source:\n",
+                "    url: \"https://huggingface.co/spaces/SaylorTwift/smollm3-mmlu-pro\"\n",
+                "    name: Eval traces\n",
+                "    user: SaylorTwift\n",
+                "    org: cais\n",
+                "  notes: no-tools\n",
+            )
+        );
+    }
+
+    #[test]
+    fn dates_are_always_double_quoted() {
         for date in [
             "2025-01-15",
             "2025-01-15T10:30:00Z",
@@ -439,12 +578,11 @@ mod tests {
                 yaml.contains(&format!("date: \"{date}\"")),
                 "date {date} was not double-quoted: {yaml}"
             );
-            assert_eq!(from_yaml(&yaml).expect("reparse"), vec![result]);
         }
     }
 
     #[test]
-    fn notes_and_source_name_with_yaml_special_characters_round_trip() {
+    fn quotes_special_characters_in_notes_and_source_names() {
         let mut result = minimal_result();
         result.notes = Some(
             "tools: none # no chain-of-thought [experimental] \"quoted\" 'single' &anchor *alias"
@@ -453,39 +591,55 @@ mod tests {
         result.source = Some(EvalSource {
             url: "https://example.test/report?x=1#section".to_string(),
             name: Some(": leading colon # hash [bracket] \"quote\"".to_string()),
-            user: Some("user-name".to_string()),
-            org: Some("org-name".to_string()),
+            user: Some("  padded user  ".to_string()),
+            org: Some("{braces}".to_string()),
         });
 
         let yaml = to_yaml(std::slice::from_ref(&result)).expect("serialise");
-        let parsed = from_yaml(&yaml).expect("reparse special characters");
-        assert_eq!(parsed, vec![result]);
-        assert!(yaml.contains("notes:"), "notes missing: {yaml}");
-        assert!(yaml.contains("name:"), "source name missing: {yaml}");
+        assert!(
+            yaml.contains(
+                "notes: \"tools: none # no chain-of-thought [experimental] \\\"quoted\\\" 'single' &anchor *alias\""
+            ),
+            "notes were not quoted safely: {yaml}"
+        );
+        assert!(
+            yaml.contains("name: \": leading colon # hash [bracket] \\\"quote\\\"\""),
+            "source name was not quoted safely: {yaml}"
+        );
+        assert!(yaml.contains("user: \"  padded user  \""));
+        assert!(yaml.contains("org: \"{braces}\""));
+        assert!(yaml.contains("url: \"https://example.test/report?x=1#section\""));
+    }
+
+    #[test]
+    fn quotes_strings_that_would_resolve_as_non_strings() {
+        let mut result = minimal_result();
+        result.dataset.id = "true".to_string();
+        result.dataset.task_id = "123".to_string();
+        result.notes = Some("null".to_string());
+
+        let yaml = to_yaml(std::slice::from_ref(&result)).expect("serialise");
+        assert!(yaml.contains("id: \"true\""), "{yaml}");
+        assert!(yaml.contains("task_id: \"123\""), "{yaml}");
+        assert!(yaml.contains("notes: \"null\""), "{yaml}");
+    }
+
+    #[test]
+    fn omits_optional_fields_when_absent() {
+        let yaml = to_yaml(&[minimal_result()]).expect("serialise");
+        for field in ["revision:", "verifyToken:", "date:", "source:", "notes:"] {
+            assert!(
+                !yaml.contains(field),
+                "optional field {field} should be omitted: {yaml}"
+            );
+        }
     }
 
     #[test]
     fn top_level_yaml_is_a_sequence() {
-        let yaml = to_yaml(&[minimal_result(), minimal_result()]).expect("serialise");
-        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).expect("parse value");
-        assert!(value.is_sequence(), "top level was not a sequence: {yaml}");
-        assert_eq!(value.as_sequence().unwrap().len(), 2);
-        assert!(
-            yaml.starts_with("- "),
-            "sequence should start with a dash: {yaml}"
-        );
-    }
-
-    #[test]
-    fn rejects_missing_required_fields() {
-        let missing_value = "- dataset:\n    id: Idavidrein/gpqa\n    task_id: gpqa_diamond\n";
-        assert!(from_yaml(missing_value).is_err());
-
-        let missing_task = "- dataset:\n    id: Idavidrein/gpqa\n  value: 0.4\n";
-        assert!(from_yaml(missing_task).is_err());
-
-        let missing_dataset_id = "- dataset:\n    task_id: gpqa_diamond\n  value: 0.4\n";
-        assert!(from_yaml(missing_dataset_id).is_err());
+        let yaml = to_yaml(&[minimal_result(), full_result()]).expect("serialise");
+        assert!(yaml.starts_with("- dataset:\n"), "{yaml}");
+        assert_eq!(yaml.matches("- dataset:\n").count(), 2, "{yaml}");
     }
 
     #[test]
@@ -514,11 +668,8 @@ mod tests {
                 result.validate(),
                 Err(EvalResultsError::NonFiniteValue(_))
             ));
+            assert!(to_yaml(std::slice::from_ref(&result)).is_err());
         }
-
-        let yaml =
-            "- dataset:\n    id: Idavidrein/gpqa\n    task_id: gpqa_diamond\n  value: .nan\n";
-        assert!(from_yaml(yaml).is_err());
     }
 
     #[test]
@@ -568,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_creates_the_directory_and_round_trips() {
+    fn writer_creates_the_directory_and_writes_exact_yaml() {
         let unique = format!(
             "frs-eval-results-test-{}-{}",
             std::process::id(),
@@ -590,8 +741,10 @@ mod tests {
         assert!(path.exists());
 
         let contents = std::fs::read_to_string(&path).expect("read back");
-        let parsed = from_yaml(&contents).expect("round trip");
-        assert_eq!(parsed, vec![result]);
+        assert_eq!(
+            contents,
+            "- dataset:\n    id: Idavidrein/gpqa\n    task_id: gpqa_diamond\n  value: 0.412\n"
+        );
 
         std::fs::remove_dir_all(&out_dir).ok();
     }
