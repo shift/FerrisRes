@@ -685,75 +685,103 @@ log(f"agentic packed tokens: {STATE['agentic_tokens']}")
 if not agentic_train_path.exists() or not agentic_val_path.exists():
     fail("data", "corpus build did not write the expected shard names")
 
-# --- general text: re-tokenize pile-60k with 0.2.0, then mix ----------------
+def find_prebuilt_general():
+    """Return an attached, already-packed general shard, or None.
 
-# The 208M shard is deliberately not used: its 18-special tokenizer hash does
-# not match 0.2.0, so its ids are a different vocabulary. Use raw text.
-corpora = sorted(glob.glob("/kaggle/input/**/corpus.txt", recursive=True))
-if not corpora:
-    fail(
-        "data",
-        "no /kaggle/input/**/corpus.txt; attach sectionme/ferrisres-pile-60k. "
-        "Do not attach ferrisres-corpus-208m-32k (incompatible tokenizer).",
-    )
-GENERAL_CORPUS = Path(corpora[0])
-general_bytes_raw = GENERAL_CORPUS.stat().st_size
-estimated_general_tokens = int(round(
-    general_bytes_raw * GENERAL_TOKENS_PER_BYTE_ESTIMATE
-))
-log(
-    f"general corpus {GENERAL_CORPUS} ({general_bytes_raw} bytes); "
-    f"estimating ~{estimated_general_tokens} tokens at "
-    f"{GENERAL_TOKENS_PER_BYTE_ESTIMATE} tok/byte (estimate until tokenized)"
-)
-STATE["general"] = {
-    "dataset": GENERAL_DATASET,
-    "source": str(GENERAL_CORPUS),
-    "bytes": general_bytes_raw,
-    "retokenized_with_0_2_0": True,
-    "tokens_per_byte_estimate": GENERAL_TOKENS_PER_BYTE_ESTIMATE,
-    "estimated_tokens": estimated_general_tokens,
-}
+    The Common Pile slice is packed once (CPU, no GPU quota) and uploaded as a
+    dataset. Building it inside every training session costs 20-40 minutes and
+    is pure waste over four sessions.
+    """
+    for pattern in (
+        "/kaggle/input/**/common-pile-packed/shards/train-00000.bin",
+        "/kaggle/input/**/frs-s-general*/shards/train-00000.bin",
+    ):
+        hits = sorted(glob.glob(pattern, recursive=True))
+        if hits:
+            return Path(hits[0])
+    return None
 
-general_plan = GENERAL / "general-plan.json"
-write_plan(
-    general_plan,
-    "frs-s-general-pile60k",
-    GENERAL_CORPUS,
-    0.0,
-    seq_len=SEQ_LEN,
-    licence=GENERAL_LICENCE,
-    revision=GENERAL_REVISION,
-)
-general_manifest = corpus_build(general_plan, GENERAL / "packed", timeout=3600)
-general_train_path = GENERAL / "packed" / "shards" / "train-00000.bin"
-if not general_train_path.exists():
-    fail("data", "corpus build did not write the general train shard")
-measured_general_tokens = int(
-    general_manifest["counts"]["tokens_by_split"].get("train") or 0
-)
-if measured_general_tokens <= 0:
-    fail(
-        "data",
-        "the general corpus produced zero train tokens (the builder may have "
-        "dropped the file as a secret/duplicate/invalid-utf8 document)",
-        json.dumps(general_manifest.get("counts", {}), indent=2),
+
+PREBUILT_GENERAL = find_prebuilt_general()
+if PREBUILT_GENERAL is not None:
+    general_train_path = PREBUILT_GENERAL
+    STATE["general"] = {
+        "source": str(PREBUILT_GENERAL),
+        "prebuilt": True,
+        "dataset": "common-pile-packed",
+    }
+    log(f"general corpus: prebuilt shard {PREBUILT_GENERAL}; skipping tokenization")
+else:
+    # --- general text: re-tokenize pile-60k with 0.2.0, then mix ----------------
+
+    # The 208M shard is deliberately not used: its 18-special tokenizer hash does
+    # not match 0.2.0, so its ids are a different vocabulary. Use raw text.
+    corpora = sorted(glob.glob("/kaggle/input/**/corpus.txt", recursive=True))
+    if not corpora:
+        fail(
+            "data",
+            "no /kaggle/input/**/corpus.txt; attach sectionme/ferrisres-pile-60k. "
+            "Do not attach ferrisres-corpus-208m-32k (incompatible tokenizer).",
+        )
+    GENERAL_CORPUS = Path(corpora[0])
+    general_bytes_raw = GENERAL_CORPUS.stat().st_size
+    estimated_general_tokens = int(round(
+        general_bytes_raw * GENERAL_TOKENS_PER_BYTE_ESTIMATE
+    ))
+    log(
+        f"general corpus {GENERAL_CORPUS} ({general_bytes_raw} bytes); "
+        f"estimating ~{estimated_general_tokens} tokens at "
+        f"{GENERAL_TOKENS_PER_BYTE_ESTIMATE} tok/byte (estimate until tokenized)"
     )
-tokens_per_byte = (
-    measured_general_tokens / general_bytes_raw if general_bytes_raw else None
-)
-STATE["general"].update({
-    "train_tokens": measured_general_tokens,
-    "tokens_per_byte": round(tokens_per_byte, 6) if tokens_per_byte else None,
-    "plan_seq_len": SEQ_LEN,
-    "licence": GENERAL_LICENCE,
-    "revision": GENERAL_REVISION,
-    "manifest": str(GENERAL / "packed" / "manifest.json"),
-})
-log(
-    f"general tokenized: {measured_general_tokens} tokens, "
-    f"{tokens_per_byte:.6f} tok/byte"
-)
+    STATE["general"] = {
+        "dataset": GENERAL_DATASET,
+        "source": str(GENERAL_CORPUS),
+        "bytes": general_bytes_raw,
+        "retokenized_with_0_2_0": True,
+        "tokens_per_byte_estimate": GENERAL_TOKENS_PER_BYTE_ESTIMATE,
+        "estimated_tokens": estimated_general_tokens,
+    }
+
+    general_plan = GENERAL / "general-plan.json"
+    write_plan(
+        general_plan,
+        "frs-s-general-pile60k",
+        GENERAL_CORPUS,
+        0.0,
+        seq_len=SEQ_LEN,
+        licence=GENERAL_LICENCE,
+        revision=GENERAL_REVISION,
+    )
+    general_manifest = corpus_build(general_plan, GENERAL / "packed", timeout=3600)
+    general_train_path = GENERAL / "packed" / "shards" / "train-00000.bin"
+    if not general_train_path.exists():
+        fail("data", "corpus build did not write the general train shard")
+    measured_general_tokens = int(
+        general_manifest["counts"]["tokens_by_split"].get("train") or 0
+    )
+    if measured_general_tokens <= 0:
+        fail(
+            "data",
+            "the general corpus produced zero train tokens (the builder may have "
+            "dropped the file as a secret/duplicate/invalid-utf8 document)",
+            json.dumps(general_manifest.get("counts", {}), indent=2),
+        )
+    tokens_per_byte = (
+        measured_general_tokens / general_bytes_raw if general_bytes_raw else None
+    )
+    STATE["general"].update({
+        "train_tokens": measured_general_tokens,
+        "tokens_per_byte": round(tokens_per_byte, 6) if tokens_per_byte else None,
+        "plan_seq_len": SEQ_LEN,
+        "licence": GENERAL_LICENCE,
+        "revision": GENERAL_REVISION,
+        "manifest": str(GENERAL / "packed" / "manifest.json"),
+    })
+    log(
+        f"general tokenized: {measured_general_tokens} tokens, "
+        f"{tokens_per_byte:.6f} tok/byte"
+    )
+
 
 # Mix through the shared, stdlib-only script; it re-checks the 0.2.0 hash,
 # rejects ids outside the vocab, carves the general val shard from the stream
