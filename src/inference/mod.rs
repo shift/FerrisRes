@@ -28,6 +28,7 @@ pub mod model_prefix_cache;
 pub mod paca;
 pub mod paged_attention;
 pub mod pdf_ingestion;
+pub mod persona;
 pub mod plan_cache;
 pub mod plan_executor;
 pub mod prefix_cache_wiring;
@@ -90,6 +91,7 @@ pub use llm_computer::{CalmInstruction, CalmOp, LlmComputer, LlmComputerConfig, 
 pub use logit_processors::{LogitProcessor, LogitProcessorConfig, TokenHistory};
 pub use matryoshka::ElasticRagStore;
 pub use paca::{ClusterAssignment, ClusterMethod, PacaConfig, PacaEngine};
+pub use persona::DEFAULT_PERSONA;
 pub use prompt_templates::{ChatMessage, PromptTemplateRegistry, Role, TemplateFormat};
 pub use rag::{
     cosine_similarity, Document, InContextLearner, RagConfig, RagStore, RetrievalMethod,

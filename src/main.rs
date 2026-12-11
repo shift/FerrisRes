@@ -384,10 +384,15 @@ enum Commands {
         /// can be reused from `--prefix-cache`.
         #[arg(long)]
         tools: Option<String>,
-        /// System prompt for the `--tools` agentic template. Ignored when
-        /// `--tools` is absent.
+        /// System prompt for the request. Replaces the default British English
+        /// persona. Applies to the agentic `--tools` template and to plain or
+        /// templated prompts.
         #[arg(long)]
         system_prompt: Option<String>,
+        /// Disable the default British English persona. An explicit
+        /// `--system-prompt` still applies.
+        #[arg(long)]
+        no_default_persona: bool,
         #[arg(long)]
         yarn_scale: Option<f32>,
         #[arg(long)]
@@ -710,6 +715,10 @@ enum Commands {
         /// Optional Bearer token required by /v1/* endpoints.
         #[arg(long)]
         api_key: Option<String>,
+        /// Disable the default British English persona. It is prepended to a
+        /// chat request only when the request has no system message.
+        #[arg(long)]
+        no_default_persona: bool,
         /// Permit a non-loopback bind without --api-key. Without this and
         /// without a key, startup refuses. Trusted networks only.
         #[arg(long)]
@@ -1043,6 +1052,7 @@ async fn main() -> anyhow::Result<()> {
             template,
             tools,
             system_prompt,
+            no_default_persona,
             yarn_scale,
             image,
             armor,
@@ -1090,6 +1100,7 @@ async fn main() -> anyhow::Result<()> {
                 template,
                 tools,
                 system_prompt,
+                no_default_persona,
                 yarn_scale,
                 image,
                 armor,
@@ -1238,6 +1249,7 @@ async fn main() -> anyhow::Result<()> {
             stop_sequences,
             chat_template,
             api_key,
+            no_default_persona,
             allow_insecure_bind,
             prefix_cache,
             cache_budget_bytes,
@@ -1267,6 +1279,7 @@ async fn main() -> anyhow::Result<()> {
                 stop_sequences,
                 chat_template,
                 api_key,
+                no_default_persona,
                 prefix_cache,
                 cache_budget_bytes,
                 kv_cache,
@@ -2243,6 +2256,54 @@ async fn run_qwen4_infer(
     Ok(())
 }
 
+/// Build the text `infer` sends to the tokenizer.
+///
+/// An explicit system prompt replaces the default British English persona. The
+/// persona is added only when the caller gave no system prompt, and only once:
+/// the agentic tool path, the named chat templates and the plain path all go
+/// through this function.
+fn build_infer_prompt(
+    prompt: &str,
+    template: Option<&str>,
+    tools: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
+    no_default_persona: bool,
+) -> String {
+    use ferrisres::inference::persona;
+    use ferrisres::training::{ChatTemplate, Message, TrainingExample};
+
+    let system = persona::effective_system_prompt(system_prompt, !no_default_persona);
+
+    if let Some(tools) = tools {
+        let mut messages = Vec::new();
+        if let Some(system) = system {
+            messages.push(Message::new("system", system));
+        }
+        messages.push(Message::new("user", prompt));
+        let example = TrainingExample::Chat {
+            messages,
+            tools: Some(tools.clone()),
+            reasoning: None,
+            source: None,
+            licence: None,
+            redacted: None,
+        };
+        return example.render(ChatTemplate::Agentic);
+    }
+
+    if let Some(template_name) = template {
+        if let Some(format) = ferrisres::TemplateFormat::from_name(template_name) {
+            return persona::render_templated_prompt(prompt, format, system);
+        }
+        info!(
+            event = "unknown_template",
+            "Unknown template '{}', using the plain prompt", template_name
+        );
+    }
+
+    persona::render_plain_prompt(prompt, system)
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -2260,6 +2321,7 @@ async fn cmd_infer(
     template: Option<String>,
     tools: Option<String>,
     system_prompt: Option<String>,
+    no_default_persona: bool,
     yarn_scale: Option<f32>,
     image: Option<String>,
     armor: bool,
@@ -2317,9 +2379,19 @@ async fn cmd_infer(
             || config_name.eq_ignore_ascii_case("qwen4exp")
             || config_name.eq_ignore_ascii_case("qwen4")
         {
+            // The Qwen4 path has never applied a chat template; add only the
+            // persona (or an explicit system prompt) so its prompt shape is
+            // otherwise unchanged.
+            let persona_prompt = build_infer_prompt(
+                &prompt,
+                None,
+                None,
+                system_prompt.as_deref(),
+                no_default_persona,
+            );
             return run_qwen4_infer(
                 path,
-                &prompt,
+                &persona_prompt,
                 max_tokens,
                 temperature,
                 &sampling,
@@ -2349,66 +2421,47 @@ async fn cmd_infer(
         let canonical_tool_defs = tool_request
             .as_ref()
             .map(ferrisres::inference::tool_prefix_cache::canonical_tools);
-        let tool_system = if canonical_tool_defs.is_some() {
-            system_prompt.as_deref().filter(|s| !s.is_empty())
-        } else {
-            None
-        };
         let effective_template = if canonical_tool_defs.is_some() {
             "agentic".to_string()
         } else {
             template.clone().unwrap_or_default()
         };
+        // The prefix cache reconstructs the canonical tool boundary from the
+        // same system block the prompt was rendered with, so pass the resolved
+        // persona rather than the raw flag.
+        let tool_system = ferrisres::inference::persona::effective_system_prompt(
+            system_prompt.as_deref(),
+            !no_default_persona,
+        );
+        let tools_value = canonical_tool_defs
+            .as_ref()
+            .map(|defs| serde_json::Value::Array(defs.clone()));
 
-        // Tokenize
-        let formatted_prompt = if let Some(defs) = canonical_tool_defs.as_ref() {
-            let mut messages = Vec::new();
-            if let Some(system) = tool_system {
-                messages.push(ferrisres::training::Message::new("system", system));
-            }
-            messages.push(ferrisres::training::Message::new("user", prompt.clone()));
-            let example = ferrisres::training::TrainingExample::Chat {
-                messages,
-                tools: Some(serde_json::Value::Array(defs.clone())),
-                reasoning: None,
-                source: None,
-                licence: None,
-                redacted: None,
-            };
-            let rendered = example.render(ferrisres::training::ChatTemplate::Agentic);
+        // Tokenize. The persona is applied here, once, for every CPU path:
+        // native checkpoint, GGUF/teacher, student and plain prompts.
+        let formatted_prompt = build_infer_prompt(
+            &prompt,
+            template.as_deref(),
+            tools_value.as_ref(),
+            system_prompt.as_deref(),
+            no_default_persona,
+        );
+        if let Some(defs) = canonical_tool_defs.as_ref() {
             info!(
                 event = "applied_template",
                 template = "agentic",
                 tools = defs.len(),
-                prompt_chars = rendered.len(),
+                prompt_chars = formatted_prompt.len(),
                 "Rendered the canonical agentic tool prompt"
             );
-            rendered
         } else if let Some(ref template_name) = template {
-            match ferrisres::TemplateFormat::from_name(template_name) {
-                Some(fmt) => {
-                    let registry = ferrisres::PromptTemplateRegistry::new(fmt);
-                    let result = registry.apply_single(&prompt);
-                    info!(
-                        event = "applied_template",
-                        "Applied {} template: {} chars → {} chars",
-                        template_name,
-                        prompt.len(),
-                        result.len()
-                    );
-                    result
-                }
-                None => {
-                    info!(
-                        event = "unknown_template",
-                        "Unknown template '{}', using raw prompt", template_name
-                    );
-                    prompt.clone()
-                }
-            }
-        } else {
-            prompt.clone()
-        };
+            info!(
+                event = "applied_template",
+                template = template_name,
+                prompt_chars = formatted_prompt.len(),
+                "Applied chat template"
+            );
+        }
 
         // Tokenize — save the tokenizer for decoding later. Stop sequences are
         // resolved to token ids here, while the tokenizer is still owned.
@@ -3192,29 +3245,15 @@ async fn cmd_infer(
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
 
-    // Apply chat template if specified
-    let formatted_prompt = if let Some(ref template_name) = template {
-        match ferrisres::TemplateFormat::from_name(template_name) {
-            Some(fmt) => {
-                let registry = ferrisres::PromptTemplateRegistry::new(fmt);
-                let result = registry.apply_single(&prompt);
-                info!(
-                    event = "applied_template",
-                    "Applied {} template", template_name
-                );
-                result
-            }
-            None => {
-                info!(
-                    event = "unknown_template",
-                    "Unknown template '{}', using raw prompt", template_name
-                );
-                prompt.clone()
-            }
-        }
-    } else {
-        prompt.clone()
-    };
+    // Apply the default persona and any chat template. This skeleton path has
+    // no tool registry, so tool definitions are not rendered here.
+    let formatted_prompt = build_infer_prompt(
+        &prompt,
+        template.as_deref(),
+        None,
+        system_prompt.as_deref(),
+        no_default_persona,
+    );
 
     let tok = SimpleTokenizer::new();
     let tokens = tok.encode(&formatted_prompt);
@@ -5415,6 +5454,7 @@ async fn cmd_serve(
     stop_sequences: Vec<String>,
     chat_template_name: String,
     api_key: Option<String>,
+    no_default_persona: bool,
     prefix_cache: Option<String>,
     cache_budget_bytes: usize,
     kv_cache: Option<KvCacheKind>,
@@ -5632,6 +5672,7 @@ async fn cmd_serve(
         _armor: armor,
         stop_token_sequences,
         chat_template,
+        default_persona: !no_default_persona,
         prefix_cache: prefix_cache_session,
         kv_cache_kind: engine_cfg.kv_cache,
     });
@@ -5672,6 +5713,9 @@ struct FerrisResApiHandler {
     stop_token_sequences: Vec<Vec<u32>>,
     /// Renderer for /v1/chat/completions.
     chat_template: ChatTemplate,
+    /// Add the default British English persona when a chat request carries no
+    /// system message.
+    default_persona: bool,
     /// Opt-in GGUF teacher prefix KV cache. The server already serialises
     /// generation behind this handler's mutex, so the session lives here.
     prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
@@ -5781,7 +5825,11 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         &mut self,
         req: &ferrisres::server::ChatCompletionRequest,
     ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
-        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let prompt = ferrisres::server::render_chat_request_with_persona(
+            req,
+            self.chat_template,
+            self.default_persona,
+        );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
             .max_tokens
@@ -5837,7 +5885,11 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
     ) -> Result<(), ferrisres::server::ApiError> {
         use ferrisres::server::StreamEvent;
 
-        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let prompt = ferrisres::server::render_chat_request_with_persona(
+            req,
+            self.chat_template,
+            self.default_persona,
+        );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
             .max_tokens
@@ -7369,6 +7421,61 @@ mod cli_tests {
         ];
         args.extend(extra.iter().map(|s| s.to_string()));
         args
+    }
+
+    fn assert_persona_once(prompt: &str) {
+        assert_eq!(
+            prompt
+                .matches(ferrisres::inference::persona::DEFAULT_PERSONA)
+                .count(),
+            1,
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn infer_plain_prompt_gets_the_default_persona_once() {
+        let prompt = build_infer_prompt("Hello.", None, None, None, false);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("Hello."));
+    }
+
+    #[test]
+    fn infer_template_prompt_gets_the_default_persona_once() {
+        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, None, false);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("Hello."));
+    }
+
+    #[test]
+    fn infer_agentic_tool_prompt_gets_the_default_persona_once() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "math_eval", "parameters": {"type": "object"}}
+        }]);
+        let prompt = build_infer_prompt("Hello.", None, Some(&tools), None, false);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("math_eval"), "{prompt}");
+    }
+
+    #[test]
+    fn infer_explicit_system_prompt_replaces_the_default_persona() {
+        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, Some("Be terse."), false);
+        assert!(prompt.contains("Be terse."), "{prompt}");
+        assert!(
+            !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn infer_no_default_persona_flag_removes_it() {
+        let prompt = build_infer_prompt("Hello.", None, None, None, true);
+        assert!(
+            !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Hello."));
     }
 
     #[test]
