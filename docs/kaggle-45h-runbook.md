@@ -57,7 +57,7 @@ commit. A session that cannot resume is worse than no session.
 | **validation, 32 windows seq 4096** | **~140–150 s** | measured (selftest2 log) |
 | 2-rank, seq 2048 | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
 | 2-rank, seq 4096 | **unmeasured** | pre-flight must measure |
-| host-sync fix (router + norm readbacks) | **implemented, unmeasured** | do not assume the win |
+| host-sync fix (router + norm readbacks) | **measured and rejected** — 18% slower and loss mismatch | `docs/research/host-sync-readback-ab-2026-12-11.md` |
 
 Two costs are easy to get wrong:
 
@@ -78,6 +78,8 @@ Consequences, stated plainly:
   step is not cheaper than the extra throughput, the run is single-rank.
 - If the host-sync fix is measured and merged, the step may fall; until the
   number exists, plan on 250 tok/s.
+  **It was measured and rejected:** device top-1 + dense both experts is 18%
+  slower and changes the loss, so the run keeps the old routing.
 - 45 h cannot reach the ~2B-token Chinchilla budget. The honest target is a
   **~40–50M-token weak base** (or ~80–100M if two ranks scale and host-sync
   lands). Decide that target before session 1.
