@@ -627,6 +627,18 @@ impl DiffProgramResult {
 /// Gumbel-Max trick: argmax(log(π_i) + g_i) where g_i ~ Gumbel(0,1)
 /// Softmax relaxation: softmax((log(π_i) + g_i) / τ)
 fn gumbel_softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
+    gumbel_softmax_with(logits, temperature, sample_gumbel)
+}
+
+/// Same as [`gumbel_softmax`], but with an injectable noise source.
+///
+/// Production always passes [`sample_gumbel`]. Tests pass a fixed sequence so
+/// the temperature limit can be checked without depending on random draws.
+fn gumbel_softmax_with<F: FnMut() -> f32>(
+    logits: &[f32],
+    temperature: f32,
+    mut noise: F,
+) -> Vec<f32> {
     if temperature < 1e-8 || logits.is_empty() {
         // Degenerate: return one-hot at max
         let mut result = vec![0.0; logits.len()];
@@ -638,7 +650,7 @@ fn gumbel_softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     }
 
     // Add Gumbel noise
-    let noisy: Vec<f32> = logits.iter().map(|&l| l + sample_gumbel()).collect();
+    let noisy: Vec<f32> = logits.iter().map(|&l| l + noise()).collect();
 
     // Softmax with temperature
     let max_val = noisy.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -815,16 +827,69 @@ mod tests {
     #[test]
     fn test_gumbel_softmax_high_temperature_is_uniform() {
         let logits = vec![1.0, 1.0, 1.0, 1.0]; // Equal logits
-        let probs = gumbel_softmax(&logits, 10.0); // High temperature
+        const SAMPLES: usize = 10_000;
 
-        // Should be roughly uniform
-        for &p in &probs {
+        // At temperature 10 a single draw is still visibly noisy: the
+        // per-sample standard deviation of a probability is about 0.03, so
+        // asserting a single draw is within 0.1 of 0.25 is not sound (it can
+        // fail, and did). Equal logits make the expected probability exactly
+        // 0.25 by symmetry. The mean over SAMPLES draws has standard error
+        // about 0.03 / sqrt(10_000) = 0.0003, so a 0.02 bound is more than 60
+        // standard errors away; this is a statistical property, not a flake
+        // bound on one draw.
+        let mut sums = vec![0.0f64; logits.len()];
+        for _ in 0..SAMPLES {
+            let probs = gumbel_softmax(&logits, 10.0); // High temperature
+            for (sum, &p) in sums.iter_mut().zip(&probs) {
+                *sum += p as f64;
+            }
+        }
+
+        for (idx, sum) in sums.iter().enumerate() {
+            let mean = sum / SAMPLES as f64;
             assert!(
-                (p - 0.25).abs() < 0.1,
-                "High temperature should be uniform, got {}",
-                p
+                (mean - 0.25).abs() < 0.02,
+                "High temperature should be uniform on average, dim {idx} got {mean}"
             );
         }
+    }
+
+    #[test]
+    fn test_gumbel_softmax_high_temperature_limit_deterministic() {
+        let logits = vec![1.0, 1.0, 1.0, 1.0];
+
+        // Fixed Gumbel(0, 1) samples, one per class, from fixed uniforms
+        // u = [0.1, 0.5, 0.9, 0.3] via g = -ln(-ln(u)). Injecting them removes
+        // the randomness while still exercising noise addition and softmax.
+        let fixed_gumbel = [0.834_032, -0.366_513, -2.250_367, 0.185_627];
+
+        let mut next = 0;
+        let probs = gumbel_softmax_with(&logits, 10.0, || {
+            let g = fixed_gumbel[next];
+            next += 1;
+            g
+        });
+        for &p in &probs {
+            assert!(
+                (p - 0.25).abs() < 0.05,
+                "High temperature should approach uniform, got {p}"
+            );
+        }
+
+        // The same noise at low temperature must be sharply non-uniform. If
+        // temperature scaling were ignored or the softmax were broken, the
+        // high-temperature assertion above would also fail, but this pins the
+        // direction of the effect.
+        let mut next = 0;
+        let sharp = gumbel_softmax_with(&logits, 0.1, || {
+            let g = fixed_gumbel[next];
+            next += 1;
+            g
+        });
+        assert!(
+            sharp.iter().any(|&p| (p - 0.25).abs() > 0.2),
+            "Low temperature should concentrate mass, got {sharp:?}"
+        );
     }
 
     #[test]
