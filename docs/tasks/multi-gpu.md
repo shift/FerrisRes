@@ -1,10 +1,12 @@
 # Multi-GPU
 
-Status: **coordination layer at `68e1cc0`; CPU local SGD wired at `11fb681`;
-the wgpu training loop and the real two-T4 gate are open.** Phase 1 (`4d6141e`) made two cards reachable;
+Status: **two-rank local SGD landed and verified on two physical T4s at seq
+2048 (both ranks, resume at rank 2, world-size-1 refused); the seq-4096
+production pre-flight is the remaining gate.** Phase 1 (`4d6141e`) made two cards reachable;
 this adds the launcher, deterministic sharding, init identity, `/dev/shm`
-averaging, the timeout barrier, per-rank evidence and the resume rule. None of
-it has run on two physical GPUs, and the training loop does not call it yet.
+averaging, the timeout barrier, per-rank evidence and the resume rule. The
+training loop calls it through `ferrisres workers`; the 4096 shape is measured
+by `scripts/kaggle/frs_45h_preflight/`, not assumed.
 
 ## Topology
 

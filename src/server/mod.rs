@@ -726,11 +726,30 @@ impl PromptTokenizer {
 /// `training::dataset` renderer, so tools become vocab-native `<tool>` blocks
 /// and `role: tool` messages become `<tool_result>` blocks.
 pub fn render_chat_request(req: &ChatCompletionRequest, template: ChatTemplate) -> String {
-    let messages: Vec<DatasetMessage> = req
+    render_chat_request_with_persona(req, template, true)
+}
+
+/// Render an OpenAI request, optionally adding the default FerrisRes persona.
+///
+/// The persona is added only when the request has no `system` message. A
+/// client system message is never replaced, appended to, or duplicated.
+pub fn render_chat_request_with_persona(
+    req: &ChatCompletionRequest,
+    template: ChatTemplate,
+    use_default_persona: bool,
+) -> String {
+    let mut messages: Vec<DatasetMessage> = req
         .messages
         .iter()
         .map(ChatMessage::to_dataset_message)
         .collect();
+    let has_system = messages.iter().any(|message| message.role == "system");
+    if use_default_persona && !has_system {
+        messages.insert(
+            0,
+            DatasetMessage::new("system", crate::inference::persona::DEFAULT_PERSONA),
+        );
+    }
     let tools = req
         .tools
         .as_ref()
@@ -1377,6 +1396,53 @@ mod tests {
         assert!(prompt.contains("Plan the work."), "{prompt}");
         // A generation prompt must not start the model after a terminal sentinel.
         assert!(!prompt.ends_with("<done>\n"), "{prompt}");
+    }
+
+    #[test]
+    fn default_persona_is_added_once_to_agentic_and_plain_requests() {
+        let request: ChatCompletionRequest =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"What is 2+2?"}]}"#)
+                .unwrap();
+        for template in [ChatTemplate::Agentic, ChatTemplate::Plain] {
+            let prompt = render_chat_request_with_persona(&request, template, true);
+            assert_eq!(
+                prompt
+                    .matches(crate::inference::persona::DEFAULT_PERSONA)
+                    .count(),
+                1,
+                "{template:?}: {prompt}"
+            );
+            assert!(prompt.contains("What is 2+2?"), "{template:?}: {prompt}");
+        }
+    }
+
+    #[test]
+    fn client_system_message_replaces_the_default_persona() {
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[
+                {"role":"system","content":"Speak like a pirate."},
+                {"role":"user","content":"Hello."}
+            ]}"#,
+        )
+        .unwrap();
+        let prompt = render_chat_request_with_persona(&request, ChatTemplate::Agentic, true);
+        assert!(prompt.contains("Speak like a pirate."), "{prompt}");
+        assert!(
+            !prompt.contains(crate::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn no_default_persona_is_not_added() {
+        let request: ChatCompletionRequest =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"Hello."}]}"#).unwrap();
+        let prompt = render_chat_request_with_persona(&request, ChatTemplate::Plain, false);
+        assert!(
+            !prompt.contains(crate::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Hello."), "{prompt}");
     }
 
     #[test]

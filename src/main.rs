@@ -296,6 +296,12 @@ enum Commands {
         /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
         #[arg(long)]
         output: String,
+        /// Export even when the checkpoint's attention spec (RiRoPE) cannot be
+        /// honoured by CPU inference. The spec is still written to the config,
+        /// but generation will use full-causal absolute-position RoPE and will
+        /// not reproduce the trained attention distribution.
+        #[arg(long)]
+        allow_attention_mismatch: bool,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -378,10 +384,15 @@ enum Commands {
         /// can be reused from `--prefix-cache`.
         #[arg(long)]
         tools: Option<String>,
-        /// System prompt for the `--tools` agentic template. Ignored when
-        /// `--tools` is absent.
+        /// System prompt for the request. Replaces the default British English
+        /// persona. Applies to the agentic `--tools` template and to plain or
+        /// templated prompts.
         #[arg(long)]
         system_prompt: Option<String>,
+        /// Disable the default British English persona. An explicit
+        /// `--system-prompt` still applies.
+        #[arg(long)]
+        no_default_persona: bool,
         #[arg(long)]
         yarn_scale: Option<f32>,
         #[arg(long)]
@@ -598,6 +609,55 @@ enum Commands {
         converge_patience: usize,
     },
 
+    /// Evaluate an `FRTRAIN1` checkpoint with the exact native training
+    /// forward.
+    ///
+    /// Builds the model from the checkpoint’s stored config (RiRoPE, MTP,
+    /// visits and MoE intact), scores the first `--windows` fixed windows of a
+    /// packed token shard, and reports mean cross-entropy and perplexity
+    /// `exp(CE)`. Windows are deterministic from the shard start, so repeated
+    /// runs score the same examples.
+    EvalNative {
+        /// `FRTRAIN1` checkpoint written by `train`.
+        #[arg(long)]
+        checkpoint: String,
+        /// Packed little-endian `u16` token shard, the same format
+        /// `--data-format tokens` reads for training.
+        #[arg(long)]
+        data: String,
+        /// Evaluation-data format. Only `tokens` is supported.
+        #[arg(long, default_value = "tokens")]
+        data_format: DataFormat,
+        /// Window length in tokens. Must not exceed the checkpoint’s stored
+        /// `max_seq`.
+        #[arg(long, default_value_t = 4096)]
+        seq_len: usize,
+        /// Evaluate at most this many windows, in token order from the shard
+        /// start.
+        #[arg(long, default_value_t = 64)]
+        windows: usize,
+        /// Evaluation device. Only `gpu` runs the native training graph.
+        #[arg(long, default_value = "gpu")]
+        device: String,
+        /// Assert the checkpoint precision (`f32`, `bf16` or `ternary`).
+        /// Omitted, the checkpoint’s stored precision is used.
+        #[arg(long)]
+        precision: Option<String>,
+        /// Ternary weight group size. Not stored in the checkpoint; the
+        /// trainer default is 64.
+        #[arg(long, default_value_t = 64)]
+        ternary_group_size: usize,
+        /// Write a machine-readable JSON summary here.
+        #[arg(long)]
+        json: Option<String>,
+        /// Optional output directory for the existing `.eval_results` writer.
+        /// A `cross_entropy` entry is written under `<path>/.eval_results/`;
+        /// perplexity is recorded in its notes because the Hub schema has one
+        /// metric value per entry.
+        #[arg(long)]
+        eval_results: Option<String>,
+    },
+
     /// Evaluate teacher/student perplexity.
     /// Evaluate teacher/student perplexity.
     Evaluate {
@@ -704,6 +764,10 @@ enum Commands {
         /// Optional Bearer token required by /v1/* endpoints.
         #[arg(long)]
         api_key: Option<String>,
+        /// Disable the default British English persona. It is prepended to a
+        /// chat request only when the request has no system message.
+        #[arg(long)]
+        no_default_persona: bool,
         /// Permit a non-loopback bind without --api-key. Without this and
         /// without a key, startup refuses. Trusted networks only.
         #[arg(long)]
@@ -1007,7 +1071,11 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
-        Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
+        Commands::Export {
+            checkpoint,
+            output,
+            allow_attention_mismatch,
+        } => cmd_export(&checkpoint, &output, allow_attention_mismatch).await,
         Commands::Infer {
             model_path,
             config,
@@ -1033,6 +1101,7 @@ async fn main() -> anyhow::Result<()> {
             template,
             tools,
             system_prompt,
+            no_default_persona,
             yarn_scale,
             image,
             armor,
@@ -1080,6 +1149,7 @@ async fn main() -> anyhow::Result<()> {
                 template,
                 tools,
                 system_prompt,
+                no_default_persona,
                 yarn_scale,
                 image,
                 armor,
@@ -1182,6 +1252,32 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Commands::EvalNative {
+            checkpoint,
+            data,
+            data_format,
+            seq_len,
+            windows,
+            device,
+            precision,
+            ternary_group_size,
+            json,
+            eval_results,
+        } => {
+            cmd_eval_native(
+                checkpoint,
+                data,
+                data_format,
+                seq_len,
+                windows,
+                device,
+                precision,
+                ternary_group_size,
+                json,
+                eval_results,
+            )
+            .await
+        }
         Commands::Evaluate {
             model_path,
             config,
@@ -1228,6 +1324,7 @@ async fn main() -> anyhow::Result<()> {
             stop_sequences,
             chat_template,
             api_key,
+            no_default_persona,
             allow_insecure_bind,
             prefix_cache,
             cache_budget_bytes,
@@ -1257,6 +1354,7 @@ async fn main() -> anyhow::Result<()> {
                 stop_sequences,
                 chat_template,
                 api_key,
+                no_default_persona,
                 prefix_cache,
                 cache_budget_bytes,
                 kv_cache,
@@ -1983,10 +2081,17 @@ async fn cmd_train(
     Ok(())
 }
 
-async fn cmd_export(checkpoint: &str, output: &str) -> anyhow::Result<()> {
-    let report = ferrisres::training::export::export_checkpoint(
+async fn cmd_export(
+    checkpoint: &str,
+    output: &str,
+    allow_attention_mismatch: bool,
+) -> anyhow::Result<()> {
+    let report = ferrisres::training::export::export_checkpoint_with_options(
         std::path::Path::new(checkpoint),
         std::path::Path::new(output),
+        ferrisres::training::export::ExportOptions {
+            allow_attention_mismatch,
+        },
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -2226,6 +2331,54 @@ async fn run_qwen4_infer(
     Ok(())
 }
 
+/// Build the text `infer` sends to the tokenizer.
+///
+/// An explicit system prompt replaces the default British English persona. The
+/// persona is added only when the caller gave no system prompt, and only once:
+/// the agentic tool path, the named chat templates and the plain path all go
+/// through this function.
+fn build_infer_prompt(
+    prompt: &str,
+    template: Option<&str>,
+    tools: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
+    no_default_persona: bool,
+) -> String {
+    use ferrisres::inference::persona;
+    use ferrisres::training::{ChatTemplate, Message, TrainingExample};
+
+    let system = persona::effective_system_prompt(system_prompt, !no_default_persona);
+
+    if let Some(tools) = tools {
+        let mut messages = Vec::new();
+        if let Some(system) = system {
+            messages.push(Message::new("system", system));
+        }
+        messages.push(Message::new("user", prompt));
+        let example = TrainingExample::Chat {
+            messages,
+            tools: Some(tools.clone()),
+            reasoning: None,
+            source: None,
+            licence: None,
+            redacted: None,
+        };
+        return example.render(ChatTemplate::Agentic);
+    }
+
+    if let Some(template_name) = template {
+        if let Some(format) = ferrisres::TemplateFormat::from_name(template_name) {
+            return persona::render_templated_prompt(prompt, format, system);
+        }
+        info!(
+            event = "unknown_template",
+            "Unknown template '{}', using the plain prompt", template_name
+        );
+    }
+
+    persona::render_plain_prompt(prompt, system)
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -2243,6 +2396,7 @@ async fn cmd_infer(
     template: Option<String>,
     tools: Option<String>,
     system_prompt: Option<String>,
+    no_default_persona: bool,
     yarn_scale: Option<f32>,
     image: Option<String>,
     armor: bool,
@@ -2300,9 +2454,19 @@ async fn cmd_infer(
             || config_name.eq_ignore_ascii_case("qwen4exp")
             || config_name.eq_ignore_ascii_case("qwen4")
         {
+            // The Qwen4 path has never applied a chat template; add only the
+            // persona (or an explicit system prompt) so its prompt shape is
+            // otherwise unchanged.
+            let persona_prompt = build_infer_prompt(
+                &prompt,
+                None,
+                None,
+                system_prompt.as_deref(),
+                no_default_persona,
+            );
             return run_qwen4_infer(
                 path,
-                &prompt,
+                &persona_prompt,
                 max_tokens,
                 temperature,
                 &sampling,
@@ -2332,66 +2496,47 @@ async fn cmd_infer(
         let canonical_tool_defs = tool_request
             .as_ref()
             .map(ferrisres::inference::tool_prefix_cache::canonical_tools);
-        let tool_system = if canonical_tool_defs.is_some() {
-            system_prompt.as_deref().filter(|s| !s.is_empty())
-        } else {
-            None
-        };
         let effective_template = if canonical_tool_defs.is_some() {
             "agentic".to_string()
         } else {
             template.clone().unwrap_or_default()
         };
+        // The prefix cache reconstructs the canonical tool boundary from the
+        // same system block the prompt was rendered with, so pass the resolved
+        // persona rather than the raw flag.
+        let tool_system = ferrisres::inference::persona::effective_system_prompt(
+            system_prompt.as_deref(),
+            !no_default_persona,
+        );
+        let tools_value = canonical_tool_defs
+            .as_ref()
+            .map(|defs| serde_json::Value::Array(defs.clone()));
 
-        // Tokenize
-        let formatted_prompt = if let Some(defs) = canonical_tool_defs.as_ref() {
-            let mut messages = Vec::new();
-            if let Some(system) = tool_system {
-                messages.push(ferrisres::training::Message::new("system", system));
-            }
-            messages.push(ferrisres::training::Message::new("user", prompt.clone()));
-            let example = ferrisres::training::TrainingExample::Chat {
-                messages,
-                tools: Some(serde_json::Value::Array(defs.clone())),
-                reasoning: None,
-                source: None,
-                licence: None,
-                redacted: None,
-            };
-            let rendered = example.render(ferrisres::training::ChatTemplate::Agentic);
+        // Tokenize. The persona is applied here, once, for every CPU path:
+        // native checkpoint, GGUF/teacher, student and plain prompts.
+        let formatted_prompt = build_infer_prompt(
+            &prompt,
+            template.as_deref(),
+            tools_value.as_ref(),
+            system_prompt.as_deref(),
+            no_default_persona,
+        );
+        if let Some(defs) = canonical_tool_defs.as_ref() {
             info!(
                 event = "applied_template",
                 template = "agentic",
                 tools = defs.len(),
-                prompt_chars = rendered.len(),
+                prompt_chars = formatted_prompt.len(),
                 "Rendered the canonical agentic tool prompt"
             );
-            rendered
         } else if let Some(ref template_name) = template {
-            match ferrisres::TemplateFormat::from_name(template_name) {
-                Some(fmt) => {
-                    let registry = ferrisres::PromptTemplateRegistry::new(fmt);
-                    let result = registry.apply_single(&prompt);
-                    info!(
-                        event = "applied_template",
-                        "Applied {} template: {} chars → {} chars",
-                        template_name,
-                        prompt.len(),
-                        result.len()
-                    );
-                    result
-                }
-                None => {
-                    info!(
-                        event = "unknown_template",
-                        "Unknown template '{}', using raw prompt", template_name
-                    );
-                    prompt.clone()
-                }
-            }
-        } else {
-            prompt.clone()
-        };
+            info!(
+                event = "applied_template",
+                template = template_name,
+                prompt_chars = formatted_prompt.len(),
+                "Applied chat template"
+            );
+        }
 
         // Tokenize — save the tokenizer for decoding later. Stop sequences are
         // resolved to token ids here, while the tokenizer is still owned.
@@ -3175,29 +3320,15 @@ async fn cmd_infer(
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
 
-    // Apply chat template if specified
-    let formatted_prompt = if let Some(ref template_name) = template {
-        match ferrisres::TemplateFormat::from_name(template_name) {
-            Some(fmt) => {
-                let registry = ferrisres::PromptTemplateRegistry::new(fmt);
-                let result = registry.apply_single(&prompt);
-                info!(
-                    event = "applied_template",
-                    "Applied {} template", template_name
-                );
-                result
-            }
-            None => {
-                info!(
-                    event = "unknown_template",
-                    "Unknown template '{}', using raw prompt", template_name
-                );
-                prompt.clone()
-            }
-        }
-    } else {
-        prompt.clone()
-    };
+    // Apply the default persona and any chat template. This skeleton path has
+    // no tool registry, so tool definitions are not rendered here.
+    let formatted_prompt = build_infer_prompt(
+        &prompt,
+        template.as_deref(),
+        None,
+        system_prompt.as_deref(),
+        no_default_persona,
+    );
 
     let tok = SimpleTokenizer::new();
     let tokens = tok.encode(&formatted_prompt);
@@ -5398,6 +5529,7 @@ async fn cmd_serve(
     stop_sequences: Vec<String>,
     chat_template_name: String,
     api_key: Option<String>,
+    no_default_persona: bool,
     prefix_cache: Option<String>,
     cache_budget_bytes: usize,
     kv_cache: Option<KvCacheKind>,
@@ -5615,6 +5747,7 @@ async fn cmd_serve(
         _armor: armor,
         stop_token_sequences,
         chat_template,
+        default_persona: !no_default_persona,
         prefix_cache: prefix_cache_session,
         kv_cache_kind: engine_cfg.kv_cache,
     });
@@ -5655,6 +5788,9 @@ struct FerrisResApiHandler {
     stop_token_sequences: Vec<Vec<u32>>,
     /// Renderer for /v1/chat/completions.
     chat_template: ChatTemplate,
+    /// Add the default British English persona when a chat request carries no
+    /// system message.
+    default_persona: bool,
     /// Opt-in GGUF teacher prefix KV cache. The server already serialises
     /// generation behind this handler's mutex, so the session lives here.
     prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
@@ -5764,7 +5900,11 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         &mut self,
         req: &ferrisres::server::ChatCompletionRequest,
     ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
-        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let prompt = ferrisres::server::render_chat_request_with_persona(
+            req,
+            self.chat_template,
+            self.default_persona,
+        );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
             .max_tokens
@@ -5820,7 +5960,11 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
     ) -> Result<(), ferrisres::server::ApiError> {
         use ferrisres::server::StreamEvent;
 
-        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let prompt = ferrisres::server::render_chat_request_with_persona(
+            req,
+            self.chat_template,
+            self.default_persona,
+        );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
             .max_tokens
@@ -7117,6 +7261,197 @@ fn cmd_eval_results(
     Ok(())
 }
 
+async fn cmd_eval_native(
+    checkpoint: String,
+    data: String,
+    data_format: DataFormat,
+    seq_len: usize,
+    windows: usize,
+    device: String,
+    precision: Option<String>,
+    ternary_group_size: usize,
+    json: Option<String>,
+    eval_results: Option<String>,
+) -> anyhow::Result<()> {
+    use ferrisres::training::native_eval::{evaluate, NativeEvalOptions};
+    use ferrisres::training::ternary::Precision;
+
+    let data_format = match data_format {
+        DataFormat::Tokens => "tokens".to_string(),
+        other => format!("{:?}", other).to_lowercase(),
+    };
+    let precision = precision
+        .map(|value| value.parse::<Precision>())
+        .transpose()
+        .map_err(|error: String| anyhow::anyhow!(error))?;
+
+    let options = NativeEvalOptions {
+        checkpoint: std::path::PathBuf::from(&checkpoint),
+        data: std::path::PathBuf::from(&data),
+        data_format,
+        seq_len,
+        windows,
+        device,
+        precision,
+        ternary_group_size,
+        expect_mtp_loss_weight: None,
+        expect_rirope: None,
+    };
+    let report = evaluate(&options)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error))?;
+
+    let rirope = report
+        .rirope
+        .map(|spec| {
+            format!(
+                "{:?}(block_size={}, anchor_stride={:?})",
+                spec.kind, spec.block_size, spec.anchor_stride
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let mtp = report
+        .mtp_loss_weight
+        .map(|weight| format!("{weight}"))
+        .unwrap_or_else(|| "none".to_string());
+    let config = &report.config;
+
+    println!(
+        "native eval: checkpoint={} step={}",
+        report.checkpoint.display(),
+        report.step
+    );
+    println!(
+        "precision={} adapter=\"{}\"",
+        report.precision.as_str(),
+        report.adapter
+    );
+    println!(
+        "model: hidden={} layers={} heads={} kv_heads={} head_dim={} intermediate={} vocab={} max_seq={} visits={} experts={} tied={} attention={}",
+        config.hidden,
+        config.num_layers,
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim,
+        config.intermediate,
+        config.vocab,
+        config.max_seq,
+        config.visits,
+        config.experts,
+        config.tie_embeddings,
+        config.attention.name()
+    );
+    println!("features: mtp_loss_weight={} rirope={}", mtp, rirope);
+    println!(
+        "data: path={} seq_len={} windows={} tokens={}",
+        report.data.display(),
+        report.seq_len,
+        report.windows,
+        report.tokens_evaluated
+    );
+    println!(
+        "cross_entropy: mean={:.6} min={:.6} max={:.6} perplexity={:.6}",
+        report.mean_ce, report.min_ce, report.max_ce, report.perplexity
+    );
+    println!(
+        "windows_ce: [{}]",
+        report
+            .per_window_ce
+            .iter()
+            .map(|value| format!("{value:.6}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    if let Some(path) = json {
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let value = serde_json::json!({
+            "command": "eval-native",
+            "checkpoint": report.checkpoint.display().to_string(),
+            "data": report.data.display().to_string(),
+            "step": report.step,
+            "precision": report.precision.as_str(),
+            "adapter": report.adapter,
+            "config": {
+                "hidden": config.hidden,
+                "num_layers": config.num_layers,
+                "num_heads": config.num_heads,
+                "num_kv_heads": config.num_kv_heads,
+                "head_dim": config.head_dim,
+                "intermediate": config.intermediate,
+                "vocab": config.vocab,
+                "max_seq": config.max_seq,
+                "visits": config.visits,
+                "experts": config.experts,
+                "tie_embeddings": config.tie_embeddings,
+                "attention": config.attention.name(),
+            },
+            "mtp_loss_weight": report.mtp_loss_weight,
+            "rirope": report.rirope.map(|spec| serde_json::json!({
+                "kind": match spec.kind {
+                    ferrisres::training::rirope::ReindexKind::BlockLocal => "block_local",
+                    ferrisres::training::rirope::ReindexKind::SlidingWindow => "sliding_window",
+                },
+                "block_size": spec.block_size,
+                "anchor_stride": spec.anchor_stride,
+            })),
+            "seq_len": report.seq_len,
+            "windows": report.windows,
+            "tokens_evaluated": report.tokens_evaluated,
+            "mean_cross_entropy": report.mean_ce,
+            "perplexity": report.perplexity,
+            "min_window_cross_entropy": report.min_ce,
+            "max_window_cross_entropy": report.max_ce,
+            "per_window_cross_entropy": report.per_window_ce,
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&value)?)?;
+        println!("wrote {}", path.display());
+    }
+
+    if let Some(out_dir) = eval_results {
+        let notes = format!(
+            "{}. native eval: step={} precision={} seq_len={} windows={} tokens={} \
+             perplexity={:.6} min_window_ce={:.6} max_window_ce={:.6} mtp_loss_weight={} \
+             rirope={} adapter={} data={}",
+            "Held-out cross-entropy from ferrisres eval-native",
+            report.step,
+            report.precision.as_str(),
+            report.seq_len,
+            report.windows,
+            report.tokens_evaluated,
+            report.perplexity,
+            report.min_ce,
+            report.max_ce,
+            mtp,
+            rirope,
+            report.adapter,
+            report.data.display()
+        );
+        let result = EvalResult {
+            dataset: EvalDataset {
+                id: "ferrisres/native-heldout".to_string(),
+                task_id: "cross_entropy".to_string(),
+                revision: None,
+            },
+            value: report.mean_ce as f64,
+            verify_token: None,
+            date: None,
+            source: None,
+            notes: Some(notes),
+        };
+        let path =
+            eval_results::write_entry(&out_dir, None, &result).map_err(anyhow::Error::from)?;
+        println!("wrote {}", path.display());
+    }
+
+    Ok(())
+}
+
 async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {
     info!(
         event = "ferrisres_evaluation",
@@ -7352,6 +7687,61 @@ mod cli_tests {
         ];
         args.extend(extra.iter().map(|s| s.to_string()));
         args
+    }
+
+    fn assert_persona_once(prompt: &str) {
+        assert_eq!(
+            prompt
+                .matches(ferrisres::inference::persona::DEFAULT_PERSONA)
+                .count(),
+            1,
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn infer_plain_prompt_gets_the_default_persona_once() {
+        let prompt = build_infer_prompt("Hello.", None, None, None, false);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("Hello."));
+    }
+
+    #[test]
+    fn infer_template_prompt_gets_the_default_persona_once() {
+        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, None, false);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("Hello."));
+    }
+
+    #[test]
+    fn infer_agentic_tool_prompt_gets_the_default_persona_once() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "math_eval", "parameters": {"type": "object"}}
+        }]);
+        let prompt = build_infer_prompt("Hello.", None, Some(&tools), None, false);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("math_eval"), "{prompt}");
+    }
+
+    #[test]
+    fn infer_explicit_system_prompt_replaces_the_default_persona() {
+        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, Some("Be terse."), false);
+        assert!(prompt.contains("Be terse."), "{prompt}");
+        assert!(
+            !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn infer_no_default_persona_flag_removes_it() {
+        let prompt = build_infer_prompt("Hello.", None, None, None, true);
+        assert!(
+            !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Hello."));
     }
 
     #[test]
