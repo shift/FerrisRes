@@ -141,11 +141,108 @@ kaggle kernels push -p scripts/kaggle/sgemm_bench
 kaggle kernels push -p scripts/kaggle/sgemm_smoke
 ```
 
+## End-to-end at seq 4096 (f32)
+
+`examples/gpu_train_bench` at the documented 111M shape, batch 1, seq 4096,
+visits 2, 1 warm-up + 2 measured steps, on a Kaggle T4 (kernel
+`sectionme/ferrisres-sgemm-final-t4`, commit `81477f3`). Visit checkpointing is
+enabled at this sequence, as the CLI trainer does, so both visits' activations
+and the 512 MiB logits buffer fit.
+
+| run | fwd ms | bwd ms | step ms | tokens/s |
+|---|---:|---:|---:|---:|
+| `sgemm4` (tuned off) | 8257.5 | 21840.7 | 30130.4 | 135.94 |
+| tuned nn=r8c8 tn=r8c8 | 8277.4 | 22024.3 | 30343.9 | 134.99 |
+| tuned nn=r8c8 tn=r8c4 | 8292.3 | 22090.1 | 30425.0 | 134.63 |
+
+The measured baseline on **this commit** is 30.1 s/step (136 tok/s), not the
+11.5 s / 355 tok/s figure quoted for the production branch
+(`integrate/agentic-vision-perf`); the two are not the same code. On this branch
+at this shape the tuned GEMMs are within run-to-run noise of `sgemm4` (−0.7 %
+to −1.0 % step time): the step is dominated by the backward pass, not by the
+projection GEMMs, so a 10–100 % kernel-level win on the 12.9 GFLOP products
+does not move a 30 s step. This is a measured negative for end-to-end speed; the
+kernel-level wins remain real and matter for GEMM-heavy prefill/inference.
+
+## f16 cooperative matrix on the T4
+
+Tested because it is the only tensor-core path on Turing. `examples/coop_bench`
+queries the adapter and runs a real `coop_mat16x16<f16>` kernel.
+
+**Enabled interface.** The T4 (driver in the Kaggle image) advertises
+`VK_KHR_cooperative_matrix` and wgpu 29 exposes the configs via
+`adapter.cooperative_matrix_properties()`:
+
+```
+m=16 n=16 k=16 ab=F16 cr=F16 saturating=false
+m=16 n=8  k=16 ab=F16 cr=F16 saturating=false
+m=16 n=8  k=8  ab=F16 cr=F16 saturating=false
+m=16 n=16 k=16 ab=F16 cr=F32 saturating=false
+m=16 n=8  k=16 ab=F16 cr=F32 saturating=false
+m=16 n=8  k=8  ab=F16 cr=F32 saturating=false
+```
+
+So 16×16×16 f16-in/f32-accumulate is available. wgpu 29 gates it behind
+`Features::EXPERIMENTAL_COOPERATIVE_MATRIX` **and** the experimental token:
+`DeviceDescriptor { experimental_features: unsafe { ExperimentalFeatures::enabled() }, .. }`
+(refusing the token makes `request_device` fail). `Features::SHADER_F16` is
+also required. Naga 29 accepts, and validates, the WGSL:
+
+```wgsl
+enable f16;
+enable wgpu_cooperative_matrix;
+alias A = coop_mat16x16<f16, A>;   // role is part of the type
+var acc = coopLoadT<coop_mat16x16<f32, C>>(&c_s[..], 64u);  // zeroed shared tile
+acc = coopMultiplyAdd(a, b, acc);
+coopStoreT(acc, &c_s[..], 64u);    // (value, pointer, stride)
+```
+
+The prototype (`src/compute/kernels/coop_matmul_f16.rs`) is a 64×64 output tile
+from 512 threads (16 warps in a 4×4 grid, one 16×16 MMA each), 32-row reduction
+block staged in f16 shared memory, f32 accumulator and f32 output. A naga
+parse+validate unit test guards the WGSL.
+
+**Measured (T4, reps=30, one submission per rep):**
+
+| shape | coop f16 GFLOP/s | f32 sgemm4 GFLOP/s | coop/f32 | % of 65 TFLOP/s f16 peak |
+|---|---:|---:|---:|---:|
+| 4096×768×2048 | 1591.7 | 2252.2 | 0.71× | 2.4 % |
+| 4096×2048×768 | 2642.5 | 2580.9 | 1.02× | 4.1 % |
+
+**Correctness.** CPU oracle (64×32×64, f16 inputs): rel L2 9.9e-8, max abs
+9.5e-7. Against the f32 kernel on the two shapes: rel L2 2.61e-4, max abs
+1.3e-2 and 2.2e-2 (f16 input rounding). That is acceptable for an
+inference/prefill path with a ~1e-3 relative contract; it is not a drop-in for
+f32 training masters.
+
+**Conclusion — a measured negative for speed.** The kernel is real tensor-core
+code and the pipeline is accepted on sm_75, but at this tile it does not beat
+the tuned f32 path (0.71× on one shape, a tie on the other) and reaches only
+2.4–4.1 % of the 65 TFLOP/s f16 peak. The 64×64 tile is memory/occupancy bound:
+one accumulator per warp, a shared-memory round trip for C, and two barriers per
+32-row K block. A useful version needs 128×128-class tiles, several MMAs per
+warp, and direct cooperative stores to global memory; the model shapes are also
+dominated by 768-wide reductions, so operand traffic per FLOP is high.
+
+**Integration cost.** Wiring it into `sgemm4`/matmul needs: an f16 shadow copy
+of the weights (and an f16 activation cast for prefill), capability gating on a
+16×16×16 f16/f32 config plus `SHADER_F16`, shape gating to the tile (M,N % 16,
+K % 16), an f32 output buffer, and a precision-contract change for whichever
+path uses it. Attention would need the same tile machinery plus a softmax
+boundary in f32. None of that is done here; the f32 `sgemm4`/tuned path remains
+the default and the fallback.
+
 ## Not verified here
 
-* End-to-end step time and tokens/s are recorded in the smoke kernel section
-  once that run completes; a kernel-only GFLOP/s is not a step time.
-* The backward head shapes (`4096×32768×768`) are measured in the follow-up
-  sweep, not the table above.
-* No precision change: this is f32 SIMT, not TF32 or tensor cores. The T4's
-  nominal 8.1 TFLOP/s f32 is a ceiling, not an achieved rate.
+* The 11.5 s / 355 tok/s production figure was not reproduced: this branch
+  measures 30.1 s / 136 tok/s at the same seq with the bench harness. The
+  difference is attributed to the branch, not proven kernel-by-kernel.
+* Backward-head kernel GFLOP/s (`4096×32768×768`, dh/dembed) are not in the
+  kernel table; the end-to-end run covers them but does not separate them.
+* The first sweep's small-shape GFLOP/s ran repetitions in one compute pass;
+  treat those absolute values as upper bounds (the head-sized single-dispatch
+  numbers are sound).
+* Coop-matrix numbers are for a fixed 64×64 prototype tile; no larger tile or
+  direct global store was tried. The negative is for this kernel, not for
+  `coop_mat16x16` on the T4 in general.
+* No precision change was made to the f32 training path.
