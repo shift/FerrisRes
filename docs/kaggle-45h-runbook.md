@@ -1,0 +1,169 @@
+# 45-hour Kaggle runbook
+
+Status: **pre-flight plan, 2026-12-11.** The run has not started. This document
+is the contract for spending ~45 GPU-hours across ~4 sessions on two T4s, and it
+separates what is **verified** from what is **prepared but unverified**.
+
+Do not start the campaign until the pre-flight in *§4* passes on the pinned
+commit. A session that cannot resume is worse than no session.
+
+## 1. What the run is
+
+- Model: `frs-s`, 111M parameters, f32, `--visits 2 --experts 2`, tied
+  embeddings, MTP loss 0.5, RiRoPE `BlockLocal` block 8, seq 4096, batch 1.
+- Data: `sectionme/ferrisres-pile-60k` re-tokenized with `frs-tokenizer-32k`
+  0.2.0, plus a 4% agentic slice.
+- Kernel: `scripts/kaggle/frs_s_45h/train_frs_s_45h.py`.
+- Checkpoint lineage: FRTRAIN1 **v6** (stores MTP and RiRoPE). A checkpoint that
+  does not carry both is refused for resume rather than silently downgraded.
+
+## 2. Prerequisites (must all be true before session 1)
+
+1. A commit **on `main`** that contains the correctness fixes below and has been
+   verified. Record its 40-hex hash; it is `FERRISRES_COMMIT` for every session.
+2. The fixes that must be in that commit:
+   - **RiRoPE export contract** (PR #135): export refuses an unrepresentable
+     attention spec unless `--allow-attention-mismatch` is passed. This does not
+     affect training, but it stops the export path from lying about samples.
+   - **British English default persona**: inference-only, no training impact.
+   - Anything else merged is allowed only after `frs/verify` records a pass on
+     that exact hash.
+3. The checkpoint dataset `sectionme/ferrisres-frs-s-pretrain-ckpt` exists and is
+   attached to the kernel. The kernel reads any `/kaggle/input/**/frs-s-pretrain*.ckpt`.
+4. Kaggle secrets `KAGGLE_USERNAME` and `KAGGLE_KEY` are set on the kernel so the
+   periodic upload works. Without them the run still trains but cannot resume a
+   later session; the kernel logs the manual upload commands.
+5. `TOTAL_BUDGET_SEC` stays at **11 h** (one session is 12 h).
+
+## 3. Performance expectations (verified vs. not)
+
+| quantity | value | evidence |
+|---|---:|---|
+| production step, seq 4096, 1 rank | **12.64 s / 324 tok/s** | measured on a T4, `d202ffa` |
+| forward wall / kernels | 5.07 s / 0.70 s | measured per-kernel profile |
+| backward wall / kernels | 7.50 s / 4.29 s | measured per-kernel profile |
+| GPU busy share | ~50 % | measured, no thermal throttle |
+| 2-rank, seq 2048 | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
+| 2-rank, seq 4096 | **unmeasured** | pre-flight must measure |
+| host-sync fix (router + norm readbacks) | **implemented, unmeasured** | do not assume the win |
+
+Consequences, stated plainly:
+
+- One rank at 324 tok/s for 45 h ≈ **52M tokens** before overhead. After
+  validation, resume and evaluation overhead, budget **40–48M**.
+- Two ranks must be measured at seq 4096 before the campaign. If the exchange
+  step is not cheaper than the extra throughput, the run is single-rank.
+- If the host-sync fix is measured and merged, the step may fall; until the
+  number exists, plan on 324 tok/s.
+- 45 h cannot reach the ~2B-token Chinchilla budget. The honest target is a
+  **~50M-token weak base** (or ~100M if two ranks scale and host-sync lands).
+  Decide that target before session 1.
+
+## 4. Pre-flight (must pass)
+
+### 4.1 Local, CPU, no quota
+
+Run inside the flake, with a private target dir to avoid the shared lock:
+
+```bash
+cd <worktree>
+CARGO_TARGET_DIR=/tmp/opencode/target-45h nix develop --command bash -c '
+  cargo fmt --all -- --check &&
+  cargo test --lib &&
+  cargo test --test export_round_trip --test export_rirope_contract &&
+  cargo test --test multi_gpu_train -- --ignored --nocapture
+'
+```
+
+- `multi_gpu_train` runs on software adapters with `FERRISRES_ALLOW_SOFTWARE=1`;
+  it proves the launcher, the exchange and the world-size-1 refusal without a T4.
+- Then, by hand, run the two-rank path with the exchange on `/dev/shm`:
+
+```bash
+FERRISRES_ALLOW_SOFTWARE=1 ferrisres workers --world-size 2 --allow-software \
+  -- ferrisres train ... --average-every 5 --exchange-dir /dev/shm/frs-exchange
+```
+
+Require: both workers `success: true`, a rank-0 checkpoint, and
+`local-SGD averaged weights` in the output.
+
+### 4.2 Kaggle, one session, cheap
+
+Run `scripts/kaggle/frs_45h_preflight/` once the account is free (one kernel at a
+time). It must print a summary with:
+
+| check | pass condition |
+|---|---|
+| build | release build succeeds |
+| parity | `gpu_train_parity` 5/5 |
+| single rank, seq 4096 | finite loss, step time recorded |
+| two ranks, seq 4096, `/dev/shm` | both ranks succeed; tokens/s recorded |
+| resume | second run reports `resumed at step N`; header still v6 with MTP+RiRoPE |
+| world-size-1 refusal | resuming the two-rank checkpoint as one rank is refused |
+| export | RiRoPE checkpoint is refused unless `--allow-attention-mismatch` |
+
+If two-rank at 4096 fails or is slower, set `LOCAL_SGD_WORLD=1` and run one rank.
+
+## 5. Session procedure
+
+1. Kernel settings: `FERRISRES_COMMIT=<pinned hash>`, `LOCAL_SGD_WORLD=2|1`,
+   `TOTAL_BUDGET_SEC=39600`, `UPLOAD_EVERY_SEC=1800`, `CHECKPOINT_EVERY=25`.
+2. Attach `ferrisres-pile-60k` and the checkpoint dataset. The kernel discovers
+   the newest `frs-s-pretrain*.ckpt` under `/kaggle/input`.
+3. Start. The kernel stops itself at 11 h, waits for the next checkpoint, uploads,
+   and writes `frs-s-pretrain-summary.json`.
+4. Record from the summary: `resumed_from`, `stop_reason`, `tokens_per_s`,
+   `checkpoint_header.step`, `checkpoint_upload.ok`.
+5. Do not start session N+1 until session N's dataset version is readable and its
+   `checkpoint_header.step` is greater than the previous session's.
+
+The periodic upload runs every 30 min at a checkpoint boundary. A crashed session
+therefore loses at most ~30 min, not 11 h.
+
+## 6. Resume contract
+
+- `--resume` is passed with the discovered checkpoint, and the MTP/RiRoPE flags
+  are **omitted** so the trainer inherits the stored spec.
+- The kernel fails the session if a resumed run does not re-persist v6 MTP +
+  RiRoPE (`v6_features_preserved`).
+- The kernel fails if the checkpoint is pre-v6 or lacks a feature; it does not
+  start fresh over a good lineage by accident.
+- A world-size-2 checkpoint is refused by world-size 1 (measured behaviour).
+
+## 7. Hard stop rules
+
+- **Quota**: 45 h total. Track `wall_clock_seconds` per session; stop when the
+  sum reaches 45 h. Do not start a session that cannot finish its 11 h budget.
+- **Divergence**: if `loss_last` is not below `train.loss_first`, or any loss is
+  non-finite, stop the campaign and keep the last good checkpoint.
+- **Upload failure for two consecutive sessions**: stop; a campaign that cannot
+  persist is a single session in disguise.
+- **Account contention**: if Kaggle returns 403/409 or the account is already
+  running a kernel, stop; do not push a second kernel.
+- **Disk**: `/kaggle/working` is ~20 GB. The checkpoint is ~1.3 GB; the packed
+  shards and dataset copy must fit. If a session fails on space, stop and reduce
+  retained files, do not delete a live checkpoint.
+
+## 8. After the campaign
+
+1. Export with the RiRoPE contract: `export` will refuse unless
+   `--allow-attention-mismatch` is passed; pass it only for a diagnostic model.
+   Block-local decode is still not implemented, so a RiRoPE-trained checkpoint
+   cannot be faithfully served yet.
+2. Record held-out CE/perplexity with the exact training forward; `eval-results`
+   only stores a score and does not run a benchmark.
+3. Do not fine-tune before the base is at least ~100M tokens and the RiRoPE
+   serving contract exists.
+
+## 9. What is *not* verified
+
+- Two-rank seq 4096 throughput.
+- The host-sync readback fix's end-to-end speedup.
+- The f32 SGEMM branch's end-to-end effect.
+- Kaggle checkpoint upload under the periodic path (end-of-session upload is
+  the only path that has run before).
+- Session-to-session resume with a dataset version that was published *during*
+  training (the 5.5 h kernel only published at the end).
+
+These are the reasons §4 exists. Do not convert any of them into a claim before
+the pre-flight prints the number.

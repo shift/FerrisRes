@@ -1,0 +1,16 @@
+{
+  "id": "sectionme/ferrisres-45h-preflight",
+  "title": "FerrisRes 45h preflight",
+  "code_file": "train_frs_45h_preflight.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "sectionme/ferrisres-pile-60k"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
