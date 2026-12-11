@@ -1,0 +1,14 @@
+{
+  "id": "sectionme/ferrisres-sgemm-clean-ab",
+  "title": "FerrisRes SGEMM clean A/B",
+  "code_file": "train_clean_ab.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}
