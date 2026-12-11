@@ -112,10 +112,20 @@ GENERAL_TOKENS_PER_BYTE_ESTIMATE = 0.25
 WORK = Path("/kaggle/working")
 REPO = WORK / "ferrisres-src"
 LOG_DIR = WORK / "logs"
-SUMMARY = WORK / "frs-s-pretrain-summary.json"
-CKPT = WORK / "frs-s-pretrain.ckpt"
+# Attention is a training decision, not a detail. The shipping model is an
+# orchestrator, so it needs the whole 4096-token window. RiRoPE BlockLocal with
+# block 8 (the earlier runs) restricts each query to its own 8-token block and
+# is therefore rejected for this campaign. `full` = causal full attention with
+# absolute RoPE; `block_local` is kept only for reproducing the old runs.
+ATTENTION = os.environ.get("ATTENTION", "full").strip().lower()
+if ATTENTION not in ("full", "block_local"):
+    raise SystemExit(f"ATTENTION must be 'full' or 'block_local', got {ATTENTION!r}")
+RUN_TAG = "fullattn" if ATTENTION == "full" else "blocklocal"
+SUMMARY = WORK / f"frs-s-pretrain-{RUN_TAG}-summary.json"
+CKPT = WORK / f"frs-s-pretrain-{RUN_TAG}.ckpt"
 CKPT_DATASET_SLUG = os.environ.get(
-    "KAGGLE_CKPT_DATASET", "sectionme/ferrisres-frs-s-pretrain-ckpt"
+    "KAGGLE_CKPT_DATASET",
+    f"sectionme/ferrisres-frs-s-pretrain-{RUN_TAG}-ckpt",
 )
 MIXED = WORK / "frs-s-mixed"
 AGENTIC = REPO / "runs" / "frs-s-agentic-32k"
@@ -358,8 +368,23 @@ else:
         if RESUME_HEADER["version"] < 6:
             RESUME_SKIP_REASON = (
                 f"checkpoint version {RESUME_HEADER['version']} predates FRTRAIN1 v6, "
-                "so it cannot carry MTP/RiRoPE"
+                "so it cannot carry MTP"
             )
+        elif ATTENTION == "full":
+            # A long-context run must not inherit the 8-token BlockLocal
+            # attention of the earlier checkpoints, and a full-attention
+            # checkpoint has no RiRoPE spec.
+            if RESUME_HEADER["mtp_loss_weight"] is None:
+                RESUME_SKIP_REASON = "checkpoint v6 has no stored MTP spec"
+            elif RESUME_HEADER["rirope"] is not None:
+                RESUME_SKIP_REASON = (
+                    "checkpoint was trained with RiRoPE "
+                    f"{RESUME_HEADER['rirope']}; this is a full-attention run and "
+                    "must start fresh"
+                )
+            else:
+                RESUME = candidate
+                RESUME_SOURCE = str(candidate)
         elif RESUME_HEADER["mtp_loss_weight"] is None or RESUME_HEADER["rirope"] is None:
             RESUME_SKIP_REASON = (
                 "checkpoint v6 has no stored MTP and/or RiRoPE spec; resuming it "
@@ -814,10 +839,12 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
         "--target-params", "111000000",
     ]
     if resume is None:
-        # Fresh run: this is the only way to create the shipping MTP+RiRoPE
-        # modules, because neither can be added to an existing checkpoint.
-        cmd += ["--mtp-loss-weight", str(MTP_WEIGHT),
-                "--rirope-block-size", str(RIROPE_BLOCK)]
+        # A fresh run creates the MTP module. RiRoPE is a training decision:
+        # the orchestrator needs the full 4096-token window, so a full-attention
+        # run does not pass --rirope-block-size at all.
+        cmd += ["--mtp-loss-weight", str(MTP_WEIGHT)]
+        if ATTENTION != "full":
+            cmd += ["--rirope-block-size", str(RIROPE_BLOCK)]
     else:
         # v6 resume inherits MTP weight and the full RiRoPE spec (including
         # anchor_stride) from the checkpoint. Passing only --rirope-block-size
@@ -1163,12 +1190,14 @@ except Exception as exc:
 v6_features_preserved = bool(
     header.get("version", 0) >= 6
     and header.get("mtp_loss_weight") is not None
-    and header.get("rirope") is not None
+    and ((ATTENTION == "full" and header.get("rirope") is None)
+         or (ATTENTION != "full" and header.get("rirope") is not None))
 )
 if RESUME is not None and not v6_features_preserved:
     # The trainer itself refuses this combination; make the failure explicit
     # rather than write a summary that claims a resumable v6 lineage.
-    fail("checkpoint", "resumed run did not preserve MTP + RiRoPE in the output header",
+    fail("checkpoint",
+         "resumed run did not preserve the expected MTP + attention spec in the output header",
          json.dumps(header, indent=2))
 
 if resumed_from == 0 and RESUME is not None and RESUME_HEADER:

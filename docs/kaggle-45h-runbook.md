@@ -49,40 +49,39 @@ commit. A session that cannot resume is worse than no session.
 
 | quantity | value | evidence |
 |---|---:|---|
-| production step, seq 4096, 1 rank | **12.64 s / 324 tok/s** | measured on a T4, `d202ffa` |
-| forward wall / kernels | 5.07 s / 0.70 s | measured per-kernel profile |
-| backward wall / kernels | 7.50 s / 4.29 s | measured per-kernel profile |
-| GPU busy share | ~50 % | measured, no thermal throttle |
+| **full causal attention, seq 4096, 1 rank** | **29.43 s / 139 tok/s** | measured control on a T4 |
+| RiRoPE BlockLocal 8 (rejected for this model) | 12.64 s / 324 tok/s | measured; 8-token effective context |
+| forward wall / kernels (full attention) | 4.64 s / 5.0 s kernels | measured control |
+| backward wall / kernels (full attention) | ~19.3 s / ~19.3 s kernels | `attention_bwd_a` 10.8 s dominates |
 | **checkpoint write, 1.3 GB** | **~10.6 s** | measured (selftest2 log) |
 | **validation, 32 windows seq 4096** | **~140–150 s** | measured (selftest2 log) |
-| 2-rank, seq 2048 | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
-| 2-rank, seq 4096 | **unmeasured** | pre-flight must measure |
-| host-sync fix (router + norm readbacks) | **measured and rejected** — 18% slower and loss mismatch | `docs/research/host-sync-readback-ab-2026-12-11.md` |
+| 2-rank, seq 2048 (BlockLocal) | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
+| 2-rank, full attention seq 4096 | **unmeasured** | the full-attention pre-flight must measure |
+| host-sync fix | **measured and rejected** — 18% slower and loss mismatch | `docs/research/host-sync-readback-ab-2026-12-11.md` |
+
+**This run uses full causal attention at 4096, not RiRoPE BlockLocal 8.** The
+model is the agentic-loop orchestrator and must read the whole window; the
+earlier 12.6 s step was cheap only because each query saw its own 8-token
+block. That cost a 2.35× step increase, and the 5M-token BlockLocal checkpoint
+**cannot be resumed** into this run (the kernel refuses a RiRoPE checkpoint for
+a full-attention run). Session 1 starts at step 0.
 
 Two costs are easy to get wrong:
 
-- `--checkpoint-every 1` writes 1.3 GB every step and measured ~10.6 s per
-  step, which is why a selftest looks like ~174 tok/s. At
-  `--checkpoint-every 25` the overhead is ~3 %.
-- Validation every 50 steps is ~3 s/step amortised (~24 % of wall clock).
-  The 45h kernel sets `VAL_EVERY=100`.
+- `--checkpoint-every 1` writes 1.3 GB every step (~10.6 s); the kernel uses 25.
+- Validation every 50 steps is ~3 s/step amortised; the kernel sets 100.
 
-So the planning rate is **not 324 tok/s**; budget **~250 tok/s** for the
-campaign after checkpoint, validation and upload overhead.
+So the planning rate under full attention is **~130 tok/s**, not 324.
 
 Consequences, stated plainly:
 
-- One rank at 324 tok/s compute for 45 h ≈ **52M tokens**; at the ~250 tok/s
-  planning rate (checkpoint + validation + upload) ≈ **40M tokens**.
-- Two ranks must be measured at seq 4096 before the campaign. If the exchange
-  step is not cheaper than the extra throughput, the run is single-rank.
-- If the host-sync fix is measured and merged, the step may fall; until the
-  number exists, plan on 250 tok/s.
-  **It was measured and rejected:** device top-1 + dense both experts is 18%
-  slower and changes the loss, so the run keeps the old routing.
-- 45 h cannot reach the ~2B-token Chinchilla budget. The honest target is a
-  **~40–50M-token weak base** (or ~80–100M if two ranks scale and host-sync
-  lands). Decide that target before session 1.
+- One rank at ~130 tok/s for 45 h ≈ **21M tokens**; two ranks, if they scale,
+  ≈ **42M**.
+- Two ranks must be measured at **full attention seq 4096** before the campaign;
+  the 2048 BlockLocal gate does not cover this shape.
+- 45 h cannot reach the ~2B-token Chinchilla budget. This campaign produces a
+  **~20–40M-token procedure-aware base**, not a finished orchestrator.
+- The 82M-token corpus is more than enough for one epoch at this size.
 
 ## 4. Pre-flight (must pass)
 
