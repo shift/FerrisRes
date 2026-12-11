@@ -34,6 +34,44 @@ use crate::error::{FerrisResError, Result};
 use crate::model::cpu_block_attn_res::{CpuBlockAttnResModel, KvSharing};
 use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 
+/// RiRoPE position-reindexing kind, as persisted in an exported config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiRopeKind {
+    /// Keys restart their phase at every block boundary.
+    BlockLocal,
+    /// Only the most recent `block_size` keys are attended.
+    SlidingWindow,
+}
+
+impl RiRopeKind {
+    /// Human-readable name used in errors and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            RiRopeKind::BlockLocal => "block_local",
+            RiRopeKind::SlidingWindow => "sliding_window",
+        }
+    }
+}
+
+/// The full RiRoPE attention spec that a checkpoint was trained with.
+///
+/// RiRoPE changes the rotation of every query/key pair, so the spec is part of
+/// the model, not a decode-time option. An exported config records it so it
+/// cannot be silently dropped; the current CPU inference path implements only
+/// standard full-causal RoPE over absolute positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RiRopeConfig {
+    pub kind: RiRopeKind,
+    /// Attention budget: block size for [`RiRopeKind::BlockLocal`], window
+    /// size for [`RiRopeKind::SlidingWindow`].
+    pub block_size: usize,
+    /// Anchor stride for block-local reindexing; `None` tiles blocks
+    /// contiguously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_stride: Option<usize>,
+}
+
 /// Model configuration stored as JSON alongside the safetensors weights.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BlockMoeResConfig {
@@ -62,6 +100,12 @@ pub struct BlockMoeResConfig {
     /// Positions each later visit keeps in a private ring in shared mode.
     #[serde(default)]
     pub local_window: usize,
+    /// RiRoPE reindexing spec the checkpoint was trained with. `None` means
+    /// standard full-causal RoPE over absolute positions, which is the default
+    /// and the only mode the CPU inference path implements. Old configs have no
+    /// field and load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rirope: Option<RiRopeConfig>,
     /// The LM head is the transposed embedding table; no `lm_head` tensor is
     /// stored. Set by `export` for a checkpoint trained with `--tie-embeddings`.
     #[serde(default)]
@@ -425,6 +469,19 @@ fn load_model_impl(
     let config: BlockMoeResConfig = serde_json::from_str(&config_json)
         .map_err(|e| FerrisResError::Shape(format!("Failed to parse config: {}", e)))?;
 
+    if let Some(spec) = config.rirope {
+        tracing::warn!(
+            event = "rirope_spec_not_honoured",
+            path = %path,
+            rirope_kind = spec.kind.name(),
+            block_size = spec.block_size,
+            anchor_stride = ?spec.anchor_stride,
+            "checkpoint was trained with RiRoPE, but this inference path applies full-causal \
+             absolute-position RoPE; generated tokens do not reproduce the trained attention \
+             distribution"
+        );
+    }
+
     if let Some((expected_mode, expected_window)) = expected_kv {
         let window_differs =
             expected_mode == KvSharing::FirstVisitShared && config.local_window != expected_window;
@@ -719,6 +776,10 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         visits: model.visits,
         kv_sharing: model.kv_sharing,
         local_window: model.local_window,
+        // The CPU model has no reindexed decode, so it cannot have been trained
+        // with RiRoPE. Export writes this field directly from the training
+        // checkpoint; save_model never invents a spec.
+        rirope: None,
         tie_embeddings: model.lm_head.is_empty(),
         mtp_present: model.mtp.is_some(),
         mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight),
@@ -747,6 +808,7 @@ mod tests {
             visits: 1,
             kv_sharing: KvSharing::PerVisit,
             local_window: 0,
+            rirope: None,
             tie_embeddings: false,
             mtp_present: false,
             mtp_loss_weight: None,

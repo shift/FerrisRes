@@ -296,6 +296,12 @@ enum Commands {
         /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
         #[arg(long)]
         output: String,
+        /// Export even when the checkpoint's attention spec (RiRoPE) cannot be
+        /// honoured by CPU inference. The spec is still written to the config,
+        /// but generation will use full-causal absolute-position RoPE and will
+        /// not reproduce the trained attention distribution.
+        #[arg(long)]
+        allow_attention_mismatch: bool,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -1016,7 +1022,11 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
-        Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
+        Commands::Export {
+            checkpoint,
+            output,
+            allow_attention_mismatch,
+        } => cmd_export(&checkpoint, &output, allow_attention_mismatch).await,
         Commands::Infer {
             model_path,
             config,
@@ -1996,10 +2006,17 @@ async fn cmd_train(
     Ok(())
 }
 
-async fn cmd_export(checkpoint: &str, output: &str) -> anyhow::Result<()> {
-    let report = ferrisres::training::export::export_checkpoint(
+async fn cmd_export(
+    checkpoint: &str,
+    output: &str,
+    allow_attention_mismatch: bool,
+) -> anyhow::Result<()> {
+    let report = ferrisres::training::export::export_checkpoint_with_options(
         std::path::Path::new(checkpoint),
         std::path::Path::new(output),
+        ferrisres::training::export::ExportOptions {
+            allow_attention_mismatch,
+        },
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
