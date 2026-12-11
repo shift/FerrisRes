@@ -5,16 +5,15 @@
   "workflows": 64,
   "allowlist_size": 116,
   "severity_counts": {
-    "ambiguous": 53,
-    "contradictory": 2,
-    "benign": 9
+    "ambiguous": 52,
+    "benign": 12
   },
   "class_totals": {
-    "a_missing_tool": 38,
+    "a_missing_tool": 0,
     "a_inferred_tool": 16,
-    "b_unused_tool": 332,
+    "b_unused_tool": 331,
     "c_no_mechanism": 116,
-    "d_unknown_tool": 16
+    "d_unknown_tool": 14
   },
   "routing": [
     {
@@ -254,6 +253,7 @@
       "score": 0.413,
       "state_tools": [
         "bash",
+        "failed",
         "file_read",
         "skill_read",
         "skill_search"
@@ -274,6 +274,7 @@
       "score": 0.424,
       "state_tools": [
         "bash",
+        "failed",
         "file_read",
         "skill_read",
         "skill_search"
@@ -294,6 +295,7 @@
       "score": 0.419,
       "state_tools": [
         "bash",
+        "failed",
         "file_read",
         "skill_read",
         "skill_search"
@@ -474,6 +476,7 @@
       "score": 0.517,
       "state_tools": [
         "bash",
+        "failed",
         "file_write",
         "skill_read",
         "skill_search"
@@ -796,6 +799,7 @@
       "state_tools": [
         "bash",
         "evidence_query",
+        "failed",
         "file_read",
         "memory_get",
         "skill_read",
@@ -839,6 +843,7 @@
       "state_tools": [
         "bash",
         "evidence_query",
+        "failed",
         "file_read",
         "memory_get",
         "skill_read",
@@ -861,6 +866,7 @@
       "state_tools": [
         "bash",
         "evidence_query",
+        "failed",
         "file_read",
         "memory_get",
         "skill_read",
@@ -988,15 +994,14 @@
         "bash",
         "done",
         "failed",
+        "memory_query",
         "memory_store",
         "skill_read",
         "skill_search"
       ],
-      "missing": [
-        "memory_query"
-      ],
-      "sound": false,
-      "note": "no state declares every accepted tool; closest state reported"
+      "missing": [],
+      "sound": true,
+      "note": ""
     },
     {
       "id": "routing-046",
@@ -1179,20 +1184,7 @@
         "workspace_cleanup"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "gather",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "attack",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_write",
@@ -1230,6 +1222,7 @@
           "declared": [
             "bash",
             "evidence_query",
+            "failed",
             "file_read",
             "memory_get",
             "skill_read",
@@ -1245,9 +1238,7 @@
             "evidence_query",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "load record",
@@ -1304,6 +1295,7 @@
           "state": "attack",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "file_write",
             "skill_read",
@@ -1317,9 +1309,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -1941,26 +1931,7 @@
         "bash"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "advertise",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "select",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "run",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_read",
@@ -1987,6 +1958,7 @@
           "state": "advertise",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -1999,9 +1971,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -2009,6 +1979,7 @@
           "state": "select",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -2018,9 +1989,7 @@
           "mentioned": [
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -2045,6 +2014,7 @@
           "state": "run",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -2056,9 +2026,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "run command (qualified)",
@@ -2115,33 +2083,32 @@
       "id": "chat",
       "row_index": 11,
       "declared_tools": [
+        "db_search",
         "delegate_task",
-        "delegate_workflow",
         "done",
         "failed",
         "file_grep",
         "file_ls",
         "file_read",
+        "knowledge_query",
         "memory_search",
         "memory_store",
         "project_info",
         "skill_read",
         "skill_search",
         "web_fetch",
-        "web_search",
-        "workflow_list"
+        "web_search"
       ],
       "referenced_tools": [
         "db_search",
-        "delegate_workflow",
+        "delegate_task",
         "done",
         "file_read",
         "knowledge_query",
         "memory_search",
         "memory_store",
         "web_fetch",
-        "web_search",
-        "workflow_list"
+        "web_search"
       ],
       "inferred_tools": [
         "bash",
@@ -2150,23 +2117,9 @@
         "new_file"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "answer",
-            "tool": "db_search",
-            "confidence": "exact",
-            "kind": "action"
-          },
-          {
-            "state": "answer",
-            "tool": "knowledge_query",
-            "confidence": "exact",
-            "kind": "action"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
-          "delegate_task",
           "failed",
           "file_grep",
           "file_ls",
@@ -2177,68 +2130,55 @@
         "c_no_mechanism": [],
         "d_unknown_tool": [
           {
-            "tool": "delegate_workflow",
-            "kind": "invented"
-          },
-          {
             "tool": "web_search",
             "kind": "documented_registry_gap"
-          },
-          {
-            "tool": "workflow_list",
-            "kind": "invented"
           }
         ]
       },
-      "severity": "contradictory",
+      "severity": "ambiguous",
       "state_findings": [
         {
           "state": "answer",
           "declared": [
+            "db_search",
             "delegate_task",
-            "delegate_workflow",
             "done",
             "failed",
             "file_grep",
             "file_ls",
             "file_read",
+            "knowledge_query",
             "memory_search",
             "memory_store",
             "project_info",
             "skill_read",
             "skill_search",
             "web_fetch",
-            "web_search",
-            "workflow_list"
+            "web_search"
           ],
           "called": [
             "db_search",
-            "delegate_workflow",
+            "delegate_task",
             "done",
             "file_read",
             "knowledge_query",
             "memory_search",
             "memory_store",
             "web_fetch",
-            "web_search",
-            "workflow_list"
+            "web_search"
           ],
           "mentioned": [
             "db_search",
-            "delegate_workflow",
+            "delegate_task",
             "done",
             "file_read",
             "knowledge_query",
             "memory_search",
             "memory_store",
             "web_fetch",
-            "web_search",
-            "workflow_list"
+            "web_search"
           ],
-          "missing_called": [
-            "db_search",
-            "knowledge_query"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "create entity",
@@ -2380,26 +2320,7 @@
         "file_ls"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "preflight",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "inspect",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "verify",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_edit",
@@ -2438,6 +2359,7 @@
           "state": "preflight",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -2450,9 +2372,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -2460,6 +2380,7 @@
           "state": "inspect",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -2472,9 +2393,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "list files",
@@ -2526,6 +2445,7 @@
           "state": "verify",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -2537,9 +2457,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -2880,20 +2798,7 @@
       ],
       "inferred_tools": [],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "inspect",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "rejected",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "skill_read",
@@ -2913,12 +2818,13 @@
         ],
         "d_unknown_tool": []
       },
-      "severity": "ambiguous",
+      "severity": "benign",
       "state_findings": [
         {
           "state": "inspect",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -2933,9 +2839,7 @@
             "failed",
             "file_read"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -2977,6 +2881,7 @@
           "state": "rejected",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -2987,9 +2892,7 @@
           "mentioned": [
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -4014,26 +3917,7 @@
         "bash"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "select",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "baseline",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "run",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_read",
@@ -4071,6 +3955,7 @@
           "state": "select",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -4083,9 +3968,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -4093,6 +3976,7 @@
           "state": "baseline",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -4105,9 +3989,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -4115,6 +3997,7 @@
           "state": "run",
           "declared": [
             "bash",
+            "failed",
             "file_write",
             "skill_read",
             "skill_search"
@@ -4127,9 +4010,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "run command (qualified)",
@@ -5674,6 +5555,7 @@
       "row_index": 49,
       "declared_tools": [
         "bash",
+        "done",
         "file_edit",
         "file_glob",
         "file_hash",
@@ -5705,44 +5587,7 @@
         "new_file"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "scan",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "extract",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "classify",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "file",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "obligations",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "draft",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [
           {
             "state": "extract",
@@ -5772,6 +5617,7 @@
         {
           "state": "scan",
           "declared": [
+            "done",
             "file_glob",
             "file_hash",
             "file_read",
@@ -5788,9 +5634,7 @@
             "file_hash",
             "file_read"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "read path",
@@ -5807,6 +5651,7 @@
           "state": "extract",
           "declared": [
             "bash",
+            "done",
             "file_read",
             "new_file",
             "skill_read",
@@ -5820,9 +5665,7 @@
             "file_read",
             "new_file"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "run command (qualified)",
@@ -5844,6 +5687,7 @@
         {
           "state": "classify",
           "declared": [
+            "done",
             "file_read",
             "skill_read",
             "skill_search"
@@ -5855,15 +5699,14 @@
             "done",
             "file_read"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
         {
           "state": "file",
           "declared": [
+            "done",
             "file_edit",
             "file_read",
             "new_file",
@@ -5876,9 +5719,7 @@
           "mentioned": [
             "done"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "write path",
@@ -5895,6 +5736,7 @@
         {
           "state": "obligations",
           "declared": [
+            "done",
             "memory_link",
             "memory_relationship",
             "memory_store",
@@ -5910,15 +5752,14 @@
             "memory_relationship",
             "memory_store"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
         {
           "state": "draft",
           "declared": [
+            "done",
             "file_read",
             "new_file",
             "skill_read",
@@ -5930,9 +5771,7 @@
           "mentioned": [
             "done"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "write path",
@@ -6319,20 +6158,7 @@
         "run_tests"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "preflight",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "broken",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_read",
@@ -6359,6 +6185,7 @@
           "state": "preflight",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -6370,9 +6197,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -6424,6 +6249,7 @@
           "state": "broken",
           "declared": [
             "bash",
+            "done",
             "file_read",
             "skill_read",
             "skill_search"
@@ -6434,9 +6260,7 @@
           "mentioned": [
             "done"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -6686,26 +6510,7 @@
       ],
       "inferred_tools": [],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "preflight",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "assert",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "diagnose",
-            "tool": "done",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_read",
@@ -6732,6 +6537,7 @@
           "state": "preflight",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -6743,9 +6549,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -6770,6 +6574,7 @@
           "state": "assert",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -6780,9 +6585,7 @@
           "mentioned": [
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -6790,6 +6593,7 @@
           "state": "diagnose",
           "declared": [
             "bash",
+            "done",
             "file_read",
             "skill_read",
             "skill_search"
@@ -6800,9 +6604,7 @@
           "mentioned": [
             "done"
           ],
-          "missing_called": [
-            "done"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -9162,26 +8964,7 @@
         "run_tests"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "measure",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "tests_first",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "split_impl",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_read",
@@ -9213,6 +8996,7 @@
           "state": "measure",
           "declared": [
             "bash",
+            "failed",
             "file_write",
             "skill_read",
             "skill_search"
@@ -9225,9 +9009,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "edit code",
@@ -9245,6 +9027,7 @@
           "state": "tests_first",
           "declared": [
             "bash",
+            "failed",
             "file_edit",
             "file_read",
             "file_write",
@@ -9257,9 +9040,7 @@
           "mentioned": [
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "run tests (qualified)",
@@ -9302,6 +9083,7 @@
           "state": "split_impl",
           "declared": [
             "bash",
+            "failed",
             "file_edit",
             "file_read",
             "file_write",
@@ -9314,9 +9096,7 @@
           "mentioned": [
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "write file",
@@ -9384,6 +9164,7 @@
         "done",
         "failed",
         "file_read",
+        "memory_query",
         "memory_store",
         "skill_read",
         "skill_search"
@@ -9403,20 +9184,7 @@
         "verify_build"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "failed_gate",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "verdict",
-            "tool": "memory_query",
-            "confidence": "exact",
-            "kind": "action"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "skill_read",
@@ -9431,7 +9199,7 @@
         ],
         "d_unknown_tool": []
       },
-      "severity": "contradictory",
+      "severity": "benign",
       "state_findings": [
         {
           "state": "preflight",
@@ -9600,6 +9368,7 @@
           "state": "failed_gate",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "memory_store",
             "skill_read",
@@ -9611,9 +9380,7 @@
           "mentioned": [
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -9623,6 +9390,7 @@
             "bash",
             "done",
             "failed",
+            "memory_query",
             "memory_store",
             "skill_read",
             "skill_search"
@@ -9637,9 +9405,7 @@
             "failed",
             "memory_query"
           ],
-          "missing_called": [
-            "memory_query"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -10942,6 +10708,7 @@
       "declared_tools": [
         "bash",
         "done",
+        "failed",
         "file_read",
         "file_write",
         "skill_read",
@@ -10956,26 +10723,7 @@
         "bash"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "reproduce",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "private_target",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "real_bug",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_read",
@@ -11008,6 +10756,7 @@
           "state": "reproduce",
           "declared": [
             "bash",
+            "failed",
             "file_write",
             "skill_read",
             "skill_search"
@@ -11020,9 +10769,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "run command",
@@ -11073,6 +10820,7 @@
           "state": "private_target",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -11084,9 +10832,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [
             {
               "pattern": "run command",
@@ -11102,6 +10848,7 @@
           "state": "real_bug",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -11113,9 +10860,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -12360,20 +12105,7 @@
       ],
       "inferred_tools": [],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "reclaim",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "run",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "skill_read",
@@ -12393,7 +12125,7 @@
         ],
         "d_unknown_tool": []
       },
-      "severity": "ambiguous",
+      "severity": "benign",
       "state_findings": [
         {
           "state": "inventory",
@@ -12416,6 +12148,7 @@
           "state": "reclaim",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -12427,9 +12160,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -12437,6 +12168,7 @@
           "state": "run",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -12448,9 +12180,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -12522,20 +12252,7 @@
         "git_diff"
       ],
       "classes": {
-        "a_missing_tool": [
-          {
-            "state": "preflight",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          },
-          {
-            "state": "run",
-            "tool": "failed",
-            "confidence": "exact",
-            "kind": "terminal"
-          }
-        ],
+        "a_missing_tool": [],
         "a_inferred_tool": [],
         "b_unused_tool": [
           "file_ls",
@@ -12562,6 +12279,7 @@
           "state": "preflight",
           "declared": [
             "bash",
+            "failed",
             "file_read",
             "skill_read",
             "skill_search"
@@ -12574,9 +12292,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },
@@ -12584,6 +12300,7 @@
           "state": "run",
           "declared": [
             "bash",
+            "failed",
             "skill_read",
             "skill_search"
           ],
@@ -12595,9 +12312,7 @@
             "bash",
             "failed"
           ],
-          "missing_called": [
-            "failed"
-          ],
+          "missing_called": [],
           "inferred": [],
           "no_mechanism": false
         },

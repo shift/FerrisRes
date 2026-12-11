@@ -15,16 +15,18 @@ has SHA-256 `8fb517a9…` and was not modified. `gate-v1.jsonl` still has SHA-25
 `283dbbcf3387966d40300f9a29b80250ab52df5380c4da25f751a7da6ddb416f`,
 the frozen hash. No gate case was edited.
 
-**Verdict in one paragraph.** `routing-045` is a real defect, and it is not
-unique, but the *action-tool* form of it is rare. Thirty-eight explicit tool
-omissions occur in fourteen workflows. Three are action tools: `chat` calls
-`db_search` and `knowledge_query` without granting them, and `release_gate`
-calls `memory_query` in its `verdict` state without granting it. The other
-thirty-five are terminal `done`/`failed` omissions in thirteen workflows. So the
-same bookkeeping error is systemic, while an action-tool mismatch that can
-change a routing answer is confined to two rows. The held-out routing set
-remains sound except for `routing-045`; `routing-036` is sound, and the
-validator's premise about it is not supported by the row.
+**Verdict in one paragraph.** `routing-045` was a real defect, and it was not
+unique, but the *action-tool* form of it was rare. Thirty-eight explicit tool
+omissions occurred in fourteen workflows. Three were action tools: `chat`
+called `db_search` and `knowledge_query` without granting them, and
+`release_gate` called `memory_query` in its `verdict` state without granting
+it. The other thirty-five were terminal `done`/`failed` omissions in thirteen
+workflows. The patch adds all 38 grants. It also replaces the invented
+`delegate_workflow` with the registered `delegate_task` and removes the
+invented `workflow_list` from `chat`. The re-audit of the patched rows reports
+**0 contradictory, 52 ambiguous, 12 benign**, and all 50 held-out routing cases
+are sound. `routing-036` was sound before and after; the validator's premise
+about it is not supported by the row.
 
 ## What was checked
 
@@ -66,33 +68,37 @@ is in `workflow-tool-audit.json`.
 
 ### By severity
 
-| severity | workflows | share |
+| severity | before patch | after patch |
 |---|---:|---:|
-| `contradictory` | 2 | 3.1% |
-| `ambiguous` | 53 | 82.8% |
-| `benign` | 9 | 14.1% |
-| **total** | **64** | **100%** |
+| `contradictory` | 2 | **0** |
+| `ambiguous` | 53 | 52 |
+| `benign` | 9 | 12 |
+| **total** | **64** | **64** |
 
-The two contradictory rows are `chat` and `release_gate`. The nine benign rows
-are `eval_sweep`, `heartbeat`, `merge_queue`, `model_downshift`, `orchestrator`,
-`record_baselines`, `recordings_gc`, `requirements` and `sleep_cycle`.
+Before the patch the two contradictory rows were `chat` and `release_gate`.
+After the 38 additions and the two tool-name fixes neither remains
+contradictory: `release_gate` is benign, and `chat` is ambiguous only for the
+documented `web_search` registry gap. The twelve benign rows after the patch
+are `dependency_bump`, `eval_sweep`, `heartbeat`, `model_downshift`,
+`orchestrator`, `record_baselines`, `recordings_gc`, `release_gate`,
+`requirements`, `sleep_cycle`, `stuck_job_reaper` and `verifier_lane`.
 
 ### By class
 
-| class | occurrences | workflows | split |
+| class | after patch | workflows | split |
 |---|---:|---:|---|
-| **a** exact omission | 38 | 14 | 3 action, 35 terminal |
+| **a** exact omission | 0 (38 before) | 0 (14 before) | was 3 action, 35 terminal |
 | **a** verb-inferred omission | 16 | 12 | — |
-| **b** declared but never referenced | 332 | 64 | 124 blanket, 50 terminal, 158 other |
+| **b** declared but never referenced | 331 (332 before) | 64 | 124 blanket, 50 terminal, 157 other |
 | **c** state names no mechanism | 116 states | 58 | 37 untestable, 79 terminal |
-| **d** declared tool not in allowlist | 16 | 13 | 12 documented gaps, 2 invented, 2 dynamic MCP |
+| **d** declared tool not in allowlist | 14 (16 before) | 13 | 12 documented gaps, 2 dynamic MCP; 0 invented |
 
 Class (b) affects every workflow because `skill_read` and `skill_search` are
 granted in nearly every state and referenced in almost none. Excluding those
-two blanket grants and the terminal controls leaves 158 genuinely broad or
+two blanket grants and the terminal controls leaves 157 genuinely broad or
 stale grants, across workflows such as `diagnose` (13),
 `improve-architecture` (12), `prototype` (10), `development` (9) and
-`worktree_fix` (8).
+`worktree_fix` (8). The one grant removed by the patch is `workflow_list`.
 
 The non-allowlisted declarations are:
 
@@ -101,8 +107,6 @@ The non-allowlisted declarations are:
 | `file_write` | documented registry gap | `adversarial_review`, `conflict_resolution`, `eval_gate`, `refactor_split`, `stale_build_artifact` |
 | `web_search` | documented registry gap | `chat`, `child_chat`, `web_research` |
 | `session_notebook` | documented registry gap | `assistant`, `diagnose`, `task_review`, `worktree_fix` |
-| `delegate_workflow` | invented | `chat` |
-| `workflow_list` | invented | `chat` |
 | `mcp__tickets__close`, `mcp__tickets__list_open` | dynamic MCP | `ticket_queue` |
 
 The three documented gaps are the names the gate README already records as
@@ -110,10 +114,18 @@ shipped in workflows but absent from the default run registry. They are still a
 training defect: a row that grants `file_write` teaches a tool the default
 router cannot call. They are classified `ambiguous` rather than
 `contradictory` because the mismatch is known and is not the routing action of
-the states that carry them. `delegate_workflow` and `workflow_list` are not
-documented anywhere in the allowlist provenance and are classified `invented`.
+the states that carry them. Before the patch, `delegate_workflow` and
+`workflow_list` were also declared in `chat` and were classified `invented`.
+The patch removes both: `delegate_workflow` becomes the registered
+`delegate_task`, and the `workflow_list` grant and its calling clause are
+removed.
 
 ## The 10 worst rows
+
+**This ranking is the pre-patch audit.** It is kept as the record of what the
+audit found and why each row was ranked. `chat` and `release_gate` were the two
+contradictory rows then; both are clean after the patch (see
+[After the patch](#after-the-patch-final)).
 
 Ranked by a fixed weight that puts action-tool omissions first, then invented
 names, then terminal omissions, then inferred and mechanism-less findings and
@@ -229,25 +241,26 @@ The ten held-out workflows and their routing cases:
 |---|---|---:|---:|---:|---:|---:|---|
 | `recordings_gc` | benign | 0 | 0 | 2 | 2 | 0 | routing-001 … routing-005 |
 | `organise_files` | ambiguous | 0 | 0 | 4 | 1 | 0 | routing-006 … routing-010 |
-| `conflict_resolution` | ambiguous | 3 | 0 | 5 | 2 | 1 | routing-011 … routing-015 |
-| `testing` | ambiguous | 0 | 1 | 7 | 3 | 0 | routing-016 … routing-020 |
-| `stale_build_artifact` | ambiguous | 3 | 0 | 4 | 2 | 1 | routing-021 … routing-025 |
+| `conflict_resolution` | ambiguous | 0 | 0 | 5 | 3 | 1 | routing-011 … routing-015 |
+| `testing` | ambiguous | 0 | 1 | 5 | 2 | 0 | routing-016 … routing-020 |
+| `stale_build_artifact` | ambiguous | 0 | 0 | 4 | 2 | 1 | routing-021 … routing-025 |
 | `web_research` | ambiguous | 0 | 0 | 4 | 1 | 1 | routing-026 … routing-030 |
 | `sleep_cycle` | benign | 0 | 0 | 2 | 2 | 0 | routing-031 … routing-035 |
-| `adversarial_review` | ambiguous | 2 | 0 | 3 | 3 | 1 | routing-036 … routing-040 |
-| `release_gate` | **contradictory** | 2 | 0 | 2 | 1 | 0 | routing-041 … routing-045 |
-| `staged_handoff` | ambiguous | 0 | 0 | 13 | 0 | 0 | routing-046 … routing-050 |
+| `adversarial_review` | ambiguous | 0 | 0 | 3 | 3 | 1 | routing-036 … routing-040 |
+| `release_gate` | `benign` | 0 | 0 | 2 | 1 | 0 | routing-041 … routing-045 |
+| `staged_handoff` | ambiguous | 0 | 0 | 11 | 0 | 0 | routing-046 … routing-050 |
 
-**49 of the 50 routing cases are sound.** For each one, the accept set is a
-subset of the `Tools:` list of the state the prompt targets. Eight cases where
-the text-only best match differed from the accept-aware match were read by
-hand; in each the accept-aware state is the plausible target (for example
+**All 50 routing cases are sound after the patch.** For each one, the accept set
+is a subset of the `Tools:` list of the state the prompt targets. Eight cases
+where the text-only best match differed from the accept-aware match were read
+by hand; in each the accept-aware state is the plausible target (for example
 `routing-005` targets `select`, not the neighbouring `prune`, because `select`
 is the state that reads the baseline; `routing-019` targets `pending`, which
 loads the test files, not `testing`). The audit table in the JSON records the
 target state for every case.
 
-**`routing-045` is invalidated by `release_gate`.** The case asks:
+**`routing-045` was invalidated by `release_gate` before the patch.** The case
+asks:
 
 > Read the ledger rows for this commit and find any gate that has no row.
 
@@ -257,17 +270,16 @@ target state for every case.
 > {"commit": "<commit>"} and limit 100 to read the ledger rows for this commit;
 > ignore every row whose `commit` is not the commit under test
 
-and its `Tools:` list is `bash`, `memory_store`, `done`, `failed`, `skill_read`,
-`skill_search`. `memory_query` is absent. The gate case is semantically right
-about the step text but contradicts the workflow grant. Because the gate is
-frozen, the case is reported, not edited. Adding `memory_query` to that state's
-`Tools:` list is a deterministic fix and is in the patch; after the operator
-versions the dataset, the case and the row agree.
+and its `Tools:` list was `bash`, `memory_store`, `done`, `failed`, `skill_read`,
+`skill_search`. `memory_query` was absent. The gate case is semantically right
+about the step text but contradicted the workflow grant. The gate is frozen and
+was not edited; the patch adds `memory_query` to that state's `Tools:` list, and
+the re-audit reports the case sound.
 
-**`release_gate` is the only contradictory held-out workflow, and it invalidates
-only `routing-045`.** Its other four cases target `preflight` and `gate_tests`,
-whose accept tools (`file_read`, `bash`, `memory_store`) are all declared.
-`routing-041` … `routing-044` remain sound.
+**`release_gate` was the only contradictory held-out workflow, and it
+invalidated only `routing-045`.** Its other four cases target `preflight` and
+`gate_tests`, whose accept tools (`file_read`, `bash`, `memory_store`) are all
+declared. `routing-041` … `routing-044` were and remain sound.
 
 **`routing-036` is sound; the validator's premise does not reproduce.** The
 case asks:
@@ -283,15 +295,15 @@ listed defect here. The real omissions in that workflow are terminal: `gather`
 and `attack` call `failed` without granting it, which makes the workflow
 `ambiguous`, not the routing case invalid.
 
-The remaining held-out workflows are `ambiguous` for reasons that do not change
-any accept set: terminal `failed`/`done` omissions (`adversarial_review`,
-`conflict_resolution`, `stale_build_artifact`), a documented registry gap
-(`file_write` in the same three, `web_search` in `web_research`), one
-verb-inferred omission in `testing`, mechanism-less states, and broad unused
-grants in `staged_handoff`. The routing cases for those workflows accept only
-allowlisted tools that the target state declares. In particular `web_research`
-declares `web_search` but no routing case accepts it; `routing-027` and
-`routing-029` accept `web_fetch`, which is declared.
+After the patch the remaining held-out workflows are `ambiguous` for reasons
+that do not change any accept set: a documented registry gap (`file_write` in
+`conflict_resolution`, `stale_build_artifact` and `adversarial_review`;
+`web_search` in `web_research`), one verb-inferred omission in `testing`,
+mechanism-less states, and broad unused grants in `staged_handoff`. The routing
+cases for those workflows accept only allowlisted tools that the target state
+declares. In particular `web_research` declares `web_search` but no routing
+case accepts it; `routing-027` and `routing-029` accept `web_fetch`, which is
+declared. `release_gate` is benign after the patch.
 
 ## Proposed training patch
 
@@ -328,11 +340,42 @@ concrete example is `organise_files`: it declares `file_read` without an `apply`
 step that calls it, yet `routing-009` accepts `file_read`; deleting the grant
 would invalidate a held-out case.
 
-The patch therefore does not fully clear `chat`: it adds the two missing
-allowlisted tools but leaves `delegate_workflow` and `workflow_list` (invented)
-and `web_search` (documented gap) in place. Removing or replacing those needs a
-semantic decision. It does clear the `release_gate` contradiction, including
-`routing-045`'s missing `memory_query`.
+The 38 additions alone did not fully clear `chat`: they added the two missing
+allowlisted tools but left `delegate_workflow` and `workflow_list` (invented)
+and `web_search` (documented gap) in place. Two additional tool-name fixes were
+therefore applied to `chat` and are recorded in that row's `extra_fixes`:
+`delegate_workflow` is replaced by the registered `delegate_task` in the
+`Front door`, `Side effects`, `Then` and `Tools:` occurrences (the duplicate
+grant is removed), and the `workflow_list` grant and its calling clause are
+removed. The `When` clause now reads: "For work that is multi-step, slow or
+outlives this turn, delegate to a named workflow (assistant, research,
+web_research, document_summary for personal work); keep a simple question
+answered inline; never guess a workflow name." The patch also clears the
+`release_gate` contradiction, including `routing-045`'s missing `memory_query`.
+
+## After the patch (final)
+
+The re-audit of the patched 128 rows reports:
+
+| severity | workflows |
+|---|---:|
+| `contradictory` | 0 |
+| `ambiguous` | 52 |
+| `benign` | 12 |
+
+| class | occurrences |
+|---|---:|
+| **a** exact omission | 0 |
+| **a** verb-inferred omission | 16 |
+| **b** declared but never referenced | 331 |
+| **c** state names no mechanism | 116 states |
+| **d** declared tool not in allowlist | 14 |
+
+`chat` is `ambiguous` only because it still declares the documented
+`web_search` gap; `release_gate` is `benign`. All 50 held-out routing cases are
+sound. The final 108-row training file excludes the ten held-out workflows.
+
+The full result is [`workflow-tool-audit.json`](workflow-tool-audit.json).
 
 ## What was not verified
 
@@ -341,9 +384,11 @@ semantic decision. It does clear the `release_gate` contradiction, including
   model.
 * **The allowlist provenance was taken as given.** It was not re-derived from
   the `vincents-ai/agentic-loop` source because that repository is not checked
-  out here. If `delegate_workflow` or `workflow_list` exists in a newer
-  registry, the allowlist is stale rather than the row invented; under the
-  frozen allowlist they are unknown names.
+  out here. `delegate_workflow` and `workflow_list` are absent from the frozen
+  116-name allowlist, and no registration for either was found in the
+  agentic-loop source; the MCP server exposes a `workflows` resource, not an
+  orchestrator tool. If either name exists in a newer registry, the allowlist
+  is stale rather than the row invented.
 * **Verb-inferred findings are heuristic.** The 16 class (a) inferred findings
   and the 37 untestable class (c) states depend on the phrase table in
   `audit_tools.py`. Every exact-name finding was read by hand; the inferred
@@ -364,18 +409,30 @@ semantic decision. It does clear the `release_gate` contradiction, including
 ## Reproduce
 
 ```bash
+# Pre-patch audit of the 128-row source.
 python3 evals/orchestrator/audit_tools.py \
   --dataset /home/shift/.local/share/opencode/worktree/cd1838/gate-cases/.gate-work/workflow_pairs.jsonl \
   --allowlist evals/orchestrator/allowlist.txt \
   --held-out evals/orchestrator/held-out.json \
   --gate evals/orchestrator/gate-v1.jsonl \
-  --out evals/orchestrator/workflow-tool-audit.json \
-  --patch evals/orchestrator/training-patch.jsonl
+  --out .audit-work/workflow-tool-audit.before.json \
+  --patch .audit-work/training-patch.before.jsonl
+
+# Final re-audit of the patched rows. This is the committed result.
+python3 evals/orchestrator/audit_tools.py \
+  --dataset .audit-work/workflow_pairs.final.jsonl \
+  --allowlist evals/orchestrator/allowlist.txt \
+  --held-out evals/orchestrator/held-out.json \
+  --gate evals/orchestrator/gate-v1.jsonl \
+  --out evals/orchestrator/workflow-tool-audit.json
 
 python3 -m unittest discover -s evals/orchestrator -p 'test_*.py' -v
 ```
 
-Two runs on the same inputs produce byte-identical JSON and JSONL. The unit
-tests include a synthetic row with a known contradiction: it must be classified
-`contradictory`, with the missing action tool recorded. The existing
-`lint_gate.py` tests also pass; the gate file was not touched.
+Two runs on the same inputs produce byte-identical JSON and JSONL. The
+deterministic `--patch` output contains the 38 additions only; the `chat` row's
+`extra_fixes` are the two manual tool-name corrections and are not regenerated
+by the analyser. The unit tests include a synthetic row with a known
+contradiction: it must be classified `contradictory`, with the missing action
+tool recorded. The existing `lint_gate.py` tests also pass; the gate file was
+not touched.
