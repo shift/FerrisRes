@@ -3,9 +3,10 @@
 **Status**: design only. No code is changed by this document.
 **Base tree**: `spike/cubek-attention-bench` at `72e03f3`, which is the tree that
 contains `ATTENTION_FWD_SUBGROUP`, `ATTENTION_BWD_A_SUBGROUP` and the RiRoPE
-`block_size` parameter. `main` at the time of writing (`d661d20`) has the older
-scalar kernels only; every line number below is against the base tree named
-here.
+`block_size` parameter. Current `main` (`19f3723`) contains the same subgroup
+kernels and `block_size` parameter, so the design applies there as well; line
+numbers below are against the base tree named here. (`d661d20` was an older,
+divergent `perf/backward-sgemm` base and is not current `main`.)
 **Target shape**: `seq 4096`, 16 query heads, 1 KV head expanded to 16, head_dim
 48, f32, causal — `examples/gpu_train_bench.rs` (`num_layers: 8`, `visits: 2`,
 `num_heads: 16`, `num_kv_heads: 1`, `head_dim: 48`), i.e. 16 attention
