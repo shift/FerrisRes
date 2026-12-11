@@ -49,8 +49,10 @@ commit. A session that cannot resume is worse than no session.
 
 | quantity | value | evidence |
 |---|---:|---|
-| **full causal attention, seq 4096, 1 rank** | **29.43 s / 139 tok/s** | measured control on a T4 |
-| RiRoPE BlockLocal 8 (rejected for this model) | 12.64 s / 324 tok/s | measured; 8-token effective context |
+| **full causal attention, seq 4096, 1 rank** | **29.43 s / 139 tok/s** (pre-fix) | measured control on a T4 |
+| **activation-grad allocation fix (#141)** | **1.863× on BlockLocal** (12.64 → 6.78 s) | measured, parity passed |
+| RiRoPE BlockLocal 8 (rejected for this model) | 12.64 s → **6.78 s / 604 tok/s** after the fix | measured; 8-token effective context |
+| full attention after the fix | **unmeasured** | the fixed-commit pre-flight must measure it |
 | forward wall / kernels (full attention) | 4.64 s / 5.0 s kernels | measured control |
 | backward wall / kernels (full attention) | ~19.3 s / ~19.3 s kernels | `attention_bwd_a` 10.8 s dominates |
 | **checkpoint write, 1.3 GB** | **~10.6 s** | measured (selftest2 log) |
@@ -77,6 +79,10 @@ Consequences, stated plainly:
 
 - One rank at ~130 tok/s for 45 h ≈ **21M tokens**; two ranks, if they scale,
   ≈ **42M**.
+- The activation-grad fix removes most of the host gap. On BlockLocal it is
+  1.863×; the full-attention gain is smaller because attention kernels dominate,
+  and is pending the fixed-commit pre-flight. Do not use the BlockLocal 604
+  tok/s as the full-attention rate.
 - Two ranks must be measured at **full attention seq 4096** before the campaign;
   the 2048 BlockLocal gate does not cover this shape.
 - 45 h cannot reach the ~2B-token Chinchilla budget. This campaign produces a
