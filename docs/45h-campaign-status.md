@@ -90,10 +90,32 @@ cover that grammar. Scripts added:
   generator (`agentic-loop/docs/harness-model.md`).
 - 107M mixed tokens is enough for 45 h and not for a 2B Chinchilla run.
 
+## Credentials (solved 2026-12-11)
+
+Kaggle Secrets are unreachable from this account's kernels: `kaggle_secrets`
+returns `ConnectionError` in both script and notebook types. The kernel now
+falls back to `/kaggle/input/**/kaggle.json` from the private dataset
+`sectionme/ferrisres-kaggle-credentials`. The smoke confirmed
+`kaggle_credentials.ok = true` and published a 1.34 GB checkpoint with
+`checkpoint_upload.ok = true`.
+
+## Throughput correction (batch 8)
+
+The smoke's batch probe chose 8. At seq 4096 that is 212.8 s/step, 32,768
+tokens/step, **154 tok/s per rank**; two ranks are ~308 tok/s, so 45 h is
+**~50M tokens**, not the 25–30M an earlier note inferred. The `TRAIN_TOKENS=400M`
+ceiling is never reached; the run stops on the wall clock.
+
+## Loss evidence
+
+The kernel now merges `<checkpoint>.loss_curve.csv` into the loss list before
+the finite/falling check. stdout can carry one line in a short session while the
+CSV holds every step; the smoke's CSV descended `10.5537 → 10.5200 → 10.4445`
+while stdout had one point.
+
 ## Operator actions
 
-1. Keep `KAGGLE_USERNAME`/`KAGGLE_KEY` in the kernel Secrets (done 2026-12-11).
-   The kernel writes `~/.kaggle/kaggle.json` from `kaggle_secrets`.
+1. Keep the private credentials dataset attached; do not remove it.
 2. Confirm the smoke's `checkpoint_upload.ok` before trusting a multi-session
    campaign.
 3. Push the real kernel only after the smoke passes: `LOCAL_SGD_WORLD=2`,
