@@ -43,7 +43,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 |---|---|
 | decisions | `adr-index.md`, `status-2026-11.md` |
 | shapes | `model-tiers.md`, `hardware-shapes.md`, `hardware-matrix.md`, `molt.md` |
-| identity and modes | `model-identity.md`, `persona-and-principals.md`, `response-modes.md` |
+| identity and modes | `model-identity.md`, `persona.md`, `persona-and-principals.md`, `response-modes.md` |
 | data | `source-index.md`, `corpus-manifest.md`, `corpus-builder.md`, `dataset-formats.md`, `data-plan.md` |
 | tokenizer | `tokenizer.md` |
 | training | `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
@@ -108,6 +108,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `performance-this-host.md` | measured prefill/decode/context curve with host caveats |
 | `vulkan-gguf.md` | Vulkan GGUF quant kernels, conformance and the measured CPU-vs-GPU matrix |
 | `feature-matrix.md` | verified CPU vs Vulkan feature states per model family |
+| `persona.md` | the default British English persona, its precedence and limits |
 | `persona-and-principals.md` | souls, principals, child rules |
 | `prefill-performance.md` | prefill levers and the roofline |
 | `prefix-cache-gguf.md` | on-disk prefix KV cache for the dense-Llama GGUF path |
