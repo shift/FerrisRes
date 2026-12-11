@@ -108,6 +108,34 @@ pub const SELECTED_NN: TunedConfig = TunedConfig::new(8, 8, 32, false);
 /// Configuration for the TN (weight-gradient) products.
 pub const SELECTED_TN: TunedConfig = TunedConfig::new(8, 8, 32, false);
 
+/// Look a configuration up by its `label()` (`r8c8k32`, ...). Used by the
+/// training path's environment override so one binary can A/B two tiles
+/// without a rebuild.
+pub fn config_from_label(label: &str) -> Option<TunedConfig> {
+    CANDIDATES.iter().copied().find(|c| c.label() == label)
+}
+
+/// Configurations the training path should build, from
+/// `FERRISRES_SGEMM_NN` / `FERRISRES_SGEMM_TN` when set and valid, otherwise
+/// the measured defaults. An unknown label is ignored with a warning rather
+/// than silently substituting a different tile.
+pub fn selected_configs() -> (TunedConfig, TunedConfig) {
+    let pick = |name: &str, default: TunedConfig| match std::env::var(name) {
+        Ok(value) => match config_from_label(&value) {
+            Some(config) => config,
+            None => {
+                eprintln!("ignoring {name}={value}: no such SGEMM configuration");
+                default
+            }
+        },
+        Err(_) => default,
+    };
+    (
+        pick("FERRISRES_SGEMM_NN", SELECTED_NN),
+        pick("FERRISRES_SGEMM_TN", SELECTED_TN),
+    )
+}
+
 /// `(rows, cols, kblock, double_buffer)` variants swept on the target device.
 pub const CANDIDATES: &[TunedConfig] = &[
     // The 128×128 tile with 8×8 registers: same shape as the existing TN kernel

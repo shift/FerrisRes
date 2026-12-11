@@ -319,6 +319,16 @@ fn main() {
             768,
             &[Product::Nn, Product::NtAccum, Product::Tn],
         ),
+        // The backward head forms: dh is NN over the vocabulary reduction and
+        // dembed is TN over the same reduction. Both are the same 206 GFLOP as
+        // the forward head and dominate the backward pass. The forward head
+        // itself is the `nt_head` entry below.
+        (
+            4096,
+            32768,
+            768,
+            &[Product::Nn, Product::NtAccum, Product::Tn],
+        ),
     ];
     if include_head {
         shapes.push((
@@ -371,14 +381,19 @@ fn main() {
                 queue.submit(std::iter::once(enc.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
+                // One submission per repetition. Dispatches in one compute pass
+                // have no barrier between them and can overlap, which inflates
+                // a small GEMM's apparent GFLOP/s by the repetition count.
+                // Queue submissions execute in order, so this measures the
+                // serial GPU cost.
                 let start = Instant::now();
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sgemm_bench_timed"),
-                });
                 for _ in 0..reps {
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("sgemm_bench_timed"),
+                    });
                     kernel.dispatch(&mut enc, *product, &a_g, &b_g, &c_g, m, k, n);
+                    queue.submit(std::iter::once(enc.finish()));
                 }
-                queue.submit(std::iter::once(enc.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).ok();
                 let seconds = start.elapsed().as_secs_f64();
                 let ms = seconds * 1e3 / f64::from(reps);

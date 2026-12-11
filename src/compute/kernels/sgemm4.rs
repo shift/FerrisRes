@@ -21,7 +21,7 @@ use wgpu::{
     ShaderStages,
 };
 
-use crate::compute::kernels::sgemm_tuned::{SgemmTunedOp, SELECTED_NN, SELECTED_TN};
+use crate::compute::kernels::sgemm_tuned::SgemmTunedOp;
 use crate::compute::GpuBuffer;
 use crate::error::Result;
 
@@ -544,16 +544,29 @@ impl Sgemm4Op {
         // does an adapter whose workgroup storage is smaller than the tile.
         let storage_limit = u64::from(device.limits().max_compute_workgroup_storage_size);
         let enabled = std::env::var("FERRISRES_SGEMM_TUNED").map_or(true, |v| v != "0");
-        let tuned_nn = if enabled && SELECTED_NN.workgroup_bytes() <= storage_limit {
-            Some(SgemmTunedOp::new(device, queue, SELECTED_NN)?)
+        let (nn_config, tn_config) = crate::compute::kernels::sgemm_tuned::selected_configs();
+        let tuned_nn = if enabled && nn_config.workgroup_bytes() <= storage_limit {
+            Some(SgemmTunedOp::new(device, queue, nn_config)?)
         } else {
             None
         };
-        let tuned_tn = if enabled && SELECTED_TN.workgroup_bytes() <= storage_limit {
-            Some(SgemmTunedOp::new(device, queue, SELECTED_TN)?)
+        let tuned_tn = if enabled && tn_config.workgroup_bytes() <= storage_limit {
+            Some(SgemmTunedOp::new(device, queue, tn_config)?)
         } else {
             None
         };
+        eprintln!(
+            "sgemm selection: nn={} tn={} (tuned {})",
+            tuned_nn
+                .as_ref()
+                .map(|op| op.config().label())
+                .unwrap_or_else(|| "off".to_string()),
+            tuned_tn
+                .as_ref()
+                .map(|op| op.config().label())
+                .unwrap_or_else(|| "off".to_string()),
+            if enabled { "enabled" } else { "disabled" },
+        );
         Ok(Self {
             nn_pipeline: make("SGEMM4 NN Pipeline", &nn_shader),
             tn_pipeline: make("SGEMM4 TN Pipeline", &tn_shader),

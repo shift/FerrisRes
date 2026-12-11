@@ -158,7 +158,15 @@ build_env.update(
 )
 t = time.time()
 r = subprocess.run(
-    ["cargo", "build", "--release", "--example", "gpu_train_bench"],
+    [
+        "cargo",
+        "build",
+        "--release",
+        "--example",
+        "gpu_train_bench",
+        "--example",
+        "sgemm_bench",
+    ],
     cwd=str(REPO),
     env=build_env,
     capture_output=True,
@@ -169,8 +177,10 @@ log(f"build rc={r.returncode} in {time.time() - t:.0f}s")
 if r.returncode != 0:
     fail("build", "cargo build failed", r.stdout + r.stderr)
 BENCH = Path("/tmp/ferrisres-target/release/examples/gpu_train_bench")
-if not BENCH.exists():
-    fail("build", f"expected example missing at {BENCH}")
+BENCH_SGEMM = Path("/tmp/ferrisres-target/release/examples/sgemm_bench")
+for path in (BENCH, BENCH_SGEMM):
+    if not path.exists():
+        fail("build", f"expected example missing at {path}")
 
 
 def interpret(label, text):
@@ -191,7 +201,7 @@ def interpret(label, text):
     return {"label": label, "steps": steps, "mean": mean, "tokens_per_s": tokens}
 
 
-def run_bench(label, tuned, steps, warmup, profile=False):
+def run_bench(label, tuned, steps, warmup, profile=False, extra=None):
     env = ENV.copy()
     env.update(
         {
@@ -202,6 +212,8 @@ def run_bench(label, tuned, steps, warmup, profile=False):
             "FERRISRES_SGEMM_TUNED": "1" if tuned else "0",
         }
     )
+    if extra:
+        env.update(extra)
     if profile:
         env["FERRISRES_KERNEL_PROFILE"] = "1"
     t = time.time()
@@ -214,20 +226,68 @@ def run_bench(label, tuned, steps, warmup, profile=False):
     print(text, flush=True)
     if r.returncode != 0:
         fail(label, f"{label} failed", text)
-    lim = [line for line in text.splitlines() if "GPU limits:" in line or line.startswith("adapter:")]
-    return interpret(label, text), lim
+    lim = [
+        line
+        for line in text.splitlines()
+        if "GPU limits:" in line or line.startswith("adapter:") or line.startswith("sgemm selection:")
+    ]
+    parsed = interpret(label, text)
+    parsed["selection"] = lim
+    return parsed, lim
 
 
 summary = {}
-for label, tuned in (("baseline_sgemm4", False), ("tuned", True)):
-    parsed, lim = run_bench(label, tuned, STEPS, WARMUP)
+runs = [
+    ("baseline_sgemm4", False, {}),
+    ("tuned_r8c8", True, {}),
+    ("tuned_nn_r8c8_tn_r8c4", True, {"FERRISRES_SGEMM_TN": "r8c4k32"}),
+    (
+        "tuned_nn_r4c8_tn_r8c4",
+        True,
+        {"FERRISRES_SGEMM_NN": "r4c8k32", "FERRISRES_SGEMM_TN": "r8c4k32"},
+    ),
+]
+for label, tuned, extra in runs:
+    parsed, lim = run_bench(label, tuned, STEPS, WARMUP, extra=extra)
     summary[label] = parsed
     summary.setdefault("adapter", lim)
 
-for label, tuned in (("baseline_sgemm4_profile", False), ("tuned_profile", True)):
-    parsed, lim = run_bench(label, tuned, 1, 0, profile=True)
+for label, tuned, extra in (
+    ("baseline_sgemm4_profile", False, {}),
+    ("tuned_r8c8_profile", True, {}),
+):
+    parsed, lim = run_bench(label, tuned, 1, 0, profile=True, extra=extra)
     summary[label] = parsed
     summary.setdefault("adapter", lim)
+
+# Kernel-only sweep for the two backward head forms and every candidate, with
+# one dispatch per submission so the GFLOP/s is serial GPU cost.
+bench_env = ENV.copy()
+bench_env.update(
+    {
+        "SGEMM_BENCH_HEAD": "0",
+        "SGEMM_BENCH_REPS": "1",
+        "SGEMM_BENCH_SKIP_VERIFY": "1",
+        "SGEMM_BENCH_CONFIGS": "baseline,tuned_r8c8k32,tuned_r8c4k32,tuned_r4c8k32",
+    }
+)
+t = time.time()
+r = subprocess.run(
+    [str(BENCH_SGEMM)],
+    cwd=str(REPO),
+    env=bench_env,
+    capture_output=True,
+    text=True,
+)
+bench_text = clean(r.stdout + r.stderr)
+(LOG_DIR / "sgemm-shapes.log").write_text(bench_text)
+log(f"sgemm shapes rc={r.returncode} in {time.time() - t:.0f}s")
+print(bench_text, flush=True)
+if r.returncode != 0:
+    fail("sgemm-shapes", "sgemm_bench failed", bench_text)
+summary["kernel_shapes"] = [
+    line for line in bench_text.splitlines() if line.startswith(("RESULT", "limits", "adapter"))
+]
 
 STATE.update(
     {
