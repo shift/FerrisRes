@@ -295,7 +295,8 @@ def train_args(output, tokens, checkpoint_every, extra=None):
     return args
 
 
-def measure(label, argv, expected_steps=MEASURE_STEPS, budget=CONFIG_BUDGET_SEC):
+def measure(label, argv, expected_steps=MEASURE_STEPS, budget=CONFIG_BUDGET_SEC,
+            world=1):
     """Run a command, parse timing/loss/checkpoint lines, return a record."""
     log(f"--- {label} ---")
     lines, done = [], threading.Event()
@@ -363,7 +364,8 @@ def measure(label, argv, expected_steps=MEASURE_STEPS, budget=CONFIG_BUDGET_SEC)
         "timed_out": timed_out,
         "steps_measured": len(times),
         "median_ms": round(median_ms, 1) if median_ms else None,
-        "tokens_per_s": (round(SEQ_LEN * 1000.0 / median_ms, 2)
+        "world_size": world,
+        "tokens_per_s": (round(world * SEQ_LEN * 1000.0 / median_ms, 2)
                          if median_ms else None),
         "checkpoint_steps": sum(1 for r in rows if r["ckpt"] >= 500.0),
         "exchange_steps": len(exchange_ms),
@@ -413,7 +415,7 @@ two_argv = [
                extra=["--average-every", "2",
                       "--exchange-dir", str(exchange)])
 two_rec = measure("two_rank_seq4096_shm", two_argv,
-                  expected_steps=MEASURE_STEPS * 2 + 2)
+                  expected_steps=MEASURE_STEPS * 2 + 2, world=2)
 STATE["exchange_dir"] = str(exchange)
 STATE["exchange_files_after"] = (
     sorted(p.name for p in exchange.iterdir()) if exchange.exists() else [])
