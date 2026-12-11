@@ -100,6 +100,54 @@ PTX dumped with `CUBECL_CUDA_DUMP_PTX`):
   **6.3–6.4 s** for h16/s4096/d48. Attention's cold start is the deployment
   problem, not matmul's.
 
+### 1.3 Attention gate (hand-written f16 CMMA, production shape)
+
+Kernel: `sectionme/cubecl-attention-gate` (versions 1 and 2), T4, no other
+compute process on the card (`nvidia-smi --query-compute-apps` empty), temp
+46 °C, power peak 52.5 W, SM clock sampled during the run: min 300 / median 795
+/ **max 1590 MHz** (the median includes idle gaps between the 5 timed launches).
+
+Shape: batch 1, seq 4096, 16 query heads, **1 KV head**, head_dim 48, causal,
+f16 in, f32 accumulate + out, online softmax. One warp = 16 query rows.
+
+| Config | Time | TFLOP/s |
+|---|---|---|
+| one head/CTA, q-tile 64, kv-tile 16 (best) | 23.24 ms | **1.109** |
+| one head/CTA, q-tile 32, kv-tile 16 | 35.72 ms | 0.722 |
+| one head/CTA, q-tile 128, kv-tile 16 | 90.69 ms | 0.284 |
+| 4 heads/CTA (MQA batched), kv-tile 64, Q fragments hoisted | 37.82 ms | 0.682 |
+| 2 heads/CTA, kv-tile 64 | 35.56 ms | 0.725 |
+| 1 head/CTA, kv-tile 64 | 40.47 ms | 0.637 |
+
+- Parity vs f32 CPU reference (causal, 4 heads x 64 rows x d48):
+  **rel L2 2.25e-4**, max abs **2.79e-5** — inside the 1e-3 gate.
+- PTX: `mma.sync.aligned.row.col.m16n16k16.f32.f32`, 6 instructions in the
+  kv-16 kernel and 24 in the kv-64 kernel, `.target sm_75`, `ldmatrix` **0**.
+- Cold compile: 58–275 ms per config.
+
+**Gate result: 1.109 TFLOP/s. Below the 2 TFLOP/s "another iteration" bar, so
+the recommendation is STOP (negative on the 3 TFLOP/s gate).**
+
+Why the rewrite did not help (measured and inferred, separated):
+
+- *Measured*: batching 4 heads per CTA against one staged K/V tile made it
+  **slower** (0.68–0.73 vs 1.11 TFLOP/s).
+- *Measured*: K/V traffic cannot be the limiter. For q-tile 64 the whole job
+  reads ~400 MB of K/V (~1.3 ms at 320 GB/s, ~5 % of 23 ms), and the entire
+  K+V for one head is 786 KB, which fits in the T4's 4 MB L2. The operator's
+  hypothesis (16x K/V reload) is real in the code but worth ~5 %, not 16x.
+- *Inferred* (not profiled): widening the score tile to kv=64 makes the shared
+  row stride 64 f32 = a multiple of the 32-bank width, so the 16 active lanes
+  in the softmax hit the same banks and serialize; the kv=16 build had 2-way
+  conflicts. That is the most plausible cause of the 1.6x regression. The fix
+  would be padding the row stride to a non-multiple of 32 while keeping 16-byte
+  fragment alignment (e.g. 72 halves), plus keeping S in registers.
+- The remaining gap to 3 TFLOP/s is instruction-level: with `ldmatrix` never
+  emitted, every fragment load is a set of per-lane shared loads, and there are
+  as many fragment loads as `mma` instructions in the inner loop (14 loads per
+  12 mma at kv=32). A fragment-reuse redesign (S in registers, larger tiles,
+  double-buffered K/V) is a multi-day job, not a tuning pass.
+
 How to read this: CubeCL on T4 is **real and numerically sound**, and it beats
 the current wgpu f32 baseline by ~2× in the *same* f32 precision (the ported
 kernel) and by ~7–13× when it can use f16 tensor cores. It does **not** reach
@@ -112,7 +160,7 @@ Caveat: the same shape varied by up to 1.9× between two runs on this shared
 T4 (526 vs 1008 GFLOP/s for 4096×768×2048), with no clock lock available. Treat
 matmul numbers as "~0.5–1.0 TFLOP/s f32, ~6 TFLOP/s f16" rather than exact.
 
-### 1.3 What the ported kernels cost to write (measured here)
+### 1.4 What the ported kernels cost to write (measured here)
 
 | Kernel | `#[cube]` lines | Compile iterations | Notes |
 |---|---|---|---|
@@ -125,7 +173,7 @@ So: **elementwise/norm/optimiser kernels port in hours each**; **matmul/attentio
 port in days each** because the staging (shared memory, ldmatrix/cmma fragments,
 double buffering) is where the WGSL versions' 5,148 lines of WGSL actually live.
 
-### 1.4 Capability/diagnostic surface CubeCL exposes (measured from source)
+### 1.5 Capability/diagnostic surface CubeCL exposes (measured from source)
 
 From `client.properties()`: `identity.name`, `identity.fingerprint` (the compile
 target, e.g. `ptx_sm75`), `hardware.num_streaming_multiprocessors`,
@@ -325,7 +373,13 @@ bit-exactness (it needs a tolerance decision — f16 accumulation order differs)
 
 ## 6. Recommendation
 
-**Conditional go, staged, with the gate moved from matmul to attention.**
+**Attention gate: NEGATIVE — stop before the MVP.** The hand-written f16 CMMA
+attention reached **1.109 TFLOP/s** (parity 2.25e-4 rel, real `mma.sync` on
+`sm_75`), against a 3 TFLOP/s gate. One optimisation pass (MQA head batching,
+kv-tile 64, hoisted Q fragments) regressed to 0.68–0.73 TFLOP/s. Recommendation:
+do **not** fund the 13–18 week MVP; the backends case rests on matmul alone.
+
+**Everything below is the pre-gate analysis, kept for the record.**
 
 The measured numbers decide three separate questions:
 
