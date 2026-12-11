@@ -48,7 +48,7 @@ Still needed after the GPU smoke:
 | resume at corpus scale with the data offset | tiny tests only |
 | checkpoint save/restore across 12-hour sessions via a Kaggle dataset | missing |
 | GGUF/ternary export for serving | open |
-| multi-GPU local SGD on two T4s | coordination layer only |
+| multi-GPU local SGD on two T4s | **verified at seq 2048** (two ranks, resume at 2, world-size-1 refused); seq 4096 pre-flight pending |
 
 ## What is *not* blocking
 

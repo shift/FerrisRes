@@ -9,7 +9,7 @@ after a recorded command and a date. Everything else is designed or blocked.
 |---|---|---|---|---|---|---|
 | **i5-6500 + HD 530** (this host) | yes | **yes**, with the Vulkan env below | yes (f32, tiny configs) | **yes** (tiny configs) | **local-SGD verified** on HD 530 + llvmpipe (tiny model, 20 steps); 111M two-rank exchange measured but not trained | verified for inference; two-rank tiny training verified |
 | **CPU-only (any x86)** | yes | n/a | yes (f32) | n/a | GPU path only | verified correctness; throughput unmeasured |
-| **2× T4** (Kaggle) | yes | expected | yes | yes (`feat/multi-gpu-train`) | **wired, not yet run** | **unverified on hardware** |
+| **2× T4** (Kaggle) | yes | expected | yes | yes (landed) | **two-rank verified at seq 2048; seq 4096 pre-flight pending** | **two-rank local SGD verified (2048); 4096 unverified** |
 | **Pi 5** | designed | n/a | designed | n/a | n/a | designed, unverified |
 | **phone / NPU** | designed | designed | no | no | n/a | designed, unverified |
 | **Strix Halo** | designed | designed | designed | designed | planned | designed, unverified |
@@ -50,7 +50,7 @@ fact, not a broken GPU.
 | no GPU training loop | a T4 accelerates inference and teacher forward only | resolved by `feat/gpu-train-loop` |
 | no Vulkan ICD in a bare shell | `devices` reports 0 adapters | operator env |
 | two T4s share the name `NVIDIA T4` | evidence needs the PCI bus id | phase-1 amendment |
-| two-T4 local-SGD run not executed | launcher + exchange verified on local adapters only | `docs/multi-gpu-training.md` |
+| two-T4 seq-4096 production run not executed | two-rank verified at seq 2048; the seq-4096 pre-flight is the gate | `docs/multi-gpu-training.md` |
 | `.deb` built only on ubuntu-22.04 | Kaggle install path | `int/train-deb` |
 
 Expected performance per device is in `performance-this-host.md`; this table is
