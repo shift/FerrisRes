@@ -163,6 +163,22 @@ therefore loses at most ~30 min, not 11 h.
   shards and dataset copy must fit. If a session fails on space, stop and reduce
   retained files, do not delete a live checkpoint.
 
+## 7.1 Training stability (known gaps, read before the run)
+
+- **Gradient clipping is dead config on the GPU path.** `gradient_clip_norm`
+  exists in `TrainingConfig` but the GPU step calls
+  `step_accumulated(lr, batch)` without a norm or clip. The safety net in force
+  is `ensure_step_finite`: a non-finite loss or layer statistic stops the step
+  before the optimizer moves parameters and keeps the last good checkpoint.
+  Do not claim clipping.
+- **No weight decay** (plain Adam, not AdamW).
+- **Local SGD resets Adam's moments after every average.** At
+  `--average-every 25` that is a frequent wipe; the 45h kernel uses **100** to
+  amortise it. This is unmeasured for convergence. If the two-rank loss curve
+  is unstable, drop to 25; if it is stable, keep 100.
+- A single rank avoids the Adam-reset question entirely. Pick two ranks only if
+  the pre-flight shows a real tokens/s gain at seq 4096.
+
 ## 8. After the campaign
 
 1. Export with the RiRoPE contract: `export` will refuse unless

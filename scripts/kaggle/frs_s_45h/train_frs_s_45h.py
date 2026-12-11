@@ -146,7 +146,11 @@ UPLOAD_EVERY_SEC = float(os.environ.get("UPLOAD_EVERY_SEC", "1800"))
 # 1 = one GPU process; 2 = local SGD through `ferrisres workers`, which sets
 # the exchange directory to /dev/shm by default.
 LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "1"))
-AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "25"))
+# Local SGD resets Adam's moments after every average (the moments describe a
+# different shard). At 25 that wipe is frequent enough to slow convergence over
+# a 45 h run; 100 amortises it. Unmeasured for convergence — revert to 25 if the
+# loss curve is unstable.
+AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "100"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
