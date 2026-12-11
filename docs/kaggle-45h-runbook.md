@@ -1,5 +1,8 @@
 # 45-hour Kaggle runbook
 
+**Live status and dataset registry: `docs/45h-campaign-status.md`.** This page is
+the contract; the status page records the current commit, numbers and jobs.
+
 Status: **pre-flight plan, 2026-12-11.** The run has not started. This document
 is the contract for spending ~45 GPU-hours across ~4 sessions on two T4s, and it
 separates what is **verified** from what is **prepared but unverified**.

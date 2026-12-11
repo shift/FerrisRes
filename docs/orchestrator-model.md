@@ -135,5 +135,22 @@ Verify with the harness. `--tool-list` is enough for tool/chat/refusal traces;
 shipped workflows are already verified separately, so a missing binary does not
 block the run.
 
+### Split by output length
+
+A single model is not optimal for both shapes:
+
+- **short traces (tools/chat/refusal) → `Gemma-4-E4B-it-MTP-GGUF`.** It is the
+  fast tier and is tool-calling capable; the verifier discards malformed calls,
+  so throughput wins.
+- **long workflow traces → `Qwen4-35B-A3B`.** A 300–900-token `.workflow` is
+  where the stronger model matters, and the parser is the filter.
+
+Run them sequentially; both share the endpoint's 40/min budget. A probe of
+`/models` returning 429 while a batch runs is expected; `teach.py` retries with
+backoff. Do not run two teacher processes against the same server.
+
+The parser binary is what turns the workflow half from "rejected" into training
+data; `verify.py --agentic-loop <path>` enables it.
+
 Upload the verified, rendered text as a private dataset and attach it to the
 training kernel. The training session never needs the VPN.

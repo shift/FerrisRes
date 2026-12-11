@@ -1,0 +1,102 @@
+# 45-hour campaign — live status
+
+Last updated: 2026-12-11 evening. This is the handover page: what is validated,
+what is running, and what an operator must do next.
+
+## Pin
+
+**`19f3723b5e7d25df5666fe24370bb3d53f885c62`** on `main`
+(`perf(train): 1.86x step from uninitialised activation gradients`, PR #141).
+
+Do not run the campaign on an older commit: everything below was measured on
+this hash.
+
+## Measured (full causal attention, seq 4096)
+
+| arm | step | tok/s | note |
+|---|---:|---:|---|
+| single T4 | 27,422.6 ms | 149.4 | |
+| two T4s, `/dev/shm` | 27,596.3 ms | **296.9** | **1.99×** |
+| 45 h, two ranks | — | — | ~48M before overhead, **~42M planning** |
+
+Resume at step 6, world-size-1 refusal, and full-attention export all passed
+(`sectionme/ferrisres-clean-ab-t4` v7).
+
+BlockLocal 8 (rejected for this model) improved 1.863× from the same fix
+(12.64 → 6.78 s); full attention gains less because attention kernels dominate.
+
+## Datasets
+
+| id | contents | size |
+|---|---|---:|
+| `sectionme/ferrisres-common-pile-packed` | 99,594,240 tokens, u16 LE, 0.2.0, seq 4096; 11 Common Pile subsets | 190 MB shard |
+| `sectionme/ferrisres-agentic-procedure` | 64 workflows (128 rows) + 37 verified teacher traces, agentic span order | ~500 KB |
+| `sectionme/ferrisres-agentic-loop-workflow-pairs` | earlier workflow-only dataset (superseded) | ~475 KB |
+| `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` | placeholder; the kernel versions it every 30 min | — |
+
+`ferrisres-common-pile-packed` was built from a 604.6 MB sample of the 152 GiB
+Common Pile drive with `scripts/agentic_corpus/sample_common_pile.py`:
+stackv2_edu 31%, arxiv/peS2o/caselaw 10% each, regulations/gutenberg/pre-1929/
+libretexts/oercommons/pressbooks/ubuntu_irc the rest. Exact-deduped; per-document
+licence tallies are in `sample-report.json` inside the dataset.
+
+## Data path validated (CPU, no GPU quota)
+
+`sectionme/ferrisres-throughput-sweep-main` v4 (CPU) passed:
+
+- prebuilt shard found at `/kaggle/input/ferrisres-common-pile-packed/shards/train-00000.bin`;
+- tokenizer sha `1e92eeeb…3e4424` verified;
+- agentic packed 2,359,296 train / 94,208 val;
+- procedure appended: 165 records;
+- mixed: **107,353,664 train / 2,094,208 val**.
+
+## GPU smoke (in progress)
+
+`sectionme/ferrisres-frs-s-pretrain-pile60k` v7, 15-minute budget, tiny token
+ceiling, checkpoint every 2 steps.
+
+It first failed at `parity` because the kernel still asserted exactly `5/5`
+even though `gpu_train_parity` returned `rc=0`; the streamed log omitted the
+count line. Fixed (`dbf5d5f`): trust `rc=0`, reject only a present count below 3.
+Do not resurrect the strict count.
+
+## Teacher (procedure gap)
+
+Runs **locally over the VPN**, never on Kaggle: `https://ai.cbrp3.c-base.org/ollama/v1`.
+No key is required by the endpoint, but `teach.py` needs
+`AGENTIC_LOOP_TEACHER_KEY` set (any non-empty value). 40 requests/minute,
+concurrency 2.
+
+Split by output length:
+
+- **1,558 short prompts (tools/chat/refusal) → `Gemma-4-E4B-it-MTP-GGUF`** (fast,
+  tool-calling; the verifier filters malformed calls).
+- **332 workflow prompts → `Qwen4-35B-A3B`** (long outputs; the parser verifies).
+
+A 571-prompt pilot ran first. `verify.py` keeps tool/chat/refusal and rejects
+workflow traces without the parser binary; the 64 shipped workflows already
+cover that grammar. Scripts added:
+
+- `scripts/agentic_corpus/scale_distill_prompts.py` — deterministic prompt scaler.
+- `scripts/agentic_corpus/render_distill_traces.py` — traces → `{"text": ...}`.
+- `scripts/agentic_corpus/render_workflow_pairs.py` — workflows → `{"text": ...}`.
+- `scripts/agentic_corpus/sample_common_pile.py` — Common Pile sampler.
+
+## Honest limits
+
+- Procedure data is ~2.36M template tokens plus ~117k verified; the campaign
+  sees ~1.6 passes. It shapes the format, not deep orchestration.
+- The 111M is the router/planner; the 4B–8B harness model remains the workflow
+  generator (`agentic-loop/docs/harness-model.md`).
+- 107M mixed tokens is enough for 45 h and not for a 2B Chinchilla run.
+
+## Operator actions
+
+1. Keep `KAGGLE_USERNAME`/`KAGGLE_KEY` in the kernel Secrets (done 2026-12-11).
+   The kernel writes `~/.kaggle/kaggle.json` from `kaggle_secrets`.
+2. Confirm the smoke's `checkpoint_upload.ok` before trusting a multi-session
+   campaign.
+3. Push the real kernel only after the smoke passes: `LOCAL_SGD_WORLD=2`,
+   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=39600`, `CHECKPOINT_EVERY=25`,
+   `VAL_EVERY=100`, `UPLOAD_EVERY_SEC=1800`, `AGENTIC_FRACTION=0.10`.
+4. Do not start a second GPU kernel: the account cap is two sessions.
