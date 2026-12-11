@@ -99,10 +99,11 @@
 //! lines. It renders every field.
 //!
 //! [`ChatTemplate::Agentic`] is the v2 FerrisRes loop template. The first
-//! `system` message becomes `<system>` with the agent identity as its first
-//! line; every later `system` is also `<system>`; a `user` message becomes
-//! `<user>` with the principal identity as its first line; assistant turns are
-//! `<step>` and never carry an identity. `<plan>` is reserved for plans. See
+//! `system` message becomes `<system>` with the agent speaking as
+//! `identity> persona`; every later `system` is also `<system>`; a `user`
+//! message becomes `<user>` with the principal speaking as
+//! `identity> request`; assistant turns are `<step>` and never carry an
+//! identity. `<plan>` is reserved for plans. See
 //! `docs/design/principal-identity.md` for the grammar and the golden fixture
 //! that is the train/eval contract.
 //!
@@ -591,6 +592,23 @@ fn validate_component(component: &str, value: &str, input: &str) -> Result<(), I
         ));
     }
     Ok(())
+}
+
+/// Render one speaker turn as `nick!roles@project> content`.
+///
+/// The `>` and the single space are the utterance delimiter: the identity and
+/// what the speaker says are one line, with IRC semantics. Empty content omits
+/// the trailing space, so the line is `nick!roles@project>`.
+///
+/// [`Identity::render`] never includes the delimiter. The identity grammar and
+/// the JSONL `agent`/`principal` values stay `nick!roles@project`; only a turn
+/// that utters something carries `>`.
+pub fn speaker_line(identity: &Identity, content: &str) -> String {
+    if content.is_empty() {
+        format!("{}>", identity.render())
+    } else {
+        format!("{}> {}", identity.render(), content)
+    }
 }
 
 /// A single training example with optional provenance.
@@ -1454,14 +1472,19 @@ fn render_gemma(
 /// markers: `<system>`, `<user>`, `<plan>`, `<step>`, `<reasoning>`, `<done>`,
 /// `<tool_call>`, `<tool_result>`, `<concept>` and `<quarantine>`.
 ///
-/// v2 separates identity from goals:
+/// v2 separates identity from goals and speaks each identity as one line:
 ///
-/// - the first `system` message renders as `<system>`, with the agent identity
-///   (`nick!roles@project`) as its first line when one is supplied;
-/// - every later `system` message also renders as `<system>`;
-/// - a `user` message renders as `<user>`, with the principal identity as its
-///   first line when one is supplied;
+/// - the first `system` message renders as `<system>`; with an agent identity
+///   the line is `nick!roles@project> persona`, otherwise the persona alone;
+/// - every later `system` message also renders as `<system>`, without an
+///   identity line;
+/// - a `user` message renders as `<user>`; with a principal identity the line
+///   is `nick!roles@project> request`, otherwise the request alone;
 /// - `<plan>` is reserved for plans and is never synthesised from a persona.
+///
+/// Each closing tag sits on its own line. The `>` and the single space are the
+/// utterance delimiter (IRC semantics): the identity and what it says are one
+/// line. [`Identity::render`] does not include the delimiter.
 ///
 /// Assistant turns are unchanged (`<step>`, `<tool_call>`, `<reasoning>`) and
 /// never carry an identity line: the model does not prefix its own output.
@@ -1483,21 +1506,22 @@ fn render_agentic(
 
     // The first system span opens the prompt so a reader (or the model) sees
     // the agent identity and persona before any tool definitions. The agent
-    // identity is its first line; the persona text follows.
+    // speaks its persona on one line: `identity> content`.
     if let Some(i) = first_system {
         out.push_str("<system>\n");
-        if let Some(agent) = agent {
-            out.push_str(&agent.render());
-            out.push('\n');
+        match agent {
+            Some(agent) => out.push_str(&speaker_line(agent, &messages[i].content)),
+            None => out.push_str(&messages[i].content),
         }
-        out.push_str(&messages[i].content);
+        out.push('\n');
         out.push_str("</system>\n");
     } else if let Some(agent) = agent {
         // No persona was supplied but the run still has an identity: emit a
-        // system span rather than dropping the identity silently.
+        // speaker line rather than dropping the identity silently.
         out.push_str("<system>\n");
-        out.push_str(&agent.render());
-        out.push_str("\n</system>\n");
+        out.push_str(&speaker_line(agent, ""));
+        out.push('\n');
+        out.push_str("</system>\n");
     }
 
     // Tool definitions: one vocab-native `<tool>...</tool>` block per definition.
@@ -1514,15 +1538,16 @@ fn render_agentic(
             "system" => {
                 out.push_str("<system>\n");
                 out.push_str(&message.content);
+                out.push('\n');
                 out.push_str("</system>\n");
             }
             "user" => {
                 out.push_str("<user>\n");
-                if let Some(principal) = principal {
-                    out.push_str(&principal.render());
-                    out.push('\n');
+                match principal {
+                    Some(principal) => out.push_str(&speaker_line(principal, &message.content)),
+                    None => out.push_str(&message.content),
                 }
-                out.push_str(&message.content);
+                out.push('\n');
                 out.push_str("</user>\n");
             }
             "assistant" => {
@@ -2023,6 +2048,21 @@ mod tests {
     }
 
     #[test]
+    fn speaker_line_joins_identity_and_content_with_the_utterance_delimiter() {
+        let identity = Identity::parse("alice!admin+approver@ferrisres").unwrap();
+        assert_eq!(identity.render(), "alice!approver+admin@ferrisres");
+        assert!(!identity.render().contains('>'));
+        assert_eq!(
+            speaker_line(&identity, "What is 2+3*4?"),
+            "alice!approver+admin@ferrisres> What is 2+3*4?"
+        );
+        assert_eq!(
+            speaker_line(&identity, ""),
+            "alice!approver+admin@ferrisres>"
+        );
+    }
+
+    #[test]
     fn default_agent_identity_is_ferrisres_service_in_the_project() {
         let agent = Identity::default_agent("ferrisres").unwrap();
         assert_eq!(agent.render(), "ferrisres!service@ferrisres");
@@ -2063,11 +2103,11 @@ mod tests {
         let rendered = principal_example().render(ChatTemplate::Agentic);
 
         assert!(
-            rendered.starts_with("<system>\nferrisres!service@ferrisres\n"),
+            rendered.starts_with("<system>\nferrisres!service@ferrisres> "),
             "{rendered}"
         );
         assert!(
-            rendered.contains("<user>\nalice!approver+admin@ferrisres\n"),
+            rendered.contains("<user>\nalice!approver+admin@ferrisres> "),
             "{rendered}"
         );
         assert!(!rendered.contains("<plan>"), "{rendered}");
@@ -2112,7 +2152,7 @@ mod tests {
         let rendered = example.render(ChatTemplate::Agentic);
         assert_eq!(rendered.matches("<system>").count(), 2, "{rendered}");
         assert!(
-            rendered.contains("<system>\nPolicy reminder.</system>"),
+            rendered.contains("<system>\nPolicy reminder.\n</system>"),
             "{rendered}"
         );
         assert!(!rendered.contains("<plan>"), "{rendered}");
@@ -2128,7 +2168,7 @@ mod tests {
         let rendered = example.render(ChatTemplate::Agentic);
         assert_eq!(
             rendered,
-            "<system>\nPersona.</system>\n<user>\nHi.</user>\n<step>\nHello.</step>\n<done>\n"
+            "<system>\nPersona.\n</system>\n<user>\nHi.\n</user>\n<step>\nHello.</step>\n<done>\n"
         );
     }
 
@@ -2146,7 +2186,7 @@ mod tests {
         };
         let rendered = example.render(ChatTemplate::Agentic);
         assert!(
-            rendered.starts_with("<system>\nferrisres!service@ferrisres\n</system>\n"),
+            rendered.starts_with("<system>\nferrisres!service@ferrisres>\n</system>\n"),
             "{rendered}"
         );
     }
@@ -2283,14 +2323,14 @@ mod tests {
         assert_eq!(
             examples[0].render(ChatTemplate::Agentic),
             concat!(
-                "<system>\nferrisres!service@ferrisres\nBe terse.</system>\n",
-                "<user>\nalice!approver+admin@ferrisres\nHi</user>\n",
+                "<system>\nferrisres!service@ferrisres> Be terse.\n</system>\n",
+                "<user>\nalice!approver+admin@ferrisres> Hi\n</user>\n",
                 "<step>\nHello.</step>\n<done>\n"
             )
         );
         assert_eq!(
             examples[1].render(ChatTemplate::Agentic),
-            "<system>\nPersona.</system>\n<user>\nLegacy.</user>\n<done>\n"
+            "<system>\nPersona.\n</system>\n<user>\nLegacy.\n</user>\n<done>\n"
         );
     }
 

@@ -1,10 +1,10 @@
 <system>
-ferrisres!service@ferrisres
-You are FerrisRes. Reply in British English.</system>
+ferrisres!service@ferrisres> You are FerrisRes. Reply in British English.
+</system>
 <tool>{"function":{"name":"math_eval","parameters":{"type":"object"}},"type":"function"}</tool>
 <user>
-alice!approver+admin@ferrisres
-What is 2+3*4?</user>
+alice!approver+admin@ferrisres> What is 2+3*4?
+</user>
 <step>
 
 <tool_call>

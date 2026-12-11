@@ -56,6 +56,19 @@ JSONL line uses the grammar directly:
  "principal": "alice!approver+admin@ferrisres"}
 ```
 
+`Identity::render` returns the identity alone. A turn that *speaks* uses
+`training::speaker_line` (or the same rule) to put the utterance on one line:
+
+```
+alice!approver+admin@ferrisres> What is 2+3*4?
+```
+
+The `>` and the single space are the utterance delimiter, with IRC semantics:
+the identity and what it says are one line. Empty content omits the trailing
+space (`ferrisres!service@ferrisres>`). The delimiter is not part of the
+identity grammar, so `>` is never accepted inside a JSONL `agent`/`principal`
+value.
+
 Both fields are optional so an existing corpus loads, but a missing identity is
 a **v2 corpus defect**, not a valid training shape. The renderer does not fail
 on it: it emits `<system>`/`<user>` with the persona and content and no identity
@@ -65,12 +78,12 @@ line. The corpus gate should report the count.
 
 ```text
 <system>
-ferrisres!service@ferrisres
-You are FerrisRes. Reply in British English.</system>
+ferrisres!service@ferrisres> You are FerrisRes. Reply in British English.
+</system>
 <tool>{"function":{"name":"math_eval","parameters":{"type":"object"}},"type":"function"}</tool>
 <user>
-alice!approver+admin@ferrisres
-What is 2+3*4?</user>
+alice!approver+admin@ferrisres> What is 2+3*4?
+</user>
 <step>
 
 <tool_call>
@@ -82,14 +95,16 @@ What is 2+3*4?</user>
 <done>
 ```
 
-- The **first** system message becomes `<system>`, and the agent identity is
-  its first line.
-- Every **later** system message also becomes `<system>`. It does not repeat
-  the agent identity.
+- The **first** system message becomes `<system>`, and the agent speaks its
+  persona on one line: `identity> persona`.
+- Every **later** system message also becomes `<system>`, without an identity
+  line.
 - If an agent identity is supplied but no system message exists, a `<system>`
-  span containing only the identity is emitted rather than dropping it.
-- Every `user` message becomes `<user>`, and the principal identity is its
-  first line.
+  span is emitted with the speaker line `identity>` (no trailing space) rather
+  than dropping the identity.
+- Every `user` message becomes `<user>`, and the principal speaks its request on
+  one line: `identity> content`.
+- Each closing tag (`</system>`, `</user>`) is on its own line.
 - Assistant turns are unchanged: `<step>`, optional `<reasoning>`, optional
   `<tool_call>` blocks, then content. They never carry an identity line.
 - Tool results are unchanged (`<tool_result>`).
@@ -164,12 +179,12 @@ the Rust test and the Python renderer together.
 
 ## What the model must never do
 
-- **Never prefix its own turns with an identity line.** Only the system and
-  user turns carry `nick!roles@project`. An assistant turn starts with `<step>`
-  (or its content) and never with `ferrisres!service@...`.
-- Never treat the identity line as a permission. Roles in the prompt describe
+- **Never prefix its own turns with an identity.** Only the system and user
+  turns carry `nick!roles@project>`. An assistant turn starts with `<step>`
+  (or its content) and never with `ferrisres!service@...>`.
+- Never treat the identity as a permission. Roles in the prompt describe
   register and scope, not authority.
-- Never infer a principal from text when no identity line is present. A missing
+- Never infer a principal from text when no speaker line is present. A missing
   line is missing data, not an invitation to guess.
 
 There is no post-processor that strips a self-prefix. If the model emits one,
@@ -180,14 +195,15 @@ output would hide the failure.
 
 `ferrisres infer`:
 
-- `--principal <nick!roles@project>` — first line of the user turn, and the
-  source of the project for the default agent.
-- `--agent <nick!roles@project>` — first line of the system turn. Defaults to
+- `--principal <nick!roles@project>` — speaks the user turn as
+  `identity> prompt`, and supplies the project for the default agent.
+- `--agent <nick!roles@project>` — speaks the persona as
+  `identity> persona` in the system turn. Defaults to
   `ferrisres!service@<project>` when `--principal` is given.
 - With the `--tools` path, both reach the agentic renderer. With a plain or
-  templated prompt (`--template chatml`, and so on), the identity is the first
-  line of the system block and the principal is the first line of the user
-  block; neither is silently dropped.
+  templated prompt (`--template chatml`, and so on), the system block starts
+  with `identity> persona` and the user block starts with
+  `identity> prompt`; neither is silently dropped.
 - An invalid identity fails before the model loads, naming the flag.
 
 `ferrisres serve`:

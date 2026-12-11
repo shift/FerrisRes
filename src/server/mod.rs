@@ -1478,14 +1478,14 @@ mod tests {
             Some(&principal),
         );
         assert!(
-            prompt.starts_with("<system>\nferrisres!service@ferrisres\n"),
+            prompt.starts_with("<system>\nferrisres!service@ferrisres> "),
             "{prompt}"
         );
         assert_eq!(prompt.matches("<user>").count(), 2, "{prompt}");
         assert_eq!(
-            prompt.matches("alice!approver+admin@ferrisres").count(),
+            prompt.matches("alice!approver+admin@ferrisres> ").count(),
             2,
-            "the fixed principal applies to every user turn: {prompt}"
+            "the fixed principal speaks on every user turn: {prompt}"
         );
         assert!(
             !prompt.contains("<plan>"),

@@ -2401,16 +2401,16 @@ fn build_infer_prompt(
     }
 
     // Plain and templated prompts have no `<system>`/`<user>` spans, so the
-    // identity is carried as the first line of the corresponding block. It is
-    // never dropped silently: a supplied identity always reaches the prompt.
+    // identity speaks its line as the first utterance. It is never dropped
+    // silently: a supplied identity always reaches the prompt.
     let system_with_identity = match (agent, system) {
-        (Some(agent), Some(system)) => Some(format!("{}\n{}", agent.render(), system)),
-        (Some(agent), None) => Some(agent.render()),
+        (Some(agent), Some(system)) => Some(ferrisres::training::speaker_line(agent, system)),
+        (Some(agent), None) => Some(ferrisres::training::speaker_line(agent, "")),
         (None, Some(system)) => Some(system.to_string()),
         (None, None) => None,
     };
     let prompt_with_identity = match principal {
-        Some(principal) => format!("{}\n{}", principal.render(), prompt),
+        Some(principal) => ferrisres::training::speaker_line(principal, prompt),
         None => prompt.to_string(),
     };
 
@@ -2471,9 +2471,9 @@ fn tool_system_body(
     agent: Option<&ferrisres::training::Identity>,
 ) -> Option<String> {
     match (system, agent) {
-        (Some(system), Some(agent)) => Some(format!("{}\n{}", agent.render(), system)),
+        (Some(system), Some(agent)) => Some(ferrisres::training::speaker_line(agent, system)),
         (Some(system), None) => Some(system.to_string()),
-        (None, Some(agent)) => Some(agent.render()),
+        (None, Some(agent)) => Some(ferrisres::training::speaker_line(agent, "")),
         (None, None) => None,
     }
 }
@@ -7943,11 +7943,11 @@ mod cli_tests {
             Some(&principal),
         );
         assert!(
-            prompt.starts_with("<system>\nferrisres!service@ferrisres\n"),
+            prompt.starts_with("<system>\nferrisres!service@ferrisres> "),
             "{prompt}"
         );
         assert!(
-            prompt.contains("<user>\nalice!approver+admin@ferrisres\n"),
+            prompt.contains("<user>\nalice!approver+admin@ferrisres> "),
             "{prompt}"
         );
         assert!(!prompt.contains("<plan>"), "{prompt}");
@@ -7970,7 +7970,7 @@ mod cli_tests {
         );
         assert_eq!(
             plain,
-            "ferrisres!service@ferrisres\nBe terse.\n\nalice!approver+admin@ferrisres\nWhat is 2+2?"
+            "ferrisres!service@ferrisres> Be terse.\n\nalice!approver+admin@ferrisres> What is 2+2?"
         );
 
         let templated = build_infer_prompt(
@@ -7984,12 +7984,12 @@ mod cli_tests {
         );
         assert!(
             templated
-                .contains("<|im_start|>system\nferrisres!service@ferrisres\nBe terse.<|im_end|>"),
+                .contains("<|im_start|>system\nferrisres!service@ferrisres> Be terse.<|im_end|>"),
             "{templated}"
         );
         assert!(
             templated.contains(
-                "<|im_start|>user\nalice!approver+admin@ferrisres\nWhat is 2+2?<|im_end|>"
+                "<|im_start|>user\nalice!approver+admin@ferrisres> What is 2+2?<|im_end|>"
             ),
             "{templated}"
         );

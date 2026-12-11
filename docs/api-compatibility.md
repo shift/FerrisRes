@@ -74,9 +74,9 @@ which is correct for external models such as MiniCPM5-1B. Use
 `--chat-template agentic` only for models trained with the Ferris agentic
 template; it uses the same renderer as training (`src/training/dataset.rs`):
 
-- first system message → `<system>...identity line + persona...</system>`
+- first system message → `<system>` with `identity> persona` on one line
 - each tool definition → `<tool>{...}</tool>`
-- user turn → `<user>...identity line + content...</user>`
+- user turn → `<user>` with `identity> content` on one line
 - assistant turn → `<step>...</step>`
 - tool result → `<tool_result>...</tool_result>`
 

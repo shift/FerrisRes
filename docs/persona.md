@@ -29,7 +29,7 @@ Where it is applied:
 |---|---|
 | `ferrisres infer` plain prompt | persona prepended as the first block |
 | `ferrisres infer --template` | persona carried as the system message (Mistral places it at the start of the instruction) |
-| `ferrisres infer --tools` | persona carried in the agentic `<system>` block, after the agent identity line |
+| `ferrisres infer --tools` | persona carried in the agentic `<system>` block as `identity> persona` |
 | native checkpoint, GGUF/teacher, student, Qwen4 infer paths | the same rendered prompt is tokenised |
 | `ferrisres serve` `/v1/chat/completions` | persona added only when the request has no `system` message |
 | `ferrisres serve` `/v1/completions` | unchanged: a raw completion is its own prompt |
