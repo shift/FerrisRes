@@ -155,9 +155,11 @@ the port:
   access. Buffers are `server::Handle`s with a size; `TensorHandle` adds shape,
   strides and dtype.
 - `#[cube(launch)]` / `launch_unchecked`: dispatch with `CubeCount`/`CubeDim`, no
-  hand-written pipeline, BindGroupLayout, BindGroup or ShaderModule (today: 139
-  `CommandEncoder`, 68 `ComputePipelineDescriptor`, 244 `BindGroupEntry`, 52
-  `ShaderModule` sites in FerrisRes).
+  hand-written pipeline, BindGroupLayout, BindGroup or ShaderModule. Today
+  FerrisRes on `main` has 69 `create_command_encoder`, 68 `create_shader_module`,
+  75 `create_compute_pipeline`, 77 `create_bind_group` and 79
+  `begin_compute_pass`/`dispatch_workgroups` call sites (`grep -o` counts over
+  `src`), all of which CubeCL removes from the kernel author's path.
 - JIT compile store with a disk cache keyed by kernel + device fingerprint, and
   `environment::bundle()` to ship a *warm* autotune/compile cache for
   deployment (cold-start mitigation).
@@ -174,11 +176,12 @@ the port:
    `upload(&[u8]) -> Buffer`, `download(Buffer)`, `launch(Op, args, shape)`,
    `sync()`. Estimate **1–2 eng-weeks** for the boundary + a wgpu impl that is a
    thin façade (it is the only place `GpuBuffer` is constructed).
-2. **Funnel the 139 `CommandEncoder` sites** through `backend.launch(...)`.
+2. **Funnel the 69 `create_command_encoder` sites** through
+   `backend.launch(...)`.
    Mechanical but wide: **3–4 eng-weeks**, and it is the merge-conflict-heavy
    part.
-3. **Graph executor split** — `autodiff/graph.rs` has **27 `NodeKind` variants**
-   and `gpu_ops.rs` 32 public op functions. Split "graph records ops" from
+3. **Graph executor split** — `autodiff/graph.rs` has **26 `NodeKind` variants**
+   and `gpu_ops.rs` has 32 public op functions. Split "graph records ops" from
    "executor runs ops"; the wgpu executor stays, a CubeCL executor is added.
    **2–3 eng-weeks**.
 4. **CubeCL executor kernels** — the inventory above: **6–10 eng-weeks** for the
