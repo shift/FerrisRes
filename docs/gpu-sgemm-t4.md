@@ -141,28 +141,53 @@ kaggle kernels push -p scripts/kaggle/sgemm_bench
 kaggle kernels push -p scripts/kaggle/sgemm_smoke
 ```
 
-## End-to-end at seq 4096 (f32)
+## End-to-end at seq 4096 (f32), clean window
 
-`examples/gpu_train_bench` at the documented 111M shape, batch 1, seq 4096,
-visits 2, 1 warm-up + 2 measured steps, on a Kaggle T4 (kernel
-`sectionme/ferrisres-sgemm-final-t4`, commit `81477f3`). Visit checkpointing is
-enabled at this sequence, as the CLI trainer does, so both visits' activations
-and the 512 MiB logits buffer fit.
+The production pretrain (`sectionme/ferrisres-frs-s-pretrain-production`) runs
+commit `2f2be24` — the base of this branch — and its own log gives a median of
+**12 422 ms/step, fwd 4 756, bwd 7 594, 329.7 tok/s** over 122 logged steps
+(LR schedule `3e-4`, MTP 0.5, RiRoPE 8, batch 1, seq 4096, visits 2, experts 2).
 
-| run | fwd ms | bwd ms | step ms | tokens/s |
-|---|---:|---:|---:|---:|
-| `sgemm4` (tuned off) | 8257.5 | 21840.7 | 30130.4 | 135.94 |
-| tuned nn=r8c8 tn=r8c8 | 8277.4 | 22024.3 | 30343.9 | 134.99 |
-| tuned nn=r8c8 tn=r8c4 | 8292.3 | 22090.1 | 30425.0 | 134.63 |
+The clean A/B (`scripts/kaggle/clean_ab`, kernel
+`sectionme/ferrisres-clean-ab-t4`, commit `6067342`) ran the **CLI trainer** with
+exactly the production flags (MTP 0.5 + RiRoPE 8, visit checkpointing enabled
+automatically) in four rotated arms `off, on, on, off`, 1 warm-up + 5 measured
+steps each, and sampled `nvidia-smi` every 5 s during each arm. The production
+kernel was COMPLETE for the whole run.
 
-The measured baseline on **this commit** is 30.1 s/step (136 tok/s), not the
-11.5 s / 355 tok/s figure quoted for the production branch
-(`integrate/agentic-vision-perf`); the two are not the same code. On this branch
-at this shape the tuned GEMMs are within run-to-run noise of `sgemm4` (−0.7 %
-to −1.0 % step time): the step is dominated by the backward pass, not by the
-projection GEMMs, so a 10–100 % kernel-level win on the 12.9 GFLOP products
-does not move a 30 s step. This is a measured negative for end-to-end speed; the
-kernel-level wins remain real and matter for GEMM-heavy prefill/inference.
+| arm | tuned | median step ms | fwd ms | bwd ms | tok/s |
+|---|---|---:|---:|---:|---:|
+| off_a (1st) | no | 11 658.4 | 4 552.6 | 7 072.0 | 351.3 |
+| on_a (2nd) | yes | 11 663.9 | 4 474.7 | 7 122.1 | 351.2 |
+| on_b (3rd) | yes | 11 878.8 | 4 521.9 | 7 316.0 | 344.8 |
+| off_b (4th) | no | 12 334.3 | 4 665.1 | 7 587.6 | 332.1 |
+| **off, combined** | no | **11 983.4** | 4 611.9 | 7 325.6 | 341.8 |
+| **on, combined** | yes | **11 765.0** | 4 502.4 | 7 229.1 | 348.2 |
+
+`on/off = 0.982` on the combined median, but the rotation shows a drift: the
+first pair is a tie (11 658 vs 11 664) and the later arms are slower as the GPU
+heats (temperature rose to 81 °C, SM clock median 1 410–1 552 MHz). **The honest
+reading is neutral within thermal drift, not a 1.8 % win.** There is no evidence
+of a regression either. Per-step numbers are in the kernel's
+`clean-ab-summary.json`.
+
+Clocks during the arms (GPU 0, the run device): SM **1 275–1 590 MHz** (boost
+reached), mem 5 000 MHz, power **26–94 W**, temperature **61–81 °C**,
+utilisation 18–100 %. The 300/585 MHz values sampled before/after each arm are
+idle/ramp-down states.
+
+### Why the earlier 30 s number was wrong
+
+The earlier `gpu_train_bench` measurement reported 30.1 s/step even in this
+clean window (31.2 s with profiling), while the CLI arms in the *same session*
+ran at ~12 s. The cause is the harness, not contention or clocks:
+`gpu_train_bench` builds `real_config()` with full causal attention and no
+RiRoPE/MTP, and its profile shows `attention_bwd_a` 10.9 s (256 calls),
+`attention_fwd` recompute 4.4 s and `attention_bwd_b` 1.5 s — ~21 s of attention
+in fwd+bwd. The production CLI passes `--rirope-block-size 8`, whose block-local
+attention is far cheaper, and its whole backward is 7.3–7.6 s. The earlier
+30 s/136 tok/s figure must not be used as a production baseline; the production
+12.4 s and the clean CLI 12.0 s agree within 4 %.
 
 ## f16 cooperative matrix on the T4
 
@@ -232,13 +257,21 @@ path uses it. Attention would need the same tile machinery plus a softmax
 boundary in f32. None of that is done here; the f32 `sgemm4`/tuned path remains
 the default and the fallback.
 
+## Recommendation
+
+**Keep** the f32 tuned kernels, unmerged until the operator accepts a neutral
+result: the clean A/B is neutral within thermal drift (first pair a tie; no
+regression), the kernel-level wins are real (NN +17 %, TN +37…113 % on the large
+projection shapes), and `FERRISRES_SGEMM_TUNED=0` restores `sgemm4` exactly.
+Do not advertise an end-to-end speedup from this branch.
+
 ## Not verified here
 
-* The 11.5 s / 355 tok/s production figure was not reproduced: this branch
-  measures 30.1 s / 136 tok/s at the same seq with the bench harness. The
-  difference is attributed to the branch, not proven kernel-by-kernel.
+* The end-to-end A/B is neutral, not a win; the combined 1.8 % is confounded by
+  the arm order and 81 °C drift. A longer alternating run would need active
+  cooling to separate a <2 % effect.
 * Backward-head kernel GFLOP/s (`4096×32768×768`, dh/dembed) are not in the
-  kernel table; the end-to-end run covers them but does not separate them.
+  kernel table; the step covers them but does not separate them.
 * The first sweep's small-shape GFLOP/s ran repetitions in one compute pass;
   treat those absolute values as upper bounds (the head-sized single-dispatch
   numbers are sound).
