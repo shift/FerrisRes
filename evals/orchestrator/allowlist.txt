@@ -1,0 +1,158 @@
+# Canonical tool names for the FerrisRes orchestrator evaluation gate.
+#
+# What this list is: the set of names the orchestrator's registry can return
+# from `ToolProvider::list_tools`, not the set of string literals in one file.
+# The authority is the registration path:
+#   * `impl ToolProvider for CoreToolProvider::list_tools` in
+#     crates/agentic-loop-tools-core/src/lib.rs returns `self.tools.values()`,
+#     so every name inserted by a `register_*` method is part of the surface.
+#   * `AgenticLoopApp::build_tool_provider` in
+#     crates/agentic-loop-bin/src/main.rs is the run path. It calls
+#     `CoreToolProvider::with_root`, `register_surrealdb`,
+#     `register_home_assistant`, the evidence query tool, `wire_engram_tools`,
+#     the sidecar ingestor, `wire_workspace_tools` and `register_system_tools`,
+#     then adds the skill, web, commercial, droid and MCP providers.
+#   * `AgenticLoopApp::build_store_free_tool_provider_with` in the same file is
+#     the `agentic-loop tools` path. It omits the store-backed system tools but
+#     registers the same core, home, evidence, engram, ingest and workspace
+#     tools plus the web provider.
+# This file is the union of the statically named tools those paths register in
+# the default configuration. It is not a union over every possible plugin.
+#
+# Source repository: vincents-ai/agentic-loop, commit
+# 54ca2f3e68f1744a3f78a8946714c9963ca90160.
+#
+# Deliberately excluded, with the symbol that decides it:
+#   * claim_propose, claim_confirm: `CoreToolProvider::register_claim_tools`
+#     (lib.rs) has no caller in crates/agentic-loop-bin. The binary registers
+#     the claim_* names through `register_engram_tool_set` only.
+#   * github_issue_comment: constructed directly in the `review` CLI
+#     (crates/agentic-loop-bin/src/main.rs), never inserted into a provider, so
+#     `list_tools` cannot return it.
+#   * Dynamic names: MCP (`mcp__{server}__{tool}`), individual skill names,
+#     Rhai script stems and WASM plugin names depend on data and cannot be
+#     frozen.
+#   * Configuration-gated names: commercial (`web_search`, `code_index`,
+#     `work_tracker_integration`) and Transparenz (`transparenz_*`) are
+#     registered only with a licence or a configured endpoint. The gate runs
+#     with those providers absent; a name from one is outside this frozen
+#     universe. `recall_observations` is included because its literal is in
+#     lib.rs and it is registered when the observation gate is on.
+#
+# Count: 116
+artifact_inputs
+artifact_record
+artifact_uses
+ask_human
+ast_edit
+ast_node_read
+ast_outline
+ast_parse
+ast_query
+audio_embed
+bash
+build_check
+claim_as_of
+claim_assert
+claim_query
+claim_record
+claim_supersede
+compact_context
+consensus
+conversation_context
+db_embed
+db_graph
+db_hybrid_search
+db_query
+db_reindex
+db_search
+db_store
+db_symbols
+db_vector_search
+delegate_task
+document_fetch
+done
+entity_add_alias
+entity_merge
+entity_upsert
+escalate
+eval_history
+evidence_query
+failed
+file_edit
+file_glob
+file_grep
+file_hash
+file_ls
+file_move
+file_read
+file_skeleton
+git_commit
+git_diff
+git_log
+git_restore
+git_show
+git_status
+health_check
+home_call_service
+home_climate
+home_light
+home_lock
+home_states
+image_embed
+index_status
+ingest_sidecars
+knowledge_compile
+knowledge_query
+license_scan
+list_files
+memory_get
+memory_history
+memory_link
+memory_negative_query
+memory_negative_record
+memory_query
+memory_related
+memory_relationship
+memory_report
+memory_schema
+memory_search
+memory_store
+new_file
+operation_gate
+parse_test_output
+project_info
+quality_report
+recall_observations
+rename
+report_discovery
+retry
+run_lint
+run_tests
+schedule_list
+schedule_remove
+schedule_task
+skill_create
+skill_history
+skill_list
+skill_read
+skill_search
+skill_update
+system_info
+tool_search
+verify_build
+web_assert_text
+web_click
+web_execute_js
+web_fetch
+web_get_text
+web_navigate
+web_screenshot
+web_type
+web_wait_for
+workflow_promote
+workflow_validate
+workspace_cleanup
+workspace_create
+workspace_merge
+workspace_status
