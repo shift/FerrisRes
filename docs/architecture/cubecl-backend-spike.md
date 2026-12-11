@@ -126,7 +126,11 @@ f16 in, f32 accumulate + out, online softmax. One warp = 16 query rows.
 - Cold compile: 58–275 ms per config.
 
 **Gate result: 1.109 TFLOP/s. Below the 2 TFLOP/s "another iteration" bar, so
-the recommendation is STOP (negative on the 3 TFLOP/s gate).**
+the recommendation is STOP (negative on the 3 TFLOP/s gate).** The reuse
+redesign written after that result compiles but has no measurement, so it does
+not change the verdict; a startup `NameError` in one harness (my bug: template
+surgery deleted the `log`/`run` helpers) is likewise not a kernel result and the
+1.109 stands until a valid run replaces it.
 
 Why the rewrite did not help (measured and inferred, separated):
 
@@ -142,6 +146,20 @@ Why the rewrite did not help (measured and inferred, separated):
   conflicts. That is the most plausible cause of the 1.6x regression. The fix
   would be padding the row stride to a non-multiple of 32 while keeping 16-byte
   fragment alignment (e.g. 72 halves), plus keeping S in registers.
+- **ldmatrix is available and is *not* the lever.** `cmma::Matrix::load_matrix`
+  is public API and registers `LdMatrixOp`, `cubecl-cuda` advertises `ldmatrix`
+  for f16/bf16 when the arch is >= 75, and `cubecl-llvm` lowers it to
+  `llvm.nvvm.ldmatrix.sync.aligned.m8n8.x*` (`nvptx/matrix.rs`), with CubeK's
+  `LoadMethod::LoadMatrix` as the reference path. But the measured CubeK f16
+  matmul on this same T4 reaches **6.34 TFLOP/s with 0 `ldmatrix`**, while this
+  attention kernel has 0 `ldmatrix` and 1.109 TFLOP/s. The difference is reuse:
+  the matmul inner loop runs 2.0 mma per fragment load (4x4 tile reuse), this
+  kernel 0.43. So a `load_matrix` rewrite alone would not reach the gate.
+- A reuse redesign (two 16-row blocks per warp, so one K fragment feeds two MMA
+  and one V fragment feeds two: 1.5 mma per load) is implemented in
+  `src/bin/attn_reuse.rs` and **compiles**, but has **not been measured**: the
+  Kaggle push path is wedged (see below). The 1.109 TFLOP/s result stands, and
+  a compile is not a result.
 - The remaining gap to 3 TFLOP/s is instruction-level: with `ldmatrix` never
   emitted, every fragment load is a set of per-lane shared loads, and there are
   as many fragment loads as `mma` instructions in the inner loop (14 loads per
