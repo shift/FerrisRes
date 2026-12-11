@@ -4,6 +4,7 @@ pub mod compute;
 pub mod corpus;
 pub mod device;
 pub mod error;
+pub mod eval_results;
 pub mod inference;
 pub mod model;
 pub mod multi_gpu;

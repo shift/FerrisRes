@@ -38,6 +38,7 @@ regex = "1"
 tokenizers = "0.21"
 sha2 = "0.10"
 vincents-llm = { git = "https://github.com/vincents-ai/llm.git", branch = "main", default-features = false, features = ["openai"] }
+chrono = "0.4.46"
 
 [dev-dependencies]
 assert_matches = "1"

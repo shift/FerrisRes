@@ -49,7 +49,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | training | `training-runbook.md`, `distillation.md`, `text-aligned-kd.md`, `reproducibility.md` |
 | runtime | `runtime-caches.md`, `long-running.md`, `subagents.md`, `quantization.md`, `vulkan-gguf.md`, `prefix-cache-gguf.md`, `tool-prefix-cache.md`, `mtp-inference.md`, `feature-matrix.md`, `performance-this-host.md`, `engine-scorecard.md`, `adr-pluggable-engine.md` |
 | serving and cluster | `adr-inference-cluster.md`, `inference-cluster-operator-guide.md`, `api-reference.md` |
-| evaluation | `eval-plan.md`, `eval-runner.md`, `token-economics.md` |
+| evaluation | `eval-plan.md`, `eval-runner.md`, `eval-results.md`, `token-economics.md` |
 | release | `release-runbook.md`, `model-card-template.md`, `naming.md`, `model-licensing.md`, `provenance-register.md` |
 | safety | `model-safety-card.md`, `security.md`, `security-training.md` |
 | operations | `deployment.md`, `troubleshooting.md`, `kaggle-runbook.md`, `hardware-matrix.md` |
@@ -81,6 +81,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `embedding-head.md` | a 768→256 head for an embedding mode |
 | `engine-scorecard.md` | measured KV backend rows on MiniCPM5-1B |
 | `eval-plan.md` | the suites, metrics and thresholds |
+| `eval-results.md` | the Hugging Face `.eval_results/*.yaml` writer |
 | `eval-runner.md` | the command, record and CI hook |
 | `glossary.md` | the vocabulary |
 | `guarantees.md` | what the runtime enforces vs what is learned |

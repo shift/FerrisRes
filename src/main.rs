@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp};
+use ferrisres::eval_results::{self, EvalDataset, EvalResult, EvalSource};
 use ferrisres::inference::{CachedKv, EngineConfig, EnginePreset, KvCacheKind, KvCacheStatus};
 use ferrisres::model::model_mapper::{
     self, load_gguf_model, load_mmap_model, DistillationCheckpoint, ModelConfig, ModelTeacher,
@@ -611,6 +612,51 @@ enum Commands {
         text: String,
     },
 
+    /// Write one Hugging Face Hub `.eval_results/*.yaml` entry.
+    ///
+    /// The output is a YAML sequence that the Hub can read from a model repo.
+    /// This command records a score; it does not run the benchmark.
+    EvalResults {
+        /// Hub dataset id, conventionally `owner/name`. The Hub requires a
+        /// registered Benchmark for leaderboard aggregation.
+        #[arg(long)]
+        dataset_id: String,
+        /// Task id declared by the dataset's `eval.yaml`.
+        #[arg(long)]
+        task_id: String,
+        /// Metric value. Must be finite.
+        #[arg(long)]
+        value: f64,
+        /// Optional dataset revision, usually a commit hash.
+        #[arg(long)]
+        revision: Option<String>,
+        /// Optional evaluation date: `YYYY-MM-DD` or an RFC 3339 datetime.
+        #[arg(long)]
+        date: Option<String>,
+        /// Optional source URL. Required when any other source field is set.
+        #[arg(long)]
+        source_url: Option<String>,
+        /// Optional source display name.
+        #[arg(long)]
+        source_name: Option<String>,
+        /// Optional Hub user name.
+        #[arg(long)]
+        source_user: Option<String>,
+        /// Optional Hub organisation name.
+        #[arg(long)]
+        source_org: Option<String>,
+        /// Optional details about the evaluation setup.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Directory that receives `.eval_results/`. Defaults to the current
+        /// directory.
+        #[arg(long, default_value = ".")]
+        out_dir: std::path::PathBuf,
+        /// Output file name. Defaults to a stable dataset/task slug.
+        #[arg(long)]
+        filename: Option<String>,
+    },
+
     /// Start the OpenAI-compatible API server.
     Serve {
         /// Path to model file (safetensors or GGUF).
@@ -1141,6 +1187,33 @@ async fn main() -> anyhow::Result<()> {
             config,
             text,
         } => cmd_evaluate(model_path, config, text).await,
+        Commands::EvalResults {
+            dataset_id,
+            task_id,
+            value,
+            revision,
+            date,
+            source_url,
+            source_name,
+            source_user,
+            source_org,
+            notes,
+            out_dir,
+            filename,
+        } => cmd_eval_results(
+            dataset_id,
+            task_id,
+            value,
+            revision,
+            date,
+            source_url,
+            source_name,
+            source_user,
+            source_org,
+            notes,
+            out_dir,
+            filename,
+        ),
         Commands::Serve {
             model_path,
             config,
@@ -6992,6 +7065,55 @@ async fn cmd_trial(
              the base, re-quantise, and re-evaluate the merged artefact."
         );
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_eval_results(
+    dataset_id: String,
+    task_id: String,
+    value: f64,
+    revision: Option<String>,
+    date: Option<String>,
+    source_url: Option<String>,
+    source_name: Option<String>,
+    source_user: Option<String>,
+    source_org: Option<String>,
+    notes: Option<String>,
+    out_dir: std::path::PathBuf,
+    filename: Option<String>,
+) -> anyhow::Result<()> {
+    let source = if source_url.is_some()
+        || source_name.is_some()
+        || source_user.is_some()
+        || source_org.is_some()
+    {
+        Some(EvalSource {
+            url: source_url.unwrap_or_default(),
+            name: source_name,
+            user: source_user,
+            org: source_org,
+        })
+    } else {
+        None
+    };
+
+    let result = EvalResult {
+        dataset: EvalDataset {
+            id: dataset_id,
+            task_id,
+            revision,
+        },
+        value,
+        verify_token: None,
+        date,
+        source,
+        notes,
+    };
+
+    let path = eval_results::write_entry(&out_dir, filename.as_deref(), &result)
+        .map_err(anyhow::Error::from)?;
+    println!("wrote {}", path.display());
     Ok(())
 }
 
