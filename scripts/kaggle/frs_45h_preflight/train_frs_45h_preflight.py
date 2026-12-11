@@ -50,6 +50,11 @@ BIN = WORK / "ferrisres"
 CKPT = WORK / "preflight.ckpt"
 
 SEQ_LEN = int(os.environ.get("SEQ_LEN", "4096"))
+# The production orchestrator uses full causal attention at 4096. `block_local`
+# reproduces the older RiRoPE runs for comparison only.
+ATTENTION = os.environ.get("ATTENTION", "full").strip().lower()
+if ATTENTION not in ("full", "block_local"):
+    raise SystemExit(f"ATTENTION must be 'full' or 'block_local', got {ATTENTION!r}")
 MEASURE_STEPS = int(os.environ.get("MEASURE_STEPS", "4"))
 CONFIG_BUDGET_SEC = float(os.environ.get("CONFIG_BUDGET_SEC", "900"))
 AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "5"))
@@ -65,6 +70,7 @@ STATE = {
     "pinned_commit": PINNED_COMMIT,
     "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "seq_len": SEQ_LEN,
+    "attention": ATTENTION,
     "averages": {},
 }
 
@@ -279,8 +285,9 @@ def train_args(output, tokens, checkpoint_every, extra=None):
         "--log-every", "1",
         "--device", "gpu",
         "--mtp-loss-weight", "0.5",
-        "--rirope-block-size", "8",
     ]
+    if ATTENTION != "full":
+        args += ["--rirope-block-size", "8"]
     if extra:
         args += extra
     return args
@@ -457,7 +464,15 @@ STATE["export_plain"] = {
     "config_has_rirope": has_rirope,
     "refused_named": "rirope" in plain_text.lower() and plain.returncode != 0,
 }
-if plain.returncode == 0 and wrote and not has_rirope:
+if ATTENTION == "full":
+    # A full-attention checkpoint has no RiRoPE spec, so a faithful export must
+    # succeed and must not invent one.
+    STATE["export_contract_verdict"] = (
+        "full-attention export ok (no rirope spec)"
+        if plain.returncode == 0 and wrote and not has_rirope
+        else "full-attention export failed or gained a rirope spec"
+    )
+elif plain.returncode == 0 and wrote and not has_rirope:
     STATE["export_contract_verdict"] = (
         "MISSING: export accepted a RiRoPE checkpoint and dropped the spec. "
         "Merge the fix/export-rirope-contract change before the campaign.")
