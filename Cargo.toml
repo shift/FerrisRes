@@ -44,6 +44,7 @@ chrono = "0.4.46"
 assert_matches = "1"
 criterion = { version = "0.5", features = ["async_tokio"] }
 proptest = "1"
+tower = { version = "0.5", features = ["util"] }
 
 [features]
 default = ["vulkan"]
