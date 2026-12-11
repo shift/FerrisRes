@@ -154,6 +154,13 @@ fn main() {
         );
     }
 
+    // The CLI trainer checkpoints visits automatically at long sequences; the
+    // bench builds the model directly, so it has to ask for the same bound or
+    // both visits' activations and the 512 MiB logits buffer cannot coexist.
+    if seq >= 2048 && cfg.visits > 1 {
+        model.set_visit_checkpointing(true);
+    }
+
     let input = tokens(seq, 12_345);
     let mut phase = Phase::default();
 

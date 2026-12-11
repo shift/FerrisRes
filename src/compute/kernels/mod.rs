@@ -1,6 +1,7 @@
 pub mod causal_mask;
 pub mod conv3d;
 pub mod coop_matmul;
+pub mod coop_matmul_f16;
 pub mod elementwise;
 pub mod fft;
 pub mod flash_decode;
