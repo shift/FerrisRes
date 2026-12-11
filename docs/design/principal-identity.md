@@ -177,6 +177,34 @@ The fixture is regenerated only for a deliberate template version bump. A
 change that alters the bytes is a contract change and must update this document,
 the Rust test and the Python renderer together.
 
+## The Python corpus renderer
+
+`scripts/agentic_corpus/generate.py` produces the same shape, because the corpus
+must not train one template and evaluate another:
+
+- `render_agentic` mirrors the Rust renderer, including the `<system>`/`<user>`
+  speaker lines, the reasoning placement and the compact, key-sorted tool JSON.
+  `scripts/agentic_corpus/test_generate.py` renders the golden fixture input and
+  asserts byte equality with `tests/fixtures/agentic-principal.golden.txt`.
+- Chat records carry `agent: "ferrisres!service@ferrisres"` and a
+  `principal: "nick!role@ferrisres"`. The principal is assigned in construction
+  order, before the shuffle, from a fixed nick list and the four roles in
+  rotation: **member, approver, admin, service**. Two runs produce the same
+  identities.
+- Authored plan/step text records are wrapped at generation time: `<system>` is
+  the agent identity alone (no persona is invented), `<user>` is the principal
+  speaking the task, and the authored body follows. Every agentic record
+  therefore has exactly one `<system>` and one `<user>`, each with exactly one
+  speaker line.
+- `<plan>` remains only in the authored body, where it states a goal or plan.
+  A persona is never rendered as a `<plan>`.
+- Every chat record's persona ends with one short sentence: the model must not
+  prefix its own turns with an identity.
+- Before writing, the generator verifies the whole corpus: one `<system>` and
+  one `<user>` per agentic record, one speaker line in each, no speaker line in
+  any `<step>` or `<plan>`, and no control tag outside the frozen block. A
+  violation fails the run.
+
 ## What the model must never do
 
 - **Never prefix its own turns with an identity.** Only the system and user

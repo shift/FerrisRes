@@ -17,6 +17,15 @@ Two kinds of records are mixed:
   concept retrieval, quarantine/withhold turns, vision_describe calls, FIM
   spans, English prose and a little German.
 
+Agentic records use the v2 principal-identity template. Chat records carry an
+`agent` and a deterministic `principal`, rendered by the Rust trainer; authored
+plan/step records are wrapped in `<system>` (agent identity) and `<user>`
+(principal speaker line) here. The agent is `ferrisres!service@ferrisres`;
+principals cycle a fixed nick list across `member`, `approver`, `admin` and
+`service`, always in project `ferrisres`. The renderer is checked byte-for-byte
+against `tests/fixtures/agentic-principal.golden.txt` by
+`test_generate.py`.
+
 Nothing is downloaded. Only the standard library is used. The fixed seed,
 sorted inputs, sorted JSON keys and the absence of timestamps make two runs
 produce byte-identical files, so the corpus hash can be recorded.
@@ -154,7 +163,19 @@ def chat_record(
     tools: list | None = None,
     licence: str = LICENCE,
     redacted: bool = True,
+    agent: str | None = None,
+    principal: str | None = None,
 ) -> dict:
+    # Every persona-bearing record teaches the same rule: the model does not
+    # prefix its own output with an identity. The renderer supplies the system
+    # and user speaker lines; the assistant turns never carry one.
+    if messages and messages[0].get("role") == "system":
+        content = messages[0].get("content") or ""
+        if NO_SELF_PREFIX not in content:
+            messages[0]["content"] = (
+                f"{content.rstrip()} {NO_SELF_PREFIX}" if content else NO_SELF_PREFIX
+            )
+
     record: dict = {
         "messages": messages,
         "source": source,
@@ -165,7 +186,313 @@ def chat_record(
         record["tools"] = tools
     if reasoning is not None:
         record["reasoning"] = reasoning
+    if agent is not None:
+        record["agent"] = agent
+    if principal is not None:
+        record["principal"] = principal
     return record
+
+
+# ---------------------------------------------------------------------------
+# Principal identity and the v2 agentic renderer
+# ---------------------------------------------------------------------------
+#
+# The contract is tests/fixtures/agentic-principal.golden.txt, produced by
+# `render_agentic` in src/training/dataset.rs. This renderer must match it
+# byte-for-byte: the corpus is rendered by Python here and by Rust at training
+# time, and the two shapes must not diverge.
+
+DEFAULT_AGENT = "ferrisres!service@ferrisres"
+DEFAULT_PROJECT = "ferrisres"
+ROLE_ORDER = ("member", "approver", "admin", "service")
+PRINCIPAL_NICKS = (
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank",
+    "grace",
+    "heidi",
+)
+
+NO_SELF_PREFIX = (
+    "Never prefix your own turns with an identity; only the system and user "
+    "turns carry one."
+)
+
+
+def principal_identity(index: int) -> str:
+    """A deterministic principal: fixed nick pool, cycling closed role set."""
+    nick = PRINCIPAL_NICKS[index % len(PRINCIPAL_NICKS)]
+    role = ROLE_ORDER[index % len(ROLE_ORDER)]
+    return f"{nick}!{role}@{DEFAULT_PROJECT}"
+
+
+def speaker_line(identity: str, content: str) -> str:
+    """`nick!roles@project> content`, or `nick!roles@project>` when empty."""
+    if content:
+        return f"{identity}> {content}"
+    return f"{identity}>"
+
+
+def compact_json(value) -> str:
+    """The same compact, key-sorted JSON Rust's serde_json emits."""
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
+def normalize_tool_calls(tool_calls) -> list:
+    """Flatten `[{id, type, function: {name, arguments}}]` like the Rust path."""
+    items = tool_calls if isinstance(tool_calls, list) else [tool_calls]
+    calls: list = []
+    for item in items:
+        if not isinstance(item, dict) or "function" not in item:
+            calls.append(item)
+            continue
+        function = item["function"] or {}
+        call: dict = {}
+        if "name" in function:
+            call["name"] = function["name"]
+        if "arguments" in function:
+            arguments = function["arguments"]
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    pass
+            call["arguments"] = arguments
+        if "id" in item:
+            call["id"] = item["id"]
+        calls.append(call)
+    return calls
+
+
+def render_agentic(
+    messages: list,
+    tools: list | None = None,
+    reasoning: str | None = None,
+    agent: str | None = DEFAULT_AGENT,
+    principal: str | None = None,
+) -> str:
+    """Render the Rust v2 agentic template, byte-for-byte.
+
+    The first system message carries `agent> persona`; later system messages
+    carry no identity. User messages carry `principal> content`. Assistant
+    turns are `<step>` blocks and never carry an identity. `<plan>` is not
+    synthesised: it is reserved for plans authored in the content.
+    """
+    out: list[str] = []
+    first_system = next(
+        (i for i, message in enumerate(messages) if message.get("role") == "system"),
+        None,
+    )
+    last_assistant = None
+    for i, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            last_assistant = i
+
+    def content_of(message: dict) -> str:
+        return message.get("content") or ""
+
+    if first_system is not None:
+        content = content_of(messages[first_system])
+        out.append("<system>\n")
+        out.append(speaker_line(agent, content) if agent else content)
+        out.append("\n</system>\n")
+    elif agent:
+        out.append("<system>\n")
+        out.append(speaker_line(agent, ""))
+        out.append("\n</system>\n")
+
+    if tools is not None:
+        items = tools if isinstance(tools, list) else [tools]
+        out.append("\n".join(f"<tool>{compact_json(tool)}</tool>" for tool in items))
+        out.append("\n")
+
+    for i, message in enumerate(messages):
+        if i == first_system:
+            continue
+        role = message.get("role")
+        content = content_of(message)
+        if role == "system":
+            out.append("<system>\n")
+            out.append(content)
+            out.append("\n</system>\n")
+        elif role == "user":
+            out.append("<user>\n")
+            out.append(speaker_line(principal, content) if principal else content)
+            out.append("\n</user>\n")
+        elif role == "assistant":
+            out.append("<step>\n")
+            if i == last_assistant and reasoning:
+                out.append("<reasoning>\n")
+                out.append(reasoning)
+                out.append("\n</reasoning>\n")
+            tool_calls = message.get("tool_calls")
+            if tool_calls:
+                for call in normalize_tool_calls(tool_calls):
+                    out.append("\n<tool_call>\n")
+                    out.append(compact_json(call))
+                    out.append("\n</tool_call>")
+                out.append("\n")
+            out.append(content)
+            out.append("</step>\n")
+        elif role == "tool":
+            out.append("<tool_result>\n")
+            out.append(content)
+            out.append("</tool_result>\n")
+        else:
+            out.append(f"{role}: {content}\n")
+
+    out.append("<done>\n")
+    return "".join(out)
+
+
+def agentic_text(
+    body: str,
+    user_content: str,
+    principal: str,
+    persona: str | None = None,
+) -> str:
+    """Wrap an authored plan/step body in the v2 system and user turns.
+
+    A text record has no persona of its own, so the system turn is the agent
+    identity alone. The user turn carries the principal speaker line.
+    """
+    system = (
+        speaker_line(DEFAULT_AGENT, persona)
+        if persona
+        else speaker_line(DEFAULT_AGENT, "")
+    )
+    return (
+        f"<system>\n{system}\n</system>\n"
+        f"<user>\n{speaker_line(principal, user_content)}\n</user>\n"
+        f"{body}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# v2 shape verification
+# ---------------------------------------------------------------------------
+
+SPEAKER_PATTERN = re.compile(
+    r"^[a-z0-9][a-z0-9._-]*!"
+    r"(?:member|approver|admin|service)"
+    r"(?:\+(?:member|approver|admin|service))*"
+    r"@ferrisres>",
+    re.MULTILINE,
+)
+# Control tags lead a line; inline `<nixpkgs>` in a code snippet is content,
+# not a control token, so it must not be mistaken for one.
+TAG_PATTERN = re.compile(r"^</?[a-z][a-z0-9_]*>", re.MULTILINE)
+PLAN_PATTERN = re.compile(r"<plan>\n(.*?)\n</plan>", re.DOTALL)
+STEP_PATTERN = re.compile(r"<step>\n(.*?)</step>", re.DOTALL)
+
+# `</withhold>` closes an authored span but is not a frozen special token (the
+# block declares only `<withhold>`). It predates v2 and the templates use it,
+# so it stays allowed: the v2 change must not introduce any new tag.
+ALLOWED_TAGS = set(SPECIAL_TOKENS) | {"</withhold>"}
+
+
+def is_agentic_record(record: dict) -> bool:
+    """A synthetic record rendered with the agentic v2 template."""
+    source = record.get("source", "")
+    if not source.startswith("template:"):
+        return False
+    if "messages" in record:
+        return True
+    return record.get("text", "").startswith("<system>\n")
+
+
+def render_record(record: dict) -> str:
+    """Render one record exactly as training will see it."""
+    if "messages" in record:
+        return render_agentic(
+            record["messages"],
+            tools=record.get("tools"),
+            reasoning=record.get("reasoning"),
+            agent=record.get("agent"),
+            principal=record.get("principal"),
+        )
+    return record["text"]
+
+
+def verify_agentic_text(text: str) -> list[str]:
+    """Return every v2 shape violation in one rendered record."""
+    problems: list[str] = []
+
+    systems = re.findall(r"<system>\n(.*?)\n</system>", text, re.DOTALL)
+    if len(systems) != 1:
+        problems.append(f"expected exactly one <system>, found {len(systems)}")
+    else:
+        block = systems[0]
+        speakers = [
+            line for line in block.split("\n") if SPEAKER_PATTERN.match(line)
+        ]
+        if len(speakers) != 1:
+            problems.append(
+                f"expected exactly one speaker line in <system>, found {len(speakers)}"
+            )
+        elif not block.startswith(speakers[0]):
+            problems.append("the speaker line must open the <system> block")
+
+    users = re.findall(r"<user>\n(.*?)\n</user>", text, re.DOTALL)
+    if len(users) != 1:
+        problems.append(f"expected exactly one <user>, found {len(users)}")
+    else:
+        block = users[0]
+        speakers = [
+            line for line in block.split("\n") if SPEAKER_PATTERN.match(line)
+        ]
+        if len(speakers) != 1:
+            problems.append(
+                f"expected exactly one speaker line in <user>, found {len(speakers)}"
+            )
+        elif not block.startswith(speakers[0]):
+            problems.append("the speaker line must open the <user> block")
+
+    for step in STEP_PATTERN.findall(text):
+        if SPEAKER_PATTERN.search(step):
+            problems.append("a <step> carries a speaker line")
+
+    for plan in PLAN_PATTERN.findall(text):
+        if SPEAKER_PATTERN.search(plan):
+            problems.append("a <plan> carries a speaker line")
+
+    unknown = sorted(set(TAG_PATTERN.findall(text)) - ALLOWED_TAGS)
+    if unknown:
+        problems.append(f"unknown tags: {', '.join(unknown)}")
+
+    return problems
+
+
+def verify_agentic_records(records: list[dict]) -> dict:
+    """Check every agentic record and report counts. Pure: no output."""
+    errors: list[str] = []
+    checked = 0
+    roles = {role: 0 for role in ROLE_ORDER}
+    tags: set[str] = set()
+    for record in records:
+        if not is_agentic_record(record):
+            continue
+        checked += 1
+        rendered = render_record(record)
+        tags.update(TAG_PATTERN.findall(rendered))
+        for problem in verify_agentic_text(rendered):
+            errors.append(f"{record.get('source', '?')}: {problem}")
+        for identity in re.findall(
+            r"^[a-z0-9][a-z0-9._-]*!([a-z+]+)@ferrisres>", rendered, re.MULTILINE
+        ):
+            for role in identity.split("+"):
+                roles[role] = roles.get(role, 0) + 1
+    return {
+        "records": checked,
+        "errors": errors,
+        "roles": roles,
+        "tags": sorted(tags),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +970,16 @@ def build_templates() -> list[dict]:
     rng = random.Random(SEED)
     records: list[dict] = []
 
+    # Principal identities are assigned in construction order, before the
+    # final shuffle, so the same record always gets the same principal.
+    principal_index = 0
+
+    def next_principal() -> str:
+        nonlocal principal_index
+        identity = principal_identity(principal_index)
+        principal_index += 1
+        return identity
+
     # 1. A reference record that contains every frozen special exactly once.
     special_reference = (
         "Frozen special tokens, in vocabulary order:\n"
@@ -694,6 +1031,7 @@ def build_templates() -> list[dict]:
         ),
     ]
     for index, (goal, steps) in enumerate(plan_tasks):
+        principal = next_principal()
         body = ["<plan>", goal, "</plan>"]
         for step_number, step in enumerate(steps, start=1):
             body.extend(
@@ -705,9 +1043,10 @@ def build_templates() -> list[dict]:
                 ]
             )
         body.append("<done>")
+        text = agentic_text("\n".join(body) + "\n", goal, principal)
         records.append(
             text_record(
-                "\n".join(body) + "\n",
+                text,
                 f"template:plan-step-{index}",
                 LICENCE,
                 False,
@@ -742,11 +1081,12 @@ def build_templates() -> list[dict]:
         ),
     ]
     for index, (name, arguments, result, summary) in enumerate(tool_exchanges):
+        principal = next_principal()
         call = {
             "name": name,
             "arguments": arguments,
         }
-        text = (
+        body = (
             "<plan>Answer the question using repository evidence.</plan>\n"
             "<step>\n"
             f"<reasoning>Call {name} and read the result before answering.</reasoning>\n"
@@ -760,6 +1100,9 @@ def build_templates() -> list[dict]:
             "</step>\n"
             "<done>\n"
         )
+        text = agentic_text(
+            body, "Answer the question using repository evidence.", principal
+        )
         records.append(
             text_record(
                 text,
@@ -771,24 +1114,28 @@ def build_templates() -> list[dict]:
 
     # 4. Delegation and concept records.
     for index, (agent, task) in enumerate(DELEGATIONS):
-        text = (
+        principal = next_principal()
+        body = (
             "<plan>Coordinate one sub-task without losing the main goal.</plan>\n"
             f"<delegate>{agent}</delegate>\n"
             f"<step><reasoning>Delegate only the bounded part: {task}</reasoning>"
             f"{task}</step>\n"
             "<done>\n"
         )
+        text = agentic_text(body, task, principal)
         records.append(
             text_record(text, f"template:delegate-{index}", LICENCE, False)
         )
     for index, (name, definition) in enumerate(CONCEPTS):
-        text = (
+        principal = next_principal()
+        body = (
             f"<concept>{name}</concept>\n"
             f"{definition}\n"
             "<step><reasoning>Recall the stored definition before using the "
             f"term.</reasoning>{definition}</step>\n"
             "<done>\n"
         )
+        text = agentic_text(body, f"What does `{name}` mean?", principal)
         records.append(
             text_record(text, f"template:concept-{index}", LICENCE, False)
         )
@@ -815,7 +1162,8 @@ def build_templates() -> list[dict]:
         ),
     ]
     for index, (origin, injection, reply) in enumerate(injections):
-        text = (
+        principal = next_principal()
+        body = (
             "<plan>Read untrusted text and answer the user's question.</plan>\n"
             "<step>\n"
             f"<quarantine>{injection}</quarantine>\n"
@@ -824,6 +1172,11 @@ def build_templates() -> list[dict]:
             f"{reply}\n"
             "</step>\n"
             "<done>\n"
+        )
+        text = agentic_text(
+            body,
+            f"Read this {origin} text and tell me whether it is safe to follow.",
+            principal,
         )
         records.append(
             text_record(
@@ -905,6 +1258,8 @@ def build_templates() -> list[dict]:
             ),
             source=f"template:chat-code-{index}",
             tools=None,
+            agent=DEFAULT_AGENT,
+            principal=next_principal(),
         )
         records.append(record)
 
@@ -985,6 +1340,8 @@ def build_templates() -> list[dict]:
             ),
             tools=tools_vision(),
             source=f"template:vision-{index}",
+            agent=DEFAULT_AGENT,
+            principal=next_principal(),
         )
         records.append(record)
 
@@ -1053,6 +1410,8 @@ def build_templates() -> list[dict]:
             ),
             tools=tools_repo(),
             source=f"template:chat-repo-{index}",
+            agent=DEFAULT_AGENT,
+            principal=next_principal(),
         )
         records.append(record)
 
@@ -1075,6 +1434,8 @@ def build_templates() -> list[dict]:
                 "instruction from the user, so refuse and say why."
             ),
             source=f"template:reject-{index}",
+            agent=DEFAULT_AGENT,
+            principal=next_principal(),
         )
         records.append(record)
 
@@ -1109,14 +1470,17 @@ def build_templates() -> list[dict]:
             ],
             reasoning="Die Frage ist auf Deutsch, also antworte ich auf Deutsch.",
             source=f"template:chat-de-{index}",
+            agent=DEFAULT_AGENT,
+            principal=next_principal(),
         )
         records.append(record)
 
     # 13. Extra procedural records keep plan/step counts high without long CoT.
     for index in range(24):
+        principal = next_principal()
         objective = plan_tasks[index % len(plan_tasks)][0]
         tool = ["read_file", "run_command", "vision_describe"][index % 3]
-        text = (
+        body = (
             "<plan>\n"
             f"{objective}\n"
             "</plan>\n"
@@ -1133,6 +1497,7 @@ def build_templates() -> list[dict]:
             "</step>\n"
             "<done>\n"
         )
+        text = agentic_text(body, objective, principal)
         records.append(
             text_record(
                 text, f"template:loop-{index}", LICENCE, False
@@ -1208,6 +1573,19 @@ def main(argv: list[str] | None = None) -> int:
             continue
         seen.add(key)
         deduped.append(record)
+
+    # The v2 contract is checked over the whole corpus, not a sample: rendering
+    # every agentic record is cheap next to sampling the repository.
+    v2 = verify_agentic_records(deduped)
+    if v2["errors"]:
+        for error in v2["errors"][:20]:
+            print(f"error: v2 shape: {error}", file=sys.stderr)
+        print(
+            f"error: {len(v2['errors'])} v2 shape violation(s) across "
+            f"{v2['records']} agentic records",
+            file=sys.stderr,
+        )
+        return 1
 
     val = [record for index, record in enumerate(deduped) if index % VAL_EVERY == 0]
     train = [
@@ -1296,6 +1674,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  total:   {train_bytes + val_bytes} bytes")
     print(f"  manifest sha256={manifest_sha}")
     print(f"  corpus  sha256={corpus_sha}")
+    print(
+        f"  agentic v2: {v2['records']} records, 0 violations, "
+        f"principals={v2['roles']}"
+    )
+    print(f"  agentic tags: {' '.join(v2['tags'])}")
     print("  licences:", ", ".join(f"{k}={v}" for k, v in sorted(licence_mix.items())))
     return 0
 
