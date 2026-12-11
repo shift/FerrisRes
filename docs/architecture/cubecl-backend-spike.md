@@ -49,7 +49,8 @@ explicitly marked **inferred**.
 ### 1.2 Measured on a Tesla T4 (CUDA backend, sm_75)
 
 Kernel: `sectionme/cubecl-ferrisres-t4-spike` (version 3), Kaggle T4 (40 SMs,
-64 KiB shared, driver-only, no CUDA SDK). Build on the Kaggle box: **580 s**
+64 KiB shared, driver-only, no CUDA SDK) with `rustc 1.100.1`; `nvcc` and
+`ptxas` both absent (`command -v` empty), `libcuda` resolved by `cudarc`. Build on the Kaggle box: **580 s**
 cold (315 MB LLVM download + full release build); program run: **31 s**. Run
 twice; where the two runs disagree the range is shown.
 
@@ -260,7 +261,7 @@ the port:
 
 | Milestone | Contents | Estimate | Gate |
 |---|---|---|---|
-| M0 (this spike) | build + capability table + 3 ported kernels + parity on CPU refs | done, T4 run pending | does CubeCL even build and run on T4 |
+| M0 (this spike) | build + capability table + 3 ported kernels + parity on CPU refs | **done** (measured) | does CubeCL even build and run on T4 — **yes** |
 | M1 | `ComputeBackend` boundary + wgpu façade + SGEMM/RMSNorm/Adam on CUDA behind a flag | 3–4 wk | T4 SGEMM ≥ 4× the current wgpu f32 0.5 TFLOP/s at full-model shapes, parity ≤ 1e-4 rel |
 | M2 | f16 tensor-core matmul (`mma.sync` m16n16k16 works today), attention fwd (19 entries), softmax, rope, loss | 5–7 wk | forward pass matches WGSL; **attention must beat the measured 0.42 TFLOP/s** — CubeK's attention emits no tensor-core instructions on sm_75, so this is hand-written work, not a library call |
 | M3 | port the 42 existing backward kernels + optimizer + checkpoint I/O, single-GPU training step at parity | 4–5 wk | 100-step loss curve matches within noise |
