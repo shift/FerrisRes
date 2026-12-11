@@ -184,6 +184,31 @@ target, e.g. `ptx_sm75`), `hardware.num_streaming_multiprocessors`,
 MMA tile for a dtype triple. This is a **richer** capability query than
 `GpuCapabilities` gets from wgpu today, and it is what a dispatch table needs.
 
+### 1.6 Framework path retry (prepared; T4 number pending)
+
+The earlier gate hand-wrote the CMMA kernel. That is not the only option:
+`cubek-attention 0.3.1` (already the pinned version) ships its own
+FlashAttention forward with a `BlackboxAccelerated` strategy. That routine
+composes `cubek-matmul`'s multi-level engine and selects CMMA from the device's
+advertised `features.matmul.cmma` set (`find_instruction_size`), i.e. it is the
+framework's SOTA path rather than a bespoke kernel.
+
+What this changes:
+
+- The right question is no longer "can a hand-written kernel beat 1.109
+  TFLOP/s" but "can the framework's own CMMA path beat it". That is cheaper to
+  answer, because there is no kernel to write.
+- `tools/cubek-attn-bench` (branch `spike/cubek-attention-bench`) calls the
+  routine directly at `b1 h16 s4096 d48`, causal, f16, and prints the CMMA
+  instruction list first so a missing f16 instruction is attributable.
+- **It is forward only.** `cubek-attention 0.3.1`'s `backward` module is
+  scaffolded; its kernel bodies are `todo!()`. A training backend still needs
+  the backward, so a good forward number is a go/no-go on the forward kernel,
+  not on the backend.
+
+The T4 measurement is blocked by the account's 2-session cap (the SGEMM clean
+A/B is running). No number is claimed until the kernel prints it.
+
 ## 2. Kernel inventory and mapping
 
 **Counting method** (reproducible, and the count to use):
