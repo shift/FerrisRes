@@ -609,6 +609,55 @@ enum Commands {
         converge_patience: usize,
     },
 
+    /// Evaluate an `FRTRAIN1` checkpoint with the exact native training
+    /// forward.
+    ///
+    /// Builds the model from the checkpoint’s stored config (RiRoPE, MTP,
+    /// visits and MoE intact), scores the first `--windows` fixed windows of a
+    /// packed token shard, and reports mean cross-entropy and perplexity
+    /// `exp(CE)`. Windows are deterministic from the shard start, so repeated
+    /// runs score the same examples.
+    EvalNative {
+        /// `FRTRAIN1` checkpoint written by `train`.
+        #[arg(long)]
+        checkpoint: String,
+        /// Packed little-endian `u16` token shard, the same format
+        /// `--data-format tokens` reads for training.
+        #[arg(long)]
+        data: String,
+        /// Evaluation-data format. Only `tokens` is supported.
+        #[arg(long, default_value = "tokens")]
+        data_format: DataFormat,
+        /// Window length in tokens. Must not exceed the checkpoint’s stored
+        /// `max_seq`.
+        #[arg(long, default_value_t = 4096)]
+        seq_len: usize,
+        /// Evaluate at most this many windows, in token order from the shard
+        /// start.
+        #[arg(long, default_value_t = 64)]
+        windows: usize,
+        /// Evaluation device. Only `gpu` runs the native training graph.
+        #[arg(long, default_value = "gpu")]
+        device: String,
+        /// Assert the checkpoint precision (`f32`, `bf16` or `ternary`).
+        /// Omitted, the checkpoint’s stored precision is used.
+        #[arg(long)]
+        precision: Option<String>,
+        /// Ternary weight group size. Not stored in the checkpoint; the
+        /// trainer default is 64.
+        #[arg(long, default_value_t = 64)]
+        ternary_group_size: usize,
+        /// Write a machine-readable JSON summary here.
+        #[arg(long)]
+        json: Option<String>,
+        /// Optional output directory for the existing `.eval_results` writer.
+        /// A `cross_entropy` entry is written under `<path>/.eval_results/`;
+        /// perplexity is recorded in its notes because the Hub schema has one
+        /// metric value per entry.
+        #[arg(long)]
+        eval_results: Option<String>,
+    },
+
     /// Evaluate teacher/student perplexity.
     /// Evaluate teacher/student perplexity.
     Evaluate {
@@ -1200,6 +1249,32 @@ async fn main() -> anyhow::Result<()> {
                 data_format,
                 chat_template,
                 require_provenance,
+            )
+            .await
+        }
+        Commands::EvalNative {
+            checkpoint,
+            data,
+            data_format,
+            seq_len,
+            windows,
+            device,
+            precision,
+            ternary_group_size,
+            json,
+            eval_results,
+        } => {
+            cmd_eval_native(
+                checkpoint,
+                data,
+                data_format,
+                seq_len,
+                windows,
+                device,
+                precision,
+                ternary_group_size,
+                json,
+                eval_results,
             )
             .await
         }
@@ -7183,6 +7258,197 @@ fn cmd_eval_results(
     let path = eval_results::write_entry(&out_dir, filename.as_deref(), &result)
         .map_err(anyhow::Error::from)?;
     println!("wrote {}", path.display());
+    Ok(())
+}
+
+async fn cmd_eval_native(
+    checkpoint: String,
+    data: String,
+    data_format: DataFormat,
+    seq_len: usize,
+    windows: usize,
+    device: String,
+    precision: Option<String>,
+    ternary_group_size: usize,
+    json: Option<String>,
+    eval_results: Option<String>,
+) -> anyhow::Result<()> {
+    use ferrisres::training::native_eval::{evaluate, NativeEvalOptions};
+    use ferrisres::training::ternary::Precision;
+
+    let data_format = match data_format {
+        DataFormat::Tokens => "tokens".to_string(),
+        other => format!("{:?}", other).to_lowercase(),
+    };
+    let precision = precision
+        .map(|value| value.parse::<Precision>())
+        .transpose()
+        .map_err(|error: String| anyhow::anyhow!(error))?;
+
+    let options = NativeEvalOptions {
+        checkpoint: std::path::PathBuf::from(&checkpoint),
+        data: std::path::PathBuf::from(&data),
+        data_format,
+        seq_len,
+        windows,
+        device,
+        precision,
+        ternary_group_size,
+        expect_mtp_loss_weight: None,
+        expect_rirope: None,
+    };
+    let report = evaluate(&options)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error))?;
+
+    let rirope = report
+        .rirope
+        .map(|spec| {
+            format!(
+                "{:?}(block_size={}, anchor_stride={:?})",
+                spec.kind, spec.block_size, spec.anchor_stride
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let mtp = report
+        .mtp_loss_weight
+        .map(|weight| format!("{weight}"))
+        .unwrap_or_else(|| "none".to_string());
+    let config = &report.config;
+
+    println!(
+        "native eval: checkpoint={} step={}",
+        report.checkpoint.display(),
+        report.step
+    );
+    println!(
+        "precision={} adapter=\"{}\"",
+        report.precision.as_str(),
+        report.adapter
+    );
+    println!(
+        "model: hidden={} layers={} heads={} kv_heads={} head_dim={} intermediate={} vocab={} max_seq={} visits={} experts={} tied={} attention={}",
+        config.hidden,
+        config.num_layers,
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim,
+        config.intermediate,
+        config.vocab,
+        config.max_seq,
+        config.visits,
+        config.experts,
+        config.tie_embeddings,
+        config.attention.name()
+    );
+    println!("features: mtp_loss_weight={} rirope={}", mtp, rirope);
+    println!(
+        "data: path={} seq_len={} windows={} tokens={}",
+        report.data.display(),
+        report.seq_len,
+        report.windows,
+        report.tokens_evaluated
+    );
+    println!(
+        "cross_entropy: mean={:.6} min={:.6} max={:.6} perplexity={:.6}",
+        report.mean_ce, report.min_ce, report.max_ce, report.perplexity
+    );
+    println!(
+        "windows_ce: [{}]",
+        report
+            .per_window_ce
+            .iter()
+            .map(|value| format!("{value:.6}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    if let Some(path) = json {
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let value = serde_json::json!({
+            "command": "eval-native",
+            "checkpoint": report.checkpoint.display().to_string(),
+            "data": report.data.display().to_string(),
+            "step": report.step,
+            "precision": report.precision.as_str(),
+            "adapter": report.adapter,
+            "config": {
+                "hidden": config.hidden,
+                "num_layers": config.num_layers,
+                "num_heads": config.num_heads,
+                "num_kv_heads": config.num_kv_heads,
+                "head_dim": config.head_dim,
+                "intermediate": config.intermediate,
+                "vocab": config.vocab,
+                "max_seq": config.max_seq,
+                "visits": config.visits,
+                "experts": config.experts,
+                "tie_embeddings": config.tie_embeddings,
+                "attention": config.attention.name(),
+            },
+            "mtp_loss_weight": report.mtp_loss_weight,
+            "rirope": report.rirope.map(|spec| serde_json::json!({
+                "kind": match spec.kind {
+                    ferrisres::training::rirope::ReindexKind::BlockLocal => "block_local",
+                    ferrisres::training::rirope::ReindexKind::SlidingWindow => "sliding_window",
+                },
+                "block_size": spec.block_size,
+                "anchor_stride": spec.anchor_stride,
+            })),
+            "seq_len": report.seq_len,
+            "windows": report.windows,
+            "tokens_evaluated": report.tokens_evaluated,
+            "mean_cross_entropy": report.mean_ce,
+            "perplexity": report.perplexity,
+            "min_window_cross_entropy": report.min_ce,
+            "max_window_cross_entropy": report.max_ce,
+            "per_window_cross_entropy": report.per_window_ce,
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&value)?)?;
+        println!("wrote {}", path.display());
+    }
+
+    if let Some(out_dir) = eval_results {
+        let notes = format!(
+            "{}. native eval: step={} precision={} seq_len={} windows={} tokens={} \
+             perplexity={:.6} min_window_ce={:.6} max_window_ce={:.6} mtp_loss_weight={} \
+             rirope={} adapter={} data={}",
+            "Held-out cross-entropy from ferrisres eval-native",
+            report.step,
+            report.precision.as_str(),
+            report.seq_len,
+            report.windows,
+            report.tokens_evaluated,
+            report.perplexity,
+            report.min_ce,
+            report.max_ce,
+            mtp,
+            rirope,
+            report.adapter,
+            report.data.display()
+        );
+        let result = EvalResult {
+            dataset: EvalDataset {
+                id: "ferrisres/native-heldout".to_string(),
+                task_id: "cross_entropy".to_string(),
+                revision: None,
+            },
+            value: report.mean_ce as f64,
+            verify_token: None,
+            date: None,
+            source: None,
+            notes: Some(notes),
+        };
+        let path =
+            eval_results::write_entry(&out_dir, None, &result).map_err(anyhow::Error::from)?;
+        println!("wrote {}", path.display());
+    }
+
     Ok(())
 }
 

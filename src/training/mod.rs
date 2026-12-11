@@ -11,6 +11,7 @@ pub mod gpu_train_loop;
 pub mod gpu_trainer;
 pub mod gradient_accum;
 pub mod lora;
+pub mod native_eval;
 pub mod optimizer;
 pub mod optimizer_adamem;
 pub mod optimizer_scale;
