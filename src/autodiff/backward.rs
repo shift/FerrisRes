@@ -1942,6 +1942,41 @@ impl BackwardPass {
                 )?;
             }
 
+            NodeKind::RouterTop1Gpu { rows, experts } => {
+                let logits_id = inputs[0];
+                let probs_id = inputs[1];
+                let selected_id = inputs[2];
+                let (dgate, dgate_size) = Self::node_grad_info(graph, output_id)?;
+                let (dlogits, dlogits_size) = Self::node_grad_info(graph, logits_id)?;
+                let (probs, probs_size) = Self::node_buf_info(graph, probs_id)?;
+                let (selected, selected_size) = Self::node_buf_info(graph, selected_id)?;
+                self.ops.router_top1_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dgate, dgate_size),
+                    &GpuBuffer::from_existing(probs, probs_size),
+                    &GpuBuffer::from_existing(selected, selected_size),
+                    &GpuBuffer::from_existing(dlogits, dlogits_size),
+                    *rows,
+                    *experts,
+                )?;
+            }
+
+            NodeKind::RouterMask { rows, expert } => {
+                let gate_id = inputs[0];
+                let selected_id = inputs[1];
+                let (dmask, dmask_size) = Self::node_grad_info(graph, output_id)?;
+                let (dgate, dgate_size) = Self::node_grad_info(graph, gate_id)?;
+                let (selected, selected_size) = Self::node_buf_info(graph, selected_id)?;
+                self.ops.router_mask_backward(
+                    encoder,
+                    &GpuBuffer::from_existing(dmask, dmask_size),
+                    &GpuBuffer::from_existing(selected, selected_size),
+                    &GpuBuffer::from_existing(dgate, dgate_size),
+                    *rows,
+                    *expert,
+                )?;
+            }
+
             NodeKind::RouterTop1 {
                 rows,
                 experts,
