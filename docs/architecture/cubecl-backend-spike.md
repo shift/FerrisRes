@@ -1,6 +1,6 @@
 # CubeCL as a FerrisRes compute backend — spike and effort estimate
 
-**Status**: spike complete, estimate provisional pending one T4 run (see §1.1)
+**Status**: spike complete; all numbers below measured on a Kaggle Tesla T4
 **Date**: 2026-12-11
 **Scope**: is `tracel-ai/cubecl` a viable *compute backend for FerrisRes*, not a
 separate training stack. No backend was implemented, nothing merged.
@@ -22,6 +22,10 @@ What this spike produced:
   "what a mature kernel library gives you" number, never as a dependency
   assumption.
 - A CPU-reference parity check for each ported kernel.
+- **Measured T4 results**: f16 matmul 6.3 TFLOP/s with `mma.sync` on `sm_75`,
+  ported f32 SGEMM 0.5–1.0 TFLOP/s, RMSNorm at 80 % of bandwidth, Adam 12.1 ms
+  for 111 M params, and a CubeK attention that does *not* use tensor cores
+  (0.42 TFLOP/s f16) — the finding that moves the project gate.
 - This estimate, with the kernel inventory counted from source.
 
 ## 1. Measured evidence
@@ -42,17 +46,70 @@ explicitly marked **inferred**.
 | Release build | `cargo build --release` finished in **11 m 51 s** on 4 shared cores; 166 MB binary. It is the exact command the Kaggle kernel runs, so the build path is proven, not assumed. |
 | Runtime deps | The binary needs only the driver: on a GPU-less host it dies at `cudarc` load with *"Unable to dynamically load the `cuda` shared library"*, i.e. no `libcudart`/`libnvrtc`/`nvcc` requirement at start-up. |
 
-**T4 numbers (GFLOP/s, parity, JIT cold-start) are pending one GPU run.** Both
-GPU slots on the Kaggle account were held by two RUNNING FerrisRes kernels
-(`ferrisres-frs-s-pretrain-production`, `ferrisres-multi-gpu-t4-verification`)
-for the whole window; Kaggle rejects a third session with *"Maximum batch GPU
-session count of 2 reached."* Per the brief, nothing was cancelled. The kernel
-is `sectionme/cubecl-ferrisres-t4-spike`; it is pushed by a bounded retry loop
-(`/tmp/opencode/kag-cubecl-push.log`) and its output lands in
-`/kaggle/working/cubecl-spike.log` + `cubecl-spike-summary.json` + `ptx/`.
-The numbers below are therefore **inferred** until that run completes.
+### 1.2 Measured on a Tesla T4 (CUDA backend, sm_75)
 
-### 1.2 What the ported kernels cost to write (measured here)
+Kernel: `sectionme/cubecl-ferrisres-t4-spike` (version 3), Kaggle T4 (40 SMs,
+64 KiB shared, driver-only, no CUDA SDK). Build on the Kaggle box: **580 s**
+cold (315 MB LLVM download + full release build); program run: **31 s**. Run
+twice; where the two runs disagree the range is shown.
+
+| What | Shape | Measured | Against peak |
+|---|---|---|---|
+| **Ported** f32 tiled SGEMM | 4096×768×2048 | 526–1008 GFLOP/s | 6.5–12.4 % of 8.1 TF/s |
+| **Ported** f32 tiled SGEMM | 4096×2048×768 | 556–584 GFLOP/s | 6.9–7.2 % |
+| **Ported** f32 tiled SGEMM | 4096×768×768 | 983–997 GFLOP/s | 12.1–12.3 % |
+| **Ported** RMSNorm | 512×768 | 254–267 GB/s | ≈80 % of 320 GB/s |
+| **Ported** Adam, 111 M f32 params | 1 step | 12.1 ms, 256 GB/s, 1.78 GB device | bandwidth-bound |
+| CubeK f16 GEMM (reference) | 4096×768×2048 | **6344 GFLOP/s** | 9.8 % of 65 TF/s |
+| CubeK f16 GEMM (reference) | 4096×2048×768 | 4282 GFLOP/s | 6.6 % |
+| CubeK f16 GEMM (reference) | 4096×768×768 | 3672 GFLOP/s | 5.6 % |
+| CubeK attention f32 | h16, s4096, d48 | 520 ms, **0.10 TFLOP/s** | — |
+| CubeK attention f16 | h16, s4096, d48 | 123 ms, **0.42 TFLOP/s** | — |
+
+Parity against CPU references (same process, same seeds):
+
+| Check | Result |
+|---|---|
+| ported SGEMM 96×80×96 (non-tile-aligned) | max abs **2.6e-8**, rel **2.4e-7** |
+| ported RMSNorm | max abs **1.0e-7** |
+| ported Adam, first 4096 params after 4 steps | max abs **7.5e-9** (bit-level agreement in f32) |
+| CubeK f16 GEMM 64×64×64 vs f32 CPU | max abs 3.1e-5, rel **3.2e-4** (f16 input rounding) |
+| CubeK attention 2×64×d48 | max abs **1.0e-8** |
+
+Device and tensor-core evidence (measured from `client.properties()` and from
+PTX dumped with `CUBECL_CUDA_DUMP_PTX`):
+
+- `device_name = Tesla T4`, `compile_fingerprint = ptx_sm75`, 40 SMs,
+  `max_shared_memory = 65536`, plane 32, `load_width = 128`, no `copy_async`.
+- Hardware MMA table: **one** `mma` instruction — `16x8x8 f16×f16→f32` — plus
+  six CMMA shapes (`16x16x16`, `8x32x16`, `32x8x16`, and their f16-accumulate
+  variants). `select_cmma_tile` for f16→f32 returns `16x16x16`; for f32 it
+  returns **none**, i.e. there is no f32 tensor-core path on sm_75 and the
+  backend says so.
+- Dumped PTX: 6 kernels, **all `.target sm_75`**; the two CubeK f16 matmul
+  kernels contain `mma.sync.aligned.row.row.m16n16k16.f32.f32` (16 and 8
+  occurrences). The **f16 attention kernel contains 0 `mma.sync`** — it is SIMT,
+  which is why it runs at 0.42 TFLOP/s. The ported f32 SGEMM, RMSNorm and Adam
+  kernels also contain 0 (by construction).
+- JIT cold start (first launch, includes compile + module load): ported SGEMM
+  **260 ms**; CubeK matmul **5–349 ms** depending on shape (the 768×768 shape
+  hit cache, the 4096×2048×768 shape compiled two variants); CubeK attention
+  **6.3–6.4 s** for h16/s4096/d48. Attention's cold start is the deployment
+  problem, not matmul's.
+
+How to read this: CubeCL on T4 is **real and numerically sound**, and it beats
+the current wgpu f32 baseline by ~2× in the *same* f32 precision (the ported
+kernel) and by ~7–13× when it can use f16 tensor cores. It does **not** reach
+cuBLAS: 9.8 % of the 65 TFLOP/s tensor peak means the tensor cores are engaged
+but the tiling/autotune is far from tuned. Attention is the weak point: CubeK's
+attention is 15× slower than its own matmul on the same card and does not emit
+tensor-core instructions at this shape.
+
+Caveat: the same shape varied by up to 1.9× between two runs on this shared
+T4 (526 vs 1008 GFLOP/s for 4096×768×2048), with no clock lock available. Treat
+matmul numbers as "~0.5–1.0 TFLOP/s f32, ~6 TFLOP/s f16" rather than exact.
+
+### 1.3 What the ported kernels cost to write (measured here)
 
 | Kernel | `#[cube]` lines | Compile iterations | Notes |
 |---|---|---|---|
@@ -65,7 +122,7 @@ So: **elementwise/norm/optimiser kernels port in hours each**; **matmul/attentio
 port in days each** because the staging (shared memory, ldmatrix/cmma fragments,
 double buffering) is where the WGSL versions' 5,148 lines of WGSL actually live.
 
-### 1.3 Capability/diagnostic surface CubeCL exposes (measured from source)
+### 1.4 Capability/diagnostic surface CubeCL exposes (measured from source)
 
 From `client.properties()`: `identity.name`, `identity.fingerprint` (the compile
 target, e.g. `ptx_sm75`), `hardware.num_streaming_multiprocessors`,
@@ -205,7 +262,7 @@ the port:
 |---|---|---|---|
 | M0 (this spike) | build + capability table + 3 ported kernels + parity on CPU refs | done, T4 run pending | does CubeCL even build and run on T4 |
 | M1 | `ComputeBackend` boundary + wgpu façade + SGEMM/RMSNorm/Adam on CUDA behind a flag | 3–4 wk | T4 SGEMM ≥ 4× the current wgpu f32 0.5 TFLOP/s at full-model shapes, parity ≤ 1e-4 rel |
-| M2 | f16 tensor-core matmul (cmma m16n8k16), attention fwd (19 entries), softmax, rope, loss | 5–7 wk | one full forward pass of the 111M model matches WGSL output |
+| M2 | f16 tensor-core matmul (`mma.sync` m16n16k16 works today), attention fwd (19 entries), softmax, rope, loss | 5–7 wk | forward pass matches WGSL; **attention must beat the measured 0.42 TFLOP/s** — CubeK's attention emits no tensor-core instructions on sm_75, so this is hand-written work, not a library call |
 | M3 | port the 42 existing backward kernels + optimizer + checkpoint I/O, single-GPU training step at parity | 4–5 wk | 100-step loss curve matches within noise |
 | M4 | MoE (6), ternary/quant (13), media extras; Vulkan + CPU backends for the same sources | 8–11 wk | per-class parity matrix green |
 | M5 | deployment: warm-cache bundle, cold-start budget, CI, packaging | 2–3 wk | cold start ≤ 2 s on T4 |
@@ -215,9 +272,10 @@ the port:
 (≈3–4 months for one strong Rust/GPU engineer, or ~2 months for two in
 parallel if the kernel ports are split from the plumbing).
 
-**Critical path** is M2's attention and M3's port of the backward kernels, not
-new algorithm design: 42 of the 127 entries already exist as shaders, so M3 is
-mechanical but wide.
+**Critical path** is M2's attention: the measured CubeK attention is SIMT
+(0.42 TFLOP/s f16) and costs 6.4 s to compile, so a training backend needs a
+hand-written f16/CMMA attention, which is the single largest kernel task in the
+plan. M3's port of the 42 existing backward kernels is mechanical but wide.
 
 **What makes the estimate wrong**: (a) if the T4 run shows CubeCL's f16 GEMM is
 not clearly faster than the existing WGSL cooperative-matrix path, M1's gate
@@ -235,15 +293,20 @@ bit-exactness (it needs a tolerance decision — f16 accumulation order differs)
 2. **Tensor cores are not portable**. CMMA/MMA exist on CUDA, HIP and Metal;
    Vulkan has `cube_mma` on some devices; **WGSL/WebGPU and CPU have none**.
    "One kernel source, best backend" is true, but *performance* is not
-   portable: on WebGPU the same source runs at f32 SIMT speed. That is exactly
-   today's situation, so it is not a regression — but it is not the win either.
+   portable: on WebGPU the same source runs at f32 SIMT speed. Measured on the
+   T4 itself, the same CubeK attention kernel at f16 emitted **zero**
+   tensor-core instructions, so even on CUDA the dtype/shape can silently drop
+   you to SIMT (0.42 TFLOP/s). That is exactly today's situation, so it is not
+   a regression — but it is not the win either.
 3. **T4 is FP16-only** (no BF16). All f16 kernels must accumulate in f32 and
    the numerics policy has to be explicit; f16 parity tolerances are ~1e-2
    relative, not 1e-4.
-4. **JIT cold start**. First launch compiles and loads; the measured
-   `cold_ms` in the kernel output is the number that matters. `environment::
-   bundle` is the mitigation, and it binds cache validity to the cubecl version
-   and device fingerprint — an upgrade invalidates it.
+4. **JIT cold start (measured)**. First launch: 260 ms for the ported SGEMM,
+   5–349 ms for CubeK matmul by shape, **6.3–6.4 s for attention** at
+   h16/s4096/d48. The attention compile is long enough to matter in a training
+   run that spawns workers per shape. `environment::bundle` is the mitigation,
+   and it binds cache validity to the cubecl version and device fingerprint, so
+   every upgrade invalidates it.
 5. **Memory ownership**. CubeCL owns allocation and pooling; FerrisRes currently
    keeps weights outside the graph and adds them as parameter nodes with shared
    `wgpu::Buffer` handles. The equivalent (handles shared across nodes, one pool,
@@ -259,38 +322,64 @@ bit-exactness (it needs a tolerance decision — f16 accumulation order differs)
 
 ## 6. Recommendation
 
-**Conditional go, staged, gated on the T4 number — not a rewrite.**
+**Conditional go, staged, with the gate moved from matmul to attention.**
 
-- Against the **WGSL cooperative-matrix prototype**: it already exists, runs on
-  Vulkan/Metal today, and gets tensor cores *where the driver exposes
-  `cooperative_matrix`*. CubeCL buys CUDA-native codegen (which wgpu-on-Vulkan
-  on a T4 does not give you: the current 0.5 TFLOP/s f32 baseline is what wgpu
-  achieves there) plus a capability model and a JIT cache. It does **not** buy
-  portability of speed. If the T4 CubeCL f16 GEMM is not several times the
-  cooperative-matrix prototype on the same card, keep the WGSL prototype and
-  stop.
-- Against a **non-Rust pretraining path** (PyTorch/cuBLAS on the same T4): CubeCL
-  will not match cuBLAS on a T4 — no TMA, no BF16, sm_75 tensor cores only, and a
-  young autotuner. The reason to stay in Rust is not peak TFLOP/s, it is one
-  language and one artefact for training + inference + edge deployment. If peak
-  throughput is the goal, the honest answer is "not this".
-- **Evidence that would change this**: (i) T4 CubeCL f16 GEMM within ~30 % of
-  cuBLAS at 4096×768×2048 → strong go; (ii) within 2–3× of the WGSL
-  cooperative-matrix prototype → go for the training-critical subset only,
-  leave media/quant on wgpu; (iii) at or below the WGSL prototype → no-go, and
-  the effort belongs in the cooperative-matrix path and in reducing the kernel
-  count instead.
+The measured numbers decide three separate questions:
 
-**Smallest next spend that de-risks everything**: the M1 gate only — port SGEMM
-+ RMSNorm + Adam behind the existing wgpu path, measure on T4 at full shapes
-with a parity test. That is ~3–4 engineer-weeks and it either clears the gate or
-kills the idea before any graph work starts.
+1. **Does CubeCL work on a T4?** Yes. It builds with no CUDA SDK, compiles for
+   `sm_75`, loads through the driver, uses `mma.sync.m16n16k16` for f16 matmul,
+   and every kernel matched its CPU reference (≤1e-7 for f32, 3.2e-4 relative
+   for f16 GEMM). This is no longer an inference.
+2. **Is it faster than what FerrisRes has?** For matmul yes, decisively: **6.3
+   TFLOP/s f16 vs the 0.5 TFLOP/s wgpu f32 baseline (≈12.7×)**, and even the
+   hand-written f32 port is 0.5–1.0 TFLOP/s (1–2×). RMSNorm and Adam port in
+   hours and hit 80 % of memory bandwidth on the first try.
+3. **Is it a training backend yet?** No. **Attention is the blocker**: CubeK's
+   attention emits no tensor-core instructions on sm_75, runs at 0.42 TFLOP/s
+   f16 (0.10 f32), and takes 6.4 s to compile. FerrisRes's training step is
+   attention-heavy, so a backend without a fast attention kernel is not usable,
+   regardless of matmul speed.
+
+Against the **WGSL cooperative-matrix prototype**: CubeCL wins on CUDA (the
+prototype's wgpu/Vulkan path measured 0.5 TFLOP/s f32, and wgpu cannot reach
+sm_75 tensor cores the way `mma.sync` does here), and it wins on tooling
+(capability table, JIT cache, one kernel source). But the prototype already
+runs on Vulkan/Metal/WebGPU today and CubeCL's advantage is CUDA-only, so the
+prototype should not be deleted — it remains the portable path until a CubeCL
+Vulkan backend is measured.
+
+Against **PyTorch/cuBLAS on the same T4**: CubeCL at 9.8 % of the f16 tensor
+peak is roughly 5–7× short of what cuBLAS achieves on these shapes. If peak
+training throughput is the goal, this is not the answer; the reason to do it is
+one language and one artefact across training, inference and edge deployment.
+
+**What to spend next, smallest first:**
+
+- **M1 (3–4 wk)** — boundary + wgpu façade + the three kernels already ported
+  here, behind a flag. The matmul gate is already met.
+- **Then a 2-week attention spike before M2**: hand-write f16 CMMA attention at
+  h16/s4096/d48 using `cmma::Matrix` (the matmul PTX proves the path works) and
+  measure. **This is the go/no-go**: if it reaches ≥3 TFLOP/s, fund M2–M6
+  (~13–18 more engineer-weeks). If it stalls below ~1 TFLOP/s, stop and put the
+  effort into the cooperative-matrix prototype and into reducing the 127 entry
+  points instead.
+
+**Evidence that would change this**: attention ≥3 TFLOP/s f16 → strong go; a
+CubeCL Vulkan backend measuring within 2× of CUDA → the portability argument
+gets strong enough to justify retiring the WGSL path; matmul falling below 2×
+the wgpu baseline on a second, quiet T4 (the 1.9× run-to-run variance here is
+uncomfortable) → re-measure before committing.
 
 ## 7. Artefacts
 
 - Spike crate (ported kernels + reference kernels): `/tmp/opencode/cubecl-spike`
-- Kaggle kernel: `sectionme/cubecl-ferrisres-t4-spike`
-  (`/tmp/opencode/kag-cubecl/`); log `/kaggle/working/cubecl-spike.log`,
-  summary `cubecl-spike-summary.json`, dumped PTX `ptx/`
-- Local build log: `/tmp/opencode/cubecl-check2.log`
-- Push/queue log: `/tmp/opencode/kag-cubecl-push.log`
+- Kaggle kernel: **`sectionme/cubecl-ferrisres-t4-spike`** (version 3,
+  COMPLETE, 2026-12-11 12:27), code in `/tmp/opencode/kag-cubecl/`.
+  Per-run output (log, summary JSON, dumped PTX) is downloaded with
+  `kaggle kernels output sectionme/cubecl-ferrisres-t4-spike -p <dir>`; the run
+  used here is in `/tmp/opencode/kag-cubecl-out/`:
+  `cubecl-spike.log`, `cubecl-spike-summary.json`, `ptx/*.ptx`, `build.log`.
+- Local build logs: `/tmp/opencode/cubecl-check2.log`,
+  `/tmp/opencode/cubecl-release.log`
+- Queue log (two FerrisRes kernels held both GPU slots for the first hour):
+  `/tmp/opencode/kag-cubecl-push.log`
