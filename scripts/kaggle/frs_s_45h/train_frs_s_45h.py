@@ -1052,7 +1052,24 @@ def ensure_kaggle_credentials():
             source = "kaggle_secrets"
         except Exception as exc:  # not on Kaggle, no secret, or no permission
             STATE["kaggle_credentials_error"] = repr(exc)
-            return False, "missing"
+    if not (user and key):
+        # Kaggle Secrets are unreachable from this account's kernels (measured
+        # 2026-12-11: ConnectionError in both script and notebook types). The
+        # owner-only dataset `ferrisres-kaggle-credentials` carries kaggle.json;
+        # read it, never log it.
+        found = sorted(glob.glob("/kaggle/input/**/kaggle.json", recursive=True))
+        STATE["kaggle_credentials_files"] = found
+        for candidate in found:
+            try:
+                data = json.loads(Path(candidate).read_text())
+            except Exception as exc:
+                STATE.setdefault("kaggle_credentials_dataset_errors", []).append(repr(exc))
+                continue
+            if data.get("username") and data.get("key"):
+                user = data["username"]
+                key = data["key"]
+                source = f"dataset:{candidate}"
+                break
     if not (user and key):
         return False, "missing"
     path = Path.home() / ".kaggle" / "kaggle.json"
