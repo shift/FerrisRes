@@ -577,18 +577,26 @@ mod tests {
 
     #[test]
     fn cpu_microbench_is_deterministic_within_tolerance() {
-        let a = probe_cpu_micro(4);
-        let b = probe_cpu_micro(4);
-        assert!(a.available && b.available);
-        assert!(a.matmul_gflops > 0.0);
-        let relative = (a.matmul_gflops - b.matmul_gflops).abs() / a.matmul_gflops.max(1e-9);
-        assert!(
-            relative < 0.5,
-            "microbench drifted too far: {} vs {}",
-            a.matmul_gflops,
-            b.matmul_gflops
-        );
-        assert_eq!(a.backend, Backend::Cpu);
+        // A single 4-iteration probe is a scheduling sample, not a measurement:
+        // under the parallel libtest harness one probe can be descheduled and
+        // report a fraction of its true rate, which made this test fail on a
+        // loaded host. Take the best of three probes on each side; contention
+        // only ever lowers a sample, so the maximum is the stable estimate.
+        let best = || {
+            (0..3)
+                .map(|_| probe_cpu_micro(4))
+                .map(|p| {
+                    assert!(p.available);
+                    assert_eq!(p.backend, Backend::Cpu);
+                    p.matmul_gflops
+                })
+                .fold(0.0f64, f64::max)
+        };
+        let a = best();
+        let b = best();
+        assert!(a > 0.0 && b > 0.0);
+        let relative = (a - b).abs() / a.max(1e-9);
+        assert!(relative < 0.5, "microbench drifted too far: {} vs {}", a, b);
     }
 
     #[test]
