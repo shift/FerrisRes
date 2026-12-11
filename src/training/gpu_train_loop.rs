@@ -39,6 +39,43 @@ pub(crate) fn needs_visit_checkpointing(seq_len: usize, visits: usize) -> bool {
     seq_len >= 2048 && visits > 1
 }
 
+/// Enable visit-level checkpointing when a forward pass cannot hold every
+/// visit's activations at once.
+///
+/// Long sequences hold every visit's activation buffers at once, and the
+/// logits block is allocated on top of them. Measured on a 16 GB T4:
+/// seq 1024 (2 visits) peaks at 8.5 GiB and fits; seq 4096 OOMs while
+/// allocating the 512 MiB logits block after both visits, even with the
+/// attention-backward scratch chunked. Keeping one visit's activations and
+/// recomputing them in backward peaks at 9.5 GiB and passes. The threshold
+/// sits at 2048 so the production 4096 run never takes the path that does
+/// not fit. `FERRISRES_CHECKPOINT_VISITS=0` disables it for a measurement.
+///
+/// Evaluation shares this decision so it runs the same forward graph the
+/// trainer does.
+pub(crate) fn configure_visit_checkpointing(model: &mut GpuModel, seq_len: usize, visits: usize) {
+    let visits_env = std::env::var("FERRISRES_CHECKPOINT_VISITS").ok();
+    let force_off = matches!(
+        visits_env.as_deref(),
+        Some("0") | Some("false") | Some("FALSE")
+    );
+    let force_on = matches!(
+        visits_env.as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    );
+    let long_sequence = needs_visit_checkpointing(seq_len, visits);
+    if !force_off && (force_on || long_sequence) {
+        model.set_visit_checkpointing(true);
+        tracing::info!(
+            event = "visit_checkpointing_enabled",
+            seq_len,
+            visits,
+            forced = force_on,
+            "visit checkpointing enabled: seq 4096 does not hold both visits' activations"
+        );
+    }
+}
+
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
@@ -161,34 +198,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     };
 
-    // Long sequences hold every visit's activation buffers at once, and the
-    // logits block is allocated on top of them. Measured on a 16 GB T4:
-    // seq 1024 (2 visits) peaks at 8.5 GiB and fits; seq 4096 OOMs while
-    // allocating the 512 MiB logits block after both visits, even with the
-    // attention-backward scratch chunked. Keeping one visit's activations and
-    // recomputing them in backward peaks at 9.5 GiB and passes. The threshold
-    // sits at 2048 so the production 4096 run never takes the path that does
-    // not fit. `FERRISRES_CHECKPOINT_VISITS=0` disables it for a measurement.
-    let visits_env = std::env::var("FERRISRES_CHECKPOINT_VISITS").ok();
-    let force_off = matches!(
-        visits_env.as_deref(),
-        Some("0") | Some("false") | Some("FALSE")
-    );
-    let force_on = matches!(
-        visits_env.as_deref(),
-        Some("1") | Some("true") | Some("TRUE")
-    );
-    let long_sequence = needs_visit_checkpointing(options.seq_len, cfg.visits);
-    if !force_off && (force_on || long_sequence) {
-        model.set_visit_checkpointing(true);
-        tracing::info!(
-            event = "visit_checkpointing_enabled",
-            seq_len = options.seq_len,
-            visits = cfg.visits,
-            forced = force_on,
-            "visit checkpointing enabled: seq 4096 does not hold both visits' activations"
-        );
-    }
+    configure_visit_checkpointing(&mut model, options.seq_len, cfg.visits);
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
     if let Some(val) = &options.val_data {
@@ -557,21 +567,35 @@ fn validation_loss(
     options: &TrainOptions,
     step: u64,
 ) -> Result<f32> {
-    let mut total = 0.0f32;
-    let mut count = 0u32;
-    for window in data.windows(options.seq_len) {
+    let losses = validation_window_losses(model, data, options.seq_len, step)?;
+    Ok(losses.iter().sum::<f32>() / losses.len() as f32)
+}
+
+/// Per-window held-out NLL for the fixed validation windows.
+///
+/// The training, GPU and native-evaluation paths all call this one loop, so
+/// there is a single definition of "the exact training forward on a validation
+/// window". It never calls `backward` and drops the activations immediately, so
+/// no validation gradient can reach the optimizer.
+pub(crate) fn validation_window_losses(
+    model: &mut GpuModel,
+    data: &ValidationData,
+    seq_len: usize,
+    step: u64,
+) -> Result<Vec<f32>> {
+    let mut losses = Vec::with_capacity(data.window_count(seq_len));
+    for window in data.windows(seq_len) {
         let (_logits_node, loss_node) = model.forward(window)?;
         let loss = model.read_scalar(loss_node)?;
         ensure_finite_loss(step, loss)?;
         model.clear_activations();
-        total += loss;
-        count += 1;
+        losses.push(loss);
     }
     assert!(
-        count > 0,
+        !losses.is_empty(),
         "validation data was validated to have one window"
     );
-    Ok(total / count as f32)
+    Ok(losses)
 }
 
 /// On divergence, say which on-disk checkpoint is the usable one. The writer
