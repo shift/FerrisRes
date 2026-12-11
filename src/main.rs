@@ -5742,6 +5742,7 @@ async fn cmd_serve(
     // Create the API handler
     let handler = Box::new(FerrisResApiHandler {
         model_name: model_name.clone(),
+        checkpoint: model_path.clone(),
         tokenizer,
         loaded_model,
         _armor: armor,
@@ -5780,6 +5781,8 @@ async fn cmd_serve(
 /// API handler that wires the model to the server routes.
 struct FerrisResApiHandler {
     model_name: String,
+    /// Path of the loaded checkpoint, reported by `/native/v1/capabilities`.
+    checkpoint: Option<String>,
     /// Used for BOTH prompt encoding and output decoding.
     tokenizer: ferrisres::server::PromptTokenizer,
     loaded_model: Option<ModelTeacher>,
@@ -5894,6 +5897,42 @@ impl FerrisResApiHandler {
 impl ferrisres::server::ApiHandler for FerrisResApiHandler {
     fn ready(&self) -> bool {
         self.loaded_model.is_some()
+    }
+
+    fn native_capabilities(&self) -> ferrisres::server::native::NativeCapabilities {
+        let mut capabilities = ferrisres::server::native::NativeCapabilities::default();
+        capabilities.checkpoint = self.checkpoint.clone();
+        capabilities.tokenizer_id = Some(if self.tokenizer.is_hf() {
+            format!("hf:{}", self.tokenizer.vocab_size())
+        } else {
+            format!("byte:{}", self.tokenizer.vocab_size())
+        });
+        if let Some(model) = self.loaded_model.as_ref() {
+            let config = &model.model().config;
+            capabilities.context_length = Some(config.max_position_embeddings);
+            let has_full = config
+                .layer_types
+                .iter()
+                .any(|layer| layer == "full_attention");
+            let has_sliding = config
+                .layer_types
+                .iter()
+                .any(|layer| layer == "sliding_attention");
+            capabilities.attention_mode = if has_full && has_sliding {
+                "hybrid".to_string()
+            } else if has_full {
+                "dense".to_string()
+            } else if has_sliding {
+                "sliding-window".to_string()
+            } else if config.num_kv_shared_layers > 0 {
+                "shared-kv".to_string()
+            } else {
+                "dense".to_string()
+            };
+        }
+        // `mtp` stays `None`: the serve path has no MTP head, so the server
+        // must not advertise draft events it cannot emit.
+        capabilities
     }
 
     fn chat_completion(

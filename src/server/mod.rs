@@ -12,13 +12,17 @@
 //! - `POST /v1/embeddings`
 //! - `GET  /v1/models`
 //! - `GET  /health`
+//! - `/native/v1/*` (see [`native`]): capabilities, respond, jobs
 //!
 //! See `docs/api-compatibility.md` for supported fields and known gaps.
+
+pub mod native;
 
 use crate::inference::tool_search::parse_tool_call_blocks;
 use crate::model::tokenizer::HfTokenizer;
 use crate::training::dataset::{render_chat_prompt, ChatTemplate, Message as DatasetMessage};
 use crate::SimpleTokenizer;
+use native::{NativeCapabilities, NativeEvent};
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
@@ -513,6 +517,46 @@ impl ApiError {
             code: None,
         }
     }
+    /// A named 400 for a feature or event the backend cannot produce.
+    pub fn unsupported_feature(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: format!(
+                "Unsupported feature or event `{name}`: this backend cannot produce it."
+            ),
+            kind: "invalid_request_error",
+            param: Some(name),
+            code: Some("unsupported_feature".to_string()),
+        }
+    }
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: message.into(),
+            kind: "rate_limit_error",
+            param: None,
+            code: Some("job_capacity_exceeded".to_string()),
+        }
+    }
+    pub fn gone(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GONE,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("job_gone".to_string()),
+        }
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("not_found".to_string()),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -572,6 +616,10 @@ pub enum StreamEvent {
     Finish { finish_reason: String, usage: Usage },
     /// An error that happened after the SSE headers were sent.
     Error(String),
+    /// A typed native event (plan, citation, memory, ...). The OpenAI adapter
+    /// ignores these; `/native/v1/respond` maps them to typed SSE events. A
+    /// backend must only send data it actually has.
+    Native(NativeEvent),
 }
 
 /// Model backend used by the HTTP routes.
@@ -619,6 +667,14 @@ pub trait ApiHandler: Send + Sync {
         Err(ApiError::not_implemented(
             "This server does not expose an embedding matrix; /v1/embeddings is unavailable.",
         ))
+    }
+
+    /// Describe what this backend can actually produce for the native
+    /// protocol. Defaults are deliberately conservative: plain text and tool
+    /// calls only, because every other feature needs the backend to emit data
+    /// the server must never invent.
+    fn native_capabilities(&self) -> NativeCapabilities {
+        NativeCapabilities::default()
     }
 }
 
@@ -810,6 +866,8 @@ type SharedHandler = Arc<Mutex<Box<dyn ApiHandler + Send + Sync>>>;
 struct AppState {
     handler: SharedHandler,
     config: Arc<ApiServerConfig>,
+    /// Bounded in-memory native inference jobs (`/native/v1/*`).
+    jobs: Arc<native::JobStore>,
 }
 
 /// The API server.
@@ -832,26 +890,34 @@ impl ApiServer {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         println!("FerrisRes API server listening on {}", addr);
 
-        let max_body = self.config.max_body_bytes;
         let state = AppState {
             handler: self.handler,
             config: Arc::new(self.config),
+            jobs: Arc::new(native::JobStore::default()),
         };
 
-        let app = Router::new()
-            .route("/health", get(health))
-            .route("/v1/models", get(list_models))
-            .route("/v1/chat/completions", post(chat_completions))
-            .route("/v1/completions", post(completions))
-            .route("/v1/embeddings", post(embeddings))
-            .fallback(not_found)
-            .layer(DefaultBodyLimit::max(max_body))
-            .with_state(state);
+        let app = build_router(state);
 
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await
     }
+}
+
+/// Build the full router, including the native protocol. Extracted so handler
+/// tests use exactly the routes `serve()` exposes.
+fn build_router(state: AppState) -> Router {
+    let max_body = state.config.max_body_bytes;
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(embeddings))
+        .merge(native::routes())
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -1080,80 +1146,86 @@ async fn stream_chat(state: AppState, request: ChatCompletionRequest) -> Respons
         Ok::<Event, Infallible>(sse_event(&chunk))
     });
 
-    let body = UnboundedReceiverStream::new(rx).map(move |event| {
-        let chunk = match event {
-            StreamEvent::Content(text) => Some(ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta {
-                        content: Some(text),
-                        ..Default::default()
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-            }),
-            StreamEvent::ToolCalls(calls) => Some(ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta {
-                        tool_calls: Some(
-                            calls
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, call)| ToolCallDelta {
-                                    index,
-                                    id: Some(call.id),
-                                    kind: Some(call.kind),
-                                    function: FunctionCallDelta {
-                                        name: Some(call.function.name),
-                                        arguments: Some(call.function.arguments),
-                                    },
-                                })
-                                .collect(),
-                        ),
-                        ..Default::default()
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-            }),
-            StreamEvent::Finish {
-                finish_reason,
-                usage,
-            } => Some(ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta::default(),
-                    finish_reason: Some(finish_reason),
-                }],
-                usage: include_usage.then_some(usage),
-            }),
-            StreamEvent::Error(message) => {
-                let error = json!({
-                    "error": {
-                        "message": message,
-                        "type": "server_error",
-                        "param": null,
-                        "code": null,
-                    }
-                });
-                return Ok(Event::default().data(error.to_string()));
-            }
-        };
-        Ok::<Event, Infallible>(sse_event(&chunk.unwrap()))
+    // The OpenAI adapter owns no generation logic: native-only events are
+    // dropped here, exactly as the design requires.
+    let body = UnboundedReceiverStream::new(rx).filter_map(move |event| {
+        let result = (|| -> Option<Result<Event, Infallible>> {
+            let chunk = match event {
+                StreamEvent::Content(text) => Some(ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta {
+                            content: Some(text),
+                            ..Default::default()
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                }),
+                StreamEvent::ToolCalls(calls) => Some(ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta {
+                            tool_calls: Some(
+                                calls
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, call)| ToolCallDelta {
+                                        index,
+                                        id: Some(call.id),
+                                        kind: Some(call.kind),
+                                        function: FunctionCallDelta {
+                                            name: Some(call.function.name),
+                                            arguments: Some(call.function.arguments),
+                                        },
+                                    })
+                                    .collect(),
+                            ),
+                            ..Default::default()
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                }),
+                StreamEvent::Finish {
+                    finish_reason,
+                    usage,
+                } => Some(ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta::default(),
+                        finish_reason: Some(finish_reason),
+                    }],
+                    usage: include_usage.then_some(usage),
+                }),
+                StreamEvent::Error(message) => {
+                    let error = json!({
+                        "error": {
+                            "message": message,
+                            "type": "server_error",
+                            "param": null,
+                            "code": null,
+                        }
+                    });
+                    return Some(Ok(Event::default().data(error.to_string())));
+                }
+                StreamEvent::Native(_) => None,
+            };
+            chunk.map(|chunk| Ok::<Event, Infallible>(sse_event(&chunk)))
+        })();
+        async move { result }
     });
 
     let done = stream::once(async { Ok::<Event, Infallible>(Event::default().data("[DONE]")) });
