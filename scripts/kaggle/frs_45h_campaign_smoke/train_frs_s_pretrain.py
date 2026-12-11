@@ -142,14 +142,14 @@ RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
 CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "5"))
 # Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
 # At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 100 halves it.
-VAL_EVERY = int(os.environ.get("VAL_EVERY", "20"))
-VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "8"))
+VAL_EVERY = int(os.environ.get("VAL_EVERY", "10"))
+VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "1"))
 PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "600"))
 CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
 # One Kaggle session is 12 h. Stop at 11 h so there is time for the final
 # checkpoint, upload and summary before the session is killed.
-TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "1500"))
-EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "900"))
+TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "2700"))
+EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "300"))
 # Periodic checkpoint upload. A crashed session can lose at most this much.
 # Two hours is the campaign default: each version upload is a multi-GB transfer,
 # so uploading at every 25-step checkpoint would spend the session on IO.
@@ -169,7 +169,7 @@ LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
 # different shard). At 25 that wipe is frequent enough to slow convergence over
 # a 45 h run; 100 amortises it. Unmeasured for convergence — revert to 25 if the
 # loss curve is unstable.
-AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "100"))
+AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "5"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
