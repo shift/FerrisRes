@@ -31,6 +31,17 @@ fn buf(device: &wgpu::Device, queue: &wgpu::Queue, data: &[f32]) -> GpuBuffer {
         .expect("buffer")
 }
 
+fn u32_buf(device: &wgpu::Device, queue: &wgpu::Queue, data: &[u32]) -> GpuBuffer {
+    GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(data), Some("test_u32"))
+        .expect("buffer")
+}
+
+fn read_u32(device: &wgpu::Device, queue: &wgpu::Queue, b: &GpuBuffer, len: usize) -> Vec<u32> {
+    let mut bytes = vec![0u8; len * 4];
+    b.read(device, queue, &mut bytes).expect("read");
+    bytemuck::cast_slice::<u8, u32>(&bytes).to_vec()
+}
+
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, b: &GpuBuffer, len: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; len * 4];
     b.read(device, queue, &mut bytes).expect("read");
@@ -655,4 +666,104 @@ fn attention_backward_64_lane_grid_matches_cpu() {
              fwd={e1:.3e} dq={e2:.3e} dk={e3:.3e} dv={e4:.3e}"
         );
     }
+}
+
+/// Device top-1 must select the same expert as the CPU stable softmax, and the
+/// per-expert masks must partition the gate gradient exactly once.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn router_top1_and_mask_match_cpu() {
+    let (device, queue) = setup();
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+    let (rows, experts) = (17usize, 3usize);
+    let logits = values(rows * experts, 0x1234u32);
+    let logits_b = buf(&device, &queue, &logits);
+    let probs_b = GpuBuffer::zeros(&device, &queue, rows * experts * 4, Some("probs")).unwrap();
+    let selected_b = GpuBuffer::zeros(&device, &queue, rows * 4, Some("selected")).unwrap();
+    let gate_b = GpuBuffer::zeros(&device, &queue, rows * 4, Some("gate")).unwrap();
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    ops.router_top1_forward(
+        &mut enc,
+        &logits_b,
+        &probs_b,
+        &selected_b,
+        &gate_b,
+        rows as u32,
+        experts as u32,
+    )
+    .unwrap();
+    queue.submit([enc.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+    let mut want_selected = vec![0u32; rows];
+    let mut want_probs = vec![0.0f32; rows * experts];
+    let mut want_gate = vec![0.0f32; rows];
+    for t in 0..rows {
+        let row = &logits[t * experts..(t + 1) * experts];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+        let mut best = 0usize;
+        let mut best_p = -1.0f32;
+        for e in 0..experts {
+            let p = (row[e] - max).exp() / sum;
+            want_probs[t * experts + e] = p;
+            if p > best_p {
+                best_p = p;
+                best = e;
+            }
+        }
+        want_selected[t] = best as u32;
+        want_gate[t] = best_p;
+    }
+    let got_selected = read_u32(&device, &queue, &selected_b, rows);
+    assert_eq!(got_selected, want_selected, "top-1 selection differs");
+    assert!(max_abs(&read(&device, &queue, &probs_b, rows * experts), &want_probs) < 1e-6);
+    assert!(max_abs(&read(&device, &queue, &gate_b, rows), &want_gate) < 1e-6);
+
+    // Each mask is gate on its own rows and zero elsewhere; the sum of their
+    // backward passes is exactly one gate-gradient per row.
+    let dmask = vec![1.0f32; rows];
+    let dmask_b = buf(&device, &queue, &dmask);
+    let dgate_b = GpuBuffer::zeros(&device, &queue, rows * 4, Some("dgate")).unwrap();
+    for e in 0..experts {
+        let mask_b = GpuBuffer::zeros(&device, &queue, rows * 4, Some("mask")).unwrap();
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        ops.router_mask_forward(
+            &mut enc,
+            &selected_b,
+            &gate_b,
+            &mask_b,
+            rows as u32,
+            e as u32,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        let mask = read(&device, &queue, &mask_b, rows);
+        for t in 0..rows {
+            let want = if got_selected[t] as usize == e { want_gate[t] } else { 0.0 };
+            assert!((mask[t] - want).abs() < 1e-6, "mask expert {e} row {t}");
+        }
+    }
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    for e in 0..experts {
+        ops.router_mask_backward(
+            &mut enc,
+            &dmask_b,
+            &selected_b,
+            &dgate_b,
+            rows as u32,
+            e as u32,
+        )
+        .unwrap();
+    }
+    queue.submit([enc.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    let got_dgate = read(&device, &queue, &dgate_b, rows);
+    assert!(
+        got_dgate.iter().all(|v| (v - 1.0).abs() < 1e-6),
+        "gate gradients did not partition: {got_dgate:?}"
+    );
 }

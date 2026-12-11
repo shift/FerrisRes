@@ -159,11 +159,26 @@ pub enum NodeKind {
     /// probability per token. Backward maps `d_gate` into the router logits
     /// with `ds * p_s * (onehot(s) - p)`; `probs` is the full softmax row the
     /// forward pass used, so the gradient is over the same probabilities.
+    /// Host-side variant, kept for the parity tests and the
+    /// `FERRISRES_HOST_ROUTING=1` fallback.
     RouterTop1 {
         rows: u32,
         experts: u32,
         selected: Vec<u32>,
         probs: Vec<f32>,
+    },
+    /// GPU top-1 router: the selection and probabilities never leave the
+    /// device. Inputs are `[logits, probs, selected]`; `gate` is the output
+    /// probability of the selected expert.
+    RouterTop1Gpu {
+        rows: u32,
+        experts: u32,
+    },
+    /// Per-expert gate mask from a GPU routing result: `mask[t] = gate[t]` if
+    /// `selected[t] == expert`, else zero. Inputs are `[gate, selected]`.
+    RouterMask {
+        rows: u32,
+        expert: u32,
     },
     /// `logits = h @ embed^T` with `embed` stored `[vocab, hidden]`. The
     /// embedding parameter is the same node the token gather uses, so its
@@ -1134,6 +1149,40 @@ impl ComputationGraph {
                 probs,
             },
             vec![logits_id],
+            output_buf,
+        )
+    }
+
+    pub fn record_router_top1_gpu(
+        &mut self,
+        logits_id: NodeId,
+        probs_id: NodeId,
+        selected_id: NodeId,
+        output_buf: GpuBuffer,
+        rows: u32,
+        experts: u32,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RouterTop1Gpu { rows, experts },
+            vec![logits_id, probs_id, selected_id],
+            output_buf,
+        )
+    }
+
+    pub fn record_router_mask(
+        &mut self,
+        gate_id: NodeId,
+        selected_id: NodeId,
+        output_buf: GpuBuffer,
+        rows: u32,
+        expert: u32,
+    ) -> Result<NodeId> {
+        self.record_op(
+            NodeKind::RouterMask {
+                rows,
+                expert,
+            },
+            vec![gate_id, selected_id],
             output_buf,
         )
     }

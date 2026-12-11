@@ -190,7 +190,14 @@ pub struct GpuModel {
     /// The input node that feeds the final norm/head in checkpointed mode.
     visit_final_input: Option<NodeId>,
     /// Last-visit per-layer output norms, captured before the graph is freed.
+    /// Only `--precision ternary` consumes these; f32 leaves the vector empty.
     last_layer_norms: Vec<f32>,
+    /// Host-sync trace for the most recent forward. Printed only when
+    /// `FERRISRES_HOST_SYNC_TRACE=1`; diagnostic, never part of training.
+    host_sync_router_ms: f64,
+    host_sync_router_calls: u32,
+    host_sync_norm_ms: f64,
+    host_sync_norm_calls: u32,
     /// Token window of the most recent forward, kept so the checkpointed
     /// backward can rebuild visit 0's embedding.
     last_tokens: Vec<u32>,
@@ -471,6 +478,10 @@ impl GpuModel {
             visit_checkpoints: Vec::new(),
             visit_final_input: None,
             last_layer_norms: Vec::new(),
+            host_sync_router_ms: 0.0,
+            host_sync_router_calls: 0,
+            host_sync_norm_ms: 0.0,
+            host_sync_norm_calls: 0,
             last_tokens: Vec::new(),
             // Ten visits of Small activations do not fit in a T4's 16 GB when
             // one graph holds every visit. Four is comfortably inside the
@@ -1133,11 +1144,10 @@ impl GpuModel {
                     self.trace.insert(tag("act"), act);
                 }
                 self.matmul(enc, act, &n("down"), seq, inter, h, "ffn_out")?
-            } else {
-                // Top-1 MoE. The router is an f32 `[hidden, experts]` matmul.
-                // Only the selected experts' FFNs are dispatched, on their own
-                // gathered rows; an expert with no routed token records no ops
-                // at all, so its weights keep a genuine zero gradient.
+            } else if std::env::var_os("FERRISRES_HOST_ROUTING").is_some() {
+                // Host-readback fallback, kept for A/B and parity. The router
+                // is an f32 `[hidden, experts]` matmul; only the selected
+                // experts' FFNs are dispatched, on their own gathered rows.
                 let router_logits = self.matmul(
                     enc,
                     h_ffn,
@@ -1150,6 +1160,7 @@ impl GpuModel {
                 // The selection is data, so read the router logits once and
                 // resume the graph with a fresh encoder. This is one small
                 // readback per layer application (seq x experts floats).
+                let host_sync_started = std::time::Instant::now();
                 self.flush_encoder(enc)?;
                 let raw = read_f32(
                     &self.device,
@@ -1157,6 +1168,8 @@ impl GpuModel {
                     &self.node_buf(router_logits),
                     seq * cfg.experts,
                 )?;
+                self.host_sync_router_ms += host_sync_started.elapsed().as_secs_f64() * 1e3;
+                self.host_sync_router_calls += 1;
                 let (selected, probs, gate_scale) = top1_routing(&raw, seq, cfg.experts);
 
                 let gate_buf = self.alloc(seq, "router_gate")?;
@@ -1285,6 +1298,131 @@ impl GpuModel {
                     sum = self.add(enc, sum, other, seq * h, "moe_sum")?;
                 }
                 sum
+            } else {
+                // Device-resident top-1 routing. The router logits stay on the
+                // GPU; a one-invocation-per-token kernel writes the softmax
+                // probabilities, the selected expert and its gate probability.
+                // No `flush_encoder`/`read_f32` happens here, so there is no
+                // per-layer host round-trip.
+                let router_logits = self.matmul(
+                    enc,
+                    h_ffn,
+                    &n("router"),
+                    seq,
+                    h,
+                    cfg.experts,
+                    "router_logits",
+                )?;
+                let probs_buf = self.alloc(seq * cfg.experts, "router_probs")?;
+                let selected_buf = self.alloc(seq, "router_selected")?;
+                let gate_buf = self.alloc(seq, "router_gate")?;
+                self.ops.router_top1_forward(
+                    enc,
+                    &self.node_buf(router_logits),
+                    &probs_buf,
+                    &selected_buf,
+                    &gate_buf,
+                    seq as u32,
+                    cfg.experts as u32,
+                )?;
+                let probs_id = self.graph.add_input("router_probs", probs_buf)?;
+                let selected_id = self.graph.add_input("router_selected", selected_buf)?;
+                let gate_scale_node = self.graph.record_router_top1_gpu(
+                    router_logits,
+                    probs_id,
+                    selected_id,
+                    gate_buf,
+                    seq as u32,
+                    cfg.experts as u32,
+                )?;
+                if trace {
+                    self.trace.insert(tag("router_logits"), router_logits);
+                    self.trace.insert(tag("gate_scale"), gate_scale_node);
+                }
+
+                // Both experts run densely for every token and the unselected
+                // contribution is multiplied by exactly zero. This keeps the
+                // selected rows' forward values and gradients identical to the
+                // gathered path (the extra expert's product is `0 * finite`),
+                // while avoiding the per-expert host compaction that would
+                // otherwise need an indirect dispatch. The measured surplus is
+                // one extra expert FFN; the measured saving is one host
+                // round-trip per layer application.
+                let identity: Vec<u32> = (0..seq as u32).collect();
+                let identity_buf = GpuBuffer::new_device_local(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(&identity),
+                    Some("expert_identity_indices"),
+                )?;
+                let mut contributions: Vec<NodeId> = Vec::new();
+                for e in 0..cfg.experts {
+                    let mask_buf = self.alloc(seq, "expert_mask")?;
+                    self.ops.router_mask_forward(
+                        enc,
+                        &self.node_buf(selected_id),
+                        &self.node_buf(gate_scale_node),
+                        &mask_buf,
+                        seq as u32,
+                        e as u32,
+                    )?;
+                    let mask_node = self.graph.record_router_mask(
+                        gate_scale_node,
+                        selected_id,
+                        mask_buf,
+                        seq as u32,
+                        e as u32,
+                    )?;
+
+                    let weight = |suffix: &str| {
+                        if e == 0 {
+                            n(suffix)
+                        } else {
+                            format!("layer{}.expert{}.{}", layer, e, suffix)
+                        }
+                    };
+                    let gate =
+                        self.matmul(enc, h_ffn, &weight("gate"), seq, h, inter, "expert_gate")?;
+                    let up =
+                        self.matmul(enc, h_ffn, &weight("up"), seq, h, inter, "expert_up")?;
+                    let act = self.alloc(seq * inter, "expert_act")?;
+                    self.ops.silu_mul_forward(
+                        enc,
+                        &self.node_buf(gate),
+                        &self.node_buf(up),
+                        &act,
+                        (seq * inter) as u32,
+                    )?;
+                    let act = self
+                        .graph
+                        .record_silu_mul(gate, up, act, (seq * inter) as u32)?;
+                    let out =
+                        self.matmul(enc, act, &weight("down"), seq, inter, h, "expert_out")?;
+
+                    let scaled = self.alloc(seq * h, "expert_scaled")?;
+                    self.ops.row_scatter_scale_forward(
+                        enc,
+                        &self.node_buf(out),
+                        &self.node_buf(mask_node),
+                        &identity_buf,
+                        &scaled,
+                        seq as u32,
+                        h as u32,
+                    )?;
+                    contributions.push(self.graph.record_row_scatter_scale(
+                        out,
+                        mask_node,
+                        scaled,
+                        seq as u32,
+                        h as u32,
+                        identity.clone(),
+                    )?);
+                }
+                let mut sum = contributions.remove(0);
+                for other in contributions {
+                    sum = self.add(enc, sum, other, seq * h, "moe_sum")?;
+                }
+                sum
             };
             if trace {
                 self.trace.insert(tag("ffn_out"), ffn_out);
@@ -1316,6 +1454,7 @@ impl GpuModel {
     /// node's buffer can be read back for the loss value. The tape is rebuilt
     /// every step while parameter nodes stay put.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<(NodeId, NodeId)> {
+        let forward_started = std::time::Instant::now();
         let cfg = self.config;
         let seq = tokens.len();
         if seq == 0 || seq > cfg.max_seq {
@@ -1328,6 +1467,10 @@ impl GpuModel {
 
         self.graph.clear_activations();
         self.trace.clear();
+        self.host_sync_router_ms = 0.0;
+        self.host_sync_router_calls = 0;
+        self.host_sync_norm_ms = 0.0;
+        self.host_sync_norm_calls = 0;
         // Drop the previous step's visit checkpoints; the graph no longer
         // references them and the backward pass has consumed them.
         self.visit_checkpoints.clear();
@@ -1363,7 +1506,14 @@ impl GpuModel {
                     (seq * h * std::mem::size_of::<f32>()) as u64,
                 );
                 self.flush_encoder(&mut enc)?;
-                if last {
+                // `last_layer_norms` is a ternary diagnostic only. Reading
+                // every layer's [seq, hidden] output back here cost eight
+                // synchronous round-trips per f32 forward and was a measured
+                // host gap at seq 4096. Keep it for ternary, where
+                // `ternary_layer_stats` consumes it every step; skip it for
+                // f32/bf16, whose checkpoint does not carry the value.
+                if last && self.precision == Precision::Ternary {
+                    let host_sync_started = std::time::Instant::now();
                     let mut norms = Vec::with_capacity(cfg.num_layers);
                     for layer in 0..cfg.num_layers {
                         let step = visit * cfg.num_layers + layer;
@@ -1375,9 +1525,11 @@ impl GpuModel {
                                 &buf,
                                 buf.size() / std::mem::size_of::<f32>(),
                             )?;
+                            self.host_sync_norm_calls += 1;
                             norms.push(ternary::l2_norm(&values));
                         }
                     }
+                    self.host_sync_norm_ms += host_sync_started.elapsed().as_secs_f64() * 1e3;
                     self.last_layer_norms = norms;
                 }
                 self.graph.clear_activations();
@@ -1621,6 +1773,18 @@ impl GpuModel {
         self.queue.submit(std::iter::once(enc.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         crate::compute::profile::drain(&self.device, &self.queue);
+        if std::env::var_os("FERRISRES_HOST_SYNC_TRACE").is_some() {
+            let forward_ms = forward_started.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "host sync: forward={:.1}ms router={:.1}ms/{} norm={:.1}ms/{} precision={}",
+                forward_ms,
+                self.host_sync_router_ms,
+                self.host_sync_router_calls,
+                self.host_sync_norm_ms,
+                self.host_sync_norm_calls,
+                self.precision.as_str(),
+            );
+        }
         Ok((logits, loss))
     }
 
