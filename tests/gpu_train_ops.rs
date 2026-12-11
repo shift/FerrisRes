@@ -31,11 +31,6 @@ fn buf(device: &wgpu::Device, queue: &wgpu::Queue, data: &[f32]) -> GpuBuffer {
         .expect("buffer")
 }
 
-fn u32_buf(device: &wgpu::Device, queue: &wgpu::Queue, data: &[u32]) -> GpuBuffer {
-    GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(data), Some("test_u32"))
-        .expect("buffer")
-}
-
 fn read_u32(device: &wgpu::Device, queue: &wgpu::Queue, b: &GpuBuffer, len: usize) -> Vec<u32> {
     let mut bytes = vec![0u8; len * 4];
     b.read(device, queue, &mut bytes).expect("read");
@@ -718,7 +713,12 @@ fn router_top1_and_mask_match_cpu() {
     }
     let got_selected = read_u32(&device, &queue, &selected_b, rows);
     assert_eq!(got_selected, want_selected, "top-1 selection differs");
-    assert!(max_abs(&read(&device, &queue, &probs_b, rows * experts), &want_probs) < 1e-6);
+    assert!(
+        max_abs(
+            &read(&device, &queue, &probs_b, rows * experts),
+            &want_probs
+        ) < 1e-6
+    );
     assert!(max_abs(&read(&device, &queue, &gate_b, rows), &want_gate) < 1e-6);
 
     // Each mask is gate on its own rows and zero elsewhere; the sum of their
@@ -743,7 +743,11 @@ fn router_top1_and_mask_match_cpu() {
         device.poll(wgpu::PollType::wait_indefinitely()).ok();
         let mask = read(&device, &queue, &mask_b, rows);
         for t in 0..rows {
-            let want = if got_selected[t] as usize == e { want_gate[t] } else { 0.0 };
+            let want = if got_selected[t] as usize == e {
+                want_gate[t]
+            } else {
+                0.0
+            };
             assert!((mask[t] - want).abs() < 1e-6, "mask expert {e} row {t}");
         }
     }

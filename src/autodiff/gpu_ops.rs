@@ -1768,7 +1768,7 @@ impl TrainOps {
                 "router_top1_fwd",
                 ROUTER_TOP1_FWD,
                 "main",
-                &[true, false, false, false,],
+                &[true, false, false, false],
                 true,
             ),
             router_mask_fwd: kernel(
@@ -2578,7 +2578,7 @@ impl TrainOps {
         rows: u32,
         experts: u32,
     ) -> Result<()> {
-        let (gx, gy) = grid(rows);
+        let gx = rows.div_ceil(256).max(1);
         let p = params_router_fwd(rows, experts);
         self.dispatch(
             &self.router_top1_fwd,
@@ -2586,7 +2586,7 @@ impl TrainOps {
             &[logits, probs, selected, gate],
             &p,
             rows,
-            (gx, gy, 1),
+            (gx, 1, 1),
         )
     }
 
@@ -2599,7 +2599,7 @@ impl TrainOps {
         rows: u32,
         expert: u32,
     ) -> Result<()> {
-        let (gx, gy) = grid(rows);
+        let gx = rows.div_ceil(256).max(1);
         let p = params_router_mask(rows, expert);
         self.dispatch(
             &self.router_mask_fwd,
@@ -2607,7 +2607,7 @@ impl TrainOps {
             &[selected, gate, mask],
             &p,
             rows,
-            (gx, gy, 1),
+            (gx, 1, 1),
         )
     }
 
@@ -2620,7 +2620,7 @@ impl TrainOps {
         rows: u32,
         expert: u32,
     ) -> Result<()> {
-        let (gx, gy) = grid(rows);
+        let gx = rows.div_ceil(256).max(1);
         let p = params_router_mask(rows, expert);
         self.dispatch(
             &self.router_mask_bwd,
@@ -2628,7 +2628,7 @@ impl TrainOps {
             &[dmask, selected, dgate],
             &p,
             rows,
-            (gx, gy, 1),
+            (gx, 1, 1),
         )
     }
 

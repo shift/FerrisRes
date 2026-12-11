@@ -1383,8 +1383,7 @@ impl GpuModel {
                     };
                     let gate =
                         self.matmul(enc, h_ffn, &weight("gate"), seq, h, inter, "expert_gate")?;
-                    let up =
-                        self.matmul(enc, h_ffn, &weight("up"), seq, h, inter, "expert_up")?;
+                    let up = self.matmul(enc, h_ffn, &weight("up"), seq, h, inter, "expert_up")?;
                     let act = self.alloc(seq * inter, "expert_act")?;
                     self.ops.silu_mul_forward(
                         enc,

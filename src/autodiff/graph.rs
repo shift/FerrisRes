@@ -1178,10 +1178,7 @@ impl ComputationGraph {
         expert: u32,
     ) -> Result<NodeId> {
         self.record_op(
-            NodeKind::RouterMask {
-                rows,
-                expert,
-            },
+            NodeKind::RouterMask { rows, expert },
             vec![gate_id, selected_id],
             output_buf,
         )
