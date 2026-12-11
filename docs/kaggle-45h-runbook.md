@@ -43,21 +43,34 @@ commit. A session that cannot resume is worse than no session.
 | forward wall / kernels | 5.07 s / 0.70 s | measured per-kernel profile |
 | backward wall / kernels | 7.50 s / 4.29 s | measured per-kernel profile |
 | GPU busy share | ~50 % | measured, no thermal throttle |
+| **checkpoint write, 1.3 GB** | **~10.6 s** | measured (selftest2 log) |
+| **validation, 32 windows seq 4096** | **~140–150 s** | measured (selftest2 log) |
 | 2-rank, seq 2048 | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
 | 2-rank, seq 4096 | **unmeasured** | pre-flight must measure |
 | host-sync fix (router + norm readbacks) | **implemented, unmeasured** | do not assume the win |
 
+Two costs are easy to get wrong:
+
+- `--checkpoint-every 1` writes 1.3 GB every step and measured ~10.6 s per
+  step, which is why a selftest looks like ~174 tok/s. At
+  `--checkpoint-every 25` the overhead is ~3 %.
+- Validation every 50 steps is ~3 s/step amortised (~24 % of wall clock).
+  The 45h kernel sets `VAL_EVERY=100`.
+
+So the planning rate is **not 324 tok/s**; budget **~250 tok/s** for the
+campaign after checkpoint, validation and upload overhead.
+
 Consequences, stated plainly:
 
-- One rank at 324 tok/s for 45 h ≈ **52M tokens** before overhead. After
-  validation, resume and evaluation overhead, budget **40–48M**.
+- One rank at 324 tok/s compute for 45 h ≈ **52M tokens**; at the ~250 tok/s
+  planning rate (checkpoint + validation + upload) ≈ **40M tokens**.
 - Two ranks must be measured at seq 4096 before the campaign. If the exchange
   step is not cheaper than the extra throughput, the run is single-rank.
 - If the host-sync fix is measured and merged, the step may fall; until the
-  number exists, plan on 324 tok/s.
+  number exists, plan on 250 tok/s.
 - 45 h cannot reach the ~2B-token Chinchilla budget. The honest target is a
-  **~50M-token weak base** (or ~100M if two ranks scale and host-sync lands).
-  Decide that target before session 1.
+  **~40–50M-token weak base** (or ~80–100M if two ranks scale and host-sync
+  lands). Decide that target before session 1.
 
 ## 4. Pre-flight (must pass)
 

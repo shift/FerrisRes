@@ -77,13 +77,17 @@ from pathlib import Path
 
 REPO_URL = "https://github.com/shift/ferrisres.git"
 BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
-# The 45 h run must name an exact, already-verified commit. Refuse to guess:
-# a stale default is how a campaign silently runs old code.
-PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip()
-if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT):
+# A 45 h campaign must name an exact, already-verified commit on main. The
+# operator edits DEFAULT_COMMIT in the pushed copy, or sets FERRISRES_COMMIT in
+# the session environment. The sentinel fails closed rather than guessing.
+DEFAULT_COMMIT = "0000000000000000000000000000000000000000"
+PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
+if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
+        PINNED_COMMIT == "0000000000000000000000000000000000000000":
     raise SystemExit(
-        "FERRISRES_COMMIT must be a full 40-hex commit on main; got "
-        f"{PINNED_COMMIT!r}. Set it to the hash recorded in the pre-flight."
+        "set a verified 40-hex commit: edit DEFAULT_COMMIT in this file to the "
+        "hash recorded by the pre-flight, or set FERRISRES_COMMIT. "
+        f"got {PINNED_COMMIT!r}"
     )
 TOKENIZER_REL = "artifacts/frs-tokenizer-32k/0.2.0/tokenizer.json"
 EXPECTED_TOKENIZER_SHA = (
@@ -127,7 +131,9 @@ VAL_TOKENS = int(os.environ.get("VAL_TOKENS", "2000000"))
 MTP_WEIGHT = os.environ.get("MTP_WEIGHT", "0.5")
 RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
 CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "25"))
-VAL_EVERY = int(os.environ.get("VAL_EVERY", "50"))
+# Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
+# At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 100 halves it.
+VAL_EVERY = int(os.environ.get("VAL_EVERY", "100"))
 VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "32"))
 PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "600"))
 CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
