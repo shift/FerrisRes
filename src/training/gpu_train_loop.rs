@@ -200,6 +200,17 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
     configure_visit_checkpointing(&mut model, options.seq_len, cfg.visits);
 
+    // Opt-in global-norm clipping. `0.0` leaves the step path untouched.
+    model.grad_clip = options.grad_clip;
+    if model.grad_clip > 0.0 {
+        tracing::info!(
+            event = "gradient_clip_enabled",
+            grad_clip = model.grad_clip,
+            "global L2 gradient clipping at {}",
+            model.grad_clip
+        );
+    }
+
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
     if let Some(val) = &options.val_data {
         if options.val_every == 0 {
@@ -858,6 +869,7 @@ mod tests {
             exchange_dir: Some(dir.to_path_buf()),
             average_every: 100,
             exchange_timeout,
+            grad_clip: 0.0,
         }
     }
 

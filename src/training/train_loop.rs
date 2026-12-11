@@ -112,6 +112,10 @@ pub struct TrainOptions {
     /// historical default; a rank that checkpoints inside the same step can
     /// outlast it, so the CLI can raise it without changing the default.
     pub exchange_timeout: Duration,
+    /// Global L2 norm bound on the accumulated gradients before the optimizer
+    /// step. `0.0` (the default) disables clipping and leaves the GPU step
+    /// byte-for-byte unchanged. Only the GPU path consumes this today.
+    pub grad_clip: f32,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -1363,6 +1367,7 @@ mod schedule_tests {
             exchange_dir: None,
             average_every: 25,
             exchange_timeout: std::time::Duration::from_secs(60),
+            grad_clip: 0.0,
         }
     }
 
