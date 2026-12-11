@@ -1,7 +1,7 @@
 {
-  "id": "sectionme/ferrisres-coop-f16-t4-bench",
-  "title": "FerrisRes coop f16 T4 bench",
-  "code_file": "train_coop_bench.py",
+  "id": "sectionme/ferrisres-sgemm-final-t4",
+  "title": "FerrisRes SGEMM final T4",
+  "code_file": "train_sgemm_final.py",
   "language": "python",
   "kernel_type": "script",
   "is_private": true,

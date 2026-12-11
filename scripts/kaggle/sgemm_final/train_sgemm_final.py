@@ -141,7 +141,15 @@ build_env.update(
 )
 t = time.time()
 r = subprocess.run(
-    ["cargo", "build", "--release", "--example", "coop_bench"],
+    [
+        "cargo",
+        "build",
+        "--release",
+        "--example",
+        "coop_bench",
+        "--example",
+        "gpu_train_bench",
+    ],
     cwd=str(REPO),
     env=build_env,
     capture_output=True,
@@ -152,8 +160,10 @@ log(f"build rc={r.returncode} in {time.time() - t:.0f}s")
 if r.returncode != 0:
     fail("build", "cargo build failed", r.stdout + r.stderr)
 BENCH = Path("/tmp/ferrisres-target/release/examples/coop_bench")
-if not BENCH.exists():
-    fail("build", f"expected example missing at {BENCH}")
+TRAIN = Path("/tmp/ferrisres-target/release/examples/gpu_train_bench")
+for path in (BENCH, TRAIN):
+    if not path.exists():
+        fail("build", f"expected example missing at {path}")
 
 t = time.time()
 r = subprocess.run([str(BENCH)], cwd=str(REPO), env=ENV, capture_output=True, text=True)
@@ -182,5 +192,70 @@ STATE.update(
         "elapsed_s": round(time.time() - T0, 1),
     }
 )
+
+# --- f32 end-to-end A/B at seq 4096 ---------------------------------------
+# The f32 path remains the training default; this measures it with the tuned
+# tiles off and on in the same session as the cooperative-matrix number.
+
+SEQ = int(os.environ.get("SEQ_LEN", "4096"))
+STEPS = int(os.environ.get("STEPS", "2"))
+WARMUP = int(os.environ.get("WARMUP", "1"))
+STEP_RE = re.compile(r"^step (\d+): (.*)$")
+MEAN_RE = re.compile(r"^mean over (\d+) steps: (.*)$")
+TOKENS_RE = re.compile(r"^tokens/s: ([0-9.]+)$")
+
+
+def fields(line):
+    return {k: v for k, v in (part.split("=", 1) for part in line.split() if "=" in part)}
+
+
+def parse_e2e(text):
+    steps = []
+    mean = None
+    tokens = None
+    selection = [line for line in text.splitlines() if line.startswith("sgemm selection:")]
+    for line in text.splitlines():
+        line = line.strip()
+        match = STEP_RE.match(line)
+        if match:
+            steps.append({"step": int(match.group(1)), **fields(match.group(2))})
+        match = MEAN_RE.match(line)
+        if match:
+            mean = {"steps": int(match.group(1)), **fields(match.group(2))}
+        match = TOKENS_RE.match(line)
+        if match:
+            tokens = float(match.group(1))
+    return {"steps": steps, "mean": mean, "tokens_per_s": tokens, "selection": selection}
+
+
+e2e = {}
+runs = [
+    ("baseline_sgemm4", False, {}),
+    ("tuned_r8c8", True, {}),
+    ("tuned_nn_r8c8_tn_r8c4", True, {"FERRISRES_SGEMM_TN": "r8c4k32"}),
+]
+for label, tuned, extra in runs:
+    env = ENV.copy()
+    env.update(
+        {
+            "FERRISRES_BENCH_STEPS": str(STEPS),
+            "FERRISRES_BENCH_WARMUP": str(WARMUP),
+            "FERRISRES_BENCH_SEQ": str(SEQ),
+            "FERRISRES_BENCH_JSON": str(WORK / f"e2e-{label}.json"),
+            "FERRISRES_SGEMM_TUNED": "1" if tuned else "0",
+            "RUST_LOG": "warn",
+        }
+    )
+    env.update(extra)
+    t = time.time()
+    r = subprocess.run([str(TRAIN)], cwd=str(REPO), env=env, capture_output=True, text=True)
+    run_text = r.stdout + r.stderr
+    (LOG_DIR / f"e2e-{label}.log").write_text(run_text)
+    log(f"e2e {label} rc={r.returncode} in {time.time() - t:.0f}s")
+    print(run_text, flush=True)
+    e2e[label] = {"rc": r.returncode, **parse_e2e(run_text)}
+STATE["e2e_seq"] = SEQ
+STATE["e2e_steps"] = STEPS
+STATE["e2e"] = e2e
 SUMMARY.write_text(json.dumps(STATE, indent=2, sort_keys=True))
 log(f"wrote {SUMMARY}")
