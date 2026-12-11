@@ -14,9 +14,40 @@ runs on a quiet host.
 | **Base** | 1024 | 12 / 16 | 4 | 151k | 598M | 195 MB | ~49 | 5.4 MB | 100 h |
 | **Large** | 1024 | 12 / 16 | 8 | 151k | 1013M | 299 MB | ~49 | 5.4 MB | 169 h |
 
-Training hours assume 2B tokens and 20 TFLOP/s effective on a T4; Kaggle's
-30 h/week quota therefore means ~0.6, 3.3 and 5.6 weeks for Small, Base and
-Large.
+Training hours in the table assume 2 B tokens, **one model visit**, dense GEMM
+only, and **20 TFLOP/s effective**. That is ~31 % of the T4's FP16 tensor peak
+(65 TFLOP/s), not its FP32 peak (8.1 TFLOP/s). The engine's current training path
+is f32 and does not use tensor cores, so these hours are a tensor-core target,
+not a current measurement. INT8 (130 TOPS) and INT4 (260 TOPS) are inference
+throughputs; there is no quantized-training path.
+
+The production first run uses 111 M parameters, **2 visits**, and ~15 % attention
+overhead: `6 × 111M × 2 × 1.15 ≈ 1.53 GFLOP/token`, so 2 B tokens is
+`3.06 × 10^18 FLOP`. (The tier table's visit count is 10 for Small; if that is
+the training setting, multiply all compute and times by five.)
+
+| path | effective | 2 B tokens, 1 T4 | 2 B tokens, 2 T4 |
+|---|---:|---:|---:|
+| f32 measured, 355 tok/s | 0.54 TFLOP/s (6.7 % of 8.1) | 65 days | 33 days |
+| f32 tuned, ~1,200 tok/s | 1.84 TFLOP/s (23 %) | 19 days | 9.7 days |
+| f32 at 100 % peak | 8.1 TFLOP/s | 4.4 days | 2.2 days |
+| FP16 tensor at 30 % | 19.5 TFLOP/s | 44 h | 22 h |
+| FP16 tensor at 36 % | 23.4 TFLOP/s | 36 h | **18 h** |
+| FP16 tensor at 50 % | 32.5 TFLOP/s | 26 h | 13 h |
+| FP16 tensor at 100 % | 65 TFLOP/s | 13 h | 6.5 h |
+
+So **18 h for Small requires ~47 TFLOP/s aggregate**: two T4s at ~36 % of FP16
+tensor peak, or one T4 at ~72 %. It is **not reachable on f32 at any
+efficiency**: two T4s at the full 16.2 TFLOP/s f32 peak still need ~52 h for the
+same 2 B tokens. At one visit the requirement is ~24 TFLOP/s, still above the
+16.2 TFLOP/s two-card f32 peak; at ten visits it is ~236 TFLOP/s, beyond two
+FP16 tensor cards.
+
+Kaggle counts one quota hour per wall-clock hour even with both cards, so the
+two-card rows are the quota-relevant ones. At the measured f32 rate that is
+~33 days of wall clock for 2 B; at a tuned f32 9.7 days; at FP16 tensor 30 %
+22 h. The original 30 h/week sentence (0.6, 3.3 and 5.6 weeks for Small, Base and
+Large) holds only under the 20 TFLOP/s tensor-core assumption.
 
 ## Parameters against data
 

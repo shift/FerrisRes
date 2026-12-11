@@ -100,7 +100,7 @@ All figures below are **calculated from the layout**, not measured on the device
 | KV at 32k (3-bit, MQA) | 2.7 MB |
 | decode, i5 at 8k — **peak, L3-resident** | ~163 tok/s |
 | decode, i5 at 8k — **sustained estimate** | ~80–100 tok/s (L3 contention, OS, evictions; estimate, not measured) |
-| training 2 B tokens | ~18 h on one T4 |
+| training 2 B tokens | ~18 h on two T4s at ~36 % of FP16 tensor peak (13 h at 50 %); ~19 days at a tuned f32 1,200 tok/s on one T4. Not reachable on the f32 path: two T4s at 100 % f32 need ~52 h. |
 
 Active bytes per token are what set decode speed: one expert per block per visit, so
 capacity grows with expert count while read bytes stay near a dense model of the same
