@@ -947,12 +947,15 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
         # directory defaults to /dev/shm. Average whole f32 weights every
         # AVERAGE_EVERY local steps.
         cmd += ["--average-every", str(AVERAGE_EVERY)]
+        # Everything after `--` is the child program and its argv. The program
+        # must be the binary itself: `workers` does not resolve a bare `train`
+        # subcommand, and passing one fails with "could not start train".
         cmd = [
             str(BIN), "workers",
             "--world-size", str(LOCAL_SGD_WORLD),
             "--evidence-dir", str(WORK / "evidence"),
             "--",
-        ] + cmd[1:]
+        ] + cmd
     return cmd
 
 
