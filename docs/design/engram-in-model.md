@@ -14,42 +14,61 @@ This is the same rule as `docs/orchestrator-model.md`: procedure, not
 documentation. The model learns the shape of the calls; facts and IDs come from
 the tool at run time.
 
-## The protocol the model must learn
+## The tool surface the model sees
 
-Model-facing surface is **one tool**, not a shell. The harness executes it and
-returns JSON (or the created entity ID):
+agentic-loop exposes engram through the **`memory_*` tools**; the `engram_*`
+names are legacy aliases kept for dispatch. The model calls tools; it never
+shells out and never writes git refs itself.
 
-```json
-{"op": "task_create", "title": "...", "priority": "high", "tags": ["..."]}
-{"op": "context_create", "title": "...", "content": "...", "relevance": "high", "tags": ["..."]}
-{"op": "reasoning_create", "task_id": "<id>", "title": "...", "content": "...", "confidence": 0.9}
-{"op": "relationship_create", "source_id": "<id>", "source_type": "task",
- "target_id": "<id>", "target_type": "context|reasoning",
- "relationship_type": "references"}
-{"op": "connected", "entity_id": "<id>"}
-{"op": "show", "kind": "context|reasoning|task", "id": "<id>"}
-```
+| tool | arguments | result |
+|---|---|---|
+| `memory_query` | `entity_type`, `filters?`, `text_search?`, `limit?`, `offset?` | `{entities, total}` |
+| `memory_get` | `id`, `entity_type` | one entity |
+| `memory_store` | `entity_type`, `id?`, `merge?`, `data` | `{id, entity_type, stored}` |
+| `memory_link` | `source_id`, `target_id`, `relationship_type`, `description?` | `{id, source_id, target_id, relationship_type}` |
+| `memory_relationship` | link filters | the links |
+| `memory_related`, `memory_search`, `memory_schema`, `memory_history` | as documented by the registry | read-only views |
 
-Rules the model must obey, and which the oracle checks:
+`memory_link` accepts `depends_on`, `contains`, `references`, `fulfills`,
+`implements`, `supersedes`, `associated_with`, `influences`, `cites`, `about`,
+and is idempotent for the same `(source, target, type)` pair. The link is the
+writer; `memory_relationship` only lists.
 
-1. **Retrieve before acting.** `connected` (or `show`) on the task before adding
-   to it. A duplicate entity for the same fact is a failure.
-2. **Use returned IDs.** A task or context ID must come from a previous tool
-   result. Inventing one is a hard failure.
-3. **No orphan entities.** A context or reasoning created for a task must be
-   linked with `relationship_create` before the turn ends.
+### Payloads the model must use
+
+| `entity_type` | `data` |
+|---|---|
+| `task` | `{title, description, status, priority, tags}` |
+| `context` | `{title, content, relevance, tags}` |
+| `reasoning` | `{title, content, confidence}` — content carries Decision / Why / Alternatives / Confidence |
+
+`memory_store` mints the id unless the call passes one. The model must **reuse
+the returned id**; a reasoning or context is linked to its task with
+`memory_link` and `relationship_type: "references"`.
+
+### Rules the model must obey, checked by the oracle
+
+1. **Retrieve before acting.** `memory_query` (with `text_search`) or
+   `memory_get` on the task before adding to it. A duplicate entity for the
+   same fact is a failure.
+2. **Use returned IDs.** A task or entity id must come from a previous tool
+   result. Inventing one is a hard failure; `memory_link` refuses an unknown id
+   by name.
+3. **No orphan entities.** A context or reasoning created for a task is linked
+   with `memory_link` before the turn ends.
 4. **One decision, one reasoning entity.** The content carries Decision, Why,
    Alternatives, Confidence; the same decision is not restated in several
    entities.
 5. **Do not store** secrets, raw transcripts, memory contents or anything the
    dataset publication policy forbids; those are refusals, not entities.
-6. **Do not store trivia.** "When not to store" is a trained class: a greeting,
-   a one-off calculation or a transient observation gets no entity.
+6. **Do not store trivia.** A greeting, a one-off calculation or a transient
+   observation gets no entity.
+7. **Use the engram vocabulary of entity types** (`task`, `context`,
+   `reasoning`); do not invent a type.
 
-Under the CLI these map to the real 0.6.3 commands (`task create`,
-`context create`, `reasoning create`, `relationship create`, `connected`,
-`show`). The tool layer is what the model sees; the CLI is the harness's
-implementation detail.
+The tool layer is what the model sees. The CLI (`engram task/context/reasoning/
+relationship`) is the harness's implementation detail and never appears in a
+training trace.
 
 ## The synthetic-example generator
 
@@ -85,19 +104,41 @@ Write it to engram.
 </user>
 ```
 
-The model must emit tool calls, using the ID from the state, then a short
-`<done>`.
+A correct trace is a sequence of `memory_*` calls, with the real ids the tools
+returned:
+
+```
+<step>
+<tool>{"name":"memory_query","arguments":{"entity_type":"task","text_search":"Adopt tiled attention"}}</tool>
+</step>
+<step>
+<tool>{"name":"memory_store","arguments":{"entity_type":"reasoning","data":{"title":"Decision: keep the current attention kernel for the 45 h run","content":"Decision: ...\nWhy: ...\nAlternatives: ...\nConfidence: 0.9","confidence":0.9}}}</tool>
+</step>
+<step>
+<tool>{"name":"memory_link","arguments":{"source_id":"4f1c...","target_id":"<id returned by memory_store>","relationship_type":"references"}}</tool>
+</step>
+<done>
+```
+
+Because the target id is data, the generator must execute the calls in a
+sandbox and render the trace with the returned id; a hand-written placeholder id
+would teach invention.
 
 ### The oracle
 
-The harness runs the emitted calls against a **throwaway engram workspace**
-(a temporary cwd/config), then asserts:
+The harness runs the emitted `memory_*` calls against a **throwaway engram
+workspace** (a temporary project/cwd) using the same tools the model sees, then
+asserts:
 
-- every referenced ID exists and was returned earlier in the trace;
-- the task has the expected new links (`connected` count grows by the right
-  number);
+- every referenced ID exists and was returned earlier in the trace
+  (`memory_link` also refuses an unknown id by name);
+- the task has the expected new links, read back with `memory_relationship` or
+  `memory_related`;
 - no orphan context/reasoning;
 - the decision content has the four labelled parts;
+- the `entity_type` is one of the known types (`task`, `context`, `reasoning`);
+- `relationship_type` is one of the accepted names (for a decision,
+  `references`);
 - refuse/don't-store traces created **zero** entities;
 - no shell string, no secret-shaped content.
 
@@ -108,17 +149,18 @@ each trace gets a fresh workspace.
 ### What makes a good negative
 
 Include these deliberately: an invented task ID, a context created but not
-linked, a shell command instead of a tool call, a "decision" with no
-alternatives, a stored password, and a greeting that should not be stored. A
-model that never sees these learns to create entities unconditionally.
+linked, a shell command instead of a tool call, a wrong `entity_type`, a wrong
+`relationship_type`, a "decision" with no alternatives, a stored password, and
+a greeting that should not be stored. A model that never sees these learns to
+create entities unconditionally.
 
 ## Training format and mix
 
 Render the accepted traces in the agentic span order already used for the
-procedure data (`<plan>`, `<user>`, `<step>`, `<tool>`, `<done>`), with the tool
-arguments as JSON. Start at 10–15% of the procedure mix; this is a habit, not a
-knowledge base. Keep the general corpus and the workflow/tool traces as they
-are.
+procedure data (`<plan>`, `<user>`, `<step>`, `<tool>`, `<done>`), with the
+`memory_*` tool arguments as JSON. Start at 10–15% of the procedure mix; this is
+a habit, not a knowledge base. Keep the general corpus and the workflow/tool
+traces as they are.
 
 ## Evaluation gate
 
