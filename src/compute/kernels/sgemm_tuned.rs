@@ -694,16 +694,8 @@ mod tests {
         for cfg in CANDIDATES {
             for tn in [false, true] {
                 let src = generate_wgsl(cfg, tn);
-                let _ = std::fs::write(
-                    format!("/tmp/opencode/gen-{}-{tn}.wgsl", cfg.label()),
-                    &src,
-                );
                 if let Err(error) = naga::front::wgsl::parse_str(&src) {
-                    panic!(
-                        "{} tn={tn}: {}",
-                        cfg.label(),
-                        error.emit_to_string(&src)
-                    );
+                    panic!("{} tn={tn}: {}", cfg.label(), error.emit_to_string(&src));
                 }
             }
         }
