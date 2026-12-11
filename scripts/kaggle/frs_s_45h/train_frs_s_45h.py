@@ -136,7 +136,11 @@ SEQ_LEN = int(os.environ.get("SEQ_LEN", "4096"))
 # cumulative target and stops on the wall clock, so this is a ceiling, not a
 # promise. It must be far above what one session can do.
 TRAIN_TOKENS = int(os.environ.get("TRAIN_TOKENS", "400000000"))
-AGENTIC_FRACTION = float(os.environ.get("AGENTIC_FRACTION", "0.04"))
+AGENTIC_FRACTION = float(os.environ.get("AGENTIC_FRACTION", "0.10"))
+# The template+repo agentic corpus is ~2M tokens at the default 8 MB. 16 MB
+# doubles the procedure text without changing its shape. A 21M-token run then
+# sees roughly one pass over the unique domain data (the sampler shuffles).
+GENERATE_BYTES = int(os.environ.get("GENERATE_BYTES", "16000000"))
 VAL_TOKENS = int(os.environ.get("VAL_TOKENS", "2000000"))
 MTP_WEIGHT = os.environ.get("MTP_WEIGHT", "0.5")
 RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
@@ -550,13 +554,39 @@ log(f"adapter WGPU_ADAPTER_INDEX={ENV['WGPU_ADAPTER_INDEX']}: {vulkan_t4[0]['nam
 # --- data: agentic text tokenized by the Rust builder ----------------------
 
 r = run(
-    [sys.executable, "scripts/agentic_corpus/generate.py", "--out", str(AGENTIC)],
+    [sys.executable, "scripts/agentic_corpus/generate.py", "--out", str(AGENTIC),
+     "--target-bytes", str(GENERATE_BYTES)],
     cwd=str(REPO), env=ENV, timeout=1800,
 )
 (LOG_DIR / "corpus-generate.log").write_text(r.stdout + r.stderr)
 log(f"corpus generate rc={r.returncode}")
 if r.returncode != 0:
     fail("data", "agentic corpus generation failed", r.stdout + r.stderr)
+
+# Verified agentic-loop task->workflow pairs, attached as a dataset. These are
+# the only domain examples checked against the real harness (the shipped
+# workflows already parse and validate in CI); the templates are synthetic.
+workflow_pairs = sorted(glob.glob("/kaggle/input/**/workflow_pairs.jsonl", recursive=True))
+STATE["workflow_pairs"] = workflow_pairs
+if workflow_pairs:
+    added = 0
+    with (AGENTIC / "train.jsonl").open("a") as out, \
+            open(workflow_pairs[0], encoding="utf-8") as src:
+        for line in src:
+            line = line.strip()
+            if not line:
+                continue
+            record = json.loads(line)
+            if "text" not in record:
+                continue
+            out.write(json.dumps(record, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":")) + "\n")
+            added += 1
+    STATE["workflow_pair_records_added"] = added
+    log(f"workflow pairs: {added} records appended to the agentic training text")
+else:
+    log("no workflow_pairs.jsonl under /kaggle/input; training on templates only")
+
 
 
 def text_only(src: Path, dst: Path) -> int:
