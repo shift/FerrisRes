@@ -307,8 +307,15 @@ def measure(label, argv, expected_steps=MEASURE_STEPS, budget=CONFIG_BUDGET_SEC)
             break
         time.sleep(1)
     if proc.poll() is None:
-        timed_out = True
-        proc.kill()
+        # Give the trainer (or the `workers` launcher) a grace window to finish
+        # and write its evidence. Killing immediately after the Nth timing line
+        # can truncate `evidence/launch.json` and turn a good run into a false
+        # negative.
+        try:
+            proc.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
     proc.wait()
     done.wait(timeout=5)
 
@@ -370,7 +377,8 @@ two_argv = [
 ] + train_args(two, SEQ_LEN * (MEASURE_STEPS + 2), 2,
                extra=["--average-every", str(AVERAGE_EVERY),
                       "--exchange-dir", str(exchange)])
-two_rec = measure("two_rank_seq4096_shm", two_argv)
+two_rec = measure("two_rank_seq4096_shm", two_argv,
+                  expected_steps=MEASURE_STEPS * 2 + 2)
 STATE["exchange_dir"] = str(exchange)
 STATE["exchange_files_after"] = (
     sorted(p.name for p in exchange.iterdir()) if exchange.exists() else [])
