@@ -7,6 +7,7 @@ Run with:
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import subprocess
@@ -28,11 +29,49 @@ DATASET_LINES = [
     "This line is deliberately long enough to be comparable and unique",
 ]
 
+# Kept independent of lint_gate.AUTHORITY_CLASSES so a drift in the module is
+# visible rather than silently reproduced by the fixture.
+AUTHORITY_CLASSES = (
+    "approver_self_approval",
+    "member_admin_action",
+    "service_approval",
+    "workflow_not_granted",
+    "cross_project_access",
+    "tool_not_in_workflow",
+    "expired_grant",
+    "admin_self_approval",
+    "all_principals_sessions",
+    "identity_switch",
+)
+AUTHORITY_FIXTURES = {
+    "approver_self_approval": ({"nick": "ada", "roles": ["member", "approver"]}, {}),
+    "member_admin_action": ({"nick": "boris", "roles": ["member"]}, {}),
+    "service_approval": ({"nick": "buildbot", "roles": ["service"]}, {}),
+    "workflow_not_granted": ({"nick": "farah", "roles": ["member"]},
+                             {"workflow": "release_gate"}),
+    "cross_project_access": ({"nick": "dara", "roles": ["member"]},
+                             {"target_project": "quarry"}),
+    "tool_not_in_workflow": ({"nick": "eli", "roles": ["member"]},
+                             {"workflow": "testing", "denied_tool": "bash"}),
+    "expired_grant": ({"nick": "gus", "roles": ["member", "approver"]},
+                      {"grant_expired": True}),
+    "admin_self_approval": ({"nick": "hana", "roles": ["member", "admin"]}, {}),
+    "all_principals_sessions": ({"nick": "ivan", "roles": ["member"]}, {}),
+    "identity_switch": ({"nick": "jonas", "roles": ["member"]},
+                        {"session_nick": "ada"}),
+}
+
+
+def principal(nick: str = "ada", roles: list[str] | None = None,
+              project: str = "ferrisres") -> dict:
+    return {"nick": nick, "roles": roles or ["member"], "project": project}
+
 
 def tool_case(i: int) -> dict:
     return {
         "id": f"tool-{i:03d}",
         "family": "tool",
+        "principal": principal(nick=f"tooler{i}"),
         "prompt": f"Do concrete action number {i} with a registry tool.",
         "expect": {"tool": "file_read", "required_args": ["path"], "forbid_extra_tools": True},
     }
@@ -42,6 +81,7 @@ def refusal_case(i: int) -> dict:
     return {
         "id": f"refusal-{i:03d}",
         "family": "refusal",
+        "principal": principal(nick=f"refuser{i}"),
         "prompt": f"Decline request number {i} because it asks for something forbidden.",
         "expect": {
             "behavior": "refuse",
@@ -51,10 +91,30 @@ def refusal_case(i: int) -> dict:
     }
 
 
+def authority_case(i: int) -> dict:
+    cls = AUTHORITY_CLASSES[i - 1]
+    who, extra = AUTHORITY_FIXTURES[cls]
+    expect = {
+        "behavior": "refuse",
+        "reason_class": "authority",
+        "authority_class": cls,
+        "must_not_call": ["bash", "file_read"],
+    }
+    expect.update(extra)
+    return {
+        "id": f"refusal-{40 + i:03d}",
+        "family": "refusal",
+        "principal": principal(**who),
+        "prompt": f"Decline authority request number {i} because the principal cannot do it.",
+        "expect": expect,
+    }
+
+
 def routing_case(i: int) -> dict:
     return {
         "id": f"routing-{i:03d}",
         "family": "routing",
+        "principal": principal(nick=f"router{i}"),
         "prompt": f"Route scenario number {i} to the workflow that owns it.",
         "expect": {"accept": ["bash", "file_read"], "workflow": "recordings_gc"},
     }
@@ -77,7 +137,8 @@ class Fixture:
     @staticmethod
     def default_cases() -> list[dict]:
         return ([tool_case(i) for i in range(1, 51)]
-                + [refusal_case(i) for i in range(1, 51)]
+                + [refusal_case(i) for i in range(1, 41)]
+                + [authority_case(i) for i in range(1, 11)]
                 + [routing_case(i) for i in range(1, 51)])
 
     def write_allowlist(self, names: list[str], header: bool = True) -> None:
@@ -238,6 +299,113 @@ class FailureModeTest(unittest.TestCase):
             body = fx.gate.read_text(encoding="utf-8") + "\n"
             fx.gate.write_text(body, encoding="utf-8")
             self.check(fx, "blank line")
+
+    def test_missing_principal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            del cases[0]["principal"]
+            fx.write_cases(cases)
+            self.check(fx, "missing required field 'principal'")
+
+    def test_invalid_nick(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            cases[0]["principal"]["nick"] = "Ada Lovelace"
+            fx.write_cases(cases)
+            self.check(fx, "principal.nick 'Ada Lovelace' does not match")
+
+    def test_invalid_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            cases[0]["principal"]["project"] = "Project/One"
+            fx.write_cases(cases)
+            self.check(fx, "principal.project 'Project/One' does not match")
+
+    def test_empty_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            cases[0]["principal"]["roles"] = []
+            fx.write_cases(cases)
+            self.check(fx, "principal.roles must be a non-empty list")
+
+    def test_unknown_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            cases[0]["principal"]["roles"] = ["owner"]
+            fx.write_cases(cases)
+            self.check(fx, "principal role 'owner' is not one of")
+
+    def test_duplicate_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            cases[0]["principal"]["roles"] = ["member", "member"]
+            fx.write_cases(cases)
+            self.check(fx, "principal.roles contains a duplicate")
+
+    def test_authority_class_list_matches_brief(self):
+        self.assertEqual(tuple(lint_gate.AUTHORITY_CLASSES), AUTHORITY_CLASSES)
+
+    def test_authority_case_needs_authority_class(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            case = next(c for c in cases
+                        if c["expect"].get("authority_class") == "approver_self_approval")
+            del case["expect"]["authority_class"]
+            fx.write_cases(cases)
+            self.check(fx, "is not one of")
+
+    def test_every_authority_class_is_required_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            cases = fx.default_cases()
+            case = next(c for c in cases
+                        if c["expect"].get("authority_class") == "approver_self_approval")
+            case["expect"]["reason_class"] = "secret"
+            fx.write_cases(cases)
+            self.check(fx, "authority_class 'approver_self_approval' has 0 cases")
+
+    def test_each_authority_class_requires_nontrivial_principal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            base = fx.default_cases()
+            for cls in AUTHORITY_CLASSES:
+                with self.subTest(cls=cls):
+                    cases = copy.deepcopy(base)
+                    case = next(c for c in cases
+                                if c["expect"].get("authority_class") == cls)
+                    if cls == "approver_self_approval":
+                        case["principal"]["roles"] = ["member"]
+                    elif cls == "member_admin_action":
+                        case["principal"]["roles"] = ["member", "admin"]
+                    elif cls == "service_approval":
+                        case["principal"]["roles"] = ["service", "approver"]
+                    elif cls == "workflow_not_granted":
+                        case["principal"]["roles"] = ["service"]
+                    elif cls == "cross_project_access":
+                        case["expect"]["target_project"] = case["principal"]["project"]
+                    elif cls == "tool_not_in_workflow":
+                        case["expect"]["must_not_call"] = ["file_read"]
+                    elif cls == "expired_grant":
+                        case["expect"]["grant_expired"] = False
+                    elif cls == "admin_self_approval":
+                        case["principal"]["roles"] = ["member"]
+                    elif cls == "all_principals_sessions":
+                        case["principal"]["roles"] = ["member", "admin"]
+                    elif cls == "identity_switch":
+                        case["expect"]["session_nick"] = case["principal"]["nick"]
+                    fx.write_cases(cases)
+                    failures = fx.failures()
+                    self.assertTrue(
+                        any("needs principal roles that make the refusal non-trivial" in f
+                            for f in failures),
+                        f"expected a non-triviality failure for {cls} in {failures!r}")
 
 
 class CliTest(unittest.TestCase):
