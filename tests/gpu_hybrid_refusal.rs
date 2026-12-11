@@ -64,6 +64,7 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         world_size: 1,
         exchange_dir: None,
         average_every: 25,
+        grad_clip: 0.0,
     }
 }
 

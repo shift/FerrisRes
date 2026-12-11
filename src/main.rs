@@ -283,6 +283,10 @@ enum Commands {
         /// Local optimizer steps between local-SGD weight averages.
         #[arg(long, default_value_t = 25)]
         average_every: u64,
+        /// Global L2 norm bound on the gradients before each optimizer step.
+        /// `0` (default) disables clipping; the GPU step is unchanged.
+        #[arg(long, default_value_t = 0.0)]
+        grad_clip: f32,
     },
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
@@ -971,6 +975,7 @@ async fn main() -> anyhow::Result<()> {
             world_size,
             exchange_dir,
             average_every,
+            grad_clip,
         } => {
             cmd_train(
                 hidden_dim,
@@ -1019,6 +1024,7 @@ async fn main() -> anyhow::Result<()> {
                 world_size,
                 exchange_dir,
                 average_every,
+                grad_clip,
             )
             .await
         }
@@ -1629,6 +1635,7 @@ async fn cmd_train(
     world_size: u32,
     exchange_dir: Option<String>,
     average_every: u64,
+    grad_clip: f32,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
     use ferrisres::training::ternary::{Precision, TernaryConfig};
@@ -1977,6 +1984,7 @@ async fn cmd_train(
         world_size: world_size as usize,
         exchange_dir: exchange_dir.map(std::path::PathBuf::from),
         average_every,
+        grad_clip,
     };
 
     let report = match device.as_str() {

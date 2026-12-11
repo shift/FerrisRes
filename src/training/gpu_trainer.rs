@@ -206,6 +206,10 @@ pub struct GpuModel {
     /// RoPE path bit-identical; `Some` switches q/k rotation to reindexed
     /// per-token positions and restricts attention to block-local keys.
     rirope: Option<crate::training::rirope::RopeReindexSpec>,
+    /// Global L2 norm bound applied to the accumulated gradients before Adam.
+    /// `0.0` (the default) disables clipping and leaves the step byte-for-byte
+    /// unchanged: no norm readback, no extra submission.
+    pub grad_clip: f32,
     pub adam: AdamOptimizer,
 }
 
@@ -479,6 +483,7 @@ impl GpuModel {
             checkpoint_visits: model.config.visits >= 4,
             mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight).unwrap_or(0.0),
             rirope: model.rope_reindex,
+            grad_clip: 0.0,
             adam,
         })
     }
@@ -1826,18 +1831,103 @@ impl GpuModel {
         Ok(())
     }
 
+    /// Global L2 norm of the accumulated gradients.
+    ///
+    /// Every parameter's gradient buffer is copied into one staging buffer in a
+    /// single encoder, then the squared sum is formed on the host after one
+    /// submit, one poll and one map. Reading each parameter with [`read_f32`]
+    /// would be ~200 synchronous round-trips per step.
+    ///
+    /// The result depends only on the gradient values, not on parameter names
+    /// or their order in `param_order`.
+    pub fn gradient_norm(&self) -> Result<f32> {
+        let total_bytes: usize = self
+            .param_order
+            .iter()
+            .map(|name| self.weights[name].size())
+            .sum();
+        if total_bytes == 0 {
+            return Ok(0.0);
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grad_norm_staging"),
+            size: total_bytes as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("grad_norm_copy"),
+            });
+        let mut offset = 0u64;
+        for name in &self.param_order {
+            // After `accumulate_grads` the accumulator is the buffer Adam will
+            // read; before the first window the parameter node's own gradient
+            // buffer is the only one that exists.
+            let grad = self
+                .grad_acc
+                .get(name)
+                .unwrap_or_else(|| {
+                    self.graph
+                        .get_node(self.param_nodes[name])
+                        .expect("parameter node")
+                        .grad()
+                })
+                .buffer();
+            let bytes = self.weights[name].size() as u64;
+            enc.copy_buffer_to_buffer(grad, 0, &staging, offset, bytes);
+            offset += bytes;
+        }
+        self.queue.submit(std::iter::once(enc.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).ok();
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| FerrisResError::Device("gradient norm map failed".into()))?
+            .map_err(|_| FerrisResError::Device("gradient norm map failed".into()))?;
+
+        let data = slice.get_mapped_range();
+        let values: &[f32] = bytemuck::cast_slice(&data);
+        let sum_sq: f64 = values.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+        drop(data);
+        staging.unmap();
+        Ok(sum_sq.sqrt() as f32)
+    }
+
+    /// Scale applied to the accumulated gradient before Adam.
+    ///
+    /// `1.0` when clipping is disabled, so the default step is unchanged.
+    /// Otherwise `min(clip / (norm + 1e-6), 1.0)`: clipping never amplifies a
+    /// small gradient, only shrinks a large one.
+    pub fn clip_scale(&self) -> Result<f32> {
+        if self.grad_clip <= 0.0 {
+            return Ok(1.0);
+        }
+        let norm = self.gradient_norm()?;
+        Ok((self.grad_clip / (norm + 1e-6)).min(1.0))
+    }
+
     /// One Adam step using the accumulated gradients scaled by `1 / windows`.
     pub fn step_accumulated(&mut self, lr: f32, windows: u32) -> Result<()> {
         self.ensure_accumulators()?;
         self.adam.set_learning_rate(lr);
+        // A batch's mean is applied by the optimizer kernel, so no pass reads
+        // and rewrites every gradient (~1 GB at the Small shape) to divide it.
+        let mut grad_scale = 1.0 / windows.max(1) as f32;
+        // Optional global-norm clipping. At `grad_clip == 0.0` `clip_scale`
+        // returns 1.0 without a norm readback, so the default step allocates
+        // no staging buffer, submits no extra work and reads nothing back.
+        grad_scale *= self.clip_scale()?;
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gpu_train_step"),
             });
-        // A batch's mean is applied by the optimizer kernel, so no pass reads
-        // and rewrites every gradient (~1 GB at the Small shape) to divide it.
-        let grad_scale = 1.0 / windows.max(1) as f32;
         // Split the fields so the Adam borrow and the parameter/gradient
         // borrows do not overlap through `self`.
         let GpuModel {
@@ -2294,4 +2384,117 @@ fn top1_routing(raw: &[f32], seq: usize, experts: usize) -> (Vec<u32>, Vec<f32>,
         gate_scale[t] = best_p;
     }
     (selected, probs, gate_scale)
+}
+
+#[cfg(test)]
+mod grad_clip_tests {
+    //! Device tests for the opt-in gradient-norm path. Ignored by default
+    //! because they need a WGPU adapter:
+    //!
+    //! ```text
+    //! FERRISRES_ALLOW_SOFTWARE=1 cargo test --lib grad_clip_tests -- --ignored --nocapture
+    //! ```
+    //!
+    //! On a machine with a hardware Vulkan adapter, drop `FERRISRES_ALLOW_SOFTWARE`.
+
+    use super::*;
+
+    fn device() -> (Arc<Device>, Arc<Queue>) {
+        let compute = pollster::block_on(crate::compute::pipeline::WgpuCompute::new())
+            .expect("GPU device (set FERRISRES_ALLOW_SOFTWARE=1 for the CPU adapter)");
+        (
+            Arc::new(compute.device().clone()),
+            Arc::new(compute.queue().clone()),
+        )
+    }
+
+    fn tiny_config() -> F32Config {
+        F32Config {
+            hidden: 8,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 8,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 4,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: AttentionPattern::Full,
+        }
+    }
+
+    fn zero_acc(model: &GpuModel) {
+        for name in &model.param_order {
+            let buf = &model.grad_acc[name];
+            model
+                .queue
+                .write_buffer(buf.buffer(), 0, &vec![0u8; buf.size()]);
+        }
+    }
+
+    fn set_first(model: &GpuModel, name: &str, value: f32) {
+        let buf = &model.grad_acc[name];
+        model
+            .queue
+            .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(&[value]));
+    }
+
+    #[test]
+    #[ignore = "needs a WGPU adapter; run with FERRISRES_ALLOW_SOFTWARE=1"]
+    fn gradient_norm_is_the_l2_norm_and_ignores_param_order() {
+        let (device, queue) = device();
+        let mut model = GpuModel::new(Arc::clone(&device), Arc::clone(&queue), tiny_config(), 42)
+            .expect("model");
+        model.ensure_accumulators().expect("accumulators");
+        assert!(
+            model.param_order.len() >= 2,
+            "tiny model needs two parameters"
+        );
+
+        zero_acc(&model);
+        set_first(&model, &model.param_order[0], 3.0);
+        set_first(&model, &model.param_order[1], 4.0);
+        // sqrt(3^2 + 4^2) == 5.
+        assert!((model.gradient_norm().expect("norm") - 5.0).abs() < 1e-5);
+
+        // Swapping the values between the two parameters leaves the norm
+        // unchanged: the sum is over values, not over names or their order.
+        zero_acc(&model);
+        set_first(&model, &model.param_order[0], 4.0);
+        set_first(&model, &model.param_order[1], 3.0);
+        assert!((model.gradient_norm().expect("norm") - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "needs a WGPU adapter; run with FERRISRES_ALLOW_SOFTWARE=1"]
+    fn clip_scale_is_one_when_disabled_and_shrinks_a_large_gradient() {
+        let (device, queue) = device();
+        let mut model = GpuModel::new(Arc::clone(&device), Arc::clone(&queue), tiny_config(), 42)
+            .expect("model");
+        model.ensure_accumulators().expect("accumulators");
+        zero_acc(&model);
+        set_first(&model, &model.param_order[0], 3.0);
+        set_first(&model, &model.param_order[1], 4.0);
+
+        model.grad_clip = 0.0;
+        assert_eq!(model.clip_scale().expect("scale"), 1.0);
+
+        // A bound above the norm does not amplify: the min() keeps it at 1.
+        model.grad_clip = 100.0;
+        assert_eq!(model.clip_scale().expect("scale"), 1.0);
+
+        // A bound below the norm scales the gradient by clip / (norm + 1e-6).
+        model.grad_clip = 1e-6;
+        let scale = model.clip_scale().expect("scale");
+        let expected = 1e-6f32 / (5.0 + 1e-6);
+        assert!(
+            (scale - expected).abs() < 1e-9,
+            "scale {scale} expected {expected}"
+        );
+        assert!(scale < 1.0);
+    }
 }

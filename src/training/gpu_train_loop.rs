@@ -161,6 +161,17 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     };
 
+    // Opt-in global-norm clipping. `0.0` leaves the step path untouched.
+    model.grad_clip = options.grad_clip;
+    if model.grad_clip > 0.0 {
+        tracing::info!(
+            event = "gradient_clip_enabled",
+            grad_clip = model.grad_clip,
+            "global L2 gradient clipping at {}",
+            model.grad_clip
+        );
+    }
+
     // Long sequences hold every visit's activation buffers at once, and the
     // logits block is allocated on top of them. Measured on a 16 GB T4:
     // seq 1024 (2 visits) peaks at 8.5 GiB and fits; seq 4096 OOMs while

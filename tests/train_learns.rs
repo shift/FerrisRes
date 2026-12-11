@@ -71,6 +71,7 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         world_size: 1,
         exchange_dir: None,
         average_every: 25,
+        grad_clip: 0.0,
     }
 }
 
