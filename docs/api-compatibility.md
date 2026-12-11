@@ -74,11 +74,16 @@ which is correct for external models such as MiniCPM5-1B. Use
 `--chat-template agentic` only for models trained with the Ferris agentic
 template; it uses the same renderer as training (`src/training/dataset.rs`):
 
-- first system message → `<plan>...</plan>`
+- first system message → `<system>` with `identity> persona` on one line
 - each tool definition → `<tool>{...}</tool>`
-- user turn → `<user>...</user>`
+- user turn → `<user>` with `identity> content` on one line
 - assistant turn → `<step>...</step>`
 - tool result → `<tool_result>...</tool_result>`
+
+`--principal` and `--agent` set the identity line for every request; they are
+startup settings because the OpenAI adapter has no per-request principal field.
+`<plan>` is reserved for plans and is no longer synthesised from the persona in
+v2. See `docs/design/principal-identity.md`.
 
 The terminal `<done>` sentinel is stripped from the prompt so the model
 generates the next `<step>`. Other templates: `gemma`, `qwen`, `lfm`, `plain`.

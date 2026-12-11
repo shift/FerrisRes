@@ -98,6 +98,15 @@
 //! per message, plus `tools: ...`, `tool_calls: ...` and `reasoning: ...`
 //! lines. It renders every field.
 //!
+//! [`ChatTemplate::Agentic`] is the v2 FerrisRes loop template. The first
+//! `system` message becomes `<system>` with the agent speaking as
+//! `identity> persona`; every later `system` is also `<system>`; a `user`
+//! message becomes `<user>` with the principal speaking as
+//! `identity> request`; assistant turns are `<step>` and never carry an
+//! identity. `<plan>` is reserved for plans. See
+//! `docs/design/principal-identity.md` for the grammar and the golden fixture
+//! that is the train/eval contract.
+//!
 //! JSON is emitted by `serde_json`, whose object maps are sorted, so the tool
 //! blocks are byte-stable across runs.
 //!
@@ -217,8 +226,9 @@ pub enum ChatTemplate {
     Qwen,
     /// LFM2/LFM2.5: `<|startoftext|>` plus ChatML, LFM tool tokens.
     Lfm,
-    /// FerrisRes agentic loop: ChatML turns plus `<plan>`/`<step>`/`<done>` /
-    /// `<reasoning>` / `<concept>` / `<quarantine>` control tokens.
+    /// FerrisRes agentic loop v2: `<system>` / `<user>` / `<step>` turns plus
+    /// `<plan>` / `<done>` / `<reasoning>` / `<concept>` / `<quarantine>`
+    /// control tokens, with `nick!roles@project` identity lines.
     Agentic,
     /// `role: content` lines, for inspection and raw-text corpora.
     Plain,
@@ -301,6 +311,306 @@ impl Message {
     }
 }
 
+/// A role a principal or an agent may hold.
+///
+/// The vocabulary is closed: the runtime owns grants, so the prompt may name a
+/// role but never invents one. The declaration order is the canonical display
+/// order used by [`Identity::render`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    /// Ordinary member of the project.
+    Member,
+    /// May approve a change proposed by another principal.
+    Approver,
+    /// Administrative authority within the project.
+    Admin,
+    /// A service identity rather than a human principal.
+    Service,
+}
+
+impl Role {
+    /// Every role, in canonical display order.
+    pub const ALL: [Role; 4] = [Role::Member, Role::Approver, Role::Admin, Role::Service];
+
+    /// Stable name used in the rendered identity and in error messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Member => "member",
+            Role::Approver => "approver",
+            Role::Admin => "admin",
+            Role::Service => "service",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = IdentityParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "member" => Ok(Role::Member),
+            "approver" => Ok(Role::Approver),
+            "admin" => Ok(Role::Admin),
+            "service" => Ok(Role::Service),
+            other => Err(IdentityParseError {
+                input: other.to_string(),
+                reason: format!(
+                    "unknown role `{other}`; expected one of: member, approver, admin, service"
+                ),
+            }),
+        }
+    }
+}
+
+/// The speaker of one turn: `nick!roles@project`.
+///
+/// This is the v2 principal-identity grammar. The nick and the project match
+/// `[a-z0-9][a-z0-9._-]*`; roles are one or more of [`Role`] joined with `+`,
+/// and are always rendered in canonical (declaration) order. Parsing accepts
+/// any role order but rejects duplicates, because a repeated role is a corpus
+/// defect, not a second grant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Identity {
+    nick: String,
+    roles: Vec<Role>,
+    project: String,
+}
+
+/// The nick used for the model's own identity by default.
+pub const DEFAULT_AGENT_NICK: &str = "ferrisres";
+
+impl Identity {
+    /// Build an identity, validating the nick and project and normalising the
+    /// roles into canonical order.
+    pub fn new(
+        nick: impl Into<String>,
+        roles: impl IntoIterator<Item = Role>,
+        project: impl Into<String>,
+    ) -> Result<Self, IdentityParseError> {
+        let nick = nick.into();
+        let project = project.into();
+        validate_component("nick", &nick, &format!("{nick}!x@{project}"))?;
+        validate_component("project", &project, &format!("{nick}!member@{project}"))?;
+
+        let mut roles: Vec<Role> = roles.into_iter().collect();
+        if roles.is_empty() {
+            return Err(IdentityParseError {
+                input: format!("{nick}!@{project}"),
+                reason: "an identity needs at least one role".to_string(),
+            });
+        }
+        roles.sort();
+        for pair in roles.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(IdentityParseError {
+                    input: format!("{nick}!{}@{project}", render_roles(&roles)),
+                    reason: format!("duplicate role `{}`", pair[0]),
+                });
+            }
+        }
+        Ok(Self {
+            nick,
+            roles,
+            project,
+        })
+    }
+
+    /// Parse `nick!roles@project`.
+    ///
+    /// The error names the offending component (nick, role or project) so a
+    /// corpus builder can report the exact defect rather than a generic
+    /// "invalid identity".
+    pub fn parse(input: &str) -> Result<Self, IdentityParseError> {
+        let structural = |reason: &str| IdentityParseError {
+            input: input.to_string(),
+            reason: reason.to_string(),
+        };
+
+        let (nick, rest) = input
+            .split_once('!')
+            .ok_or_else(|| structural("expected `nick!roles@project`"))?;
+        if rest.contains('!') {
+            return Err(structural("identity has more than one `!`"));
+        }
+        let (roles, project) = rest
+            .split_once('@')
+            .ok_or_else(|| structural("expected roles followed by `@project`"))?;
+        if project.contains('@') {
+            return Err(structural("identity has more than one `@`"));
+        }
+
+        validate_component("nick", nick, input)?;
+        validate_component("project", project, input)?;
+
+        if roles.is_empty() {
+            return Err(IdentityParseError {
+                input: input.to_string(),
+                reason: "an identity needs at least one role".to_string(),
+            });
+        }
+        let mut parsed = Vec::new();
+        for name in roles.split('+') {
+            let role = Role::from_str(name).map_err(|_| IdentityParseError {
+                input: input.to_string(),
+                reason: format!(
+                    "unknown role `{name}`; expected one of: member, approver, admin, service"
+                ),
+            })?;
+            if parsed.contains(&role) {
+                return Err(IdentityParseError {
+                    input: input.to_string(),
+                    reason: format!("duplicate role `{name}`"),
+                });
+            }
+            parsed.push(role);
+        }
+        parsed.sort();
+
+        Ok(Self {
+            nick: nick.to_string(),
+            roles: parsed,
+            project: project.to_string(),
+        })
+    }
+
+    /// The model's default identity for a project: `ferrisres!service@<project>`.
+    pub fn default_agent(project: &str) -> Result<Self, IdentityParseError> {
+        Self::new(DEFAULT_AGENT_NICK, [Role::Service], project)
+    }
+
+    /// The nick, without roles or project.
+    pub fn nick(&self) -> &str {
+        &self.nick
+    }
+
+    /// The roles, in canonical display order.
+    pub fn roles(&self) -> &[Role] {
+        &self.roles
+    }
+
+    /// The project shard this identity acts in.
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// Whether this identity holds `role`.
+    pub fn has_role(&self, role: Role) -> bool {
+        self.roles.contains(&role)
+    }
+
+    /// Render back to `nick!roles@project` in canonical role order.
+    pub fn render(&self) -> String {
+        format!(
+            "{}!{}@{}",
+            self.nick,
+            render_roles(&self.roles),
+            self.project
+        )
+    }
+}
+
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+impl Serialize for Identity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.render())
+    }
+}
+
+impl<'de> Deserialize<'de> for Identity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Identity::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A rejected [`Identity`], with the offending component named in `reason`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityParseError {
+    /// The input that failed to parse.
+    pub input: String,
+    /// What is wrong, naming the component and (for a role) the bad value.
+    pub reason: String,
+}
+
+impl fmt::Display for IdentityParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid identity `{}`: {}", self.input, self.reason)
+    }
+}
+
+impl std::error::Error for IdentityParseError {}
+
+fn render_roles(roles: &[Role]) -> String {
+    roles
+        .iter()
+        .map(|role| role.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Validate one `[a-z0-9][a-z0-9._-]*` component and name it on failure.
+fn validate_component(component: &str, value: &str, input: &str) -> Result<(), IdentityParseError> {
+    let fail = |reason: String| {
+        Err(IdentityParseError {
+            input: input.to_string(),
+            reason,
+        })
+    };
+
+    let mut chars = value.chars();
+    match chars.next() {
+        None => return fail(format!("{component} is empty")),
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        Some(c) => {
+            return fail(format!(
+                "{component} must start with a lowercase letter or digit, found `{c}`"
+            ))
+        }
+    }
+    if let Some(bad) = chars
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')))
+    {
+        return fail(format!(
+            "{component} may only contain lowercase letters, digits, `.`, `_` and `-`, found `{bad}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Render one speaker turn as `nick!roles@project> content`.
+///
+/// The `>` and the single space are the utterance delimiter: the identity and
+/// what the speaker says are one line, with IRC semantics. Empty content omits
+/// the trailing space, so the line is `nick!roles@project>`.
+///
+/// [`Identity::render`] never includes the delimiter. The identity grammar and
+/// the JSONL `agent`/`principal` values stay `nick!roles@project`; only a turn
+/// that utters something carries `>`.
+pub fn speaker_line(identity: &Identity, content: &str) -> String {
+    if content.is_empty() {
+        format!("{}>", identity.render())
+    } else {
+        format!("{}> {}", identity.render(), content)
+    }
+}
+
 /// A single training example with optional provenance.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrainingExample {
@@ -312,10 +622,17 @@ pub enum TrainingExample {
         redacted: Option<bool>,
     },
     /// A chat conversation, optional tool definitions and optional reasoning.
+    ///
+    /// `agent` is the model's own identity and `principal` is the speaker of
+    /// the user turns. Both are optional so existing JSONL still loads, but a
+    /// missing identity is a v2 corpus defect, not a valid training shape: the
+    /// renderer then emits `<system>`/`<user>` without an identity line.
     Chat {
         messages: Vec<Message>,
         tools: Option<serde_json::Value>,
         reasoning: Option<String>,
+        agent: Option<Identity>,
+        principal: Option<Identity>,
         source: Option<String>,
         licence: Option<String>,
         redacted: Option<bool>,
@@ -333,12 +650,14 @@ impl TrainingExample {
         }
     }
 
-    /// Chat example with no tools, reasoning or provenance.
+    /// Chat example with no tools, reasoning, identities or provenance.
     pub fn chat(messages: Vec<Message>) -> Self {
         TrainingExample::Chat {
             messages,
             tools: None,
             reasoning: None,
+            agent: None,
+            principal: None,
             source: None,
             licence: None,
             redacted: None,
@@ -386,8 +705,17 @@ impl TrainingExample {
                 messages,
                 tools,
                 reasoning,
+                agent,
+                principal,
                 ..
-            } => render_chat(template, messages, tools.as_ref(), reasoning.as_deref()),
+            } => render_chat(
+                template,
+                messages,
+                tools.as_ref(),
+                reasoning.as_deref(),
+                agent.as_ref(),
+                principal.as_ref(),
+            ),
         }
     }
 }
@@ -404,7 +732,22 @@ pub fn render_chat_prompt(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
 ) -> String {
-    let mut prompt = render_chat(template, messages, tools, None);
+    render_chat_prompt_with_identity(template, messages, tools, None, None)
+}
+
+/// [`render_chat_prompt`] with a principal identity.
+///
+/// `agent` becomes the first line of the first `<system>` span and `principal`
+/// the first line of every `<user>` span. Other templates ignore both: the
+/// identity grammar is part of the agentic v2 contract only.
+pub fn render_chat_prompt_with_identity(
+    template: ChatTemplate,
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    agent: Option<&Identity>,
+    principal: Option<&Identity>,
+) -> String {
+    let mut prompt = render_chat(template, messages, tools, None, agent, principal);
     if template == ChatTemplate::Agentic {
         if let Some(stripped) = prompt.strip_suffix("<done>\n") {
             prompt.truncate(stripped.len());
@@ -805,6 +1148,12 @@ struct RawExample {
     tools: Option<serde_json::Value>,
     #[serde(default)]
     reasoning: Option<String>,
+    /// The model's own identity, in the v2 `nick!roles@project` form.
+    #[serde(default)]
+    agent: Option<Identity>,
+    /// The speaker of the user turns, in the v2 `nick!roles@project` form.
+    #[serde(default)]
+    principal: Option<Identity>,
     #[serde(default)]
     source: Option<String>,
     #[serde(default, alias = "license")]
@@ -819,10 +1168,15 @@ impl RawExample {
 
         match (self.text, self.messages) {
             (Some(text), None) => {
-                if self.tools.is_some() || self.reasoning.is_some() {
+                if self.tools.is_some()
+                    || self.reasoning.is_some()
+                    || self.agent.is_some()
+                    || self.principal.is_some()
+                {
                     return Err(DatasetError::InvalidExample {
                         line,
-                        message: "`tools` and `reasoning` are only valid together with `messages`"
+                        message: "`tools`, `reasoning`, `agent` and `principal` are only valid \
+                                  together with `messages`"
                             .to_string(),
                     });
                 }
@@ -852,6 +1206,8 @@ impl RawExample {
                     messages,
                     tools: self.tools,
                     reasoning: self.reasoning,
+                    agent: self.agent,
+                    principal: self.principal,
                     source: provenance.0,
                     licence: provenance.1,
                     redacted: provenance.2,
@@ -908,6 +1264,8 @@ fn render_chat(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
     reasoning: Option<&str>,
+    agent: Option<&Identity>,
+    principal: Option<&Identity>,
 ) -> String {
     match template {
         ChatTemplate::Gemma => render_gemma(messages, tools, reasoning),
@@ -919,7 +1277,7 @@ fn render_chat(
             reasoning,
             ToolsStyle::Lfm,
         ),
-        ChatTemplate::Agentic => render_agentic(messages, tools, reasoning),
+        ChatTemplate::Agentic => render_agentic(messages, tools, reasoning, agent, principal),
         ChatTemplate::Plain => render_plain(messages, tools, reasoning),
     }
 }
@@ -1108,32 +1466,62 @@ fn render_gemma(
     out
 }
 
-/// Render a chat example using the **FerrisRes agentic-loop** template.
+/// Render a chat example using the **FerrisRes agentic-loop** template, v2.
 ///
 /// This template uses only the frozen tokenizer specials, never LFM `<|...|>`
-/// markers: `<plan>`, `<step>`, `<reasoning>`, `<done>`, `<tool_call>`,
-/// `<tool_result>`, `<concept>` and `<quarantine>`. Every assistant turn is
-/// wrapped in a `<step>` block; the whole run starts with `<plan>` and ends with
-/// `<done>`. Optional `<reasoning>` and `<concept>` spans mark internal CoT /
-/// concept retrieval, and tool definitions/results are wrapped in `<tool>` and
-/// `<tool_result>` respectively. This is intended for training data so the model
-/// learns to emit these control tokens natively.
+/// markers: `<system>`, `<user>`, `<plan>`, `<step>`, `<reasoning>`, `<done>`,
+/// `<tool_call>`, `<tool_result>`, `<concept>` and `<quarantine>`.
+///
+/// v2 separates identity from goals and speaks each identity as one line:
+///
+/// - the first `system` message renders as `<system>`; with an agent identity
+///   the line is `nick!roles@project> persona`, otherwise the persona alone;
+/// - every later `system` message also renders as `<system>`, without an
+///   identity line;
+/// - a `user` message renders as `<user>`; with a principal identity the line
+///   is `nick!roles@project> request`, otherwise the request alone;
+/// - `<plan>` is reserved for plans and is never synthesised from a persona.
+///
+/// Each closing tag sits on its own line. The `>` and the single space are the
+/// utterance delimiter (IRC semantics): the identity and what it says are one
+/// line. [`Identity::render`] does not include the delimiter.
+///
+/// Assistant turns are unchanged (`<step>`, `<tool_call>`, `<reasoning>`) and
+/// never carry an identity line: the model does not prefix its own output.
+/// Optional tool definitions are one vocab-native `<tool>...</tool>` block per
+/// definition, placed after the first system span. A missing identity still
+/// renders `<system>`/`<user>`, but that is a v2 corpus defect, not a valid
+/// training shape.
 fn render_agentic(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
     reasoning: Option<&str>,
+    agent: Option<&Identity>,
+    principal: Option<&Identity>,
 ) -> String {
     let mut out = String::new();
 
     let first_system = messages.iter().position(|m| m.role == "system");
     let last_assistant = messages.iter().rposition(|m| m.role == "assistant");
 
-    // `<plan>` is the first span so a reader (or the model) sees the plan before
-    // any tool definitions. The first system message supplies it.
+    // The first system span opens the prompt so a reader (or the model) sees
+    // the agent identity and persona before any tool definitions. The agent
+    // speaks its persona on one line: `identity> content`.
     if let Some(i) = first_system {
-        out.push_str("<plan>\n");
-        out.push_str(&messages[i].content);
-        out.push_str("</plan>\n");
+        out.push_str("<system>\n");
+        match agent {
+            Some(agent) => out.push_str(&speaker_line(agent, &messages[i].content)),
+            None => out.push_str(&messages[i].content),
+        }
+        out.push('\n');
+        out.push_str("</system>\n");
+    } else if let Some(agent) = agent {
+        // No persona was supplied but the run still has an identity: emit a
+        // speaker line rather than dropping the identity silently.
+        out.push_str("<system>\n");
+        out.push_str(&speaker_line(agent, ""));
+        out.push('\n');
+        out.push_str("</system>\n");
     }
 
     // Tool definitions: one vocab-native `<tool>...</tool>` block per definition.
@@ -1148,13 +1536,18 @@ fn render_agentic(
         }
         match message.role.as_str() {
             "system" => {
-                out.push_str("<plan>\n");
+                out.push_str("<system>\n");
                 out.push_str(&message.content);
-                out.push_str("</plan>\n");
+                out.push('\n');
+                out.push_str("</system>\n");
             }
             "user" => {
                 out.push_str("<user>\n");
-                out.push_str(&message.content);
+                match principal {
+                    Some(principal) => out.push_str(&speaker_line(principal, &message.content)),
+                    None => out.push_str(&message.content),
+                }
+                out.push('\n');
                 out.push_str("</user>\n");
             }
             "assistant" => {
@@ -1446,6 +1839,8 @@ mod tests {
                   "function": { "name": "add", "parameters": { "type": "object" } } }
             ])),
             reasoning: Some("I should add the two numbers.".to_string()),
+            agent: None,
+            principal: None,
             source: Some("unit-test".to_string()),
             licence: Some("cc0-1.0".to_string()),
             redacted: Some(false),
@@ -1512,17 +1907,21 @@ mod tests {
     }
 
     #[test]
-    fn agentic_renders_plan_step_done_and_reasoning() {
+    fn agentic_renders_system_step_done_and_reasoning() {
         let example = chat_example();
         let agentic = example.render(ChatTemplate::Agentic);
 
         assert!(
-            agentic.starts_with("<plan>"),
-            "plan is the first span: {agentic}"
+            agentic.starts_with("<system>"),
+            "system is the first span in v2: {agentic}"
         );
         assert!(
             agentic.contains("Be terse."),
-            "system folded into plan: {agentic}"
+            "system content is inside <system>: {agentic}"
+        );
+        assert!(
+            !agentic.contains("<plan>"),
+            "a persona must never be labelled a plan in v2: {agentic}"
         );
         assert!(
             agentic.contains("<step>"),
@@ -1569,6 +1968,246 @@ mod tests {
     }
 
     #[test]
+    fn identity_parses_each_role_and_canonicalises_plus_joining() {
+        for role in Role::ALL {
+            let identity = Identity::parse(&format!("alice!{role}@ferrisres")).unwrap();
+            assert_eq!(identity.roles(), &[role]);
+            assert_eq!(identity.render(), format!("alice!{role}@ferrisres"));
+        }
+
+        // Any input order is accepted; the rendering is the fixed display
+        // order member, approver, admin, service.
+        let identity = Identity::parse("alice!service+member+admin+approver@ferrisres").unwrap();
+        assert_eq!(
+            identity.render(),
+            "alice!member+approver+admin+service@ferrisres"
+        );
+        assert_eq!(
+            identity.roles(),
+            &[Role::Member, Role::Approver, Role::Admin, Role::Service]
+        );
+        assert!(identity.has_role(Role::Approver));
+        assert!(identity.has_role(Role::Member));
+    }
+
+    #[test]
+    fn identity_rejects_invalid_nicks_and_projects() {
+        for input in [
+            "Upper!member@ferrisres",
+            "bad!nick",
+            "!member@ferrisres",
+            ">!member@ferrisres",
+            ">",
+            "alice!member@",
+            "alice!member@Upper",
+            "alice member@ferrisres",
+        ] {
+            let error = Identity::parse(input)
+                .err()
+                .unwrap_or_else(|| panic!("`{input}` must be refused"));
+            assert!(
+                !error.reason.is_empty(),
+                "`{input}` must explain the refusal: {error}"
+            );
+        }
+        assert!(Identity::parse("Upper!member@ferrisres")
+            .unwrap_err()
+            .reason
+            .contains("nick"));
+        assert!(Identity::parse("alice!member@Upper")
+            .unwrap_err()
+            .reason
+            .contains("project"));
+    }
+
+    #[test]
+    fn identity_rejects_an_unknown_role_by_name() {
+        let error = Identity::parse("alice!wizard@ferrisres").unwrap_err();
+        assert!(
+            error.reason.contains("wizard"),
+            "the error must name the unknown role: {error}"
+        );
+        assert!(error.reason.contains("unknown role"), "{error}");
+        assert!(
+            Identity::parse("alice!admin+admin@ferrisres")
+                .unwrap_err()
+                .reason
+                .contains("duplicate role"),
+            "a repeated role is a corpus defect"
+        );
+        assert!(Identity::parse("alice!@ferrisres").is_err());
+    }
+
+    #[test]
+    fn identity_round_trips_through_render_and_parse() {
+        let identity = Identity::new("alice", [Role::Admin, Role::Approver], "ferrisres").unwrap();
+        let rendered = identity.render();
+        assert_eq!(rendered, "alice!approver+admin@ferrisres");
+        assert_eq!(Identity::parse(&rendered).unwrap(), identity);
+        assert_eq!(Identity::parse(&rendered).unwrap().render(), rendered);
+    }
+
+    #[test]
+    fn speaker_line_joins_identity_and_content_with_the_utterance_delimiter() {
+        let identity = Identity::parse("alice!admin+approver@ferrisres").unwrap();
+        assert_eq!(identity.render(), "alice!approver+admin@ferrisres");
+        assert!(!identity.render().contains('>'));
+        assert_eq!(
+            speaker_line(&identity, "What is 2+3*4?"),
+            "alice!approver+admin@ferrisres> What is 2+3*4?"
+        );
+        assert_eq!(
+            speaker_line(&identity, ""),
+            "alice!approver+admin@ferrisres>"
+        );
+    }
+
+    #[test]
+    fn default_agent_identity_is_ferrisres_service_in_the_project() {
+        let agent = Identity::default_agent("ferrisres").unwrap();
+        assert_eq!(agent.render(), "ferrisres!service@ferrisres");
+        assert_eq!(agent.nick(), "ferrisres");
+        assert_eq!(agent.project(), "ferrisres");
+        assert!(agent.has_role(Role::Service));
+        assert!(Identity::default_agent("Bad Project").is_err());
+    }
+
+    fn principal_example() -> TrainingExample {
+        let agent = Identity::parse("ferrisres!service@ferrisres").unwrap();
+        let principal = Identity::parse("alice!admin+approver@ferrisres").unwrap();
+        let mut assistant = Message::new("assistant", "");
+        assistant.tool_calls = Some(serde_json::json!([
+            { "name": "math_eval", "arguments": { "expression": "2+3*4" } }
+        ]));
+        TrainingExample::Chat {
+            messages: vec![
+                Message::new("system", "You are FerrisRes. Reply in British English."),
+                Message::new("user", "What is 2+3*4?"),
+                assistant,
+                Message::new("tool", "14"),
+            ],
+            tools: Some(serde_json::json!([
+                { "type": "function", "function": { "name": "math_eval", "parameters": { "type": "object" } } }
+            ])),
+            reasoning: None,
+            agent: Some(agent),
+            principal: Some(principal),
+            source: Some("unit-test".to_string()),
+            licence: Some("cc0-1.0".to_string()),
+            redacted: Some(false),
+        }
+    }
+
+    #[test]
+    fn agentic_v2_puts_identity_on_system_and_user_but_not_assistant() {
+        let rendered = principal_example().render(ChatTemplate::Agentic);
+
+        assert!(
+            rendered.starts_with("<system>\nferrisres!service@ferrisres> "),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("<user>\nalice!approver+admin@ferrisres> "),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("<plan>"), "{rendered}");
+
+        let step = rendered.find("<step>").unwrap();
+        let step_end = rendered.find("</step>").unwrap();
+        let step_body = &rendered[step..step_end];
+        assert!(
+            !step_body.contains("ferrisres!") && !step_body.contains("alice!"),
+            "the model must not prefix its own output: {step_body}"
+        );
+        assert_eq!(
+            rendered.matches("ferrisres!service@ferrisres").count(),
+            1,
+            "the agent identity belongs to the system turn only: {rendered}"
+        );
+        assert_eq!(
+            rendered.matches("alice!approver+admin@ferrisres").count(),
+            1,
+            "the principal identity belongs to the user turn only: {rendered}"
+        );
+        assert!(rendered.ends_with("<done>\n"), "{rendered}");
+    }
+
+    #[test]
+    fn agentic_v2_renders_every_later_system_message_as_system() {
+        let example = TrainingExample::Chat {
+            messages: vec![
+                Message::new("system", "Persona."),
+                Message::new("user", "Hi."),
+                Message::new("system", "Policy reminder."),
+                Message::new("assistant", "Hello."),
+            ],
+            tools: None,
+            reasoning: None,
+            agent: Some(Identity::parse("ferrisres!service@ferrisres").unwrap()),
+            principal: None,
+            source: None,
+            licence: None,
+            redacted: None,
+        };
+        let rendered = example.render(ChatTemplate::Agentic);
+        assert_eq!(rendered.matches("<system>").count(), 2, "{rendered}");
+        assert!(
+            rendered.contains("<system>\nPolicy reminder.\n</system>"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("<plan>"), "{rendered}");
+    }
+
+    #[test]
+    fn agentic_v2_without_identity_keeps_the_spans_but_drops_the_identity_line() {
+        let example = TrainingExample::chat(vec![
+            Message::new("system", "Persona."),
+            Message::new("user", "Hi."),
+            Message::new("assistant", "Hello."),
+        ]);
+        let rendered = example.render(ChatTemplate::Agentic);
+        assert_eq!(
+            rendered,
+            "<system>\nPersona.\n</system>\n<user>\nHi.\n</user>\n<step>\nHello.</step>\n<done>\n"
+        );
+    }
+
+    #[test]
+    fn agentic_v2_emits_a_system_span_for_an_identity_without_a_persona() {
+        let example = TrainingExample::Chat {
+            messages: vec![Message::new("user", "Hi.")],
+            tools: None,
+            reasoning: None,
+            agent: Some(Identity::parse("ferrisres!service@ferrisres").unwrap()),
+            principal: None,
+            source: None,
+            licence: None,
+            redacted: None,
+        };
+        let rendered = example.render(ChatTemplate::Agentic);
+        assert!(
+            rendered.starts_with("<system>\nferrisres!service@ferrisres>\n</system>\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn golden_principal_fixture_is_the_contract() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/agentic-principal.golden.txt");
+        let expected = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let rendered = principal_example().render(ChatTemplate::Agentic);
+        assert_eq!(
+            rendered,
+            expected,
+            "the golden file is the train/eval contract; regenerate it only for a \
+             deliberate template version bump: {}",
+            path.display()
+        );
+    }
+
+    #[test]
     fn rendered_agentic_tool_call_parses_and_dispatches() {
         use crate::inference::host_tools::{create_math_eval_tool, dispatch_tool};
         use crate::inference::tool_search::{ToolRegistry, ToolSearchConfig};
@@ -1587,6 +2226,8 @@ mod tests {
                 { "type": "function", "function": { "name": "math_eval" } }
             ])),
             reasoning: None,
+            agent: None,
+            principal: None,
             source: None,
             licence: None,
             redacted: None,
@@ -1653,7 +2294,68 @@ mod tests {
             .render(ChatTemplate::Lfm)
             .contains("<|startoftext|>"));
         assert!(examples[0].render(ChatTemplate::Plain).contains("user: Hi"));
-        assert!(examples[0].render(ChatTemplate::Agentic).contains("<plan>"));
+        assert!(examples[0]
+            .render(ChatTemplate::Agentic)
+            .contains("<system>"));
+    }
+
+    #[test]
+    fn jsonl_agent_and_principal_are_optional_and_parsed_when_present() {
+        let dir = TempDir::new("jsonl_identity");
+        let path = dir.file(
+            "identity.jsonl",
+            concat!(
+                "{\"messages\":[{\"role\":\"system\",\"content\":\"Be terse.\"},",
+                "{\"role\":\"user\",\"content\":\"Hi\"},",
+                "{\"role\":\"assistant\",\"content\":\"Hello.\"}],",
+                "\"agent\":\"ferrisres!service@ferrisres\",",
+                "\"principal\":\"alice!approver+admin@ferrisres\"}\n",
+                // A line without identities still loads, and is a v2 defect
+                // the corpus gate reports rather than a parse failure.
+                "{\"messages\":[{\"role\":\"system\",\"content\":\"Persona.\"},",
+                "{\"role\":\"user\",\"content\":\"Legacy.\"}]}\n"
+            ),
+        );
+
+        let mut iter = load_dataset(&path, DataFormat::Auto).unwrap();
+        let examples = collect(&mut iter);
+        assert_eq!(examples.len(), 2);
+        assert_eq!(
+            examples[0].render(ChatTemplate::Agentic),
+            concat!(
+                "<system>\nferrisres!service@ferrisres> Be terse.\n</system>\n",
+                "<user>\nalice!approver+admin@ferrisres> Hi\n</user>\n",
+                "<step>\nHello.</step>\n<done>\n"
+            )
+        );
+        assert_eq!(
+            examples[1].render(ChatTemplate::Agentic),
+            "<system>\nPersona.\n</system>\n<user>\nLegacy.\n</user>\n<done>\n"
+        );
+    }
+
+    #[test]
+    fn jsonl_bad_identity_is_refused_with_its_line_number() {
+        let dir = TempDir::new("bad_identity");
+        let path = dir.file(
+            "bad.jsonl",
+            concat!(
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}\n",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],",
+                "\"principal\":\"Alice!admin@ferrisres\"}\n"
+            ),
+        );
+        let mut iter = load_dataset(&path, DataFormat::Auto).unwrap();
+        let first = iter.next().unwrap();
+        assert!(first.is_ok());
+        let error = iter.next().unwrap().unwrap_err();
+        match error {
+            DatasetError::InvalidJson { line, source } => {
+                assert_eq!(line, 2);
+                assert!(source.to_string().contains("invalid identity"), "{source}");
+            }
+            other => panic!("expected InvalidJson, got {other:?}"),
+        }
     }
 
     #[test]

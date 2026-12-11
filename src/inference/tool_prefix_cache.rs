@@ -145,14 +145,17 @@ pub fn prefix_sha256_with_scope(
 /// same `<tool>{json}</tool>` shape as the `Agentic` training template.
 ///
 /// Every tool line ends with `\n`, so the text for `tools[0..i]` is always a
-/// prefix of the text for `tools[0..i + 1]`. With a system prompt the text
-/// starts with the template's `<plan>...</plan>` block.
+/// prefix of the text for `tools[0..i + 1]`. With a system block the text
+/// starts with the template's v2 `<system>...</system>` span, with the closing
+/// tag on its own line. `system` is the span body: callers that carry an agent
+/// identity pass `nick!roles@project> persona`, which keeps the hash and the
+/// rendered prompt in agreement.
 pub fn render_tool_prefix(system: Option<&str>, tools: &[Value]) -> String {
     let mut out = String::new();
     if let Some(system) = system {
-        out.push_str("<plan>\n");
+        out.push_str("<system>\n");
         out.push_str(system);
-        out.push_str("</plan>\n");
+        out.push_str("\n</system>\n");
     }
     for tool in tools {
         out.push_str("<tool>");
@@ -1272,6 +1275,8 @@ mod tests {
             ],
             tools: Some(Value::Array(canonical.clone())),
             reasoning: None,
+            agent: None,
+            principal: None,
             source: None,
             licence: None,
             redacted: None,
@@ -1293,12 +1298,46 @@ mod tests {
             ],
             tools: Some(Value::Array(canonical_tools(&shuffled))),
             reasoning: None,
+            agent: None,
+            principal: None,
             source: None,
             licence: None,
             redacted: None,
         }
         .render(ChatTemplate::Agentic);
         assert_eq!(rendered, shuffled);
+    }
+
+    #[test]
+    fn canonical_prefix_carries_the_agent_speaker_line_and_matches_the_prompt() {
+        use crate::training::{speaker_line, Identity};
+
+        let agent = Identity::parse("ferrisres!service@ferrisres").unwrap();
+        let system = speaker_line(&agent, "system text");
+        let canonical = canonical_tools(&tools(&["alpha"]));
+        let rendered = TrainingExample::Chat {
+            messages: vec![
+                Message::new("system", "system text"),
+                Message::new("user", "hello"),
+            ],
+            tools: Some(Value::Array(canonical.clone())),
+            reasoning: None,
+            agent: Some(agent),
+            principal: None,
+            source: None,
+            licence: None,
+            redacted: None,
+        }
+        .render(ChatTemplate::Agentic);
+        let prefix = render_tool_prefix(Some(&system), &canonical);
+        assert!(
+            prefix.starts_with("<system>\nferrisres!service@ferrisres> system text\n</system>\n"),
+            "{prefix}"
+        );
+        assert!(
+            rendered.starts_with(&prefix),
+            "the hashed prefix must be the prompt bytes:\n{rendered}\n---\n{prefix}"
+        );
     }
 
     #[test]

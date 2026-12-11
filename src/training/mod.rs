@@ -29,8 +29,9 @@ pub use async_offload::AsyncGradientOffload;
 pub use checkpointing::CheckpointStore;
 pub use cpu_offload::CpuGradientBuffer;
 pub use dataset::{
-    load_dataset, load_dataset_with, ChatTemplate, DataFormat, DatasetError, DatasetIter,
-    DatasetOptions, DatasetStats, Message, TrainingExample,
+    load_dataset, load_dataset_with, speaker_line, ChatTemplate, DataFormat, DatasetError,
+    DatasetIter, DatasetOptions, DatasetStats, Identity, IdentityParseError, Message, Role,
+    TrainingExample,
 };
 pub use lora::{LoraConfig, LoraLayer, LoraManager};
 pub use optimizer::{
