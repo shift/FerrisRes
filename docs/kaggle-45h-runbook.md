@@ -19,6 +19,12 @@ commit. A session that cannot resume is worse than no session.
 
 ## 2. Prerequisites (must all be true before session 1)
 
+0. **Create the kernel as a new version of an existing slug.** This account
+   cannot create new kernel slugs from the CLI: a new id returns `409 Conflict`
+   on `SaveKernel` and `403 Forbidden` on `GetKernelSessionStatus`. Pushing a
+   new *version* of an existing, owned slug works (measured 2026-12-11:
+   `sectionme/ferrisres-clean-ab-t4` accepted version 3). Keep the existing
+   `id` and `title` in `kernel-metadata.json` and replace `code_file`.
 1. A commit **on `main`** that contains the correctness fixes below and has been
    verified. Record its 40-hex hash; it is `FERRISRES_COMMIT` for every session.
 2. The fixes that must be in that commit:

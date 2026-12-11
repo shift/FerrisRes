@@ -33,11 +33,13 @@ from pathlib import Path
 
 REPO_URL = "https://github.com/shift/ferrisres.git"
 BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
-PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip()
-if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT):
+# Set by editing this constant in the pushed copy, or by FERRISRES_COMMIT.
+DEFAULT_COMMIT = "0000000000000000000000000000000000000000"
+PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
+if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
+        PINNED_COMMIT == "0000000000000000000000000000000000000000":
     raise SystemExit(
-        "FERRISRES_COMMIT must be a full 40-hex commit on main; got "
-        f"{PINNED_COMMIT!r}"
+        "set a full 40-hex FERRISRES_COMMIT (or edit DEFAULT_COMMIT) before pushing"
     )
 
 WORK = Path("/kaggle/working")
