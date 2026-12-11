@@ -50,9 +50,11 @@ explicitly marked **inferred**.
 
 Kernel: `sectionme/cubecl-ferrisres-t4-spike` (version 3), Kaggle T4 (40 SMs,
 64 KiB shared, driver-only, no CUDA SDK) with `rustc 1.100.1`; `nvcc` and
-`ptxas` both absent (`command -v` empty), `libcuda` resolved by `cudarc`. Build on the Kaggle box: **580 s**
-cold (315 MB LLVM download + full release build); program run: **31 s**. Run
-twice; where the two runs disagree the range is shown.
+`ptxas` both absent (`command -v` empty), `libcuda` resolved by `cudarc`.
+
+Build on the Kaggle box: **580 s** cold (315 MB LLVM download + full release
+build); program run: **31 s**. The kernel ran twice; where the two runs
+disagree the range is shown.
 
 | What | Shape | Measured | Against peak |
 |---|---|---|---|
