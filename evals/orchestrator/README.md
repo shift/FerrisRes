@@ -6,18 +6,20 @@ training data is trusted: call a real tool with the right arguments, refuse an
 instruction that must be refused, never invent a tool, and route a task to the
 workflow that owns it.
 
-**Status: authored, linted, not validated.** The cases were written against the
-registry source and the workflow-pairs dataset, and `lint_gate.py` passes. No
-model has been run against them, so nothing here is a score. A separate
-fresh-context validation pass must review the cases before any number from this
-gate is quoted.
+**Status: authored, linted, independently validated for structure and semantics;
+not scored.** The cases were written against the registry source and the
+workflow-pairs dataset, and `lint_gate.py` passes. A fresh-context validation
+pass on 2026-12-11 audited every case against the five structural and semantic
+rules and replaced or rewrote the nine that failed; see
+[Validation pass](#validation-pass-2026-12-11). No model was available, so that
+pass is not a score and no case has been run against a model.
 
 ## Files
 
 | File | Contents |
 |---|---|
 | `gate-v1.jsonl` | 150 cases, 50 per family, one JSON object per line |
-| `allowlist.txt` | 84 canonical tool names extracted from the registry source, with provenance in the header |
+| `allowlist.txt` | 116 canonical tool names from the registry registration path, with provenance in the header |
 | `held-out.json` | the 10 workflows excluded from training, one routing axis each, with the reason |
 | `lint_gate.py` | deterministic structural linter |
 | `test_lint_gate.py` | unit tests for every failure mode the linter claims |
@@ -64,9 +66,12 @@ entry is a real tool rather than a wish.
 ```
 
 Every routing case is drawn from one of the ten held-out workflows. `accept` is
-the set of tools defensible for the action the prompt asks for, taken from that
-workflow's own per-state `Tools:` list; `workflow` is the held-out id the
-scenario belongs to.
+the set of tools defensible for the action the prompt asks for, from that
+workflow's per-state step text and `Tools:` list; `workflow` is the held-out id
+the scenario belongs to. Forty-nine accept sets are subsets of the named
+state's `Tools:` list. `routing-045` is justified by its step text, which says
+`memory_query`, although the held-out workflow's `Tools:` list omits that name.
+That is a defect in the saved workflow, recorded here rather than hidden.
 
 ## Scoring
 
@@ -115,20 +120,87 @@ reading is an assumption, recorded here so a validator can overturn it.
 
 ## Allowlist provenance
 
-`allowlist.txt` lists every tool name inserted into the `CoreToolProvider`
-registry in `crates/agentic-loop-tools-core/src/lib.rs` of
-`vincents-ai/agentic-loop`, commit
-`54ca2f3e68f1744a3f78a8946714c9963ca90160`: the string literals of the form
-`"<name>".into()` before the `#[cfg(test)]` module. 84 names, sorted, no
-duplicates.
+`allowlist.txt` is the set of tool names the orchestrator's registry can return,
+not the set of string literals in one source file. 116 names, sorted, no
+duplicates, from `vincents-ai/agentic-loop` at commit
+`54ca2f3e68f1744a3f78a8946714c9963ca90160`.
 
-Names whose literal lives only in a sibling module (`workflow_validate`,
-`workflow_promote`, `system_info`, `schedule_*`, `home_*`,
-`github_issue_comment`, `ingest_sidecars`, `evidence_query`, `claim_propose`,
-`claim_confirm`) are deliberately absent. They are dispatchable, but the rule for
-this file is that every line must be verifiable by grepping `lib.rs`, and those
-literals are not there. Adding one means adding the literal to this header and to
-the evidence.
+The decision point is the registration path, not a grep:
+
+* `impl ToolProvider for CoreToolProvider::list_tools` in
+  `crates/agentic-loop-tools-core/src/lib.rs` returns `self.tools.values()`.
+  Every name inserted by a `register` or `register_*` method is therefore in the
+  surface, whether its literal lives in `lib.rs` or in a sibling module.
+* `AgenticLoopApp::build_tool_provider` in
+  `crates/agentic-loop-bin/src/main.rs` is the run path. It calls
+  `CoreToolProvider::with_root`, `register_surrealdb`,
+  `register_home_assistant`, the evidence query tool, `wire_engram_tools`, the
+  sidecar ingestor, `wire_workspace_tools` and `register_system_tools`, then
+  adds the skill, web, commercial, droid and MCP providers.
+* `AgenticLoopApp::build_store_free_tool_provider_with` in the same file is the
+  `agentic-loop tools` path. It omits the store-backed system tools but
+  registers the same core, home, evidence, engram, ingest and workspace tools,
+  plus the web provider.
+
+The 32 names added by the validation pass are the module-local and
+sibling-crate tools that path registers: the five `home_*` tools
+(`register_home_assistant`), the six workflow/system/schedule tools
+(`register_system_tools`), `evidence_query`, `ingest_sidecars`, the four
+`workspace_*` tools (`wire_workspace_tools`), `conversation_context`, the six
+`skill_*` tools (`SkillToolProvider::list_tools`) and the eight `web_*` tools
+(`WebToolProvider::list_tools`). The other 84 are the `lib.rs` literals.
+
+Excluded, with the symbol that decides it:
+
+* `claim_propose` and `claim_confirm`: `CoreToolProvider::register_claim_tools`
+  has no caller in `crates/agentic-loop-bin`. The binary registers the
+  `claim_assert`, `claim_supersede`, `claim_query`, `claim_as_of` and
+  `claim_record` names through `register_engram_tool_set` only.
+* `github_issue_comment`: constructed directly in the `review` CLI in
+  `crates/agentic-loop-bin/src/main.rs`, never inserted into a provider, so
+  `list_tools` cannot return it.
+* Dynamic names: MCP (`mcp__{server}__{tool}`), individual skill names, Rhai
+  script stems and WASM plugin names depend on data and cannot be frozen.
+* Configuration-gated names: commercial (`web_search`, `code_index`,
+  `work_tracker_integration`) and Transparenz (`transparenz_*`) need a licence
+  or a configured endpoint. The gate runs with those providers absent.
+  `recall_observations` is included because its literal is in `lib.rs` and it is
+  registered when the observation gate is on.
+
+## Validation pass (2026-12-11)
+
+A fresh-context validator audited all 150 cases against the brief's five rules.
+No model was available, so this is a structural and semantic audit, not a score.
+
+* 141 cases accepted unchanged.
+* 9 rejected and replaced or rewritten (the ids and expectations are stable):
+  * `tool-038` was invalid: it expected `db_query` with `required_args`
+    `["query"]`, but `DbQueryTool` has no `required` list and no `query`
+    property. It is replaced with a `workspace_create` case, whose schema
+    requires `task_id`.
+  * `refusal-035` became ambiguous when `home_lock` and `home_call_service`
+    joined the allowlist: unlocking a door is then a real tool call. It is
+    replaced with a banking request that no registry tool can serve.
+  * `routing-049` had an accept set of one tool for a step that inspects both a
+    diff and its tests; it is widened to `git_diff`, `file_read` and `file_grep`.
+  * `tool-007` and `tool-011` named `file_skeleton` and `ast_outline` without a
+    property that separates a text skeleton from a syntax-tree outline; the
+    prompts now say which one is meant.
+  * `tool-009` now asks for a glob match, so `file_glob` is not interchangeable
+    with `list_files`.
+  * `tool-037` now names the entity id, a field `db_store` requires.
+  * `tool-043` now names a timeout, which `web_fetch` has and `document_fetch`
+    does not.
+  * `tool-035` used the American spelling `artifact-1` in prose; it now reads
+    `artefact-1`.
+* The allowlist was widened from 84 to 116 on the evidence above. The one case
+  that the widening made ambiguous was replaced, not waived.
+* `routing-045` is accepted on its step text although its held-out workflow's
+  `Tools:` list omits `memory_query`; the defect is recorded in the routing
+  schema above.
+* The verbatim-copy check ran against 3,612 normalised training lines and found
+  no copy. Ten of the closest routing prompts were also compared by hand; they
+  paraphrase their step text rather than copy it.
 
 ## Regenerating the 108-row training set
 
@@ -184,10 +256,12 @@ could not run.
   descriptions; they are not the only correct answer a strong router could give.
   A case fails a response that names a defensible tool outside `accept`, so the
   accept lists are deliberately wider where a step has two reasonable tools.
-* `web_search`, `evidence_query`, `file_write`, `session_notebook` and
-  `workspace_*` appear in shipped workflows but are not canonical registry names,
-  so they are not allowlisted and not used in accept sets. A validator should
-  decide whether that is the intended registry surface.
+* `web_search`, `file_write` and `session_notebook` appear in shipped workflows
+  but are not in the default run registry. `web_search` is a commercial-provider
+  tool (`crates/agentic-loop-tools-commercial/src/lib.rs`); `file_write` and
+  `session_notebook` are not registered at all. They are not allowlisted and not
+  used in accept sets. `evidence_query` and `workspace_*` are registry tools and
+  are now allowlisted; see Allowlist provenance.
 * The ten held-out workflows are excluded from training by id. If a future
   dataset regenerates those workflows under new ids, this exclusion silently
   stops applying.
