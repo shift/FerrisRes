@@ -49,16 +49,15 @@ commit. A session that cannot resume is worse than no session.
 
 | quantity | value | evidence |
 |---|---:|---|
-| **full causal attention, seq 4096, 1 rank** | **29.43 s / 139 tok/s** (pre-fix) | measured control on a T4 |
-| **activation-grad allocation fix (#141)** | **1.863× on BlockLocal** (12.64 → 6.78 s) | measured, parity passed |
-| RiRoPE BlockLocal 8 (rejected for this model) | 12.64 s → **6.78 s / 604 tok/s** after the fix | measured; 8-token effective context |
-| full attention after the fix | **unmeasured** | the fixed-commit pre-flight must measure it |
+| **full causal attention, seq 4096, 1 rank** | **27.42 s / 149.4 tok/s** (fixed #141) | measured on a T4, `19f3723` |
+| **full causal attention, two ranks** | **27.60 s / 296.9 tok/s** (**1.99×**) | measured, `/dev/shm`, `19f3723` |
+| activation-grad allocation fix (#141) | 1.863× on BlockLocal; ~10% on full attention | measured |
 | forward wall / kernels (full attention) | 4.64 s / 5.0 s kernels | measured control |
 | backward wall / kernels (full attention) | ~19.3 s / ~19.3 s kernels | `attention_bwd_a` 10.8 s dominates |
 | **checkpoint write, 1.3 GB** | **~10.6 s** | measured (selftest2 log) |
 | **validation, 32 windows seq 4096** | **~140–150 s** | measured (selftest2 log) |
-| 2-rank, seq 2048 (BlockLocal) | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
-| 2-rank, full attention seq 4096 | **unmeasured** | the full-attention pre-flight must measure |
+| 2-rank, seq 2048 (BlockLocal, pre-fix) | 224 tok/s no-exchange, 86 tok/s exchange step | measured on two T4s |
+| 2-rank, full attention seq 4096 | **296.9 tok/s, 1.99× single** | measured, `19f3723` |
 | host-sync fix | **measured and rejected** — 18% slower and loss mismatch | `docs/research/host-sync-readback-ab-2026-12-11.md` |
 
 **This run uses full causal attention at 4096, not RiRoPE BlockLocal 8.** The
@@ -77,12 +76,13 @@ So the planning rate under full attention is **~130 tok/s**, not 324.
 
 Consequences, stated plainly:
 
-- One rank at ~130 tok/s for 45 h ≈ **21M tokens**; two ranks, if they scale,
-  ≈ **42M**.
-- The activation-grad fix removes most of the host gap. On BlockLocal it is
-  1.863×; the full-attention gain is smaller because attention kernels dominate,
-  and is pending the fixed-commit pre-flight. Do not use the BlockLocal 604
-  tok/s as the full-attention rate.
+- **Two ranks work and scale 1.99×** at full attention seq 4096. Use them.
+- At 296.9 tok/s for 45 h ≈ **48M tokens before overhead**; budget **~42M**
+  after checkpoint/validation/upload. Single rank is ~21M.
+- 45 h cannot reach the ~2B-token Chinchilla budget. This campaign produces a
+  **~42M-token procedure-aware base**, not a finished orchestrator.
+- The 99.6M-token Common Pile shard and the procedure data are more than enough
+  for one epoch at this size.
 - Two ranks must be measured at **full attention seq 4096** before the campaign;
   the 2048 BlockLocal gate does not cover this shape.
 - 45 h cannot reach the ~2B-token Chinchilla budget. This campaign produces a
