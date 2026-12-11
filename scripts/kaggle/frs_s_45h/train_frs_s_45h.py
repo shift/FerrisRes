@@ -696,8 +696,9 @@ def find_prebuilt_general():
     is pure waste over four sessions.
     """
     for pattern in (
+        "/kaggle/input/ferrisres-common-pile-packed/shards/train-00000.bin",
         "/kaggle/input/**/common-pile-packed/shards/train-00000.bin",
-        "/kaggle/input/**/frs-s-general*/shards/train-00000.bin",
+        "/kaggle/input/**/shards/train-00000.bin",
     ):
         hits = sorted(glob.glob(pattern, recursive=True))
         if hits:
