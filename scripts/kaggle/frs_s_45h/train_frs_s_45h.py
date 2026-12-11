@@ -566,12 +566,15 @@ if r.returncode != 0:
 # Verified agentic-loop task->workflow pairs, attached as a dataset. These are
 # the only domain examples checked against the real harness (the shipped
 # workflows already parse and validate in CI); the templates are synthetic.
-workflow_pairs = sorted(glob.glob("/kaggle/input/**/workflow_pairs.jsonl", recursive=True))
-STATE["workflow_pairs"] = workflow_pairs
-if workflow_pairs:
+procedure_files = (
+    sorted(glob.glob("/kaggle/input/**/agentic_procedure.jsonl", recursive=True))
+    or sorted(glob.glob("/kaggle/input/**/workflow_pairs.jsonl", recursive=True))
+)
+STATE["agentic_procedure"] = procedure_files
+if procedure_files:
     added = 0
     with (AGENTIC / "train.jsonl").open("a") as out, \
-            open(workflow_pairs[0], encoding="utf-8") as src:
+            open(procedure_files[0], encoding="utf-8") as src:
         for line in src:
             line = line.strip()
             if not line:
@@ -582,10 +585,10 @@ if workflow_pairs:
             out.write(json.dumps(record, ensure_ascii=False, sort_keys=True,
                                  separators=(",", ":")) + "\n")
             added += 1
-    STATE["workflow_pair_records_added"] = added
-    log(f"workflow pairs: {added} records appended to the agentic training text")
+    STATE["agentic_procedure_records_added"] = added
+    log(f"agentic procedure: {added} records appended to the agentic training text")
 else:
-    log("no workflow_pairs.jsonl under /kaggle/input; training on templates only")
+    log("no agentic_procedure.jsonl/workflow_pairs.jsonl under /kaggle/input; templates only")
 
 
 

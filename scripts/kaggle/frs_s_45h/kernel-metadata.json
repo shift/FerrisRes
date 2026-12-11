@@ -10,7 +10,7 @@
   "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": [
     "sectionme/ferrisres-common-pile-packed",
-    "sectionme/ferrisres-agentic-loop-workflow-pairs",
+    "sectionme/ferrisres-agentic-procedure",
     "sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt"
   ],
   "competition_sources": [],
