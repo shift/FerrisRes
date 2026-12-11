@@ -1144,10 +1144,12 @@ impl GpuModel {
                     self.trace.insert(tag("act"), act);
                 }
                 self.matmul(enc, act, &n("down"), seq, inter, h, "ffn_out")?
-            } else if std::env::var_os("FERRISRES_HOST_ROUTING").is_some() {
-                // Host-readback fallback, kept for A/B and parity. The router
-                // is an f32 `[hidden, experts]` matmul; only the selected
-                // experts' FFNs are dispatched, on their own gathered rows.
+            } else if std::env::var_os("FERRISRES_GPU_ROUTING").is_none() {
+                // Host-readback routing. The router is an f32
+                // `[hidden, experts]` matmul; only the selected experts' FFNs
+                // are dispatched, on their own gathered rows. It is the
+                // default because the device path below, which runs both
+                // experts densely, measured slower at seq 4096.
                 let router_logits = self.matmul(
                     enc,
                     h_ffn,

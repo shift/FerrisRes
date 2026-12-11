@@ -863,12 +863,11 @@ impl ComputationGraph {
         output_buf: GpuBuffer,
     ) -> Result<NodeId> {
         let id = self.alloc_id();
-        let grad = GpuBuffer::zeros(
-            &self.device,
-            &self.queue,
-            output_buf.size(),
-            Some("grad_op"),
-        )?;
+        // Gradients are cleared on the device by `zero_all_grads` at the start
+        // of every backward pass. Allocating them zeroed here wrote a fresh
+        // host zero buffer for every activation of every step; at seq 4096 that
+        // is gigabytes of PCIe traffic per forward. Leave them uninitialised.
+        let grad = GpuBuffer::new(&self.device, output_buf.size(), Some("grad_op"))?;
         self.nodes.insert(
             id,
             Node {
