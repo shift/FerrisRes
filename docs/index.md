@@ -136,6 +136,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `tokenizer.md` | the 32k code-aware BPE |
 | `tool-generalization.md` | tool discovery and cross-harness claims |
 | `tool-prefix-cache.md` | canonical leading tool-prefix KV reuse and L1 limits |
+| `verify-check.md` | the required `frs/verify` status: run, post, token scope, honesty rule |
 | `weight-trial.md` | reversible A/B before a merge: sidecar, probes, shipping rule |
 | `training-runbook.md` | corpus → run → resume → export → eval |
 | `troubleshooting.md` | symptom → cause → fix |
