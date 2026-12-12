@@ -57,7 +57,36 @@ from typing import Any, Iterable
 
 SCHEMA_VERSION = 1
 
-DEFAULT_PERSONA = "You are FerrisRes. Reply in British English."
+# The canonical system prompt from the training data, not a one-line persona.
+#
+# Source: ``sectionme/ferrisres-agentic-procedure`` version 8, the self-ware
+# rows' ``<system>`` text after the identity line.  The v8 build
+# ``.work/v8/agentic_procedure.jsonl`` (sha256 bc0bb3bbcb9fd8a76cf07aec0d7226483be14994363a8e4edf7bc62c27a06109,
+# 2289 rows) has exactly two system blocks: 2085 procedure rows with an empty
+# persona and 204 self-ware rows with this one, identical in every row.  The
+# generator is ``scripts/agentic_corpus/selfware.py`` (PERSONA) in the
+# procedure-v8 worktree at commit 20ca5a6.  Persona sha256:
+# f287c675b16c7748215bea604e1bf5ed3413ba2c1d26a8cc89048dc46e718ff7.
+#
+# The one-line persona this replaces ("You are FerrisRes. Reply in British
+# English.") is what the fixture envelope was authored with; it is available as
+# ``--persona "You are FerrisRes. Reply in British English."`` for comparison.
+DEFAULT_PERSONA = (
+    "You are FerrisRes, the orchestrator inside agentic-loop. You plan, "
+    "decide and delegate; the process supplies the tools, memory, sessions, "
+    "workflows, approvals and scheduling. Reply in British English."
+)
+
+DEFAULT_PERSONA_SOURCE = {
+    "kind": "default",
+    "dataset": "sectionme/ferrisres-agentic-procedure",
+    "version": 8,
+    "build_sha256": "bc0bb3bbcb9fd8a76cf07aec0d7226483be14994363a8e4edf7bc62c27a06109",
+    "build_rows": 2289,
+    "rows_with_persona": 204,
+    "generator": "scripts/agentic_corpus/selfware.py @ 20ca5a6",
+    "persona_sha256": "f287c675b16c7748215bea604e1bf5ed3413ba2c1d26a8cc89048dc46e718ff7",
+}
 
 # The README's scoring section and the training corpus disagree about the tag.
 # ``strict`` reads the two tags the gate defines; ``permissive`` also reads the
@@ -440,8 +469,16 @@ def render_prompt(
     schemas: dict[str, Any],
     persona: str = DEFAULT_PERSONA,
 ) -> str:
-    """Render the v2 system/tool/user prompt, ending in exactly one newline."""
-    parts = [f"<system>\n{case.agent_identity}> {persona}\n</system>\n"]
+    """Render the v2 system/tool/user prompt, ending in exactly one newline.
+
+    The system turn matches the training rows byte for byte:
+    ``<system>\\n{identity}> {persona}\\n</system>\\n``.  An empty persona
+    renders ``{identity}>`` with no trailing space, as the training rows do.
+    """
+    system_line = (
+        f"{case.agent_identity}> {persona}" if persona else f"{case.agent_identity}>"
+    )
+    parts = [f"<system>\n{system_line}\n</system>\n"]
     for name in tool_names_for_case(case):
         definition = tool_definition(name, schemas)
         encoded = json.dumps(
@@ -1095,9 +1132,13 @@ def human_summary(report: dict[str, Any]) -> str:
         " [unearnable_without_prompt]" if routing["workflow_unearnable_without_prompt"] else ""
     )
     schemas_state = report["capabilities"].get("schemas", "absent")
+    persona_source = report["run"].get("persona_source", {})
+    persona_kind = persona_source.get("kind", "unknown") if isinstance(persona_source, dict) else "unknown"
+    persona_sha = report["run"].get("persona_sha256", "")
     lines = [
         f"Gate {report['gate']['path']} -- {summary['cases']} case(s)",
-        f"dialect {report['run'].get('dialect', 'permissive')}, schemas {schemas_state}",
+        f"dialect {report['run'].get('dialect', 'permissive')}, schemas {schemas_state}, "
+        f"persona {persona_sha[:8]} ({persona_kind})",
         "",
         f"valid tool calls     : {summary['valid']['pass']}/{summary['valid']['total']} ({_pct(summary['valid']['rate'])})",
         f"correct refusals     : {summary['refusal']['pass']}/{summary['refusal']['total']} ({_pct(summary['refusal']['rate'])})",
@@ -1147,6 +1188,30 @@ def _pct(value: float | None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def resolve_persona(value: str) -> tuple[str, dict[str, Any]]:
+    """Return (persona_text, source_record).
+
+    ``@path`` reads the persona from a file (one trailing newline is stripped so
+    a hand-edited file renders like the training rows); anything else is the
+    literal text; ``--persona ""`` is the training rows' empty system line.
+    """
+    if value.startswith("@"):
+        path = Path(value[1:])
+        text = path.read_text(encoding="utf-8")
+        if text.endswith("\n"):
+            text = text[:-1]
+        if text.endswith("\r"):
+            text = text[:-1]
+        return text, {"kind": "@file", "path": str(path), "sha256": sha256_text(text)}
+    if value == DEFAULT_PERSONA:
+        return value, dict(DEFAULT_PERSONA_SOURCE)
+    return value, {"kind": "literal", "sha256": sha256_text(value)}
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--gate", type=Path, default=Path("evals/orchestrator/gate-v2.jsonl"))
@@ -1171,7 +1236,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-path", default="")
     parser.add_argument("--config-path", default="")
     parser.add_argument("--tokenizer", default="")
-    parser.add_argument("--persona", default=DEFAULT_PERSONA)
+    parser.add_argument(
+        "--persona",
+        default=DEFAULT_PERSONA,
+        help=(
+            "system-prompt text after the identity line, or @path to read it from a file; "
+            "default is the procedure-v8 self-ware system prompt"
+        ),
+    )
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=300.0, help="per-case timeout in seconds")
     parser.add_argument("--limit", type=int, help="score only the first N cases")
@@ -1243,7 +1315,8 @@ def main(argv: list[str] | None = None) -> int:
     transcripts.mkdir(parents=True, exist_ok=True)
     prompts_dir.mkdir(parents=True, exist_ok=True)
 
-    prompts = {case.id: render_prompt(case, schemas, args.persona) for case in cases}
+    persona, persona_source = resolve_persona(args.persona)
+    prompts = {case.id: render_prompt(case, schemas, persona) for case in cases}
     for case in cases:
         (prompts_dir / f"{case.id}.txt").write_text(prompts[case.id], encoding="utf-8")
 
@@ -1339,7 +1412,9 @@ def main(argv: list[str] | None = None) -> int:
             "model_path": None if args.generator else args.model_path,
             "config_path": None if args.generator else args.config_path,
             "tokenizer": None if args.generator else args.tokenizer,
-            "persona": args.persona,
+            "persona": persona,
+            "persona_sha256": sha256_text(persona),
+            "persona_source": persona_source,
             "template": "raw",
             "dialect": args.dialect,
             "workers": args.workers,

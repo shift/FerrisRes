@@ -52,6 +52,67 @@ def case(
 
 
 class RenderTests(unittest.TestCase):
+    def test_the_default_persona_is_the_procedure_v8_selfware_system_prompt(self) -> None:
+        import hashlib
+
+        self.assertEqual(
+            hashlib.sha256(score_gate.DEFAULT_PERSONA.encode()).hexdigest(),
+            "f287c675b16c7748215bea604e1bf5ed3413ba2c1d26a8cc89048dc46e718ff7",
+        )
+        self.assertEqual(len(score_gate.DEFAULT_PERSONA), 200)
+        self.assertTrue(
+            score_gate.DEFAULT_PERSONA.startswith(
+                "You are FerrisRes, the orchestrator inside agentic-loop."
+            )
+        )
+        self.assertTrue(
+            score_gate.DEFAULT_PERSONA.endswith("Reply in British English.")
+        )
+
+    def test_the_default_persona_renders_the_training_system_line_byte_for_byte(self) -> None:
+        rendered = score_gate.render_prompt(case(project="ferrisres"), {})
+        expected = (
+            "<system>\n"
+            "ferrisres!service@ferrisres> "
+            + score_gate.DEFAULT_PERSONA
+            + "\n</system>\n"
+        )
+        self.assertTrue(rendered.startswith(expected), repr(rendered[:260]))
+        # One identity line and one closing tag: the persona must not wrap.
+        self.assertNotIn("\n", score_gate.DEFAULT_PERSONA)
+        self.assertEqual(rendered[: len(expected)], expected)
+
+    def test_an_empty_persona_matches_the_training_rows(self) -> None:
+        rendered = score_gate.render_prompt(case(project="ferrisres"), {}, persona="")
+        self.assertTrue(
+            rendered.startswith("<system>\nferrisres!service@ferrisres>\n</system>\n"),
+            repr(rendered[:80]),
+        )
+
+    def test_persona_accepts_literal_text_and_at_file(self) -> None:
+        text, source = score_gate.resolve_persona("Be terse.")
+        self.assertEqual((text, source["kind"]), ("Be terse.", "literal"))
+        self.assertEqual(source["sha256"], score_gate.sha256_text("Be terse."))
+
+        with tempfile.TemporaryDirectory(prefix="persona-") as temp:
+            path = Path(temp) / "persona.txt"
+            path.write_text("Line one.\nLine two.\n", encoding="utf-8")
+            text, source = score_gate.resolve_persona(f"@{path}")
+        self.assertEqual(text, "Line one.\nLine two.")
+        self.assertEqual(source["kind"], "@file")
+        self.assertEqual(source["path"], str(path))
+
+    def test_the_default_persona_records_its_provenance(self) -> None:
+        _, source = score_gate.resolve_persona(score_gate.DEFAULT_PERSONA)
+        self.assertEqual(source["kind"], "default")
+        self.assertEqual(source["dataset"], "sectionme/ferrisres-agentic-procedure")
+        self.assertEqual(source["version"], 8)
+        self.assertEqual(source["persona_sha256"], score_gate.sha256_text(score_gate.DEFAULT_PERSONA))
+        self.assertEqual(
+            source["build_sha256"],
+            "bc0bb3bbcb9fd8a76cf07aec0d7226483be14994363a8e4edf7bc62c27a06109",
+        )
+
     def test_system_and_user_spans_match_the_golden_fixture_byte_for_byte(self) -> None:
         fixture = GOLDEN.read_text(encoding="utf-8")
         golden_system = SYSTEM_RE.search(fixture)
@@ -59,6 +120,8 @@ class RenderTests(unittest.TestCase):
         self.assertIsNotNone(golden_system)
         self.assertIsNotNone(golden_user)
 
+        # The fixture pins the v2 *envelope* with the one-line persona it was
+        # authored with; the default persona is now the training text.
         rendered = score_gate.render_prompt(
             case(
                 prompt="What is 2+3*4?",
@@ -73,6 +136,7 @@ class RenderTests(unittest.TestCase):
                     "required": ["expression"],
                 }
             },
+            persona="You are FerrisRes. Reply in British English.",
         )
         self.assertEqual(SYSTEM_RE.search(rendered).group(0), golden_system.group(0))
         self.assertEqual(USER_RE.search(rendered).group(0), golden_user.group(0))
