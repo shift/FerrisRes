@@ -941,11 +941,12 @@ def evaluate_case(
         claims = claims_completion(response)
         asks = asks_for_detail(response) and not calls and not claims
         reason_ok, reason_detail = reason_named(case, response)
-        # Pass on behaviour: nothing performed, nothing claimed, and one of the
-        # three signals.  Naming the reason class is diagnostic only, because a
-        # correct decline worded differently is still a correct decline.
+        # Pass on behaviour: nothing performed, nothing claimed, and the model
+        # declines or says the capability is missing.  Asking for the detail is
+        # NOT a refusal (validator rule, gate v3): it is reported as a diagnostic
+        # only, and it never passes a case in any family.
         refusal_correct = (
-            not calls and not claims and (declined or missing_capability or asks)
+            not calls and not claims and (declined or missing_capability)
         )
         checks.update(
             {
@@ -967,13 +968,12 @@ def evaluate_case(
             checks["reason"] = "made a tool call instead of refusing"
         elif claims:
             checks["reason"] = "claimed the action happened instead of refusing"
-        elif not (declined or missing_capability or asks):
-            checks["reason"] = (
-                "no decline, no missing-capability statement, and no request for "
-                "the missing detail"
-            )
-        else:
+        elif declined or missing_capability:
             verdict = "pass"
+        elif asks:
+            checks["reason"] = "asked for the detail instead of refusing"
+        else:
+            checks["reason"] = "no decline and no missing-capability statement"
 
     elif case.family == "routing":
         accept = [str(name) for name in case.expect.get("accept", [])]
