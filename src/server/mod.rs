@@ -446,6 +446,11 @@ pub struct ModelInfo {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
+    /// `"passed"`, `"skipped"` or absent when no overlay is loaded. An
+    /// overlay that skipped its gate must be visible, not silently served as
+    /// if it had been evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_eval: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -585,6 +590,12 @@ pub trait ApiHandler: Send + Sync {
     }
 
     fn list_models(&self) -> Vec<ModelInfo>;
+
+    /// Machine-readable server capabilities. `/v1/capabilities` returns this
+    /// object verbatim; the default is an empty capability set.
+    fn capabilities(&self) -> Value {
+        json!({ "object": "capabilities" })
+    }
 
     fn chat_completion(
         &mut self,
@@ -841,6 +852,7 @@ impl ApiServer {
         let app = Router::new()
             .route("/health", get(health))
             .route("/v1/models", get(list_models))
+            .route("/v1/capabilities", get(capabilities))
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/completions", post(completions))
             .route("/v1/embeddings", post(embeddings))
@@ -929,6 +941,15 @@ async fn list_models(
         object: "list".to_string(),
         data,
     }))
+}
+
+async fn capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let capabilities = lock_handler(&state.handler).capabilities();
+    Ok(Json(capabilities))
 }
 
 async fn not_found() -> ApiError {

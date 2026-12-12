@@ -89,6 +89,42 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
+    /// Canonical GGUF type name used by overlay manifests.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
+            Self::Q5_0 => "Q5_0",
+            Self::Q5_1 => "Q5_1",
+            Self::Q8_0 => "Q8_0",
+            Self::Q8_1 => "Q8_1",
+            Self::Q2K => "Q2_K",
+            Self::Q3K => "Q3_K",
+            Self::Q4K => "Q4_K",
+            Self::Q5K => "Q5_K",
+            Self::Q6K => "Q6_K",
+            Self::Q8K => "Q8_K",
+            Self::IQ2xxxs => "IQ2_XXS",
+            Self::IQ2xs => "IQ2_XS",
+            Self::IQ3xxxs => "IQ3_XXS",
+            Self::IQ1s => "IQ1_S",
+            Self::IQ4nl => "IQ4_NL",
+            Self::IQ3s => "IQ3_S",
+            Self::IQ2s => "IQ2_S",
+            Self::IQ4xs => "IQ4_XS",
+            Self::I8 => "I8",
+            Self::I16 => "I16",
+            Self::I32 => "I32",
+            Self::I64 => "I64",
+            Self::F64 => "F64",
+            Self::IQ1m => "IQ1_M",
+            Self::Bf16 => "BF16",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
     fn from_u32(v: u32) -> Self {
         match v {
             0 => Self::F32,
@@ -432,6 +468,44 @@ fn dequantize_q8_0(raw: &[u8], n_elements: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Quantise f32 data to GGUF Q8_0 (32-element blocks: f16 scale + 32 i8).
+///
+/// The block scale is `max_abs / 127`, stored as f16, and each value is
+/// rounded to the nearest i8 with that scale. The round-trip error is at most
+/// half a quantisation step plus the f16 scale error; the overlay gate records
+/// this path as `q8_replacement` because it is a lossy replacement of the
+/// edited tensor, not a bit-identical patch.
+pub fn quantize_q8_0(data: &[f32]) -> Result<Vec<u8>> {
+    const BLOCK: usize = 32;
+    if data.is_empty() {
+        return Err(FerrisResError::Shape("Q8_0 quantise: empty tensor".into()));
+    }
+    if data.len() % BLOCK != 0 {
+        return Err(FerrisResError::Shape(format!(
+            "Q8_0 quantise: {} elements is not a multiple of {BLOCK}",
+            data.len()
+        )));
+    }
+    let mut out = Vec::with_capacity((data.len() / BLOCK) * 34);
+    for block in data.chunks_exact(BLOCK) {
+        let max_abs = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let scale = max_abs / 127.0;
+        let scale_bits = half::f16::from_f32(scale).to_bits();
+        let stored_scale = half::f16::from_bits(scale_bits).to_f32();
+        let inv = if stored_scale != 0.0 {
+            1.0 / stored_scale
+        } else {
+            0.0
+        };
+        out.extend_from_slice(&scale_bits.to_le_bytes());
+        for &value in block {
+            let q = (value * inv).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// Dequantize Q4_0: [f16 scale, 16 bytes (4 bits each)] per block of 32.
@@ -1192,7 +1266,7 @@ fn bf16_to_f32(h: u16) -> f32 {
 }
 
 /// Dequantize raw tensor data to f32 based on GGML type.
-pub(crate) fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
+pub fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<Vec<f32>> {
     match ggml_type {
         GgmlType::F32 => {
             if raw.len() < n_elements * 4 {
