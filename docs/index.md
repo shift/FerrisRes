@@ -135,6 +135,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `tool-generalization.md` | tool discovery and cross-harness claims |
 | `tool-prefix-cache.md` | canonical leading tool-prefix KV reuse and L1 limits |
 | `weight-trial.md` | reversible A/B before a merge: sidecar, probes, shipping rule |
+| `weights-usage.md` | which weights a request reads, and the offline edit manifest |
 | `training-runbook.md` | corpus → run → resume → export → eval |
 | `troubleshooting.md` | symptom → cause → fix |
 

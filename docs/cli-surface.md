@@ -71,6 +71,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | command | owner |
 |---|---|
 | `ferrisres export --checkpoint … --output …` | in 0.2.4 (`int/kaggle-deb` `efdde0b`) | writes `.safetensors` + `.json`; `infer --model-format safetensors` loads it |
+| `ferrisres infer --activation-report <path>` | `weights-usage.md` |
+| `ferrisres edit verify/apply --base … --manifest … --out …` | `weights-usage.md` |
 | `ferrisres corpus build/verify/stats/sample` | `corpus-builder.md` |
 | `ferrisres eval --suite …` | `eval-runner.md` |
 | `ferrisres eval-results --dataset-id … --task-id … --value …` | `eval-results.md` |
