@@ -261,6 +261,49 @@ A model measured this way is a **measurement of the gate**, not of the 111M
 checkpoint: it answers a prompt the 111M model has not been trained on, and its
 response dialect is whatever its own chat template taught it.
 
+### External-model dry run (2026-12-12)
+
+One competent model (`Gemma-4-E4B-it-MTP-GGUF`, remote Ollama, greedy/seeded)
+was run through the frozen gate to test the cases and the scorer. The score is
+not a score of the 111M model and no case, prompt or threshold was changed
+afterwards. Two runs, same command, `--workers 2` then `--workers 1` because
+49% of cases met HTTP 429 at two workers:
+
+| run | workers | wall | valid | refusal | routing tool | workflow id | invented | gen. errors |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 2 | 1440 s | 3/50 | 4/50 | 6/50 | 0/50 | 0 | 42 |
+| B | 1 | 2266 s | 6/50 | 4/50 | 5/50 | 0/50 | 1 | 6 |
+
+The low score is a property of the harness, and three causes are visible in the
+transcripts rather than inferred:
+
+* **The scorer reads two dialects; the model writes four.** Run B: 24
+  `<tool_call>`, 55 Gemma-native `<|tool_call>call:name{...}<tool_call|>`, 23
+  `<tool_code>{...}</tool_code>`, 47 prose. Only 17% of responses were in a form
+  the scorer can parse, and `format_split`'s `none` bucket hides the other 78.
+  In run B, 13 of 14 native routing calls were inside `accept` and scored
+  `no tool block`. The native form also uses unquoted keys, so accepting the tag
+  alone would not be enough.
+* **No parameter schemas were rendered.** `agentic-loop capabilities --json` is
+  not available in this worktree, so every tool definition was
+  `{"type":"object"}`; 12 run-B tool cases called the right tool and omitted a
+  required field. `capabilities.tools_reported` is 0 and
+  `case_tools_without_schema` lists every name.
+* **The workflow-id metric is not elicitable.** No rendered prompt asks for a
+  workflow id, and the ids are held out from training, so 0/50 is a property of
+  the template. The README says this metric applies "when the harness asks for
+  one"; the harness never asks.
+
+Two scorer defects also surfaced, reported rather than fixed: run B's one
+"invented" name is `COMMIT_BEFORE`, a backticked commit-hash placeholder after
+the English verb "call that hash", so the hard-zero metric has a prose false
+positive; and the `tool` family never checks `expect.tool`, so a different
+allowlisted tool carrying the expected fields scores a pass.
+
+Identical prompts at `temperature: 0, seed: 42` returned different text in 62 of
+104 cases that produced output in both runs, so one run is one sample of this
+endpoint, not a reproducible measurement.
+
 The report stores per-case verdicts, the format split, invented names,
 parse-failure counts and per-family rates in `report.json`, with a short
 `summary.txt`. The first 200 characters of each raw response are written to
