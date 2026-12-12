@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::model::model_mapper::ModelTeacher;
 use crate::model::tokenizer::HfTokenizer;
 
-use super::manifest::{CaseResult, OverlayEval, OVERLAY_SUITE, PPL_CEILING_RATIO};
+use super::manifest::{AppliedTensor, CaseResult, OverlayEval, OVERLAY_SUITE, PPL_CEILING_RATIO};
 
 /// Fixed text used for the perplexity case when no `--overlay-eval-data` file
 /// is supplied. It is short on purpose: the case must be affordable at load
@@ -27,6 +27,15 @@ full, and the smell of coffee and diesel hung over everything.";
 
 /// Maximum new tokens for the 64-token degeneration case.
 pub const DEGENERATION_TOKENS: usize = 64;
+
+/// Serving facts recorded beside the gate result.
+#[derive(Debug, Clone, Default)]
+pub struct GateContext {
+    /// `cpu_f32_delta`, `gpu_q8_replacement`, or `None` for a base run.
+    pub serving: Option<String>,
+    /// The replacement tensors actually materialised.
+    pub applied_tensors: Vec<AppliedTensor>,
+}
 
 /// Result of one gate run.
 #[derive(Debug, Clone)]
@@ -64,6 +73,7 @@ pub fn run_gate(
     tokenizer: &HfTokenizer,
     eval_text: &str,
     baseline_ppl: Option<f64>,
+    context: &GateContext,
 ) -> GateOutcome {
     let started = Instant::now();
     let mut cases = Vec::new();
@@ -299,6 +309,8 @@ pub fn run_gate(
             recorded_at: super::now_iso8601(),
             ppl,
             base_ppl: baseline_ppl,
+            serving: context.serving.clone(),
+            applied_tensors: context.applied_tensors.clone(),
         },
         tokens_generated,
         seconds: started.elapsed().as_secs_f64(),

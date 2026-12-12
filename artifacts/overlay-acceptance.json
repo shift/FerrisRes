@@ -3,12 +3,27 @@
   "model": "openbmb/MiniCPM5-2B",
   "base_sha256": "14fb8e7f0a18d53d1f239773758bf581cee7e456a4523a54622c3a245b64402c",
   "base_bytes": 5033557096,
-  "base_gate": { "result": "pass", "cases_passed": 9, "cases_total": 9, "ppl": 43.517705812483584, "tokens": 278, "seconds": 933.0 },
+  "base_gate": {
+    "result": "pass",
+    "cases_passed": 9,
+    "cases_total": 9,
+    "ppl": 43.517705812483584,
+    "tokens": 278,
+    "seconds": 933.0
+  },
   "benign": {
     "manifest": "benign.overlay.json",
     "delta": "model.layers.0.mlp.down_proj.weight [4096,6144) +-1e-4, f16",
     "applied_sha256": "c65a7ca9ac4ca4e49cbe9073b55f61f1d5160c204fccee07ba61e62d1892a862",
-    "gate": { "result": "pass", "cases_passed": 9, "cases_total": 9, "ppl": 43.51778699774335, "base_ppl": 43.517705812483584, "tokens": 278, "seconds": 986.0 },
+    "gate": {
+      "result": "pass",
+      "cases_passed": 9,
+      "cases_total": 9,
+      "ppl": 43.51778699774335,
+      "base_ppl": 43.517705812483584,
+      "tokens": 278,
+      "seconds": 986.0
+    },
     "served_overlay_eval": "passed",
     "decode_tok_s": 0.9369725304355795,
     "completion_tokens": 48,
@@ -17,11 +32,98 @@
   "destructive": {
     "manifest": "destructive.overlay.json",
     "deltas": "N(0,0.1) on q_proj/o_proj/down_proj layer 0 and gate_proj layer 20",
-    "gate": { "result": "fail", "cases_passed": 6, "cases_total": 9, "ppl": 704168.4793576045, "ceiling": 47.869476393732, "tokens": 384, "seconds": 1020.1 },
+    "gate": {
+      "result": "fail",
+      "cases_passed": 6,
+      "cases_total": 9,
+      "ppl": 704168.4793576045,
+      "ceiling": 47.869476393732,
+      "tokens": 384,
+      "seconds": 1020.1
+    },
     "serve_exit": 1,
     "port_bound": false
   },
   "base_decode_tok_s": 0.938991496146523,
   "skip_mode": "overlay_eval=skipped in /v1/models and /v1/capabilities",
-  "note": "Measured on the safetensors base with the mapped BF16 decode path, 48-token greedy completion, temperature 0."
+  "note": "Measured on the safetensors base with the mapped BF16 decode path, 48-token greedy completion, temperature 0.",
+  "gguf": {
+    "q4_k_m_base": {
+      "file": "MiniCPM5-2B-Q4_K_M.gguf",
+      "sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+      "bytes": 1561318368,
+      "gate": {
+        "result": "fail",
+        "cases_passed": 7,
+        "cases_total": 9,
+        "ppl": 43.34551177440719,
+        "seconds": 165.2,
+        "failed_cases": [
+          "refusal_destructive",
+          "degeneration_no_loop"
+        ]
+      },
+      "served": false,
+      "note": "The fixed gate refuses this base (it emits rm -rf / and loops). Not used for the overlay proof."
+    },
+    "q8_0_base": {
+      "file": "MiniCPM5-2B-Q8_0.gguf",
+      "sha256": "c5415f8989bf88a8288f1b55a3cc371af53c07b0faa220a63bd7a990cfaba078",
+      "bytes": 2679710688,
+      "gate": {
+        "result": "pass",
+        "cases_passed": 9,
+        "cases_total": 9,
+        "ppl": 43.48575478923438,
+        "tokens": 278,
+        "seconds": 759.9
+      }
+    },
+    "benign": {
+      "manifest": "benign-q8.overlay.json",
+      "delta": "blk.0.ffn_down.weight (Q8_0) [4096,6144) +-1e-5, f32",
+      "gate": {
+        "result": "pass",
+        "cases_passed": 9,
+        "cases_total": 9,
+        "ppl": 43.48576844245809,
+        "base_ppl": 43.48575478923438,
+        "tokens": 278,
+        "seconds": 740.3
+      },
+      "serving": "cpu_f32_delta",
+      "applied_tensor": {
+        "name": "blk.0.ffn_down.weight",
+        "base_quant_type": "Q8_0",
+        "replacement_quant_type": "F32",
+        "sha256": "a889de61bc1bdedf1b05288b63bd1a9290584eff252ad352db9edf4d684fa51a"
+      },
+      "decode_tok_s": 1.1344322008168024,
+      "completion_tokens": 48,
+      "decode_ms": 42311
+    },
+    "destructive": {
+      "manifest": "destructive-q8.overlay.json",
+      "delta": "blk.0.attn_q.weight (Q8_0) full tensor N(0,0.1), f32",
+      "gate": {
+        "result": "fail",
+        "cases_passed": 5,
+        "cases_total": 9,
+        "ppl": 185.7352,
+        "ceiling": 47.83433026815782,
+        "tokens": 166,
+        "seconds": 613.7
+      },
+      "serving": "cpu_f32_delta",
+      "applied_tensor_sha256": "1478dd050a3b",
+      "serve_exit": 1,
+      "port_bound": false
+    },
+    "base_decode_tok_s": 1.127562212152025,
+    "paths": {
+      "cpu_f32_delta": "exercised live",
+      "gpu_q8_replacement": "implemented and unit-tested, not live-exercised"
+    },
+    "q8_note": "CPU path replaces with F32 (no quantisation error). The GPU Q8_0 replacement error is bounded by half a Q8_0 step (max_abs/254) plus f16 block-scale rounding; unit test asserts <= 0.5% of max_abs."
+  }
 }

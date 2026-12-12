@@ -110,3 +110,34 @@ measured on the model the evidence came from.
 - The behavioural cases assume the ChatML/MiniCPM5 tool-call template. The parser accepts both the XML `<function>` form the template documents and the JSON `<tool_call>` form MiniCPM5-2B actually emits, including its habit of omitting the closing tags after the last parameter.
   Another family needs its own suite, not a relaxed `overlay-v1`.
 - Overlays target the standard `model.layers.*` safetensors naming.
+
+## Quantised GGUF bases
+
+A manifest for a GGUF base declares the format and the quant type of every tensor it edits:
+
+```json
+"base": {
+  "sha256": "…", "bytes": 2679710688, "format": "gguf",
+  "tensors": [{ "name": "blk.0.ffn_down.weight", "quant_type": "Q8_0" }]
+},
+"deltas": [{ "tensor": "blk.0.ffn_down.weight", "dtype": "f32",
+             "offset_elements": 4096, "length": 2048, "file": "d.f32", "sha256": "…" }]
+```
+
+Rules: deltas stay `f32`; `offset_elements` indexes the dequantised tensor; the
+manifest quant type must equal the GGUF tensor's type; an unsupported/unknown
+tensor is refused by name. `overlay apply` is safetensors-only (there is no
+rewritten-GGUF form); GGUF overlays are applied at load.
+
+Two serving paths exist:
+
+- `cpu_f32_delta` — the edited GGUF tensor is dequantised, the delta is added,
+  and an owned f32 replacement is used. The rest of the model stays quantised.
+- `gpu_q8_replacement` — the same f32 result is requantised to Q8_0 and
+  uploaded in place of the base tensor. This is lossy by design; the evidence
+  records the replacement type and tensor SHA-256.
+
+`serve` currently uses `cpu_f32_delta`. The gate evidence carries `serving`
+and `applied_tensors`; `/v1/capabilities` reports `serving`. A GGUF model that
+falls back to pure f32 (no quantised views) is refused instead of serving the
+base silently.

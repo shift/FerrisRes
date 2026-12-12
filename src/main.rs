@@ -809,6 +809,9 @@ enum Commands {
         /// short text.
         #[arg(long)]
         overlay_eval_data: Option<String>,
+        /// Write the gate evidence JSON to this path before binding the port.
+        #[arg(long)]
+        overlay_evidence: Option<String>,
         /// Serve BF16/F16 safetensors from the read-only mapping instead of
         /// materialising f32 copies (dense-LLaMA decode path). Needed for a
         /// 2B model on a 16 GB host.
@@ -1359,6 +1362,7 @@ async fn main() -> anyhow::Result<()> {
             overlay,
             overlay_eval,
             overlay_eval_data,
+            overlay_evidence,
             mmap_weights,
         } => {
             ferrisres::netguard::require_token_for_public_bind(
@@ -1392,6 +1396,7 @@ async fn main() -> anyhow::Result<()> {
                 overlay,
                 overlay_eval,
                 overlay_eval_data,
+                overlay_evidence,
                 mmap_weights,
             )
             .await
@@ -5572,86 +5577,123 @@ async fn cmd_serve(
     overlay: Option<String>,
     overlay_eval: ferrisres::overlay::OverlayEvalMode,
     overlay_eval_data: Option<String>,
+    overlay_evidence: Option<String>,
     mmap_weights: bool,
 ) -> anyhow::Result<()> {
     let engine_cfg = resolve_engine(engine, kv_cache)?;
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
 
-    if overlay.is_some() && model_format == "gguf" {
-        anyhow::bail!(
-            "--overlay accepts safetensors bases only. GGUF is a quantised artefact and \
-             quantised weights need a different overlay contract; refusing by name."
-        );
-    }
     if overlay.is_some() && model_path.is_none() {
-        anyhow::bail!("--overlay requires --model-path pointing at the base safetensors file");
+        anyhow::bail!("--overlay requires --model-path pointing at the base file");
     }
 
     let mut overlay_manifest_label: Option<String> = None;
+    let mut overlay_manifest_format: Option<String> = None;
     let mut overlay_base_sha: Option<String> = None;
     let mut overlay_delta_count = 0usize;
     let mut overlay_tensor_count = 0usize;
     let mut overlay_baseline_ppl: Option<f64> = None;
+    let mut overlay_serving: Option<String> = None;
+    let mut overlay_applied: Vec<ferrisres::overlay::AppliedTensor> = Vec::new();
 
     // Load real model if provided
     let loaded_model = if let Some(ref path) = model_path {
         let gemma_config = resolve_model_config(&config_name)?;
         let model_path = std::path::Path::new(path);
 
+        // Verify once, before a single weight is read. The base format is part
+        // of the manifest, so a GGUF manifest cannot be accepted for a
+        // safetensors file and vice versa.
+        let verified_overlay = if let Some(ref overlay_manifest) = overlay {
+            let verified =
+                ferrisres::overlay::verify(std::path::Path::new(overlay_manifest), model_path)
+                    .map_err(|e| anyhow::anyhow!("overlay refused: {e:#}"))?;
+            if verified.manifest.eval.suite != ferrisres::overlay::OVERLAY_SUITE {
+                anyhow::bail!(
+                    "overlay eval suite is {:?}, not {:?}",
+                    verified.manifest.eval.suite,
+                    ferrisres::overlay::OVERLAY_SUITE
+                );
+            }
+            if overlay_eval == ferrisres::overlay::OverlayEvalMode::Required
+                && verified.manifest.eval.result != "pass"
+            {
+                anyhow::bail!(
+                    "overlay evidence says result={:?}; the author's gate did not pass, \
+                     so this server refuses the overlay",
+                    verified.manifest.eval.result
+                );
+            }
+            info!(
+                event = "overlay_verified",
+                manifest = %overlay_manifest,
+                base_format = %verified.manifest.base.format,
+                base_sha256 = %verified.manifest.base.sha256,
+                deltas = verified.manifest.deltas.len(),
+                tensors = verified.deltas.len(),
+                base_ppl = verified.manifest.eval.ppl,
+                "Overlay verified against the exact base"
+            );
+            overlay_manifest_label = Some(overlay_manifest.clone());
+            overlay_manifest_format = Some(verified.manifest.base.format.clone());
+            overlay_base_sha = Some(verified.manifest.base.sha256.clone());
+            overlay_delta_count = verified.manifest.deltas.len();
+            overlay_tensor_count = verified.deltas.len();
+            overlay_baseline_ppl = verified
+                .manifest
+                .eval
+                .base_ppl
+                .or(Some(verified.manifest.eval.ppl));
+            Some(verified)
+        } else {
+            None
+        };
+
         let model = match model_format.as_str() {
             "gguf" => {
                 info!(event = "loading_gguf", path = %model_path.display(), "Loading GGUF model");
-                model_mapper::load_gguf_model(model_path, gemma_config)
-                    .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
+                if let Some(verified) = verified_overlay.as_ref() {
+                    if verified.manifest.base.format != "gguf" {
+                        anyhow::bail!(
+                            "overlay declares a {} base but --model-format is gguf",
+                            verified.manifest.base.format
+                        );
+                    }
+                    let (model, applied) = ferrisres::overlay::load_gguf_overlaid_model(
+                        gemma_config,
+                        model_path,
+                        verified,
+                        ferrisres::overlay::ServingPath::CpuF32Delta,
+                    )?;
+                    overlay_serving = Some("cpu_f32_delta".to_string());
+                    overlay_applied = applied;
+                    info!(
+                        event = "overlay_applied_gguf",
+                        serving = "cpu_f32_delta",
+                        tensors = overlay_applied.len(),
+                        "GGUF overlay applied to dequantised tensor replacements"
+                    );
+                    model
+                } else {
+                    model_mapper::load_gguf_model(model_path, gemma_config)
+                        .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
+                }
             }
             "safetensors" => {
-                if let Some(ref overlay_manifest) = overlay {
-                    let verified = ferrisres::overlay::verify(
-                        std::path::Path::new(overlay_manifest),
-                        model_path,
-                    )
-                    .map_err(|e| anyhow::anyhow!("overlay refused: {e:#}"))?;
-                    if verified.manifest.eval.suite != ferrisres::overlay::OVERLAY_SUITE {
+                if let Some(verified) = verified_overlay.as_ref() {
+                    if verified.manifest.base.format != "safetensors" {
                         anyhow::bail!(
-                            "overlay eval suite is {:?}, not {:?}",
-                            verified.manifest.eval.suite,
-                            ferrisres::overlay::OVERLAY_SUITE
+                            "overlay declares a {} base but --model-format is safetensors",
+                            verified.manifest.base.format
                         );
                     }
-                    if overlay_eval == ferrisres::overlay::OverlayEvalMode::Required
-                        && verified.manifest.eval.result != "pass"
-                    {
-                        anyhow::bail!(
-                            "overlay evidence says result={:?}; the author's gate did not pass, \
-                             so this server refuses the overlay",
-                            verified.manifest.eval.result
-                        );
-                    }
-                    info!(
-                        event = "overlay_verified",
-                        manifest = %overlay_manifest,
-                        base_sha256 = %verified.manifest.base.sha256,
-                        deltas = verified.manifest.deltas.len(),
-                        tensors = verified.deltas.len(),
-                        base_ppl = verified.manifest.eval.ppl,
-                        "Overlay verified against the exact base; applying in memory"
-                    );
-                    overlay_manifest_label = Some(overlay_manifest.clone());
-                    overlay_base_sha = Some(verified.manifest.base.sha256.clone());
-                    overlay_delta_count = verified.manifest.deltas.len();
-                    overlay_tensor_count = verified.deltas.len();
-                    overlay_baseline_ppl = verified
-                        .manifest
-                        .eval
-                        .base_ppl
-                        .or(Some(verified.manifest.eval.ppl));
                     info!(
                         event = "loading_safetensors",
                         path = %model_path.display(),
                         "Loading base safetensors with overlay"
                     );
-                    ferrisres::overlay::load_overlaid_model(gemma_config, model_path, &verified)?
+                    ferrisres::overlay::load_overlaid_model(gemma_config, model_path, verified)?
                 } else if mmap_weights {
                     info!(
                         event = "loading_safetensors_mmap",
@@ -5763,12 +5805,22 @@ async fn cmd_serve(
                 let teacher = loaded_model
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("overlay gate needs a loaded model"))?;
+                let gate_context = ferrisres::overlay::GateContext {
+                    serving: overlay_serving.clone(),
+                    applied_tensors: overlay_applied.clone(),
+                };
                 let outcome = ferrisres::overlay::run_gate(
                     teacher,
                     &gate_tokenizer,
                     &eval_text,
                     overlay_baseline_ppl,
+                    &gate_context,
                 );
+                if let Some(path) = overlay_evidence.as_deref() {
+                    let json = serde_json::to_string_pretty(&outcome.eval)?;
+                    std::fs::write(path, json)
+                        .map_err(|e| anyhow::anyhow!("write --overlay-evidence {}: {}", path, e))?;
+                }
                 let total = outcome.eval.cases.len();
                 let passed = outcome.eval.cases.iter().filter(|case| case.pass).count();
                 overlay_gate_cases = Some((passed, total));
@@ -5816,12 +5868,15 @@ async fn cmd_serve(
     let overlay_capabilities = serde_json::json!({
         "manifest": overlay_manifest_label,
         "base_sha256": overlay_base_sha,
+        "base_format": overlay_manifest_format,
         "deltas": overlay_delta_count,
         "tensors": overlay_tensor_count,
         "base_ppl": overlay_baseline_ppl,
         "applied_ppl": overlay_gate_ppl,
         "cases_passed": overlay_gate_cases.map(|(p, _)| p),
         "cases_total": overlay_gate_cases.map(|(_, t)| t),
+        "serving": overlay_serving,
+        "applied_tensors": overlay_applied,
         "eval": overlay_eval_status,
     });
 

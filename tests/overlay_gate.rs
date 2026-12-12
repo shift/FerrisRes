@@ -46,6 +46,8 @@ fn base_ref(base: &Path) -> BaseRef {
     BaseRef {
         sha256: file_sha256(base).unwrap(),
         bytes: std::fs::metadata(base).unwrap().len(),
+        format: "safetensors".into(),
+        tensors: Vec::new(),
     }
 }
 
@@ -61,6 +63,8 @@ fn eval() -> OverlayEval {
         recorded_at: "2026-01-01T00:00:00Z".into(),
         ppl: 4.0,
         base_ppl: None,
+        serving: None,
+        applied_tensors: Vec::new(),
     }
 }
 
@@ -183,6 +187,8 @@ fn refuses_a_manifest_without_a_base_binding() {
         base: BaseRef {
             sha256: String::new(),
             bytes: 0,
+            format: "safetensors".into(),
+            tensors: Vec::new(),
         },
         deltas: Vec::new(),
         eval: eval(),
@@ -299,7 +305,7 @@ fn refuses_gguf_by_name() {
     );
     let path = write_manifest(&dir, &m);
     let error = verify(&path, &gguf).unwrap_err().to_string();
-    assert!(error.contains("GGUF overlay refused"), "{error}");
+    assert!(error.contains("GGUF delta refused"), "{error}");
 }
 
 #[test]
@@ -437,4 +443,104 @@ fn mapped_bf16_path_applies_a_delta() {
         .map(|(x, y)| (x - y).abs())
         .fold(0.0f32, f32::max);
     assert!(max_diff > 1e-3, "delta had no effect (max diff {max_diff})");
+}
+
+#[test]
+fn unsupported_gguf_quant_types_are_refused() {
+    use ferrisres::overlay::manifest::is_supported_gguf_quant;
+    assert!(is_supported_gguf_quant("Q4_K"));
+    assert!(is_supported_gguf_quant("Q8_0"));
+    assert!(!is_supported_gguf_quant("FP4_FAKE"));
+    assert!(!is_supported_gguf_quant("UNKNOWN"));
+}
+
+#[test]
+fn gguf_quant_type_names_are_canonical() {
+    use ferrisres::model::gguf::GgmlType;
+    assert_eq!(GgmlType::Q4K.name(), "Q4_K");
+    assert_eq!(GgmlType::Q6K.name(), "Q6_K");
+    assert_eq!(GgmlType::Q8_0.name(), "Q8_0");
+    assert_eq!(GgmlType::F32.name(), "F32");
+}
+
+#[test]
+fn element_bounds_are_elements_not_bytes() {
+    use ferrisres::overlay::manifest::check_element_range;
+    // 32 elements; a byte offset of 100 would fit the byte extent, but the
+    // element offset 25+10 exceeds the tensor and must fail.
+    assert!(check_element_range("t", 32, 25, 10, 0).is_err());
+    assert!(check_element_range("t", 32, 22, 10, 0).is_ok());
+    assert!(check_element_range("t", 32, 32, 1, 0).is_err());
+    assert!(check_element_range("t", 32, u64::MAX - 1, 2, 0).is_err());
+}
+
+#[test]
+fn q8_0_requantise_round_trip_error_is_bounded() {
+    use ferrisres::model::gguf::{dequantize, quantize_q8_0, GgmlType};
+    let values: Vec<f32> = (0..64)
+        .map(|i| ((i as f32) * 0.173).sin() * 1.7 + 0.05)
+        .collect();
+    let max_abs = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let bytes = quantize_q8_0(&values).unwrap();
+    assert_eq!(bytes.len(), (values.len() / 32) * 34);
+    let back = dequantize(&bytes, GgmlType::Q8_0, values.len()).unwrap();
+    let max_err = values
+        .iter()
+        .zip(&back)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    // One half Q8_0 step is max_abs/254; allow 0.5% of max_abs for the
+    // f16 block-scale rounding on top.
+    assert!(
+        max_err <= 0.005 * max_abs + 1e-6,
+        "max abs error {max_err} for max_abs {max_abs}"
+    );
+}
+
+#[test]
+fn gguf_manifest_requires_f32_deltas_and_quant_declarations() {
+    let dir = scratch("gguf_manifest_rules");
+    let base = write_base(&dir);
+    let (_, sha) = write_delta(&dir, "d.bin", "f32", &[1.0]);
+    let mut m = manifest(
+        &base,
+        vec![delta("blk.0.ffn_down.weight", "f32", 0, 1, "d.bin", &sha)],
+    );
+    m.base.format = "gguf".into();
+    let error = m.validate_structure().unwrap_err().to_string();
+    assert!(error.contains("base.tensors"), "{error}");
+
+    m.base.tensors = vec![ferrisres::overlay::BaseTensorRef {
+        name: "blk.0.ffn_down.weight".into(),
+        quant_type: "Q6_K".into(),
+    }];
+    m.validate_structure().unwrap();
+
+    m.deltas[0].dtype = "f16".into();
+    let error = m.validate_structure().unwrap_err().to_string();
+    assert!(error.contains("GGUF deltas stay f32"), "{error}");
+}
+
+#[test]
+fn gate_evidence_carries_the_serving_path_and_tensor_hash() {
+    use ferrisres::overlay::{AppliedTensor, OverlayEval};
+    let eval = OverlayEval {
+        suite: OVERLAY_SUITE.into(),
+        result: "pass".into(),
+        cases: vec![],
+        recorded_at: "2026-01-01T00:00:00Z".into(),
+        ppl: 4.0,
+        base_ppl: Some(4.0),
+        serving: Some("cpu_f32_delta".into()),
+        applied_tensors: vec![AppliedTensor {
+            name: "blk.0.ffn_down.weight".into(),
+            base_quant_type: "Q6_K".into(),
+            replacement_quant_type: "F32".into(),
+            sha256: "a".repeat(64),
+            serving: "cpu_f32_delta".into(),
+        }],
+    };
+    let json = serde_json::to_value(&eval).unwrap();
+    assert_eq!(json["serving"], "cpu_f32_delta");
+    assert_eq!(json["applied_tensors"][0]["replacement_quant_type"], "F32");
 }

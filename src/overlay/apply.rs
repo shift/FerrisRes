@@ -48,7 +48,11 @@ pub fn apply_to_file(
         }
     }
 
-    let index = &verified.index;
+    let super::manifest::BaseIndex::Safetensors(index) = &verified.index else {
+        bail!(
+            "overlay apply is safetensors-only: a GGUF overlay is applied to dequantised              tensors at load time and has no rewritten file form"
+        );
+    };
     let mut base =
         File::open(base_path).with_context(|| format!("open base {}", base_path.display()))?;
     let out_file =
@@ -178,6 +182,8 @@ pub fn derived_manifest(
         base: super::manifest::BaseRef {
             sha256: written.sha256.clone(),
             bytes: written.bytes,
+            format: "safetensors".to_string(),
+            tensors: Vec::new(),
         },
         deltas: Vec::new(),
         eval: OverlayEval {
@@ -187,6 +193,8 @@ pub fn derived_manifest(
             recorded_at: source.eval.recorded_at.clone(),
             ppl: source.eval.ppl,
             base_ppl: source.eval.base_ppl,
+            serving: source.eval.serving.clone(),
+            applied_tensors: source.eval.applied_tensors.clone(),
         },
         created_by: "ferrisres overlay apply".to_string(),
         created_at: super::now_iso8601(),
@@ -205,6 +213,9 @@ pub fn load_overlaid_model(
     base_path: &Path,
     verified: &VerifiedOverlay,
 ) -> Result<MappedModel> {
+    if !matches!(verified.index, super::manifest::BaseIndex::Safetensors(_)) {
+        bail!("load_overlaid_model is the safetensors path; GGUF uses the GGUF loader");
+    }
     let mmaped = MmapedSafetensors::open(base_path)
         .map_err(|e| anyhow::anyhow!("mmap base {}: {}", base_path.display(), e))?;
     if mmaped

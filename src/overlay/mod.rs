@@ -19,6 +19,7 @@
 
 pub mod apply;
 pub mod gate;
+pub mod gguf;
 pub mod lowmem;
 pub mod manifest;
 
@@ -30,11 +31,12 @@ pub use apply::{
     apply_to_file, config_from_hf_json, derived_manifest, load_overlaid_model, load_plain_model,
     sibling, WrittenFile,
 };
-pub use gate::{run_gate, GateOutcome, DEFAULT_EVAL_TEXT};
+pub use gate::{run_gate, GateContext, GateOutcome, DEFAULT_EVAL_TEXT};
+pub use gguf::{load as load_gguf_overlaid_model, ServingPath};
 pub use manifest::{
-    delta_element_bytes, file_sha256, read_index, refuse_non_safetensors, verify, BaseRef,
-    CaseResult, Delta, OverlayEval, OverlayManifest, VerifiedOverlay, OVERLAY_FORMAT,
-    OVERLAY_SUITE, PPL_CEILING_RATIO,
+    delta_element_bytes, file_sha256, read_index, refuse_non_safetensors, verify, AppliedTensor,
+    BaseIndex, BaseRef, BaseTensorRef, CaseResult, Delta, GgufIndex, GgufTensor, OverlayEval,
+    OverlayManifest, VerifiedOverlay, OVERLAY_FORMAT, OVERLAY_SUITE, PPL_CEILING_RATIO,
 };
 
 /// Whether the load-time gate is mandatory.
@@ -103,6 +105,12 @@ pub enum OverlayCommand {
         /// Compare perplexity against this base value instead of recording it.
         #[arg(long)]
         baseline_ppl: Option<f64>,
+        /// Evaluate a GGUF base with this overlay applied.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// GGUF model-config preset (required for a .gguf model), e.g. minicpm5-2b.
+        #[arg(long)]
+        model_config: Option<String>,
     },
 }
 
@@ -123,6 +131,8 @@ pub async fn run(command: OverlayCommand) -> Result<()> {
             tokenizer,
             config,
             baseline_ppl,
+            overlay,
+            model_config,
         } => run_eval(
             &model,
             &suite,
@@ -131,6 +141,8 @@ pub async fn run(command: OverlayCommand) -> Result<()> {
             tokenizer.as_deref(),
             config.as_deref(),
             baseline_ppl,
+            overlay.as_deref(),
+            model_config.as_deref(),
         ),
     }
 }
@@ -140,32 +152,64 @@ fn inspect(manifest_path: &Path, base_path: Option<&Path>) -> Result<()> {
     println!("format:      {}", manifest.format);
     println!("base sha256: {}", manifest.base.sha256);
     println!("base bytes:  {}", manifest.base.bytes);
+    println!("base format: {}", manifest.base.format);
     if let Some(base) = base_path {
         let verified = verify(manifest_path, base)?;
         println!("base binding: verified against {}", base.display());
-        println!(
-            "tensors:     {} in base, {} touched by the overlay",
-            verified.index.tensors.len(),
-            verified.deltas.len()
-        );
-        println!();
-        println!(
-            "{:<52} {:<5} {:>10} {:>10}  {}",
-            "tensor", "dtype", "offset", "length", "element range"
-        );
-        for (name, deltas) in &verified.deltas {
-            let info = &verified.index.tensors[name];
-            for delta in deltas {
+        match &verified.index {
+            BaseIndex::Safetensors(index) => {
                 println!(
-                    "{:<52} {:<5} {:>10} {:>10}  [{}, {}) of {}",
-                    name,
-                    info.dtype,
-                    delta.offset_elements,
-                    delta.values.len(),
-                    delta.offset_elements,
-                    delta.offset_elements + delta.values.len(),
-                    info.elements()
+                    "tensors:     {} in base, {} touched by the overlay",
+                    index.tensors.len(),
+                    verified.deltas.len()
                 );
+                println!();
+                println!(
+                    "{:<52} {:<5} {:>10} {:>10}  {}",
+                    "tensor", "dtype", "offset", "length", "element range"
+                );
+                for (name, deltas) in &verified.deltas {
+                    let info = &index.tensors[name];
+                    for delta in deltas {
+                        println!(
+                            "{:<52} {:<5} {:>10} {:>10}  [{}, {}) of {}",
+                            name,
+                            info.dtype,
+                            delta.offset_elements,
+                            delta.values.len(),
+                            delta.offset_elements,
+                            delta.offset_elements + delta.values.len(),
+                            info.elements()
+                        );
+                    }
+                }
+            }
+            BaseIndex::Gguf(index) => {
+                println!(
+                    "tensors:     {} in base, {} touched by the overlay",
+                    index.total_tensors,
+                    verified.deltas.len()
+                );
+                println!();
+                println!(
+                    "{:<52} {:<6} {:>10} {:>10}  {}",
+                    "tensor", "quant", "offset", "length", "element range"
+                );
+                for (name, deltas) in &verified.deltas {
+                    let info = &index.tensors[name];
+                    for delta in deltas {
+                        println!(
+                            "{:<52} {:<6} {:>10} {:>10}  [{}, {}) of {}",
+                            name,
+                            info.quant_type,
+                            delta.offset_elements,
+                            delta.values.len(),
+                            delta.offset_elements,
+                            delta.offset_elements + delta.values.len(),
+                            info.elements
+                        );
+                    }
+                }
             }
         }
     } else {
@@ -266,6 +310,13 @@ fn run_apply(
     Ok(())
 }
 
+fn preset_config(name: &str) -> Result<crate::model::model_mapper::ModelConfig> {
+    match name {
+        "minicpm5-2b" => Ok(crate::model::model_mapper::ModelConfig::minicpm5_2b()),
+        other => bail!("unknown --model-config {other:?}; known GGUF presets: minicpm5-2b"),
+    }
+}
+
 fn run_eval(
     model_path: &Path,
     suite: &str,
@@ -274,41 +325,87 @@ fn run_eval(
     tokenizer_path: Option<&Path>,
     config_path: Option<&Path>,
     baseline_ppl: Option<f64>,
+    overlay_path: Option<&Path>,
+    model_config: Option<&str>,
 ) -> Result<()> {
     if suite != OVERLAY_SUITE {
         bail!("unknown suite {suite:?}; only {OVERLAY_SUITE:?} is implemented");
     }
-    refuse_non_safetensors(model_path)?;
-    let config_path = config_path
-        .map(Path::to_path_buf)
-        .or_else(|| sibling(model_path, "config.json"))
-        .context("no --config and no sibling config.json; cannot infer the model shape")?;
+    let is_gguf = model_path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+
     let tokenizer_path = tokenizer_path
         .map(Path::to_path_buf)
         .or_else(|| sibling(model_path, "tokenizer.json"))
         .context(
             "no --tokenizer and no sibling tokenizer.json; the gate needs the model tokenizer",
         )?;
-    let config = config_from_hf_json(&config_path)?;
     let tokenizer = crate::model::tokenizer::HfTokenizer::from_tokenizer_json(&tokenizer_path)
         .map_err(|e| anyhow::anyhow!("load tokenizer {}: {}", tokenizer_path.display(), e))?;
-
-    println!(
-        "loading {} ({} layers, hidden {}, vocab {})",
-        model_path.display(),
-        config.num_layers,
-        config.hidden_dim,
-        config.vocab_size
-    );
-    let model = load_plain_model(config, model_path)?;
-    let teacher = crate::model::model_mapper::ModelTeacher::new(model);
-
     let eval_text = match eval_data {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("read eval data {}", path.display()))?,
         None => DEFAULT_EVAL_TEXT.to_string(),
     };
-    let outcome = run_gate(&teacher, &tokenizer, &eval_text, baseline_ppl);
+
+    let (model, context, baseline) = if is_gguf {
+        let preset =
+            model_config.context("--model-config is required when evaluating a .gguf model")?;
+        let config = preset_config(preset)?;
+        println!(
+            "loading GGUF {} ({} layers, hidden {}, vocab {})",
+            model_path.display(),
+            config.num_layers,
+            config.hidden_dim,
+            config.vocab_size
+        );
+        if let Some(overlay_path) = overlay_path {
+            let verified = verify(overlay_path, model_path)?;
+            let baseline = baseline_ppl
+                .or(verified.manifest.eval.base_ppl)
+                .or(Some(verified.manifest.eval.ppl));
+            let (model, applied) =
+                load_gguf_overlaid_model(config, model_path, &verified, ServingPath::CpuF32Delta)?;
+            (
+                model,
+                GateContext {
+                    serving: Some(ServingPath::CpuF32Delta.as_str().to_string()),
+                    applied_tensors: applied,
+                },
+                baseline,
+            )
+        } else {
+            let model = crate::model::model_mapper::load_gguf_model(model_path, config)
+                .map_err(|e| anyhow::anyhow!("GGUF load failed: {e}"))?;
+            (model, GateContext::default(), baseline_ppl)
+        }
+    } else {
+        if overlay_path.is_some() {
+            bail!(
+                "overlay eval on a safetensors model is not supported; apply the overlay to a \
+                 file and evaluate that file"
+            );
+        }
+        let config_path = config_path
+            .map(Path::to_path_buf)
+            .or_else(|| sibling(model_path, "config.json"))
+            .context("no --config and no sibling config.json; cannot infer the model shape")?;
+        let config = config_from_hf_json(&config_path)?;
+        println!(
+            "loading {} ({} layers, hidden {}, vocab {})",
+            model_path.display(),
+            config.num_layers,
+            config.hidden_dim,
+            config.vocab_size
+        );
+        let model = load_plain_model(config, model_path)?;
+        (model, GateContext::default(), baseline_ppl)
+    };
+
+    let teacher = crate::model::model_mapper::ModelTeacher::new(model);
+    let outcome = run_gate(&teacher, &tokenizer, &eval_text, baseline, &context);
     let json = serde_json::to_string_pretty(&outcome.eval)?;
     std::fs::write(out_path, json)
         .with_context(|| format!("write evidence {}", out_path.display()))?;

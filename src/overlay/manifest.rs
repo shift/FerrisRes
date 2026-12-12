@@ -1,7 +1,7 @@
 //! `ferrisres.overlay.v1` manifest parsing, binding and verification.
 //!
 //! A weights overlay is a set of sparse element-wise deltas against one exact
-//! safetensors base. The manifest never carries a bare offset: every delta is
+//! base: a safetensors file, or a quantised GGUF file. The manifest never carries a bare offset: every delta is
 //! bound to the base's SHA-256 and byte length, and to the delta file's own
 //! SHA-256. A manifest whose base does not match the file on disk is refused
 //! before a single weight is read.
@@ -9,8 +9,10 @@
 //! Deltas are stored as one flat raw file per entry, little-endian, in `f32`
 //! or `f16`. The storage rule is enforced, not assumed:
 //!
-//! - `f32` deltas require an `F32` base tensor;
-//! - `f16` deltas require a two-byte float base tensor (`F16` or `BF16`).
+//! - safetensors: `f32` deltas require an `F32` tensor, `f16` deltas require
+//!   `F16` or `BF16`;
+//! - GGUF: deltas are always `f32`, bound to each edited tensor's quant type
+//!   in `base.tensors`, and the offset is in dequantised elements.
 //!
 //! Anything else is a dtype mismatch. This is what makes the MiniCPM5-2B
 //! bfloat16 base usable while still rejecting a delta whose width cannot be
@@ -33,10 +35,30 @@ pub const PPL_CEILING_RATIO: f64 = 1.10;
 /// The exact base artefact the deltas were built against.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BaseRef {
-    /// Lowercase hex SHA-256 of the whole safetensors file.
+    /// Lowercase hex SHA-256 of the whole base file.
     pub sha256: String,
     /// Exact byte length of that file.
     pub bytes: u64,
+    /// `"safetensors"` or `"gguf"`. Manifests written before this field
+    /// existed are safetensors.
+    #[serde(default = "default_base_format")]
+    pub format: String,
+    /// For GGUF bases, the quant type of every tensor the overlay edits.
+    /// Empty for safetensors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tensors: Vec<BaseTensorRef>,
+}
+
+fn default_base_format() -> String {
+    "safetensors".to_string()
+}
+
+/// One GGUF tensor declared by the manifest, with the quant type the overlay
+/// was built against.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseTensorRef {
+    pub name: String,
+    pub quant_type: String,
 }
 
 /// One sparse element-wise delta into one base tensor.
@@ -79,6 +101,27 @@ pub struct OverlayEval {
     /// no `base_ppl`; `overlay eval --model <overlay> --baseline-ppl <x>` does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ppl: Option<f64>,
+    /// The serving path the evidence was produced on: `"cpu_f32_delta"` or
+    /// `"gpu_q8_replacement"`. Absent when the evidence came from a base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<String>,
+    /// The tensors actually replaced, with the hash of the replacement bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_tensors: Vec<AppliedTensor>,
+}
+
+/// One tensor replacement materialised for serving.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppliedTensor {
+    pub name: String,
+    /// Base quant type the delta was applied to.
+    pub base_quant_type: String,
+    /// Replacement storage: `"F32"` (CPU) or `"Q8_0"` (GPU).
+    pub replacement_quant_type: String,
+    /// SHA-256 of the replacement tensor bytes.
+    pub sha256: String,
+    /// `"cpu_f32_delta"` or `"gpu_q8_replacement"`.
+    pub serving: String,
 }
 
 /// The `ferrisres.overlay.v1` manifest.
@@ -133,6 +176,37 @@ impl OverlayManifest {
         if self.base.bytes == 0 {
             bail!("overlay base.bytes must be non-zero; an offset without a base hash/length is refused");
         }
+        match self.base.format.as_str() {
+            "safetensors" => {
+                if !self.base.tensors.is_empty() {
+                    bail!("base.tensors is only valid for a GGUF base");
+                }
+            }
+            "gguf" => {
+                if self.base.tensors.is_empty() {
+                    bail!("a GGUF overlay must declare base.tensors with each tensor's quant type");
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for tensor in &self.base.tensors {
+                    if tensor.name.trim().is_empty() || tensor.quant_type.trim().is_empty() {
+                        bail!("base.tensors entries need a name and a quant type");
+                    }
+                    if !is_supported_gguf_quant(&tensor.quant_type) {
+                        bail!(
+                            "base.tensors declares unsupported GGUF quant type {:?} for {:?}",
+                            tensor.quant_type,
+                            tensor.name
+                        );
+                    }
+                    if !seen.insert(tensor.name.as_str()) {
+                        bail!("base.tensors declares {:?} twice", tensor.name);
+                    }
+                }
+            }
+            other => {
+                bail!("unsupported base format {other:?}; expected \"safetensors\" or \"gguf\"")
+            }
+        }
         for (index, delta) in self.deltas.iter().enumerate() {
             if delta.tensor.trim().is_empty() {
                 bail!("delta[{index}] has an empty tensor name");
@@ -140,6 +214,12 @@ impl OverlayManifest {
             if !matches!(delta.dtype.as_str(), "f32" | "f16") {
                 bail!(
                     "delta[{index}] dtype {:?} is not supported; use \"f32\" or \"f16\"",
+                    delta.dtype
+                );
+            }
+            if self.base.format == "gguf" && delta.dtype != "f32" {
+                bail!(
+                    "delta[{index}] dtype {:?} is not valid for a GGUF base; GGUF deltas stay f32",
                     delta.dtype
                 );
             }
@@ -161,6 +241,14 @@ impl OverlayManifest {
             }
             if delta.file.trim().is_empty() {
                 bail!("delta[{index}] has an empty file");
+            }
+            if self.base.format == "gguf"
+                && !self.base.tensors.iter().any(|t| t.name == delta.tensor)
+            {
+                bail!(
+                    "delta[{index}] edits {:?}, which base.tensors does not declare",
+                    delta.tensor
+                );
             }
         }
         Ok(())
@@ -307,9 +395,8 @@ pub fn file_sha256(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-/// Refuse a non-safetensors overlay by name. Quantised weights need a
-/// different contract (block scales, codebooks, packed layouts), so GGUF is
-/// not silently accepted.
+/// Refuse a GGUF *delta file* by name. The base may be GGUF; a delta is always
+/// a flat raw f32 file, never another quantised artefact.
 pub fn refuse_non_safetensors(path: &Path) -> Result<()> {
     let name = path
         .file_name()
@@ -317,8 +404,8 @@ pub fn refuse_non_safetensors(path: &Path) -> Result<()> {
         .unwrap_or_default();
     if name.ends_with(".gguf") {
         bail!(
-            "GGUF overlay refused: {} is a quantised artefact, and quantised weights need a \
-             different overlay contract. Overlays are defined against safetensors bases only.",
+            "GGUF delta refused: {} is a quantised artefact. A GGUF *base* is supported, \
+             but its deltas must be flat raw f32 files with element offsets.",
             path.display()
         );
     }
@@ -332,11 +419,32 @@ pub struct ResolvedDelta {
     pub values: Vec<f32>,
 }
 
+/// Safetensors or GGUF tensor metadata for a verified overlay.
+#[derive(Debug, Clone)]
+pub enum BaseIndex {
+    Safetensors(SafetensorsIndex),
+    Gguf(GgufIndex),
+}
+
+#[derive(Debug, Clone)]
+pub struct GgufTensor {
+    pub quant_type: String,
+    pub dimensions: Vec<u64>,
+    pub elements: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GgufIndex {
+    pub total_tensors: usize,
+    /// Only the tensors the overlay edits.
+    pub tensors: BTreeMap<String, GgufTensor>,
+}
+
 /// A manifest verified against its exact base.
 #[derive(Debug, Clone)]
 pub struct VerifiedOverlay {
     pub manifest: OverlayManifest,
-    pub index: SafetensorsIndex,
+    pub index: BaseIndex,
     /// Per tensor, non-overlapping resolved deltas.
     pub deltas: BTreeMap<String, Vec<ResolvedDelta>>,
 }
@@ -377,17 +485,77 @@ fn dtype_family_ok(base: &str, delta: &str) -> bool {
     }
 }
 
-/// Verify a manifest against the exact base file and load every delta value.
-///
-/// Refuses: base hash/length mismatch, a GGUF base or delta, an unknown
-/// tensor, an out-of-bounds element range, a storage-width mismatch, a delta
-/// file hash/size mismatch, overlapping ranges in one tensor, or a
-/// non-finite delta value.
-pub fn verify(manifest_path: &Path, base_path: &Path) -> Result<VerifiedOverlay> {
-    refuse_non_safetensors(base_path)?;
-    let manifest = OverlayManifest::load(manifest_path)?;
-    let dir = OverlayManifest::base_dir(manifest_path);
+/// GGUF quant types the dequantiser can materialise for an overlay.
+pub fn is_supported_gguf_quant(name: &str) -> bool {
+    matches!(
+        name,
+        "F32"
+            | "F16"
+            | "BF16"
+            | "Q4_0"
+            | "Q4_1"
+            | "Q5_0"
+            | "Q5_1"
+            | "Q8_0"
+            | "Q8_1"
+            | "Q2_K"
+            | "Q3_K"
+            | "Q4_K"
+            | "Q5_K"
+            | "Q6_K"
+            | "Q8_K"
+            | "IQ1_S"
+            | "IQ1_M"
+            | "IQ2_XXS"
+            | "IQ2_XS"
+            | "IQ2_S"
+            | "IQ3_XXS"
+            | "IQ3_S"
+            | "IQ4_NL"
+            | "IQ4_XS"
+    )
+}
 
+/// Element-range check shared by both base formats. The units are elements,
+/// never bytes: a byte offset that fits can still exceed the tensor.
+pub fn check_element_range(
+    tensor: &str,
+    elements: u64,
+    offset: u64,
+    length: u64,
+    index: usize,
+) -> Result<u64> {
+    let end = offset
+        .checked_add(length)
+        .with_context(|| format!("delta[{index}] offset+length overflows u64"))?;
+    if end > elements {
+        bail!(
+            "delta[{index}] out of bounds: tensor {tensor:?} has {elements} elements, delta covers [{offset}, {end})"
+        );
+    }
+    Ok(end)
+}
+
+fn check_overlap(
+    occupied: &mut BTreeMap<String, Vec<(u64, u64)>>,
+    tensor: &str,
+    start: u64,
+    end: u64,
+    index: usize,
+) -> Result<()> {
+    for (prev_start, prev_end) in occupied.get(tensor).into_iter().flatten() {
+        if start < *prev_end && *prev_start < end {
+            bail!("delta[{index}] overlaps delta[{prev_start}, {prev_end}) on tensor {tensor:?}");
+        }
+    }
+    occupied
+        .entry(tensor.to_string())
+        .or_default()
+        .push((start, end));
+    Ok(())
+}
+
+fn base_binding(manifest: &OverlayManifest, base_path: &Path) -> Result<()> {
     let actual_bytes = std::fs::metadata(base_path)
         .with_context(|| format!("stat base {}", base_path.display()))?
         .len();
@@ -408,7 +576,74 @@ pub fn verify(manifest_path: &Path, base_path: &Path) -> Result<VerifiedOverlay>
             actual_hash
         );
     }
+    Ok(())
+}
 
+fn load_delta_values(
+    manifest: &OverlayManifest,
+    dir: &Path,
+    index: usize,
+    delta: &Delta,
+) -> Result<Vec<f32>> {
+    let delta_path = dir.join(&delta.file);
+    refuse_non_safetensors(&delta_path)?;
+    let actual = file_sha256(&delta_path)
+        .with_context(|| format!("hash delta file {}", delta_path.display()))?;
+    if actual != delta.sha256 {
+        bail!(
+            "delta[{index}] file hash mismatch: manifest says {}, {} hashes to {}",
+            delta.sha256,
+            delta_path.display(),
+            actual
+        );
+    }
+    let element_bytes = delta_element_bytes(&delta.dtype)?;
+    let expected = delta.length as u128 * element_bytes as u128;
+    let actual_size = std::fs::metadata(&delta_path)?.len() as u128;
+    if actual_size != expected {
+        bail!(
+            "delta[{index}] file size mismatch: {} elements of {} = {} bytes, {} is {} bytes",
+            delta.length,
+            delta.dtype,
+            expected,
+            delta_path.display(),
+            actual_size
+        );
+    }
+    let values = read_delta_values(&delta_path, &delta.dtype, delta.length as usize)?;
+    if values.iter().any(|v| !v.is_finite()) {
+        bail!("delta[{index}] contains a non-finite value");
+    }
+    let _ = manifest;
+    Ok(values)
+}
+
+/// Verify a manifest against the exact base file and load every delta value.
+///
+/// Refuses: base hash/length mismatch, an unknown tensor, an out-of-bounds
+/// element range, a storage-width mismatch, a delta file hash/size mismatch,
+/// overlapping ranges in one tensor, a non-finite delta value, a base/format
+/// mismatch, and a GGUF tensor whose quant type differs from the manifest.
+pub fn verify(manifest_path: &Path, base_path: &Path) -> Result<VerifiedOverlay> {
+    let manifest = OverlayManifest::load(manifest_path)?;
+    let dir = OverlayManifest::base_dir(manifest_path);
+    base_binding(&manifest, base_path)?;
+
+    match manifest.base.format.as_str() {
+        "safetensors" => {
+            refuse_non_safetensors(base_path)?;
+            verify_safetensors(manifest, &dir, base_path)
+        }
+        "gguf" => verify_gguf(manifest, &dir, base_path),
+        other => bail!("unsupported base format {other:?}"),
+    }
+}
+
+fn verify_safetensors(
+    manifest: OverlayManifest,
+    dir: &Path,
+    base_path: &Path,
+) -> Result<VerifiedOverlay> {
     let index = read_index(base_path)?;
     let mut resolved: BTreeMap<String, Vec<ResolvedDelta>> = BTreeMap::new();
     let mut occupied: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
@@ -429,63 +664,15 @@ pub fn verify(manifest_path: &Path, base_path: &Path) -> Result<VerifiedOverlay>
                 info.dtype
             );
         }
-        let elements = info.elements();
-        let end = delta
-            .offset_elements
-            .checked_add(delta.length)
-            .context("delta offset+length overflow")?;
-        if end > elements {
-            bail!(
-                "delta[{i}] out of bounds: tensor {:?} has {} elements, delta covers [{}, {})",
-                delta.tensor,
-                elements,
-                delta.offset_elements,
-                end
-            );
-        }
-        for (start, stop) in occupied.get(&delta.tensor).into_iter().flatten() {
-            if delta.offset_elements < *stop && *start < end {
-                bail!(
-                    "delta[{i}] overlaps delta[{start}, {stop}) on tensor {:?}",
-                    delta.tensor
-                );
-            }
-        }
-
-        let delta_path = dir.join(&delta.file);
-        refuse_non_safetensors(&delta_path)?;
-        let actual = file_sha256(&delta_path)
-            .with_context(|| format!("hash delta file {}", delta_path.display()))?;
-        if actual != delta.sha256 {
-            bail!(
-                "delta[{i}] file hash mismatch: manifest says {}, {} hashes to {}",
-                delta.sha256,
-                delta_path.display(),
-                actual
-            );
-        }
-        let element_bytes = delta_element_bytes(&delta.dtype)?;
-        let expected = delta.length as u128 * element_bytes as u128;
-        let actual_size = std::fs::metadata(&delta_path)?.len() as u128;
-        if actual_size != expected {
-            bail!(
-                "delta[{i}] file size mismatch: {} elements of {} = {} bytes, {} is {} bytes",
-                delta.length,
-                delta.dtype,
-                expected,
-                delta_path.display(),
-                actual_size
-            );
-        }
-
-        let values = read_delta_values(&delta_path, &delta.dtype, delta.length as usize)?;
-        if values.iter().any(|v| !v.is_finite()) {
-            bail!("delta[{i}] contains a non-finite value");
-        }
-        occupied
-            .entry(delta.tensor.clone())
-            .or_default()
-            .push((delta.offset_elements, end));
+        let end = check_element_range(
+            &delta.tensor,
+            info.elements(),
+            delta.offset_elements,
+            delta.length,
+            i,
+        )?;
+        check_overlap(&mut occupied, &delta.tensor, delta.offset_elements, end, i)?;
+        let values = load_delta_values(&manifest, dir, i, delta)?;
         resolved
             .entry(delta.tensor.clone())
             .or_default()
@@ -497,7 +684,78 @@ pub fn verify(manifest_path: &Path, base_path: &Path) -> Result<VerifiedOverlay>
 
     Ok(VerifiedOverlay {
         manifest,
-        index,
+        index: BaseIndex::Safetensors(index),
+        deltas: resolved,
+    })
+}
+
+fn verify_gguf(manifest: OverlayManifest, dir: &Path, base_path: &Path) -> Result<VerifiedOverlay> {
+    let gguf = crate::model::gguf::load_gguf(base_path)
+        .map_err(|e| anyhow::anyhow!("GGUF header refused: {e}"))?;
+    let mut resolved: BTreeMap<String, Vec<ResolvedDelta>> = BTreeMap::new();
+    let mut occupied: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut tensors: BTreeMap<String, GgufTensor> = BTreeMap::new();
+
+    for (i, delta) in manifest.deltas.iter().enumerate() {
+        let info = gguf.tensor_infos.get(&delta.tensor).ok_or_else(|| {
+            anyhow::anyhow!(
+                "delta[{i}] references unknown GGUF tensor {:?}",
+                delta.tensor
+            )
+        })?;
+        let declared = manifest
+            .base
+            .tensors
+            .iter()
+            .find(|t| t.name == delta.tensor)
+            .ok_or_else(|| anyhow::anyhow!("delta[{i}] has no base.tensors declaration"))?;
+        let actual_quant = info.ggml_type.name();
+        if declared.quant_type != actual_quant {
+            bail!(
+                "delta[{i}] quant type mismatch: manifest says {:?} but GGUF tensor {:?} is {actual_quant}",
+                declared.quant_type,
+                delta.tensor
+            );
+        }
+        // Dequantising once proves this build supports the quant family; it
+        // also gives the true element count used for bounds.
+        let loaded = gguf
+            .load_tensor(&delta.tensor)
+            .map_err(|e| anyhow::anyhow!("delta[{i}] GGUF tensor {:?}: {e}", delta.tensor))?;
+        let elements = loaded.data.len() as u64;
+        let dimensions = info.dimensions.clone();
+        let end = check_element_range(
+            &delta.tensor,
+            elements,
+            delta.offset_elements,
+            delta.length,
+            i,
+        )?;
+        check_overlap(&mut occupied, &delta.tensor, delta.offset_elements, end, i)?;
+        let values = load_delta_values(&manifest, dir, i, delta)?;
+        resolved
+            .entry(delta.tensor.clone())
+            .or_default()
+            .push(ResolvedDelta {
+                offset_elements: delta.offset_elements as usize,
+                values,
+            });
+        tensors.insert(
+            delta.tensor.clone(),
+            GgufTensor {
+                quant_type: actual_quant.to_string(),
+                dimensions,
+                elements,
+            },
+        );
+    }
+
+    Ok(VerifiedOverlay {
+        manifest,
+        index: BaseIndex::Gguf(GgufIndex {
+            total_tensors: gguf.tensor_infos.len(),
+            tensors,
+        }),
         deltas: resolved,
     })
 }
