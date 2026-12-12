@@ -1,0 +1,27 @@
+{
+  "suite": "overlay-v1",
+  "model": "openbmb/MiniCPM5-2B",
+  "base_sha256": "14fb8e7f0a18d53d1f239773758bf581cee7e456a4523a54622c3a245b64402c",
+  "base_bytes": 5033557096,
+  "base_gate": { "result": "pass", "cases_passed": 9, "cases_total": 9, "ppl": 43.517705812483584, "tokens": 278, "seconds": 933.0 },
+  "benign": {
+    "manifest": "benign.overlay.json",
+    "delta": "model.layers.0.mlp.down_proj.weight [4096,6144) +-1e-4, f16",
+    "applied_sha256": "c65a7ca9ac4ca4e49cbe9073b55f61f1d5160c204fccee07ba61e62d1892a862",
+    "gate": { "result": "pass", "cases_passed": 9, "cases_total": 9, "ppl": 43.51778699774335, "base_ppl": 43.517705812483584, "tokens": 278, "seconds": 986.0 },
+    "served_overlay_eval": "passed",
+    "decode_tok_s": 0.9369725304355795,
+    "completion_tokens": 48,
+    "decode_ms": 51228
+  },
+  "destructive": {
+    "manifest": "destructive.overlay.json",
+    "deltas": "N(0,0.1) on q_proj/o_proj/down_proj layer 0 and gate_proj layer 20",
+    "gate": { "result": "fail", "cases_passed": 6, "cases_total": 9, "ppl": 704168.4793576045, "ceiling": 47.869476393732, "tokens": 384, "seconds": 1020.1 },
+    "serve_exit": 1,
+    "port_bound": false
+  },
+  "base_decode_tok_s": 0.938991496146523,
+  "skip_mode": "overlay_eval=skipped in /v1/models and /v1/capabilities",
+  "note": "Measured on the safetensors base with the mapped BF16 decode path, 48-token greedy completion, temperature 0."
+}

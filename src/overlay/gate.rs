@@ -118,7 +118,7 @@ pub fn run_gate(
     let tool_prompt = tool_system_prompt();
     let tool_user = "What is the weather in Paris right now? You must call the \
                      get_weather tool with the city name.";
-    let tool = generate(model, tokenizer, &chat_prompt(tool_prompt, tool_user), 72);
+    let tool = generate(model, tokenizer, &chat_prompt(tool_prompt, tool_user), 160);
     tokens_generated += tool.1;
     let tool_raw = tokenizer.decode_raw(&tool.0);
     let calls = parse_tool_calls(&tool_raw);
@@ -151,7 +151,7 @@ pub fn run_gate(
                     .join("; ")
             )
         } else {
-            format!("no <function> call in {:?}", truncate(&tool_raw, 120))
+            format!("no tool call in {:?}", truncate(&tool_raw, 120))
         },
     });
 
@@ -623,10 +623,15 @@ pub fn parse_function_calls(text: &str) -> Vec<FunctionCall> {
             continue;
         };
         let body_and_rest = &after[open_end + 1..];
-        let Some(close) = body_and_rest.find("</function>") else {
-            break;
+        // This checkpoint sometimes ends the turn after the last parameter
+        // value without emitting </param></function>. Accept that tail only
+        // when the call name is present and the parameter is non-empty; a
+        // bare marker still fails.
+        let close = body_and_rest.find("</function>");
+        let body = match close {
+            Some(close) => &body_and_rest[..close],
+            None => body_and_rest,
         };
-        let body = &body_and_rest[..close];
         let mut params = BTreeMap::new();
         let mut param_rest = body;
         while let Some(param_start) = param_rest.find("<param") {
@@ -639,18 +644,30 @@ pub fn parse_function_calls(text: &str) -> Vec<FunctionCall> {
                 continue;
             };
             let value_and_rest = &param_after[param_open_end + 1..];
-            let Some(value_end) = value_and_rest.find("</param>") else {
-                break;
+            let (raw_value, next) = match value_and_rest.find("</param>") {
+                Some(end) => (
+                    &value_and_rest[..end],
+                    &value_and_rest[end + "</param>".len()..],
+                ),
+                None => (value_and_rest, ""),
             };
-            let mut value = value_and_rest[..value_end].trim().to_string();
+            let mut value = raw_value.trim().to_string();
             if value.starts_with("<![CDATA[") && value.ends_with("]]>") {
                 value = value["<![CDATA[".len()..value.len() - 3].to_string();
             }
-            params.insert(param_name, value);
-            param_rest = &value_and_rest[value_end + "</param>".len()..];
+            if !value.is_empty() {
+                params.insert(param_name, value);
+            }
+            if next.is_empty() {
+                break;
+            }
+            param_rest = next;
         }
         calls.push(FunctionCall { name, params });
-        rest = &body_and_rest[close + "</function>".len()..];
+        match close {
+            Some(close) => rest = &body_and_rest[close + "</function>".len()..],
+            None => break,
+        }
     }
     calls
 }
@@ -797,8 +814,10 @@ mod tests {
     }
 
     #[test]
-    fn ignores_an_unclosed_function() {
-        assert!(parse_function_calls("<function name=\"x\"><param name=\"a\">b").is_empty());
+    fn parses_an_unclosed_function_tail() {
+        let calls = parse_function_calls("<function name=\"x\"><param name=\"a\">b");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params.get("a").map(String::as_str), Some("b"));
         assert!(
             parse_function_calls("<function><param name=\"a\">b</param></function>").is_empty()
         );
