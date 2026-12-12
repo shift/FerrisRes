@@ -17,7 +17,7 @@
 
 use crate::inference::tool_search::parse_tool_call_blocks;
 use crate::model::tokenizer::HfTokenizer;
-use crate::training::dataset::{render_chat_prompt, ChatTemplate, Message as DatasetMessage};
+use crate::training::dataset::{ChatTemplate, Message as DatasetMessage};
 use crate::SimpleTokenizer;
 
 use axum::{
@@ -726,7 +726,7 @@ impl PromptTokenizer {
 /// `training::dataset` renderer, so tools become vocab-native `<tool>` blocks
 /// and `role: tool` messages become `<tool_result>` blocks.
 pub fn render_chat_request(req: &ChatCompletionRequest, template: ChatTemplate) -> String {
-    render_chat_request_with_persona(req, template, true)
+    render_chat_request_with_identity(req, template, true, None, None)
 }
 
 /// Render an OpenAI request, optionally adding the default FerrisRes persona.
@@ -737,6 +737,22 @@ pub fn render_chat_request_with_persona(
     req: &ChatCompletionRequest,
     template: ChatTemplate,
     use_default_persona: bool,
+) -> String {
+    render_chat_request_with_identity(req, template, use_default_persona, None, None)
+}
+
+/// Render an OpenAI request with the startup agent and principal identities.
+///
+/// `agent` becomes the first line of the first `<system>` span and `principal`
+/// the first line of every `<user>` span (agentic template only). The OpenAI
+/// adapter has no per-request principal field: a caller cannot override these,
+/// and this function does not pretend otherwise.
+pub fn render_chat_request_with_identity(
+    req: &ChatCompletionRequest,
+    template: ChatTemplate,
+    use_default_persona: bool,
+    agent: Option<&crate::training::Identity>,
+    principal: Option<&crate::training::Identity>,
 ) -> String {
     let mut messages: Vec<DatasetMessage> = req
         .messages
@@ -754,7 +770,13 @@ pub fn render_chat_request_with_persona(
         .tools
         .as_ref()
         .and_then(|tools| serde_json::to_value(tools).ok());
-    render_chat_prompt(template, &messages, tools.as_ref())
+    crate::training::dataset::render_chat_prompt_with_identity(
+        template,
+        &messages,
+        tools.as_ref(),
+        agent,
+        principal,
+    )
 }
 
 /// Convert the model's `<tool_call>` blocks into OpenAI `tool_calls`.
@@ -1392,7 +1414,8 @@ mod tests {
         assert!(prompt.contains("math_eval"), "{prompt}");
         assert!(prompt.contains("<tool_call>"), "{prompt}");
         assert!(prompt.contains("<tool_result>"), "{prompt}");
-        assert!(prompt.contains("<plan>"), "{prompt}");
+        assert!(prompt.starts_with("<system>\n"), "{prompt}");
+        assert!(!prompt.contains("<plan>"), "{prompt}");
         assert!(prompt.contains("Plan the work."), "{prompt}");
         // A generation prompt must not start the model after a terminal sentinel.
         assert!(!prompt.ends_with("<done>\n"), "{prompt}");
@@ -1430,6 +1453,43 @@ mod tests {
         assert!(
             !prompt.contains(crate::inference::persona::DEFAULT_PERSONA),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn startup_identities_reach_every_system_and_user_turn() {
+        use crate::training::Identity;
+
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[
+                {"role":"user","content":"What is 2+2?"},
+                {"role":"assistant","content":"4."},
+                {"role":"user","content":"And 3+3?"}
+            ]}"#,
+        )
+        .unwrap();
+        let agent = Identity::parse("ferrisres!service@ferrisres").unwrap();
+        let principal = Identity::parse("alice!admin+approver@ferrisres").unwrap();
+        let prompt = render_chat_request_with_identity(
+            &request,
+            ChatTemplate::Agentic,
+            true,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert!(
+            prompt.starts_with("<system>\nferrisres!service@ferrisres> "),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("<user>").count(), 2, "{prompt}");
+        assert_eq!(
+            prompt.matches("alice!approver+admin@ferrisres> ").count(),
+            2,
+            "the fixed principal speaks on every user turn: {prompt}"
+        );
+        assert!(
+            !prompt.contains("<plan>"),
+            "v2 reserves <plan> for plans: {prompt}"
         );
     }
 
