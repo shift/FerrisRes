@@ -1,0 +1,33 @@
+{
+  "note": "Hand-written examples for the semantic held-out detector. Positive rows are paraphrases that must be rejected; negative rows share only a generic word and must be kept. Text is a fragment of a rendered row, not a complete row.",
+  "rows": [
+    {
+      "id": "paraphrased-description",
+      "workflow": "web_research",
+      "expect_flag": true,
+      "reason": "jaccard",
+      "text": "<step>\nLook a question up on the web, record it, and leave a note the user can read.\n</step>\n"
+    },
+    {
+      "id": "renamed-workflow-002",
+      "workflow": "web_research",
+      "expect_flag": true,
+      "reason": "phrase",
+      "text": "<user>\nbob!approver@ferrisres> Write a workflow that researches a question on the web and writes a short report.\n</user>\n"
+    },
+    {
+      "id": "generic-testing-verb",
+      "workflow": "testing",
+      "expect_flag": false,
+      "reason": "bare ordinary word is not a workflow reference",
+      "text": "<step>\nThe engineer is testing the parser.\n</step>\n"
+    },
+    {
+      "id": "generic-research-topic",
+      "workflow": "web_research",
+      "expect_flag": false,
+      "reason": "research as a topic is not the held-out Web research workflow",
+      "text": "<step>\nResearch topics and gather information.\n</step>\n"
+    }
+  ]
+}
