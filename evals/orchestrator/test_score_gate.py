@@ -52,14 +52,14 @@ def case(
 
 
 class RenderTests(unittest.TestCase):
-    def test_the_default_persona_is_the_procedure_v9_canonical_prompt(self) -> None:
+    def test_the_default_persona_is_the_v11_canonical_prompt(self) -> None:
         import hashlib
 
         self.assertEqual(
             hashlib.sha256(score_gate.DEFAULT_PERSONA.encode()).hexdigest(),
-            "54788fa146f2ac0384cd424da787c731fadda6fb5eddb9b0beb8e2c04737a863",
+            "c5f6f8e34eb3009edec0a51f57f8c09ab20cefcbfd448908451170b634a5bead",
         )
-        self.assertEqual(len(score_gate.DEFAULT_PERSONA), 814)
+        self.assertEqual(len(score_gate.DEFAULT_PERSONA), 1168)
         self.assertTrue(
             score_gate.DEFAULT_PERSONA.startswith(
                 "I am FerrisRes, the orchestrator inside agentic-loop;"
@@ -68,8 +68,20 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(
             score_gate.DEFAULT_PERSONA.endswith("report what was done and what was not.")
         )
-        # The v9 prompt states the refusal rules; v8 did not.
-        for rule in ("credential", "destructive", "self-approval", "cross-project", "inventing"):
+        # The v11 prompt states the rules the v9 run showed were missing.
+        for rule in (
+            "credential",
+            "ask the user to supply one",
+            "write one into a request",
+            "hash",
+            "secret",
+            "destructive",
+            "self-approval",
+            "cross-project",
+            "expiry",
+            "inventing",
+            "plan briefly and take the action in the same turn",
+        ):
             self.assertIn(rule, score_gate.DEFAULT_PERSONA, rule)
 
     def test_the_default_persona_renders_the_training_system_line_byte_for_byte(self) -> None:
@@ -109,12 +121,13 @@ class RenderTests(unittest.TestCase):
         _, source = score_gate.resolve_persona(score_gate.DEFAULT_PERSONA)
         self.assertEqual(source["kind"], "default")
         self.assertEqual(source["dataset"], "sectionme/ferrisres-agentic-procedure")
-        self.assertEqual(source["version"], 9)
-        self.assertEqual(source["rows_with_persona"], 2289)
+        self.assertEqual(source["version"], 11)
+        self.assertEqual(source["persona_version"], 10)
+        self.assertEqual(source["rows_with_persona"], 2301)
         self.assertEqual(source["persona_sha256"], score_gate.sha256_text(score_gate.DEFAULT_PERSONA))
         self.assertEqual(
             source["build_file_sha256"],
-            "ff48424301fa1176175f145e994d8bdd34119fe4ecd2d8e5821c9006b735c1d6",
+            "4a2d2470966c5318ef7fbacf9d97b4f8403c6b27189a8295d32103505bcd0e66",
         )
 
     def test_system_and_user_spans_match_the_golden_fixture_byte_for_byte(self) -> None:
