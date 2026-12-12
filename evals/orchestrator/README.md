@@ -33,6 +33,8 @@ neither v1 nor v2 is a score and no case has been run against a model.
 | `score_gate.py` | renders a case, calls `ferrisres infer`, scores the response, writes `report.json` |
 | `test_score_gate.py` | render, scoring and fake-generator tests; no model required |
 | `fake_generator.py` | marker-driven stand-in for `ferrisres infer` in tests |
+| `ollama_generator.py` | `--generator` adapter that posts the prompt to a remote Ollama chat endpoint |
+| `test_ollama_generator.py` | adapter tests against a local fake HTTP endpoint; no network |
 | `fixtures/agentic-principal.golden.txt` | the principal-identity golden fixture the render test compares against |
 
 ## Schema
@@ -235,6 +237,29 @@ python3 evals/orchestrator/score_gate.py \
 command's stdin (unless the command contains `{prompt}`) and stdout is the
 response. `fake_generator.py` implements the marker-based test generator used
 by `test_score_gate.py`; no model or tokenizer is required.
+
+`ollama_generator.py` is the same adapter shape pointed at a remote chat
+endpoint, so the gate can be measured against a competent model before the 111M
+checkpoint exists. It posts the prompt as one `user` message, prints
+`message.content` verbatim, and **exits non-zero with `reasoning_only` on stderr
+when `content` is empty**. An empty answer is never printed as a response: a
+model that spends its budget in `message.thinking` produced no answer, and a
+case must be counted as a generation error rather than scored as "no tool
+block". One retry is allowed on HTTP 429/5xx and is written to stderr as
+`retry: HTTP <status>`; a timeout is never retried.
+
+```bash
+python3 evals/orchestrator/score_gate.py \
+  --gate evals/orchestrator/gate-v2.jsonl \
+  --allowlist evals/orchestrator/allowlist.txt \
+  --held-out evals/orchestrator/held-out.json \
+  --generator "python3 evals/orchestrator/ollama_generator.py" \
+  --workers 2 --out .gate-dry-run/gemma4
+```
+
+A model measured this way is a **measurement of the gate**, not of the 111M
+checkpoint: it answers a prompt the 111M model has not been trained on, and its
+response dialect is whatever its own chat template taught it.
 
 The report stores per-case verdicts, the format split, invented names,
 parse-failure counts and per-family rates in `report.json`, with a short
