@@ -90,7 +90,7 @@ BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
 # A 45 h campaign must name an exact, already-verified commit on main. The
 # operator edits DEFAULT_COMMIT in the pushed copy, or sets FERRISRES_COMMIT in
 # the session environment. The sentinel fails closed rather than guessing.
-DEFAULT_COMMIT = "19f3723b5e7d25df5666fe24370bb3d53f885c62"
+DEFAULT_COMMIT = "11db0c1d64f9282c57d67ae67d59e4a297f47e61"
 PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
 if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
         PINNED_COMMIT == "0000000000000000000000000000000000000000":
