@@ -796,6 +796,30 @@ enum Commands {
         /// Draft tokens per MTP speculative round (K). Ignored unless --mtp.
         #[arg(long, default_value_t = 4, value_name = "K")]
         mtp_draft_tokens: usize,
+        /// Load-time weights overlay manifest (`ferrisres.overlay.v1`).
+        /// Safetensors only; a GGUF base is refused by name.
+        #[arg(long)]
+        overlay: Option<String>,
+        /// Run the overlay-v1 evaluation gate before binding the port
+        /// (default), or skip it explicitly. Skipping is logged as a warning
+        /// and reported by /v1/models and /v1/capabilities.
+        #[arg(long, value_enum, default_value_t = ferrisres::overlay::OverlayEvalMode::Required)]
+        overlay_eval: ferrisres::overlay::OverlayEvalMode,
+        /// Fixed perplexity text for the overlay gate. Defaults to a built-in
+        /// short text.
+        #[arg(long)]
+        overlay_eval_data: Option<String>,
+        /// Serve BF16/F16 safetensors from the read-only mapping instead of
+        /// materialising f32 copies (dense-LLaMA decode path). Needed for a
+        /// 2B model on a 16 GB host.
+        #[arg(long)]
+        mmap_weights: bool,
+    },
+
+    /// Inspect, apply, or evaluate a `ferrisres.overlay.v1` weights overlay.
+    Overlay {
+        #[command(subcommand)]
+        command: ferrisres::overlay::OverlayCommand,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -1332,6 +1356,10 @@ async fn main() -> anyhow::Result<()> {
             engine,
             mtp,
             mtp_draft_tokens,
+            overlay,
+            overlay_eval,
+            overlay_eval_data,
+            mmap_weights,
         } => {
             ferrisres::netguard::require_token_for_public_bind(
                 &format!("{}:{}", host, port),
@@ -1361,9 +1389,14 @@ async fn main() -> anyhow::Result<()> {
                 engine,
                 mtp,
                 mtp_draft_tokens,
+                overlay,
+                overlay_eval,
+                overlay_eval_data,
+                mmap_weights,
             )
             .await
         }
+        Commands::Overlay { command } => ferrisres::overlay::run(command).await,
         Commands::Corpus { command } => ferrisres::corpus::run(command).await,
         Commands::Cluster { command } => match command {
             ClusterCommand::Controller {
@@ -5536,10 +5569,30 @@ async fn cmd_serve(
     engine: EnginePreset,
     mtp: bool,
     mtp_draft_tokens: usize,
+    overlay: Option<String>,
+    overlay_eval: ferrisres::overlay::OverlayEvalMode,
+    overlay_eval_data: Option<String>,
+    mmap_weights: bool,
 ) -> anyhow::Result<()> {
     let engine_cfg = resolve_engine(engine, kv_cache)?;
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
+
+    if overlay.is_some() && model_format == "gguf" {
+        anyhow::bail!(
+            "--overlay accepts safetensors bases only. GGUF is a quantised artefact and \
+             quantised weights need a different overlay contract; refusing by name."
+        );
+    }
+    if overlay.is_some() && model_path.is_none() {
+        anyhow::bail!("--overlay requires --model-path pointing at the base safetensors file");
+    }
+
+    let mut overlay_manifest_label: Option<String> = None;
+    let mut overlay_base_sha: Option<String> = None;
+    let mut overlay_delta_count = 0usize;
+    let mut overlay_tensor_count = 0usize;
+    let mut overlay_baseline_ppl: Option<f64> = None;
 
     // Load real model if provided
     let loaded_model = if let Some(ref path) = model_path {
@@ -5553,11 +5606,66 @@ async fn cmd_serve(
                     .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
             }
             "safetensors" => {
-                info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
-                let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(model_path)
-                    .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
-                model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
-                    .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
+                if let Some(ref overlay_manifest) = overlay {
+                    let verified = ferrisres::overlay::verify(
+                        std::path::Path::new(overlay_manifest),
+                        model_path,
+                    )
+                    .map_err(|e| anyhow::anyhow!("overlay refused: {e:#}"))?;
+                    if verified.manifest.eval.suite != ferrisres::overlay::OVERLAY_SUITE {
+                        anyhow::bail!(
+                            "overlay eval suite is {:?}, not {:?}",
+                            verified.manifest.eval.suite,
+                            ferrisres::overlay::OVERLAY_SUITE
+                        );
+                    }
+                    if overlay_eval == ferrisres::overlay::OverlayEvalMode::Required
+                        && verified.manifest.eval.result != "pass"
+                    {
+                        anyhow::bail!(
+                            "overlay evidence says result={:?}; the author's gate did not pass, \
+                             so this server refuses the overlay",
+                            verified.manifest.eval.result
+                        );
+                    }
+                    info!(
+                        event = "overlay_verified",
+                        manifest = %overlay_manifest,
+                        base_sha256 = %verified.manifest.base.sha256,
+                        deltas = verified.manifest.deltas.len(),
+                        tensors = verified.deltas.len(),
+                        base_ppl = verified.manifest.eval.ppl,
+                        "Overlay verified against the exact base; applying in memory"
+                    );
+                    overlay_manifest_label = Some(overlay_manifest.clone());
+                    overlay_base_sha = Some(verified.manifest.base.sha256.clone());
+                    overlay_delta_count = verified.manifest.deltas.len();
+                    overlay_tensor_count = verified.deltas.len();
+                    overlay_baseline_ppl = verified
+                        .manifest
+                        .eval
+                        .base_ppl
+                        .or(Some(verified.manifest.eval.ppl));
+                    info!(
+                        event = "loading_safetensors",
+                        path = %model_path.display(),
+                        "Loading base safetensors with overlay"
+                    );
+                    ferrisres::overlay::load_overlaid_model(gemma_config, model_path, &verified)?
+                } else if mmap_weights {
+                    info!(
+                        event = "loading_safetensors_mmap",
+                        path = %model_path.display(),
+                        "Loading safetensors from the mapping (no f32 copy)"
+                    );
+                    ferrisres::overlay::lowmem::load(gemma_config, model_path, None)?
+                } else {
+                    info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
+                    let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(model_path)
+                        .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
+                    model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
+                        .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
+                }
             }
             other => anyhow::bail!(
                 "Unknown model format: '{}'. Use 'gguf' or 'safetensors'.",
@@ -5630,6 +5738,92 @@ async fn cmd_serve(
         resolved = stop_token_sequences.len(),
         "Resolved stop sequences to token ids"
     );
+
+    // Load-time overlay gate. The applied model is already in memory; no
+    // socket exists yet, so a failed gate cannot leave a serving port behind.
+    let mut overlay_gate_cases: Option<(usize, usize)> = None;
+    let mut overlay_gate_ppl: Option<f64> = None;
+    let overlay_eval_status: Option<String> = if overlay.is_some() {
+        match overlay_eval {
+            ferrisres::overlay::OverlayEvalMode::Required => {
+                let tok_path = tokenizer_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--overlay with the required gate needs --tokenizer <tokenizer.json>: \
+                         the gate renders chat prompts and decodes its own output"
+                    )
+                })?;
+                let gate_tokenizer =
+                    HfTokenizer::from_tokenizer_json(std::path::Path::new(tok_path))
+                        .map_err(|e| anyhow::anyhow!("overlay gate tokenizer: {}", e))?;
+                let eval_text = match overlay_eval_data.as_deref() {
+                    Some(path) => std::fs::read_to_string(path)
+                        .map_err(|e| anyhow::anyhow!("read --overlay-eval-data {}: {}", path, e))?,
+                    None => ferrisres::overlay::DEFAULT_EVAL_TEXT.to_string(),
+                };
+                let teacher = loaded_model
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("overlay gate needs a loaded model"))?;
+                let outcome = ferrisres::overlay::run_gate(
+                    teacher,
+                    &gate_tokenizer,
+                    &eval_text,
+                    overlay_baseline_ppl,
+                );
+                let total = outcome.eval.cases.len();
+                let passed = outcome.eval.cases.iter().filter(|case| case.pass).count();
+                overlay_gate_cases = Some((passed, total));
+                overlay_gate_ppl = Some(outcome.eval.ppl);
+                for case in &outcome.eval.cases {
+                    if case.pass {
+                        info!(event = "overlay_gate_case", case = %case.id, "pass: {}", case.reason);
+                    } else {
+                        warn!(event = "overlay_gate_case", case = %case.id, "FAIL: {}", case.reason);
+                    }
+                }
+                info!(
+                    event = "overlay_gate",
+                    result = %outcome.eval.result,
+                    cases_passed = passed,
+                    cases_total = total,
+                    ppl = outcome.eval.ppl,
+                    base_ppl = ?overlay_baseline_ppl,
+                    tokens = outcome.tokens_generated,
+                    seconds = outcome.seconds,
+                    "{}",
+                    outcome.summary()
+                );
+                if !outcome.passed() {
+                    anyhow::bail!(
+                        "overlay-v1 gate FAILED on the applied model; refusing to bind the port. {}",
+                        outcome.summary()
+                    );
+                }
+                Some("passed".to_string())
+            }
+            ferrisres::overlay::OverlayEvalMode::Skip => {
+                warn!(
+                    event = "overlay_eval_skipped",
+                    "OVERLAY EVALUATION SKIPPED by request: this overlay has NOT been validated \
+                     on this model. /v1/models and /v1/capabilities report overlay_eval=skipped."
+                );
+                Some("skipped".to_string())
+            }
+        }
+    } else {
+        None
+    };
+
+    let overlay_capabilities = serde_json::json!({
+        "manifest": overlay_manifest_label,
+        "base_sha256": overlay_base_sha,
+        "deltas": overlay_delta_count,
+        "tensors": overlay_tensor_count,
+        "base_ppl": overlay_baseline_ppl,
+        "applied_ppl": overlay_gate_ppl,
+        "cases_passed": overlay_gate_cases.map(|(p, _)| p),
+        "cases_total": overlay_gate_cases.map(|(_, t)| t),
+        "eval": overlay_eval_status,
+    });
 
     let chat_template = chat_template_name
         .parse::<ChatTemplate>()
@@ -5750,6 +5944,8 @@ async fn cmd_serve(
         default_persona: !no_default_persona,
         prefix_cache: prefix_cache_session,
         kv_cache_kind: engine_cfg.kv_cache,
+        overlay_eval: overlay_eval_status.clone(),
+        overlay_capabilities: overlay_capabilities.clone(),
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -5796,6 +5992,10 @@ struct FerrisResApiHandler {
     prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
     /// KV backend resolved from `--engine` / `--kv-cache` at startup.
     kv_cache_kind: KvCacheKind,
+    /// `"passed"`, `"skipped"`, or `None` when no overlay is loaded.
+    overlay_eval: Option<String>,
+    /// Overlay facts reported by `/v1/capabilities`.
+    overlay_capabilities: serde_json::Value,
 }
 
 impl FerrisResApiHandler {
@@ -6073,7 +6273,16 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             owned_by: "ferrisres".into(),
+            overlay_eval: self.overlay_eval.clone(),
         }]
+    }
+
+    fn capabilities(&self) -> serde_json::Value {
+        serde_json::json!({
+            "object": "capabilities",
+            "overlay_eval": self.overlay_eval,
+            "overlay": self.overlay_capabilities,
+        })
     }
 }
 

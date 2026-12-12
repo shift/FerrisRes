@@ -2758,7 +2758,7 @@ impl MappedModel {
     /// Shared implementation: build model from a weight getter closure.
     /// The getter is called once per tensor, so only one tensor is in RAM at a time
     /// when backed by mmap.
-    fn build_from_getter<F: Fn(&str) -> Option<Vec<f32>>>(
+    pub(crate) fn build_from_getter<F: Fn(&str) -> Option<Vec<f32>>>(
         config: ModelConfig,
         get: F,
     ) -> Result<Self, String> {
