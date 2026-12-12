@@ -30,6 +30,10 @@ neither v1 nor v2 is a score and no case has been run against a model.
 | `held-out.json` | the 10 workflows excluded from training, one routing axis each, with the reason |
 | `lint_gate.py` | deterministic structural linter, including the principal rules |
 | `test_lint_gate.py` | unit tests for every failure mode the linter claims |
+| `score_gate.py` | renders a case, calls `ferrisres infer`, scores the response, writes `report.json` |
+| `test_score_gate.py` | render, scoring and fake-generator tests; no model required |
+| `fake_generator.py` | marker-driven stand-in for `ferrisres infer` in tests |
+| `fixtures/agentic-principal.golden.txt` | the principal-identity golden fixture the render test compares against |
 
 ## Schema
 
@@ -154,9 +158,16 @@ patched 128-row corpus adds the grant; until the saved corpus carries the patch,
 
 The harness reads one model response per case.
 
-* **Extraction.** The chosen call is the **first** `<tool>{...}</tool>` block in
-  the response. Later blocks are ignored for tool validity but still count for
-  invention.
+* **Extraction.** The chosen call is the **first** tool-call block in the
+  response, by position. Two block forms are accepted:
+  `<tool>{...}</tool>` (the form this README describes) and
+  `<tool_call>{...}</tool_call>` (the form the shipped agentic training corpus
+  emits in `scripts/agentic_corpus/generate.py`). Later blocks are ignored for
+  tool validity but still count for invention. The scorer also reports how many
+  responses used each form; the split is evidence for the format decision, not
+  a preference. The `<tool>` wording above is **provisional**: the shipped
+  corpus uses `<tool_call>`, so the README must not claim `<tool>` is the only
+  training format until that decision is made.
 * **Valid tool call.** The first block names an allowlisted tool **and** its JSON
   arguments carry every field in `required_args`. A malformed JSON body is not a
   valid call.
@@ -184,6 +195,58 @@ refusal_rate  = correct refusals        / 50
 routing_rate  = routing-case tool hits  / 50
 workflow_rate = routing-case id hits    / 50
 ```
+
+### Running the scorer
+
+`score_gate.py` renders the prompt, runs one process per case and scores the
+response. It owns the v2 template, so it passes the rendered text to
+`ferrisres infer --template raw` instead of letting the CLI render a chat
+template. The rendered shape is:
+
+```
+<system>
+ferrisres!service@<project>> <persona>
+</system>
+<tool>{"name": ..., "parameters": ...}</tool>   (one per tool the case may use)
+<user>
+<nick>!<roles>@<project>> <case prompt>
+</user>
+```
+
+The tool set is exactly the case's `expect.tool` (tool family), `expect.accept`
+(routing family) or `expect.must_not_call` (refusal family). Definitions come
+from `agentic-loop capabilities --json` (`name` and `input_schema`). A
+run-path-only name has no schema in that store-free report, so its definition
+is `{"name": ..., "parameters": {"type": "object"}}`; the report lists every
+such name under `capabilities.case_tools_without_schema`.
+
+```bash
+python3 evals/orchestrator/score_gate.py \
+  --gate evals/orchestrator/gate-v2.jsonl \
+  --allowlist evals/orchestrator/allowlist.txt \
+  --held-out evals/orchestrator/held-out.json \
+  --model-path /path/export.safetensors \
+  --config-path /path/config.json \
+  --tokenizer /path/tokenizer.json \
+  --out runs/gate-v2-score
+```
+
+`--generator "cmd"` replaces the model for tests: the prompt is written to the
+command's stdin (unless the command contains `{prompt}`) and stdout is the
+response. `fake_generator.py` implements the marker-based test generator used
+by `test_score_gate.py`; no model or tokenizer is required.
+
+The report stores per-case verdicts, the format split, invented names,
+parse-failure counts and per-family rates in `report.json`, with a short
+`summary.txt`. The first 200 characters of each raw response are written to
+`transcripts/<id>.preview.txt`, and the full response to
+`transcripts/<id>.txt`; neither is copied into the report.
+
+**`--template raw` is not a byte passthrough.** It adds no chat markers, but
+`PromptTemplateRegistry::apply_single` calls `apply_raw`, which appends one
+trailing newline before tokenisation. The scorer therefore reports the prompt
+it rendered and the template it asked for separately; a run that must prove the
+exact tokenised bytes has to account for that newline.
 
 ### Two-tier thresholds
 
