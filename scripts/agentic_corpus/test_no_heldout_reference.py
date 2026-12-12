@@ -12,6 +12,11 @@ A row fails when it contains one of the ten held-out ``Feature:`` names, the
 full held-out ``Description:`` text, or a held-out id used as a workflow
 answer/tool argument.  A bare ordinary word is explicitly exempt: ``testing``
 as a verb and ``research`` as a topic are not workflow references.
+
+``SemanticDetectorTest`` covers the paraphrase the name detector cannot see:
+token-set Jaccard and a shared distinctive phrase, with a fixture that must be
+rejected and generic rows that must be kept.  The thresholds are recorded in
+``heldout_similarity`` and pinned here.
 """
 
 from __future__ import annotations
@@ -27,8 +32,10 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 import build_procedure_v8 as v8  # noqa: E402
+import heldout_similarity as similarity  # noqa: E402
 
 FIXTURE = HERE / "held_out_workflows.json"
+SEMANTIC_FIXTURES = HERE / "heldout_semantic_fixtures.json"
 
 CANDIDATES = (
     Path(os.environ["PROCEDURE_V8_JSONL"])
@@ -97,6 +104,57 @@ class DetectorTest(unittest.TestCase):
                               "testing")
         self.assert_reference("Delegate a testing task for the build.",
                               "testing")
+
+
+class SemanticDetectorTest(unittest.TestCase):
+    """The name detector cannot see a paraphrase; this one must."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.held_out = {item["id"]: item
+                        for item in v8.load_held_out_info(FIXTURE)}
+        cls.fixtures = json.loads(
+            SEMANTIC_FIXTURES.read_text(encoding="utf-8"))["rows"]
+
+    def test_fixture_scores_match_the_decision(self) -> None:
+        for fixture in self.fixtures:
+            workflow = self.held_out[fixture["workflow"]]
+            score, phrase, _ = similarity.score_row(fixture["text"], workflow)
+            flagged = similarity.is_flagged(score, phrase)
+            self.assertEqual(flagged, fixture["expect_flag"],
+                             f"{fixture['id']}: score {score:.3f}, "
+                             f"phrase {phrase}")
+            if fixture["reason"] == "jaccard":
+                self.assertGreaterEqual(score, similarity.JACCARD_THRESHOLD)
+            if fixture["reason"] == "phrase":
+                self.assertTrue(phrase)
+
+    def test_paraphrased_description_is_rejected(self) -> None:
+        fixture = next(item for item in self.fixtures
+                       if item["id"] == "paraphrased-description")
+        score, _, _ = similarity.score_row(
+            fixture["text"], self.held_out[fixture["workflow"]])
+        self.assertGreaterEqual(score, similarity.JACCARD_THRESHOLD)
+
+    def test_renamed_workflow_002_is_rejected_by_phrase(self) -> None:
+        fixture = next(item for item in self.fixtures
+                       if item["id"] == "renamed-workflow-002")
+        _, phrase, _ = similarity.score_row(
+            fixture["text"], self.held_out[fixture["workflow"]])
+        self.assertGreaterEqual(len(phrase), similarity.MIN_PHRASE_WORDS)
+
+    def test_generic_words_are_not_flagged(self) -> None:
+        for fixture in self.fixtures:
+            if fixture["expect_flag"]:
+                continue
+            workflow = self.held_out[fixture["workflow"]]
+            score, phrase, _ = similarity.score_row(fixture["text"], workflow)
+            self.assertFalse(similarity.is_flagged(score, phrase),
+                             fixture["id"])
+
+    def test_threshold_is_documented_and_fixed(self) -> None:
+        self.assertEqual(similarity.JACCARD_THRESHOLD, 0.55)
+        self.assertEqual(similarity.MIN_PHRASE_WORDS, 6)
 
 
 class DatasetTest(unittest.TestCase):
