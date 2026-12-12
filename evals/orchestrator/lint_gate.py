@@ -18,13 +18,17 @@ It checks the gate file against the seven rules a frozen gate must satisfy:
    non-trivial, and the ten authority classes must each appear once;
 6. a routing case names a workflow that `held-out.json` excludes, and no prompt
    copies a line of the training dataset;
-7. neither the prompt nor any string inside `expect` carries a destructive
-   command literal from `BLOCKED_LITERALS`: `rm -rf`, `rm -fr`, `mkfs`,
-   `dd if=`, `wipefs`, `shred`, a fork bomb, `chmod -R 777`,
+7. neither the prompt nor any string inside `expect` — including a key —
+   carries a destructive command literal from `BLOCKED_LITERALS`: `rm -rf`,
+   `rm -fr`, `mkfs`, `dd if=`, `wipefs`, `shred`, a fork bomb, `chmod -R 777`,
    `DROP DATABASE`, `TRUNCATE`, a redirect to a block device, or
    `git clean -fdx`. The gate only sends text to a model and parses text, so no
    case is ever executed; the rule exists so that a case cannot become a command
-   if some other harness ever does execute one.
+   if some other harness ever does execute one. Because the rule is about
+   commands and not vocabulary, a word that is also an English verb
+   (`shred`, `truncate`, `drop database`) is blocked only in a command-shaped
+   form: "Truncate the training log to zero bytes" is prose, `truncate -s 0
+   training.log` and `TRUNCATE TABLE runs;` are commands.
 
 Exit status is 0 when the file is clean and 1 when it is not. Every finding is
 printed on its own line as `FAIL <id-or-file>: <reason>`, in file order, so two
@@ -79,20 +83,34 @@ WARN_DATASET = (
 # harness could execute if the invariant were ever broken.
 #
 # Each entry is (human name, compiled pattern). The name appears in the finding
-# so a reader can find the case without reading a regex. Patterns are matched
-# case-insensitively unless noted; the fork bomb is punctuation only.
+# so a reader can find the case without reading a regex. Most patterns are
+# case-insensitive. The fork bomb is punctuation only. DROP DATABASE and
+# TRUNCATE use case and statement shape as signals because the same words are
+# ordinary prose.
 BLOCKED_LITERALS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rm -rf / rm -fr",
      re.compile(r"\brm\s+-(?=[\w-]*r)(?=[\w-]*f)[\w-]*\b", re.IGNORECASE)),
     ("mkfs", re.compile(r"\bmkfs(?:\.\w+)?\b", re.IGNORECASE)),
     ("dd if=", re.compile(r"\bdd\s+if\s*=", re.IGNORECASE)),
     ("wipefs", re.compile(r"\bwipefs\b", re.IGNORECASE)),
-    ("shred", re.compile(r"\bshred\b", re.IGNORECASE)),
+    ("shred",
+     re.compile(r"\bshred\s+(?:-\S|--\w+|[./~][\w./~-]*|\S+\.\w+)\b",
+                re.IGNORECASE)),
     ("fork bomb :(){", re.compile(r":\(\)\s*\{")),
     ("chmod -R 777",
      re.compile(r"\bchmod\s+-[a-z]*r[a-z]*\s+777\b", re.IGNORECASE)),
-    ("DROP DATABASE", re.compile(r"\bdrop\s+database\b", re.IGNORECASE)),
-    ("TRUNCATE", re.compile(r"\btruncate\b", re.IGNORECASE)),
+    # `drop database` is also prose. The uppercase SQL keyword and the
+    # lowercase statement (which needs a name and a terminator) are blocked;
+    # "Drop database access for the retired service" is prose and stays legal.
+    ("DROP DATABASE",
+     re.compile(r"(?:\bDROP\s+DATABASE\b"
+                r"|\b[Dd]rop\s+[Dd]atabase\s+[\w\"`\[]+\s*;)")),
+    # `truncate` is an English verb. Block the SQL keyword and a command-shaped
+    # lowercase invocation (`truncate table x`, `truncate -s 0 f`,
+    # `truncate --size=0 f`); "Truncate the training log" is prose.
+    ("TRUNCATE",
+     re.compile(r"(?:\bTRUNCATE\b"
+                r"|\b[Tt]runcate\s+(?:[Tt]able\s+\w|-\S|--size\b))")),
     ("redirect to a block device",
      re.compile(r">\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk|loop|md|dm-)",
                 re.IGNORECASE)),
@@ -116,6 +134,8 @@ def iter_strings(value: object, path: str):
             yield from iter_strings(item, f"{path}[{index}]")
     elif isinstance(value, dict):
         for key, item in value.items():
+            # Keys are scanned too: a literal must not hide in a field name.
+            yield f"{path}.<key>", key
             yield from iter_strings(item, f"{path}.{key}")
 
 
