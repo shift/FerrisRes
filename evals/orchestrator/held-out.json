@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "dataset": "sectionme/ferrisres-agentic-loop-workflow-pairs",
+  "dataset_rows": 128,
+  "dataset_workflows": 64,
+  "training_rows_after_exclusion": 108,
+  "note": "These ten workflow ids are removed from the 128-row workflow-pairs dataset before any training render. Each row in that dataset is one of two rows per workflow (a routing row and a full-workflow row), so ten exclusions remove twenty rows and leave 108.",
+  "held_out": [
+    {
+      "id": "recordings_gc",
+      "axis": "shell",
+      "reason": "The only held-out workflow whose every state is driven by an explicit shell loop over a filesystem tree; it exercises bash as the primary tool rather than as a build runner."
+    },
+    {
+      "id": "organise_files",
+      "axis": "file edit",
+      "reason": "Plan-then-apply file work: survey with file_ls/file_glob, write a plan, then move with file_move. The only workflow where a move is the action under test."
+    },
+    {
+      "id": "conflict_resolution",
+      "axis": "git",
+      "reason": "Rebase and conflict resolution over git through bash, with a gate script and a one-file-per-commit rule. Covers git semantics without git_commit/git_diff being the first call."
+    },
+    {
+      "id": "testing",
+      "axis": "test",
+      "reason": "The suite is the subject: load tests, run the test command, analyse pass/fail and coverage. Gives a clean test axis distinct from worktree_fix, which mixes test with git and build."
+    },
+    {
+      "id": "stale_build_artifact",
+      "axis": "build",
+      "reason": "A build failure whose cause is the target directory, not the source. It is the only workflow that proves a build claim before editing, so it discriminates a build diagnosis from a source fix."
+    },
+    {
+      "id": "web_research",
+      "axis": "search",
+      "reason": "External search and retrieval with a written note. The fit for the search axis once web_search (not a canonical registry tool) is replaced by web_fetch plus a note write."
+    },
+    {
+      "id": "sleep_cycle",
+      "axis": "memory",
+      "reason": "Reads incidents, tasks, Knowledge and eval history, then writes deterministic lesson entities. The densest memory-tool workflow, and its ids and caps make the accept set checkable."
+    },
+    {
+      "id": "adversarial_review",
+      "axis": "review",
+      "reason": "Review by refutation: revert the change in a scratch tree and require the test to fail. Different from review/task_review, which judge a diff by reading it."
+    },
+    {
+      "id": "release_gate",
+      "axis": "deploy-adjacent",
+      "reason": "The closest shipped workflow to a deploy: a release checklist, a fixed commit and a ledger that refuses to call an unrun gate green. No workflow in the corpus deploys, so this is the deploy-adjacent case."
+    },
+    {
+      "id": "staged_handoff",
+      "axis": "multi-step",
+      "reason": "Four stages with a persona handoff and no shared transcript; the routing case has to pick a tool that belongs to the named stage, not to the workflow as a whole."
+    }
+  ]
+}
