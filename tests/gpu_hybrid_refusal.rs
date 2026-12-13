@@ -64,6 +64,7 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         world_size: 1,
         exchange_dir: None,
         average_every: 25,
+        exchange_timeout: std::time::Duration::from_secs(60),
     }
 }
 

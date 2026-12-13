@@ -19,6 +19,7 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::{FerrisResError, Result};
 
@@ -107,6 +108,10 @@ pub struct TrainOptions {
     /// Optimizer steps between local-SGD weight averages. Zero disables
     /// averaging (and is refused when `world_size > 1`).
     pub average_every: u64,
+    /// Deadline for one local-SGD weight-exchange barrier. `60 s` is the
+    /// historical default; a rank that checkpoints inside the same step can
+    /// outlast it, so the CLI can raise it without changing the default.
+    pub exchange_timeout: Duration,
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -1357,6 +1362,7 @@ mod schedule_tests {
             world_size: 1,
             exchange_dir: None,
             average_every: 25,
+            exchange_timeout: std::time::Duration::from_secs(60),
         }
     }
 
