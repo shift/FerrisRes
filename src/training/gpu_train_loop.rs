@@ -716,6 +716,9 @@ fn sharded_windows(
 /// Resolve the exchange directory and refuse to start when one round cannot
 /// fit. A default `/dev/shm` directory that is too small falls back to the
 /// system temp directory, which is normally disk-backed.
+///
+/// The barrier deadline is [`TrainOptions::exchange_timeout`], set by
+/// `--exchange-timeout`: the historical 60 s when the flag is absent.
 fn build_exchange(options: &TrainOptions) -> Result<WeightExchange> {
     let world_size = options.world_size;
     let weights_bytes = options.config.param_count() * std::mem::size_of::<f32>();
@@ -769,7 +772,8 @@ fn build_exchange(options: &TrainOptions) -> Result<WeightExchange> {
             }));
         }
     }
-    WeightExchange::with_default_timeout(dir, world_size, options.rank).map_err(multi_gpu_error)
+    WeightExchange::new(dir, world_size, options.rank, options.exchange_timeout)
+        .map_err(multi_gpu_error)
 }
 
 fn multi_gpu_error(error: MultiGpuError) -> FerrisResError {
@@ -802,10 +806,75 @@ fn install_sigterm_handler() -> &'static AtomicBool {
 
 #[cfg(test)]
 mod tests {
-    use super::{sharded_windows, should_refresh};
+    use super::{build_exchange, sharded_windows, should_refresh};
+    use crate::model::linear_attention::AttentionPattern;
     use crate::multi_gpu::ShardPlan;
+    use crate::training::f32_trainer::F32Config;
     use crate::training::sampler::WindowSampler;
+    use crate::training::ternary::Precision;
+    use crate::training::train_loop::TrainOptions;
     use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    fn exchange_options(dir: &std::path::Path, exchange_timeout: Duration) -> TrainOptions {
+        TrainOptions {
+            config: F32Config {
+                hidden: 8,
+                num_layers: 1,
+                num_heads: 2,
+                num_kv_heads: 1,
+                head_dim: 4,
+                intermediate: 16,
+                vocab: 16,
+                max_seq: 8,
+                rope_theta: 10_000.0,
+                eps: 1e-6,
+                visits: 1,
+                experts: 1,
+                tie_embeddings: false,
+                attention: AttentionPattern::Full,
+            },
+            seq_len: 8,
+            batch_size: 1,
+            epochs: 0,
+            tokens: Some(8),
+            val_data: None,
+            val_every: 0,
+            learning_rate: 1e-3,
+            seed: 1,
+            checkpoint_every: 0,
+            output: dir.join("unused.bin"),
+            resume: None,
+            log_every: 0,
+            precision: Precision::F32,
+            ternary_group_size: 64,
+            ternary_refresh_every: 10,
+            ternary_quantise_device: true,
+            rirope_block_size: None,
+            rirope_anchor_stride: None,
+            mtp_loss_weight: None,
+            rank: 0,
+            world_size: 2,
+            exchange_dir: Some(dir.to_path_buf()),
+            average_every: 100,
+            exchange_timeout,
+        }
+    }
+
+    #[test]
+    fn exchange_barrier_uses_the_configured_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrisres-exchange-timeout-{}", std::process::id()));
+        let exchange = build_exchange(&exchange_options(&dir, Duration::from_secs(300)))
+            .expect("construct the exchange");
+        assert_eq!(
+            exchange.timeout(),
+            Duration::from_secs(300),
+            "the CLI's --exchange-timeout must reach WeightExchange"
+        );
+        assert_eq!(exchange.dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refresh_every_one_is_every_step() {

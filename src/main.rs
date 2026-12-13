@@ -283,6 +283,13 @@ enum Commands {
         /// Local optimizer steps between local-SGD weight averages.
         #[arg(long, default_value_t = 25)]
         average_every: u64,
+        /// Deadline in seconds for one local-SGD weight-exchange barrier.
+        /// The 60 s default is unchanged; raise it when a rank's checkpoint
+        /// write can outlast one minute (a campaign checkpoint at step 100
+        /// timed out at 60 s and was killed). The 10 s floor stops a typo
+        /// from disabling the deadline.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..))]
+        exchange_timeout: u64,
     },
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
@@ -1069,6 +1076,7 @@ async fn main() -> anyhow::Result<()> {
             world_size,
             exchange_dir,
             average_every,
+            exchange_timeout,
         } => {
             cmd_train(
                 hidden_dim,
@@ -1117,6 +1125,7 @@ async fn main() -> anyhow::Result<()> {
                 world_size,
                 exchange_dir,
                 average_every,
+                exchange_timeout,
             )
             .await
         }
@@ -1772,6 +1781,7 @@ async fn cmd_train(
     world_size: u32,
     exchange_dir: Option<String>,
     average_every: u64,
+    exchange_timeout: u64,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
     use ferrisres::training::ternary::{Precision, TernaryConfig};
@@ -2120,6 +2130,7 @@ async fn cmd_train(
         world_size: world_size as usize,
         exchange_dir: exchange_dir.map(std::path::PathBuf::from),
         average_every,
+        exchange_timeout: std::time::Duration::from_secs(exchange_timeout),
     };
 
     let report = match device.as_str() {
@@ -8363,6 +8374,44 @@ mod cli_tests {
     #[test]
     fn rejects_unknown_kv_cache() {
         assert!(Cli::try_parse_from(infer_args(&["--kv-cache", "magic"])).is_err());
+    }
+
+    fn train_exchange_timeout(extra: &[&str]) -> Result<u64, clap::Error> {
+        let mut args = vec!["ferrisres".to_string(), "train".to_string()];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        match Cli::try_parse_from(&args)?.command {
+            Commands::Train {
+                exchange_timeout, ..
+            } => Ok(exchange_timeout),
+            _ => panic!("expected train"),
+        }
+    }
+
+    #[test]
+    fn exchange_timeout_defaults_to_the_unchanged_sixty_seconds() {
+        let secs = train_exchange_timeout(&[]).expect("train parses without the flag");
+        assert_eq!(secs, 60);
+        assert_eq!(
+            std::time::Duration::from_secs(secs),
+            ferrisres::multi_gpu::DEFAULT_EXCHANGE_TIMEOUT,
+            "the CLI default must stay the historical barrier deadline"
+        );
+    }
+
+    #[test]
+    fn exchange_timeout_parses_seconds() {
+        let secs = train_exchange_timeout(&["--exchange-timeout", "300"]).expect("parse 300");
+        assert_eq!(secs, 300);
+    }
+
+    #[test]
+    fn exchange_timeout_below_ten_seconds_is_refused() {
+        let error = train_exchange_timeout(&["--exchange-timeout", "9"])
+            .expect_err("a deadline below the floor must not parse");
+        assert!(
+            error.to_string().contains("exchange-timeout"),
+            "the refusal must name the flag: {error}"
+        );
     }
 
     #[test]
