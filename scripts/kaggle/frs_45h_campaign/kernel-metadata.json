@@ -1,5 +1,5 @@
 {
-  "id": "sectionme/ferrisres-frs-s-pretrain-45h",
+  "id": "sectionme/ferrisres-frs-s-45h-full-attention-campaign",
   "title": "FerrisRes frs-s 45h full-attention campaign",
   "code_file": "train_frs_s_pretrain.py",
   "language": "python",
