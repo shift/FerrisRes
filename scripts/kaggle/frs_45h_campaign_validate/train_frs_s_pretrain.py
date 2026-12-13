@@ -25,8 +25,9 @@ every campaign mechanism before the 45 h quota is spent:
     refuses, so this run starts fresh (`resumed_from` 0) and proves the guard;
   - validation every 10 steps on **one** window, so several val points land
     inside the session instead of one per 100 steps on 32 windows;
-  - a checkpoint and an upload every 5 steps / 10 min, so more than one
-    `checkpoint_upload` is exercised before the session ends;
+  - a checkpoint every 33 steps and an upload every 10 min, so more than one
+    `checkpoint_upload` is exercised before the session ends and a checkpoint
+    never shares a step with the 5-step weight exchange;
   - two-T4 local SGD averaged every 5 steps, so the exchange path is visible
     rather than amortised away as it is at the campaign's 100;
   - the same resume that refuses a checkpoint lacking MTP/RiRoPE and fails if a
@@ -59,7 +60,7 @@ What it does, in order:
      val windows include both sources; the general val tokens are carved from
      the end of the general stream.
   7. Trains a 111M f32 GPU run with MTP + RiRoPE and `--chat-template agentic`,
-     validating every 10 steps, checkpointing every 5 steps, and stopping
+     validating every 10 steps, checkpointing every 33 steps, and stopping
      cleanly at the session budget.
   8. Uploads the checkpoint to a private Kaggle dataset every
      `UPLOAD_EVERY_SEC` and once at the end, when `KAGGLE_USERNAME` /
@@ -157,7 +158,12 @@ GENERATE_BYTES = int(os.environ.get("GENERATE_BYTES", "16000000"))
 VAL_TOKENS = int(os.environ.get("VAL_TOKENS", "2000000"))
 MTP_WEIGHT = os.environ.get("MTP_WEIGHT", "0.5")
 RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
-CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "5"))
+CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "33"))
+# A checkpoint must not share a step with a weight exchange. At 5 against
+# AVERAGE_EVERY=5 every exchange was also a checkpoint, the arrangement that
+# failed at step 100 in the campaign; 33 against 5 first collides at
+# lcm(33, 5) = 165, past this ~80-step validation session. Two checkpoints
+# (steps 33 and 66) still land inside the session.
 # Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
 # At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 100 halves it.
 # Validation copy: a 40-minute training window at ~27 s/step yields ~80 steps,
@@ -210,6 +216,10 @@ LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
 # Validation copy: 5, so a short run crosses several averages and records a
 # non-zero exchange_ms; at the campaign's 100 the first average never happens.
 AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "5"))
+# The local-SGD barrier deadline. 60 s (the trainer's default) is too short for
+# a rank that is also writing a checkpoint, so the campaign and this validation
+# allow five minutes; the trainer's default stays 60 s for every other caller.
+EXCHANGE_TIMEOUT_SEC = int(os.environ.get("EXCHANGE_TIMEOUT_SEC", "300"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -225,6 +235,8 @@ STATE = {
         "upload_every_sec": UPLOAD_EVERY_SEC,
         "local_sgd_world": LOCAL_SGD_WORLD,
         "average_every": AVERAGE_EVERY,
+        "exchange_timeout_sec": EXCHANGE_TIMEOUT_SEC,
+        "checkpoint_every": CHECKPOINT_EVERY,
         "fixed_batch_size": FIXED_BATCH_SIZE,
         "min_resume_step": MIN_RESUME_STEP,
         "agentic_fraction": AGENTIC_FRACTION,
@@ -955,6 +967,8 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
         "--tokens", str(token_target),
         "--seed", "42",
         "--checkpoint-every", str(checkpoint_every),
+        # Keep the barrier longer than a checkpoint write; see EXCHANGE_TIMEOUT_SEC.
+        "--exchange-timeout", str(EXCHANGE_TIMEOUT_SEC),
         "--output", str(output),
         "--log-every", str(log_every),
         "--device", "gpu",
