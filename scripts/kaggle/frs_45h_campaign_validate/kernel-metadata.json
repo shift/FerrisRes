@@ -1,5 +1,5 @@
 {
-  "id": "sectionme/ferrisres-frs-s-pretrain-pile60k",
+  "id": "sectionme/ferrisres-frs-s-pretrain-pile60k-validation",
   "title": "FerrisRes frs s pretrain pile60k validation",
   "code_file": "train_frs_s_pretrain.py",
   "language": "python",
