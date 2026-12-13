@@ -134,13 +134,59 @@ if ATTENTION not in ("full", "block_local"):
 RUN_TAG = "fullattn" if ATTENTION == "full" else "blocklocal"
 SUMMARY = WORK / f"frs-s-pretrain-{RUN_TAG}-summary.json"
 CKPT = WORK / f"frs-s-pretrain-{RUN_TAG}.ckpt"
-# Same checkpoint dataset as the campaign and the smoke. The validation must
-# exercise the exact slug the campaign will version, and reusing it keeps the
-# private dataset inventory to one entry per attention mode.
-CKPT_DATASET_SLUG = os.environ.get(
-    "KAGGLE_CKPT_DATASET",
-    "sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt",
+# One checkpoint dataset per kernel: the validation kernel owns this slug. A
+# smoke must never publish to a dataset a campaign resumes from, because
+# `--delete-old-versions` deletes the version that resume needs. Keeping the
+# validation's step-15 artefacts separate also stops them from becoming the
+# campaign's newest version.
+KERNEL_NAME = "validation"
+CKPT_DATASET_DEFAULT = (
+    "sectionme/ferrisres-frs-s-pretrain-fullattn-validation-ckpt"
 )
+# Datasets owned by the other kernels. A copied KAGGLE_CKPT_DATASET is refused
+# instead of trusted: the environment is how the loss happened.
+FOREIGN_CKPT_SLUGS = (
+    "sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt",
+    "sectionme/ferrisres-frs-s-pretrain-blocklocal-ckpt",
+)
+FOREIGN_CKPT_SUFFIXES = ("-smoke-ckpt",)
+
+
+def resolve_ckpt_dataset(environ, kernel_name, default, foreign_slugs,
+                         foreign_suffixes):
+    """Return this kernel's checkpoint dataset slug, or refuse to start.
+
+    `--delete-old-versions` keeps only the newest version of a slug, so a
+    publish to another kernel's dataset destroys the progress it resumes from.
+    The default alone cannot prevent that when an env var is copied, so the
+    kernel refuses the startup instead.
+    """
+    slug = environ.get("KAGGLE_CKPT_DATASET", default).strip()
+    if slug in foreign_slugs or slug.endswith(foreign_suffixes):
+        print(
+            f"refusing to start: KAGGLE_CKPT_DATASET={slug!r} is another "
+            f"kernel's checkpoint dataset. kernel={kernel_name} owns {default} "
+            "and must publish there. A publish uses --delete-old-versions, so "
+            "writing to another kernel's slug deletes the version it resumes "
+            "from. Unset KAGGLE_CKPT_DATASET, or set it to a dataset this "
+            "kernel owns.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(2)
+    return slug
+
+
+CKPT_DATASET_SLUG = resolve_ckpt_dataset(
+    os.environ,
+    KERNEL_NAME,
+    CKPT_DATASET_DEFAULT,
+    FOREIGN_CKPT_SLUGS,
+    FOREIGN_CKPT_SUFFIXES,
+)
+# Startup assertion, not just a default: print the resolved owner before any
+# training or upload, so a copied env var is visible in the session log.
+print(f"ckpt dataset: {CKPT_DATASET_SLUG} (kernel={KERNEL_NAME})", flush=True)
 MIXED = WORK / "frs-s-mixed"
 AGENTIC = REPO / "runs" / "frs-s-agentic-32k"
 GENERAL = REPO / "runs" / "frs-s-general-32k"
@@ -1187,6 +1233,9 @@ def maybe_publish_checkpoint():
         f"frs-s pretrain step {STATE.get('checkpoint_header', {}).get('step', '?')} "
         f"resumed_from={STATE.get('resumed_from', 0)}"
     )
+    # `--delete-old-versions` is deliberate retention: this kernel owns
+    # CKPT_DATASET_SLUG, so the delete removes only this kernel's own previous
+    # version. One owner per slug is what makes that bounded behaviour safe.
     version_cmd = (
         f"kaggle datasets version -p {dataset_dir} -m \"{message}\" "
         "--dir-mode zip --delete-old-versions"
@@ -1219,8 +1268,11 @@ def maybe_publish_checkpoint():
         if r.returncode == 0:
             upload["ok"] = True
         else:
-            # First run: the dataset does not exist yet. Create it, then a
-            # later session's version command is the normal path.
+            # First run on a new slug: the dataset does not exist yet, so
+            # `version` failed. Create it; a later session takes the version
+            # path. `datasets create` never overwrites: Kaggle rejects a create
+            # for an existing slug, so this fallback cannot replace another
+            # kernel's dataset.
             log("dataset version failed; trying `datasets create` for the first upload")
             r = run([kaggle_cli, "datasets", "create", "-p", str(dataset_dir),
                      "--dir-mode", "zip"], env=ENV, timeout=1200)
