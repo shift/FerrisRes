@@ -49,7 +49,8 @@ What it does, in order:
      val windows include both sources; the general val tokens are carved from
      the end of the general stream.
   7. Trains a 111M f32 GPU run with MTP + RiRoPE and `--chat-template agentic`,
-     validating every 100 steps, checkpointing every 25 steps, and stopping
+     validating every 100 steps, checkpointing every 33 steps (so a checkpoint
+     never shares a step with the 100-step weight exchange), and stopping
      cleanly at the session budget.
   8. Uploads the checkpoint to a private Kaggle dataset every
      `UPLOAD_EVERY_SEC` and once at the end, when `KAGGLE_USERNAME` /
@@ -80,7 +81,7 @@ BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
 # A 45 h campaign must name an exact, already-verified commit on main. The
 # operator edits DEFAULT_COMMIT in the pushed copy, or sets FERRISRES_COMMIT in
 # the session environment. The sentinel fails closed rather than guessing.
-DEFAULT_COMMIT = "19f3723b5e7d25df5666fe24370bb3d53f885c62"
+DEFAULT_COMMIT = "fc8f887244091dda03cb05d7c773cefd4d6d1c34"
 PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
 if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
         PINNED_COMMIT == "0000000000000000000000000000000000000000":
@@ -144,7 +145,13 @@ GENERATE_BYTES = int(os.environ.get("GENERATE_BYTES", "16000000"))
 VAL_TOKENS = int(os.environ.get("VAL_TOKENS", "2000000"))
 MTP_WEIGHT = os.environ.get("MTP_WEIGHT", "0.5")
 RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
-CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "25"))
+CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "33"))
+# Checkpoints and weight exchanges must not share a step. At 25, step 100 was
+# both a checkpoint step and the AVERAGE_EVERY=100 exchange; rank 1 had not
+# published when the 60 s barrier expired, produced no error before it was
+# killed, and the exchange failed with "missing rank(s): [1]". 33 does not
+# divide 100, so the first step that is both is lcm(33, 100) = 3300, beyond an
+# 11 h session.
 # Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
 # At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 100 halves it.
 VAL_EVERY = int(os.environ.get("VAL_EVERY", "100"))
@@ -157,7 +164,7 @@ TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", str(11 * 3600)))
 EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "900"))
 # Periodic checkpoint upload. A crashed session can lose at most this much.
 # Two hours is the campaign default: each version upload is a multi-GB transfer,
-# so uploading at every 25-step checkpoint would spend the session on IO.
+# so uploading at every 33-step checkpoint would spend the session on IO.
 UPLOAD_EVERY_SEC = float(os.environ.get("UPLOAD_EVERY_SEC", "7200"))
 # A fixed batch size skips the throughput probe entirely. The probe is only
 # useful when the hardware or the model changed; a known-good campaign pins the
@@ -166,7 +173,9 @@ FIXED_BATCH_SIZE = int(os.environ.get("FIXED_BATCH_SIZE", "1"))
 # A checkpoint below this step is a smoke artefact, not campaign progress. The
 # smoke publishes a step-2 checkpoint to the campaign dataset; resuming it would
 # wipe the run's history, so such a candidate is skipped with a named reason.
-MIN_RESUME_STEP = int(os.environ.get("MIN_RESUME_STEP", "100"))
+# 75 (not 100) lets the step-75 checkpoint from session 1 (loss 7.43) seed
+# session 2, because session 1 stopped at step 100 after the exchange timeout.
+MIN_RESUME_STEP = int(os.environ.get("MIN_RESUME_STEP", "75"))
 # 1 = one GPU process; 2 = local SGD through `ferrisres workers`, which sets
 # the exchange directory to /dev/shm by default.
 LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
@@ -175,6 +184,10 @@ LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
 # a 45 h run; 100 amortises it. Unmeasured for convergence — revert to 25 if the
 # loss curve is unstable.
 AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "100"))
+# The local-SGD barrier deadline. 60 s (the trainer's default) is too short for
+# a rank that is also writing a multi-GB checkpoint, so the campaign allows
+# five minutes and keeps the trainer's default for every other caller.
+EXCHANGE_TIMEOUT_SEC = int(os.environ.get("EXCHANGE_TIMEOUT_SEC", "300"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -190,6 +203,8 @@ STATE = {
         "upload_every_sec": UPLOAD_EVERY_SEC,
         "local_sgd_world": LOCAL_SGD_WORLD,
         "average_every": AVERAGE_EVERY,
+        "exchange_timeout_sec": EXCHANGE_TIMEOUT_SEC,
+        "checkpoint_every": CHECKPOINT_EVERY,
         "fixed_batch_size": FIXED_BATCH_SIZE,
         "min_resume_step": MIN_RESUME_STEP,
         "agentic_fraction": AGENTIC_FRACTION,
@@ -920,6 +935,8 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
         "--tokens", str(token_target),
         "--seed", "42",
         "--checkpoint-every", str(checkpoint_every),
+        # Keep the barrier longer than a checkpoint write; see EXCHANGE_TIMEOUT_SEC.
+        "--exchange-timeout", str(EXCHANGE_TIMEOUT_SEC),
         "--output", str(output),
         "--log-every", str(log_every),
         "--device", "gpu",

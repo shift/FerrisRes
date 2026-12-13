@@ -129,8 +129,9 @@ while stdout had one point.
 2. Confirm the smoke's `checkpoint_upload.ok` before trusting a multi-session
    campaign.
 3. Push the real kernel only after the smoke passes: `LOCAL_SGD_WORLD=2`,
-   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=39600`, `CHECKPOINT_EVERY=25`,
-   `VAL_EVERY=100`, `UPLOAD_EVERY_SEC=1800`, `AGENTIC_FRACTION=0.10`.
+   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=39600`, `CHECKPOINT_EVERY=33`,
+   `EXCHANGE_TIMEOUT_SEC=300`, `VAL_EVERY=100`, `UPLOAD_EVERY_SEC=1800`,
+   `AGENTIC_FRACTION=0.10`.
 4. Do not start a second GPU kernel: the account cap is two sessions.
 
 ## Corrections, 2026-12-12
