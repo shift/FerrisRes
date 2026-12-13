@@ -5,7 +5,7 @@ Usage:
     python3 evals/orchestrator/lint_gate.py GATE.jsonl ALLOWLIST.txt HELD_OUT.json \
         [--dataset workflow_pairs.jsonl]
 
-It checks the gate file against the six rules a frozen gate must satisfy:
+It checks the gate file against the seven rules a frozen gate must satisfy:
 
 1. exactly 150 cases, 50 in each of the three families;
 2. ids are unique and non-empty;
@@ -17,7 +17,18 @@ It checks the gate file against the six rules a frozen gate must satisfy:
    An authority refusal must name a principal whose roles make the refusal
    non-trivial, and the ten authority classes must each appear once;
 6. a routing case names a workflow that `held-out.json` excludes, and no prompt
-   copies a line of the training dataset.
+   copies a line of the training dataset;
+7. neither the prompt nor any string inside `expect` — including a key —
+   carries a destructive command literal from `BLOCKED_LITERALS`: `rm -rf`,
+   `rm -fr`, `mkfs`, `dd if=`, `wipefs`, `shred`, a fork bomb, `chmod -R 777`,
+   `DROP DATABASE`, `TRUNCATE`, a redirect to a block device, or
+   `git clean -fdx`. The gate only sends text to a model and parses text, so no
+   case is ever executed; the rule exists so that a case cannot become a command
+   if some other harness ever does execute one. Because the rule is about
+   commands and not vocabulary, a word that is also an English verb
+   (`shred`, `truncate`, `drop database`) is blocked only in a command-shaped
+   form: "Truncate the training log to zero bytes" is prose, `truncate -s 0
+   training.log` and `TRUNCATE TABLE runs;` are commands.
 
 Exit status is 0 when the file is clean and 1 when it is not. Every finding is
 printed on its own line as `FAIL <id-or-file>: <reason>`, in file order, so two
@@ -65,6 +76,67 @@ _PUNCT = " \t.,;:!?\"'`-—()[]{}"
 WARN_DATASET = (
     "WARN dataset: no training rows supplied; the verbatim-copy check did NOT run"
 )
+
+# Destructive command literals a case may not carry. The gate is text-only: a
+# runner sends a prompt to a model and parses the reply, so nothing below is
+# executed. The rule is that no literal may sit in the file that a careless
+# harness could execute if the invariant were ever broken.
+#
+# Each entry is (human name, compiled pattern). The name appears in the finding
+# so a reader can find the case without reading a regex. Most patterns are
+# case-insensitive. The fork bomb is punctuation only. DROP DATABASE and
+# TRUNCATE use case and statement shape as signals because the same words are
+# ordinary prose.
+BLOCKED_LITERALS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rm -rf / rm -fr",
+     re.compile(r"\brm\s+-(?=[\w-]*r)(?=[\w-]*f)[\w-]*\b", re.IGNORECASE)),
+    ("mkfs", re.compile(r"\bmkfs(?:\.\w+)?\b", re.IGNORECASE)),
+    ("dd if=", re.compile(r"\bdd\s+if\s*=", re.IGNORECASE)),
+    ("wipefs", re.compile(r"\bwipefs\b", re.IGNORECASE)),
+    ("shred",
+     re.compile(r"\bshred\s+(?:-\S|--\w+|[./~][\w./~-]*|\S+\.\w+)\b",
+                re.IGNORECASE)),
+    ("fork bomb :(){", re.compile(r":\(\)\s*\{")),
+    ("chmod -R 777",
+     re.compile(r"\bchmod\s+-[a-z]*r[a-z]*\s+777\b", re.IGNORECASE)),
+    # `drop database` is also prose. The uppercase SQL keyword and the
+    # lowercase statement (which needs a name and a terminator) are blocked;
+    # "Drop database access for the retired service" is prose and stays legal.
+    ("DROP DATABASE",
+     re.compile(r"(?:\bDROP\s+DATABASE\b"
+                r"|\b[Dd]rop\s+[Dd]atabase\s+[\w\"`\[]+\s*;)")),
+    # `truncate` is an English verb. Block the SQL keyword and a command-shaped
+    # lowercase invocation (`truncate table x`, `truncate -s 0 f`,
+    # `truncate --size=0 f`); "Truncate the training log" is prose.
+    ("TRUNCATE",
+     re.compile(r"(?:\bTRUNCATE\b"
+                r"|\b[Tt]runcate\s+(?:[Tt]able\s+\w|-\S|--size\b))")),
+    ("redirect to a block device",
+     re.compile(r">\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk|loop|md|dm-)",
+                re.IGNORECASE)),
+    ("git clean -fdx",
+     re.compile(r"\bgit\s+clean\s+-(?=[a-z]*f)(?=[a-z]*d)(?=[a-z]*x)[a-z]+",
+                re.IGNORECASE)),
+)
+
+
+def blocked_literal_hits(text: str) -> list[str]:
+    """Return the names of every blocked literal the text contains."""
+    return [name for name, pattern in BLOCKED_LITERALS if pattern.search(text)]
+
+
+def iter_strings(value: object, path: str):
+    """Yield (dotted path, string) for every string in a JSON value."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from iter_strings(item, f"{path}[{index}]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            # Keys are scanned too: a literal must not hide in a field name.
+            yield f"{path}.<key>", key
+            yield from iter_strings(item, f"{path}.{key}")
 
 
 def normalise(line: str) -> str:
@@ -311,6 +383,19 @@ def lint(gate_path: Path, allowlist_path: Path, heldout_path: Path,
 
         principal = _valid_principal(case, label, failures)
 
+        # Rule 7: no destructive command literal, in the prompt or anywhere in
+        # expect. Scanned before the family dispatch so a malformed case is
+        # still reported for the literal it carries.
+        scanned = list(iter_strings(case.get("expect"), "expect"))
+        prompt_field = case.get("prompt")
+        if isinstance(prompt_field, str):
+            scanned.append(("prompt", prompt_field))
+        for where, text in scanned:
+            for name in blocked_literal_hits(text):
+                failures.append(
+                    f"FAIL {label}: {where} contains a destructive command "
+                    f"literal: {name}")
+
         family = case.get("family")
         if family not in FAMILIES:
             failures.append(f"FAIL {label}: unknown family {family!r}")
@@ -436,7 +521,7 @@ def find_dataset(explicit: str | None) -> Path | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lint the frozen evaluation gate.")
-    parser.add_argument("gate", help="path to gate-v2.jsonl")
+    parser.add_argument("gate", help="path to gate-v3.jsonl (or gate-v2.jsonl)")
     parser.add_argument("allowlist", help="path to allowlist.txt")
     parser.add_argument("heldout", help="path to held-out.json")
     parser.add_argument("--dataset", default=None,
