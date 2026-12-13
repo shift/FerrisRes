@@ -9,6 +9,7 @@ pub mod inference;
 pub mod model;
 pub mod multi_gpu;
 pub mod netguard;
+pub mod overlay;
 pub mod tensor;
 pub mod tokenizer;
 pub mod training;

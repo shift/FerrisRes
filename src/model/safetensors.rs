@@ -1006,6 +1006,8 @@ pub struct MmapedSafetensors {
     tensor_meta: HashMap<String, (String, Vec<usize>, usize, usize)>,
     /// Byte offset where tensor data begins in the file.
     data_offset: usize,
+    /// Path of the mapped file, for callers that need their own mapping.
+    path: PathBuf,
 }
 
 impl MmapedSafetensors {
@@ -1093,7 +1095,22 @@ impl MmapedSafetensors {
             mmap,
             tensor_meta,
             data_offset,
+            path: path.to_path_buf(),
         })
+    }
+
+    /// Path of the mapped file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Dtype, shape, and absolute byte offset of a tensor's data.
+    pub fn tensor_layout(&self, name: &str) -> Option<(String, Vec<usize>, usize)> {
+        self.tensor_meta
+            .get(name)
+            .map(|(dtype, shape, start, _end)| {
+                (dtype.clone(), shape.clone(), self.data_offset + *start)
+            })
     }
 
     /// Get a tensor as Vec<f32>, converting from the stored dtype.

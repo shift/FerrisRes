@@ -12,13 +12,17 @@
 //! - `POST /v1/embeddings`
 //! - `GET  /v1/models`
 //! - `GET  /health`
+//! - `/native/v1/*` (see [`native`]): capabilities, respond, jobs
 //!
 //! See `docs/api-compatibility.md` for supported fields and known gaps.
 
+pub mod native;
+
 use crate::inference::tool_search::parse_tool_call_blocks;
 use crate::model::tokenizer::HfTokenizer;
-use crate::training::dataset::{render_chat_prompt, ChatTemplate, Message as DatasetMessage};
+use crate::training::dataset::{ChatTemplate, Message as DatasetMessage};
 use crate::SimpleTokenizer;
+use native::{NativeCapabilities, NativeEvent};
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
@@ -446,6 +450,11 @@ pub struct ModelInfo {
     pub object: String,
     pub created: u64,
     pub owned_by: String,
+    /// `"passed"`, `"skipped"` or absent when no overlay is loaded. An
+    /// overlay that skipped its gate must be visible, not silently served as
+    /// if it had been evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_eval: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -513,6 +522,46 @@ impl ApiError {
             code: None,
         }
     }
+    /// A named 400 for a feature or event the backend cannot produce.
+    pub fn unsupported_feature(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: format!(
+                "Unsupported feature or event `{name}`: this backend cannot produce it."
+            ),
+            kind: "invalid_request_error",
+            param: Some(name),
+            code: Some("unsupported_feature".to_string()),
+        }
+    }
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: message.into(),
+            kind: "rate_limit_error",
+            param: None,
+            code: Some("job_capacity_exceeded".to_string()),
+        }
+    }
+    pub fn gone(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GONE,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("job_gone".to_string()),
+        }
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("not_found".to_string()),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -572,6 +621,10 @@ pub enum StreamEvent {
     Finish { finish_reason: String, usage: Usage },
     /// An error that happened after the SSE headers were sent.
     Error(String),
+    /// A typed native event (plan, citation, memory, ...). The OpenAI adapter
+    /// ignores these; `/native/v1/respond` maps them to typed SSE events. A
+    /// backend must only send data it actually has.
+    Native(NativeEvent),
 }
 
 /// Model backend used by the HTTP routes.
@@ -585,6 +638,12 @@ pub trait ApiHandler: Send + Sync {
     }
 
     fn list_models(&self) -> Vec<ModelInfo>;
+
+    /// Machine-readable server capabilities. `/v1/capabilities` returns this
+    /// object verbatim; the default is an empty capability set.
+    fn capabilities(&self) -> Value {
+        json!({ "object": "capabilities" })
+    }
 
     fn chat_completion(
         &mut self,
@@ -619,6 +678,14 @@ pub trait ApiHandler: Send + Sync {
         Err(ApiError::not_implemented(
             "This server does not expose an embedding matrix; /v1/embeddings is unavailable.",
         ))
+    }
+
+    /// Describe what this backend can actually produce for the native
+    /// protocol. Defaults are deliberately conservative: plain text and tool
+    /// calls only, because every other feature needs the backend to emit data
+    /// the server must never invent.
+    fn native_capabilities(&self) -> NativeCapabilities {
+        NativeCapabilities::default()
     }
 }
 
@@ -726,7 +793,7 @@ impl PromptTokenizer {
 /// `training::dataset` renderer, so tools become vocab-native `<tool>` blocks
 /// and `role: tool` messages become `<tool_result>` blocks.
 pub fn render_chat_request(req: &ChatCompletionRequest, template: ChatTemplate) -> String {
-    render_chat_request_with_persona(req, template, true)
+    render_chat_request_with_identity(req, template, true, None, None)
 }
 
 /// Render an OpenAI request, optionally adding the default FerrisRes persona.
@@ -737,6 +804,22 @@ pub fn render_chat_request_with_persona(
     req: &ChatCompletionRequest,
     template: ChatTemplate,
     use_default_persona: bool,
+) -> String {
+    render_chat_request_with_identity(req, template, use_default_persona, None, None)
+}
+
+/// Render an OpenAI request with the startup agent and principal identities.
+///
+/// `agent` becomes the first line of the first `<system>` span and `principal`
+/// the first line of every `<user>` span (agentic template only). The OpenAI
+/// adapter has no per-request principal field: a caller cannot override these,
+/// and this function does not pretend otherwise.
+pub fn render_chat_request_with_identity(
+    req: &ChatCompletionRequest,
+    template: ChatTemplate,
+    use_default_persona: bool,
+    agent: Option<&crate::training::Identity>,
+    principal: Option<&crate::training::Identity>,
 ) -> String {
     let mut messages: Vec<DatasetMessage> = req
         .messages
@@ -754,7 +837,13 @@ pub fn render_chat_request_with_persona(
         .tools
         .as_ref()
         .and_then(|tools| serde_json::to_value(tools).ok());
-    render_chat_prompt(template, &messages, tools.as_ref())
+    crate::training::dataset::render_chat_prompt_with_identity(
+        template,
+        &messages,
+        tools.as_ref(),
+        agent,
+        principal,
+    )
 }
 
 /// Convert the model's `<tool_call>` blocks into OpenAI `tool_calls`.
@@ -810,6 +899,8 @@ type SharedHandler = Arc<Mutex<Box<dyn ApiHandler + Send + Sync>>>;
 struct AppState {
     handler: SharedHandler,
     config: Arc<ApiServerConfig>,
+    /// Bounded in-memory native inference jobs (`/native/v1/*`).
+    jobs: Arc<native::JobStore>,
 }
 
 /// The API server.
@@ -832,26 +923,35 @@ impl ApiServer {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         println!("FerrisRes API server listening on {}", addr);
 
-        let max_body = self.config.max_body_bytes;
         let state = AppState {
             handler: self.handler,
             config: Arc::new(self.config),
+            jobs: Arc::new(native::JobStore::default()),
         };
 
-        let app = Router::new()
-            .route("/health", get(health))
-            .route("/v1/models", get(list_models))
-            .route("/v1/chat/completions", post(chat_completions))
-            .route("/v1/completions", post(completions))
-            .route("/v1/embeddings", post(embeddings))
-            .fallback(not_found)
-            .layer(DefaultBodyLimit::max(max_body))
-            .with_state(state);
+        let app = build_router(state);
 
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await
     }
+}
+
+/// Build the full router, including the native protocol. Extracted so handler
+/// tests use exactly the routes `serve()` exposes.
+fn build_router(state: AppState) -> Router {
+    let max_body = state.config.max_body_bytes;
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/capabilities", get(capabilities))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(embeddings))
+        .merge(native::routes())
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -929,6 +1029,15 @@ async fn list_models(
         object: "list".to_string(),
         data,
     }))
+}
+
+async fn capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let capabilities = lock_handler(&state.handler).capabilities();
+    Ok(Json(capabilities))
 }
 
 async fn not_found() -> ApiError {
@@ -1080,80 +1189,86 @@ async fn stream_chat(state: AppState, request: ChatCompletionRequest) -> Respons
         Ok::<Event, Infallible>(sse_event(&chunk))
     });
 
-    let body = UnboundedReceiverStream::new(rx).map(move |event| {
-        let chunk = match event {
-            StreamEvent::Content(text) => Some(ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta {
-                        content: Some(text),
-                        ..Default::default()
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-            }),
-            StreamEvent::ToolCalls(calls) => Some(ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta {
-                        tool_calls: Some(
-                            calls
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, call)| ToolCallDelta {
-                                    index,
-                                    id: Some(call.id),
-                                    kind: Some(call.kind),
-                                    function: FunctionCallDelta {
-                                        name: Some(call.function.name),
-                                        arguments: Some(call.function.arguments),
-                                    },
-                                })
-                                .collect(),
-                        ),
-                        ..Default::default()
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-            }),
-            StreamEvent::Finish {
-                finish_reason,
-                usage,
-            } => Some(ChatCompletionChunk {
-                id: id.clone(),
-                object: "chat.completion.chunk".to_string(),
-                created,
-                model: model.clone(),
-                choices: vec![ChunkChoice {
-                    index: 0,
-                    delta: Delta::default(),
-                    finish_reason: Some(finish_reason),
-                }],
-                usage: include_usage.then_some(usage),
-            }),
-            StreamEvent::Error(message) => {
-                let error = json!({
-                    "error": {
-                        "message": message,
-                        "type": "server_error",
-                        "param": null,
-                        "code": null,
-                    }
-                });
-                return Ok(Event::default().data(error.to_string()));
-            }
-        };
-        Ok::<Event, Infallible>(sse_event(&chunk.unwrap()))
+    // The OpenAI adapter owns no generation logic: native-only events are
+    // dropped here, exactly as the design requires.
+    let body = UnboundedReceiverStream::new(rx).filter_map(move |event| {
+        let result = (|| -> Option<Result<Event, Infallible>> {
+            let chunk = match event {
+                StreamEvent::Content(text) => Some(ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta {
+                            content: Some(text),
+                            ..Default::default()
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                }),
+                StreamEvent::ToolCalls(calls) => Some(ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta {
+                            tool_calls: Some(
+                                calls
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(index, call)| ToolCallDelta {
+                                        index,
+                                        id: Some(call.id),
+                                        kind: Some(call.kind),
+                                        function: FunctionCallDelta {
+                                            name: Some(call.function.name),
+                                            arguments: Some(call.function.arguments),
+                                        },
+                                    })
+                                    .collect(),
+                            ),
+                            ..Default::default()
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                }),
+                StreamEvent::Finish {
+                    finish_reason,
+                    usage,
+                } => Some(ChatCompletionChunk {
+                    id: id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created,
+                    model: model.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: Delta::default(),
+                        finish_reason: Some(finish_reason),
+                    }],
+                    usage: include_usage.then_some(usage),
+                }),
+                StreamEvent::Error(message) => {
+                    let error = json!({
+                        "error": {
+                            "message": message,
+                            "type": "server_error",
+                            "param": null,
+                            "code": null,
+                        }
+                    });
+                    return Some(Ok(Event::default().data(error.to_string())));
+                }
+                StreamEvent::Native(_) => None,
+            };
+            chunk.map(|chunk| Ok::<Event, Infallible>(sse_event(&chunk)))
+        })();
+        async move { result }
     });
 
     let done = stream::once(async { Ok::<Event, Infallible>(Event::default().data("[DONE]")) });
@@ -1392,7 +1507,8 @@ mod tests {
         assert!(prompt.contains("math_eval"), "{prompt}");
         assert!(prompt.contains("<tool_call>"), "{prompt}");
         assert!(prompt.contains("<tool_result>"), "{prompt}");
-        assert!(prompt.contains("<plan>"), "{prompt}");
+        assert!(prompt.starts_with("<system>\n"), "{prompt}");
+        assert!(!prompt.contains("<plan>"), "{prompt}");
         assert!(prompt.contains("Plan the work."), "{prompt}");
         // A generation prompt must not start the model after a terminal sentinel.
         assert!(!prompt.ends_with("<done>\n"), "{prompt}");
@@ -1430,6 +1546,43 @@ mod tests {
         assert!(
             !prompt.contains(crate::inference::persona::DEFAULT_PERSONA),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn startup_identities_reach_every_system_and_user_turn() {
+        use crate::training::Identity;
+
+        let request: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[
+                {"role":"user","content":"What is 2+2?"},
+                {"role":"assistant","content":"4."},
+                {"role":"user","content":"And 3+3?"}
+            ]}"#,
+        )
+        .unwrap();
+        let agent = Identity::parse("ferrisres!service@ferrisres").unwrap();
+        let principal = Identity::parse("alice!admin+approver@ferrisres").unwrap();
+        let prompt = render_chat_request_with_identity(
+            &request,
+            ChatTemplate::Agentic,
+            true,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert!(
+            prompt.starts_with("<system>\nferrisres!service@ferrisres> "),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("<user>").count(), 2, "{prompt}");
+        assert_eq!(
+            prompt.matches("alice!approver+admin@ferrisres> ").count(),
+            2,
+            "the fixed principal speaks on every user turn: {prompt}"
+        );
+        assert!(
+            !prompt.contains("<plan>"),
+            "v2 reserves <plan> for plans: {prompt}"
         );
     }
 
