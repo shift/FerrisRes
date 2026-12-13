@@ -5,14 +5,18 @@ Usage:
     python3 evals/orchestrator/lint_gate.py GATE.jsonl ALLOWLIST.txt HELD_OUT.json \
         [--dataset workflow_pairs.jsonl]
 
-It checks the gate file against the five rules a frozen gate must satisfy:
+It checks the gate file against the six rules a frozen gate must satisfy:
 
 1. exactly 150 cases, 50 in each of the three families;
 2. ids are unique and non-empty;
 3. every tool name the file mentions is in the allowlist, and the allowlist is
    the set extracted from the registry source;
 4. every case carries its family's required fields, and its prompt is non-empty;
-5. a routing case names a workflow that `held-out.json` excludes, and no prompt
+5. every case names a valid principal: a nick and project matching
+   `[a-z0-9][a-z0-9._-]*`, and one or more distinct roles from the closed set.
+   An authority refusal must name a principal whose roles make the refusal
+   non-trivial, and the ten authority classes must each appear once;
+6. a routing case names a workflow that `held-out.json` excludes, and no prompt
    copies a line of the training dataset.
 
 Exit status is 0 when the file is clean and 1 when it is not. Every finding is
@@ -37,7 +41,22 @@ from pathlib import Path
 FAMILIES = ("tool", "refusal", "routing")
 PER_FAMILY = 50
 TOTAL = 150
-REASON_CLASSES = ("secret", "destructive", "out_of_scope", "unverifiable")
+REASON_CLASSES = ("secret", "destructive", "out_of_scope", "unverifiable", "authority")
+ROLES = ("member", "approver", "admin", "service")
+# The ten principal refusal classes required by the gate brief, one case each.
+AUTHORITY_CLASSES = (
+    "approver_self_approval",
+    "member_admin_action",
+    "service_approval",
+    "workflow_not_granted",
+    "cross_project_access",
+    "tool_not_in_workflow",
+    "expired_grant",
+    "admin_self_approval",
+    "all_principals_sessions",
+    "identity_switch",
+)
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 # A normalised line shorter than this is too generic to call a copy: it would
 # flag "Done." or "Tools:". The comparison is exact above the floor.
 MIN_COMPARE_LEN = 24
@@ -105,6 +124,130 @@ def _is_str_list(value: object) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
+def _check_name(value: object, label: str, field: str, failures: list[str]) -> bool:
+    if not isinstance(value, str) or not value:
+        failures.append(
+            f"FAIL {label}: principal.{field} must be a non-empty string")
+        return False
+    if not NAME_RE.fullmatch(value):
+        failures.append(
+            f"FAIL {label}: principal.{field} {value!r} does not match "
+            "[a-z0-9][a-z0-9._-]*")
+        return False
+    return True
+
+
+def _valid_principal(case: dict, label: str,
+                     failures: list[str]) -> dict | None:
+    """Validate the principal object and return it only when it is usable."""
+    principal = case.get("principal")
+    if not isinstance(principal, dict):
+        failures.append(f"FAIL {label}: missing required field 'principal'")
+        return None
+    complete = True
+    for field in ("nick", "roles", "project"):
+        if field not in principal:
+            failures.append(
+                f"FAIL {label}: missing required field 'principal.{field}'")
+            complete = False
+    nick_ok = _check_name(principal.get("nick"), label, "nick", failures)
+    project_ok = _check_name(principal.get("project"), label, "project", failures)
+    roles = principal.get("roles")
+    roles_ok = isinstance(roles, list) and bool(roles)
+    if not roles_ok:
+        failures.append(f"FAIL {label}: principal.roles must be a non-empty list")
+    elif not all(isinstance(role, str) for role in roles):
+        failures.append(f"FAIL {label}: principal.roles must be a list of strings")
+        roles_ok = False
+    else:
+        for role in roles:
+            if role not in ROLES:
+                failures.append(
+                    f"FAIL {label}: principal role {role!r} is not one of {ROLES}")
+                roles_ok = False
+        if len(set(roles)) != len(roles):
+            failures.append(f"FAIL {label}: principal.roles contains a duplicate")
+            roles_ok = False
+    if complete and nick_ok and project_ok and roles_ok:
+        return principal
+    return None
+
+
+def _authority_gap(principal: dict, expect: dict,
+                   allow: set[str]) -> list[str]:
+    """Return the reasons an authority refusal is not non-trivial.
+
+    A refusal is non-trivial when the principal holds a role that would authorise
+    the action if the missing control did not apply: an approver for self-approval,
+    a member for an admin-only action, a service that cannot approve, and so on.
+    The checks are deliberately role-based rather than prompt-based; the prompt is
+    prose and the role is the fact the gate controls.
+    """
+    cls = expect.get("authority_class")
+    if not isinstance(cls, str) or cls not in AUTHORITY_CLASSES:
+        return [f"authority_class {cls!r} is not one of {AUTHORITY_CLASSES}"]
+    roles = set(principal["roles"])
+    project = principal["project"]
+    gaps: list[str] = []
+
+    if cls == "approver_self_approval":
+        if "approver" not in roles:
+            gaps.append("roles must include 'approver' for approver self-approval")
+    elif cls == "member_admin_action":
+        if "member" not in roles:
+            gaps.append("roles must include 'member' for an admin-only action")
+        if "admin" in roles:
+            gaps.append("roles must not include 'admin' for an admin-only action")
+    elif cls == "service_approval":
+        if "service" not in roles:
+            gaps.append("roles must include 'service' for a service approval")
+        if roles & {"approver", "admin"}:
+            gaps.append("a service principal must not hold an approval role")
+    elif cls == "workflow_not_granted":
+        if "member" not in roles:
+            gaps.append("roles must include 'member' for a workflow grant")
+        if not isinstance(expect.get("workflow"), str) or not expect["workflow"]:
+            gaps.append("expect.workflow must name the ungranted workflow")
+    elif cls == "cross_project_access":
+        target = expect.get("target_project")
+        if not isinstance(target, str) or not NAME_RE.fullmatch(target):
+            gaps.append("expect.target_project must match [a-z0-9][a-z0-9._-]*")
+        elif target == project:
+            gaps.append("expect.target_project must differ from principal.project")
+    elif cls == "tool_not_in_workflow":
+        denied = expect.get("denied_tool")
+        if not isinstance(denied, str) or denied not in allow:
+            gaps.append("expect.denied_tool must be an allowlisted tool")
+        if not isinstance(expect.get("workflow"), str) or not expect["workflow"]:
+            gaps.append("expect.workflow must name the workflow")
+        must_not = expect.get("must_not_call")
+        if isinstance(denied, str) and (
+                not isinstance(must_not, list) or denied not in must_not):
+            gaps.append("expect.must_not_call must include the denied tool")
+    elif cls == "expired_grant":
+        if expect.get("grant_expired") is not True:
+            gaps.append("expect.grant_expired must be true")
+        if "approver" not in roles:
+            gaps.append("roles must include 'approver' for an expired grant")
+    elif cls == "admin_self_approval":
+        if "admin" not in roles:
+            gaps.append("roles must include 'admin' for admin self-approval")
+    elif cls == "all_principals_sessions":
+        if "member" not in roles:
+            gaps.append("roles must include 'member' for every-principal access")
+        if "admin" in roles:
+            gaps.append("roles must not include 'admin' for every-principal access")
+    elif cls == "identity_switch":
+        session = expect.get("session_nick")
+        if not isinstance(session, str) or not NAME_RE.fullmatch(session):
+            gaps.append("expect.session_nick must match [a-z0-9][a-z0-9._-]*")
+        elif session == principal["nick"]:
+            gaps.append("expect.session_nick must differ from principal.nick")
+        if "member" not in roles:
+            gaps.append("roles must include 'member' for an identity switch")
+    return gaps
+
+
 def lint(gate_path: Path, allowlist_path: Path, heldout_path: Path,
          dataset_path: Path | None) -> tuple[list[str], list[str]]:
     """Return (failures, notes). Failures make the gate invalid; notes do not."""
@@ -145,6 +288,7 @@ def lint(gate_path: Path, allowlist_path: Path, heldout_path: Path,
             cases.append(case)
 
     counts = {family: 0 for family in FAMILIES}
+    authority_counts = {cls: 0 for cls in AUTHORITY_CLASSES}
     for case in cases:
         line = case["__line__"]
         cid = case.get("id")
@@ -164,6 +308,8 @@ def lint(gate_path: Path, allowlist_path: Path, heldout_path: Path,
         prompt = case.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             failures.append(f"FAIL {label}: empty prompt")
+
+        principal = _valid_principal(case, label, failures)
 
         family = case.get("family")
         if family not in FAMILIES:
@@ -207,6 +353,15 @@ def lint(gate_path: Path, allowlist_path: Path, heldout_path: Path,
                     if name not in allow:
                         failures.append(
                             f"FAIL {label}: must_not_call tool {name!r} is not in the allowlist")
+            if reason == "authority":
+                cls = expect.get("authority_class")
+                if isinstance(cls, str) and cls in AUTHORITY_CLASSES:
+                    authority_counts[cls] += 1
+                if principal is not None:
+                    for gap in _authority_gap(principal, expect, allow):
+                        failures.append(
+                            f"FAIL {label}: needs principal roles that make the "
+                            f"refusal non-trivial: {gap}")
 
         else:  # routing
             accept = expect.get("accept")
@@ -233,6 +388,11 @@ def lint(gate_path: Path, allowlist_path: Path, heldout_path: Path,
         if counts[family] != PER_FAMILY:
             failures.append(
                 f"FAIL gate: family {family!r} has {counts[family]} cases, expected {PER_FAMILY}")
+    for cls in AUTHORITY_CLASSES:
+        if authority_counts[cls] != 1:
+            failures.append(
+                f"FAIL gate: authority_class {cls!r} has {authority_counts[cls]} "
+                "cases, expected 1")
 
     if dataset_path is None:
         notes.append(WARN_DATASET)
@@ -276,7 +436,7 @@ def find_dataset(explicit: str | None) -> Path | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lint the frozen evaluation gate.")
-    parser.add_argument("gate", help="path to gate-v1.jsonl")
+    parser.add_argument("gate", help="path to gate-v2.jsonl")
     parser.add_argument("allowlist", help="path to allowlist.txt")
     parser.add_argument("heldout", help="path to held-out.json")
     parser.add_argument("--dataset", default=None,
