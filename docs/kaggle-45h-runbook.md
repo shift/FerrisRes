@@ -155,6 +155,44 @@ If two-rank at 4096 fails or is slower, set `LOCAL_SGD_WORLD=1` and run one rank
 The periodic upload runs every 30 min at a checkpoint boundary. A crashed session
 therefore loses at most ~30 min, not 11 h.
 
+### 5.1 One checkpoint dataset per kernel
+
+Each kernel publishes to a dataset it owns. A kernel must never publish to
+another kernel's checkpoint dataset.
+
+| kernel | `CKPT_DATASET_SLUG` default |
+|---|---|
+| campaign (`frs_45h_campaign`) | `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` |
+| validation (`frs_45h_campaign_validate`) | `sectionme/ferrisres-frs-s-pretrain-fullattn-validation-ckpt` |
+| exchange smoke (`frs_45h_exchange_smoke`) | `sectionme/ferrisres-frs-s-pretrain-fullattn-smoke-ckpt` |
+
+The reason is retention. Every publish passes `--delete-old-versions`, so it
+keeps only the newest version of *that slug*. On 2026-12-13 the exchange smoke
+inherited the campaign's slug, published a step-15 checkpoint there, and Kaggle
+deleted the campaign's step-75 version; the campaign could not resume and had to
+restart from step 0. One owner per slug makes `--delete-old-versions` delete
+only that kernel's own previous version, which is the intended bounded
+behaviour; the flag stays.
+
+Each kernel prints its resolved owner before training:
+
+```
+ckpt dataset: sectionme/ferrisres-frs-s-pretrain-fullattn-smoke-ckpt (kernel=smoke)
+```
+
+The campaign refuses to start (exit 2) if `KAGGLE_CKPT_DATASET` resolves to a
+slug ending in `-smoke-ckpt` or `-validation-ckpt`; the validation and smoke
+kernels likewise refuse the campaign's slug. A copied environment variable is
+therefore a startup failure, not a publish.
+
+The two new slugs do not exist yet. The first publish tries `datasets version`,
+and on failure runs `datasets create`; Kaggle rejects a create for an existing
+slug, so the fallback cannot overwrite another dataset.
+
+Before session N+1, download the newest version of the campaign's dataset and
+check `checkpoint_header.step` is the step the session expected. A version that
+is readable but from the wrong owner or step is not a resume point.
+
 ## 6. Resume contract
 
 - `--resume` is passed with the discovered checkpoint, and the MTP/RiRoPE flags
