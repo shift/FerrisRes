@@ -1,0 +1,69 @@
+{
+  "source": {
+    "held_out": "eval/gate-v2:evals/orchestrator/held-out.json",
+    "workflow_corpus": "agentic-loop:examples/workflows/<id>.workflow",
+    "note": "Feature: and Description: lines copied verbatim from each held-out workflow."
+  },
+  "workflows": [
+    {
+      "id": "recordings_gc",
+      "feature": "Recordings Garbage Collection",
+      "description": "Monthly maintenance that bounds the committed eval recording corpus. It reads the retention limits from `eval/coverage.toml`, finds each workflow that holds more recordings than `limits.max_recordings_per_workflow`, and deletes only the oldest recordings that the current baseline does not reference. It never deletes a workflow's only recording or its newest recording, writes one `recordings_gc` report entity per affected workflow, and ends `done` with `removed: 0` when nothing is over the limit. It never commits, stages or pushes.",
+      "axis": "shell"
+    },
+    {
+      "id": "organise_files",
+      "feature": "Organise files",
+      "description": "Tidy a directory by proposing a move plan first, then applying only that plan.",
+      "axis": "file edit"
+    },
+    {
+      "id": "conflict_resolution",
+      "feature": "Resolve A Conflicted Rebase",
+      "description": "Resolve one conflicted branch against main without the three mistakes that broke main twice in one day: a line-level \"union\" that silently deletes code, a resolution committed as a fait accompli, and a merge onto a branch that moved. The resolver pushes the branch and never merges; the integrator merges by commit.",
+      "axis": "git"
+    },
+    {
+      "id": "testing",
+      "feature": "Testing Workflow",
+      "description": "Run tests and verify code quality",
+      "axis": "test"
+    },
+    {
+      "id": "stale_build_artifact",
+      "feature": "Diagnose A Stale Build Artifact",
+      "description": "The compiler reports a field or function missing from source that plainly contains it. This is almost never a code bug and almost always a stale artifact in a shared target directory. The workflow proves which it is before any edit is made.",
+      "axis": "build"
+    },
+    {
+      "id": "web_research",
+      "feature": "Web research",
+      "description": "Research a question on the web and leave a note the user can read.",
+      "axis": "search"
+    },
+    {
+      "id": "sleep_cycle",
+      "feature": "Sleep Cycle",
+      "description": "Nightly memory consolidation over this project's own records. The run reads the recent material, clusters repeated patterns, and writes at most one durable lesson per cluster plus one run report. It never paraphrases a single event into a lesson, never writes more than five lessons, and never deletes anything. A run with zero clusters is a successful run with zero lessons written; a run that cannot read a required source fails and names that source.",
+      "axis": "memory"
+    },
+    {
+      "id": "adversarial_review",
+      "feature": "Adversarial Review",
+      "description": "Review a change by trying to break it. The reviewer must attempt a refutation before it may approve, and an approval records what was tried. A test that passes with and without the change proves nothing, so the first step is to remove the change and watch the test fail.",
+      "axis": "review"
+    },
+    {
+      "id": "release_gate",
+      "feature": "Release Gate",
+      "description": "Executes docs/beta-checklist.md gate by gate and refuses to call a release green when a gate did not run. The checklist is the authority; this workflow runs it, records each result, and separates \"passed\", \"failed\" and \"not run\" — the third is never treated as a pass.",
+      "axis": "deploy-adjacent"
+    },
+    {
+      "id": "staged_handoff",
+      "feature": "Staged work item workflow",
+      "description": "Move one work item through triage, implement, review and merge-readiness. Each state is assigned to a different persona and runs in its own child session; the handoff is the work item plus the previous stage summary, not the previous agent's transcript.",
+      "axis": "multi-step"
+    }
+  ]
+}
