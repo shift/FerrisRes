@@ -103,7 +103,7 @@ BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
 # A 45 h campaign must name an exact, already-verified commit on main. The
 # operator edits DEFAULT_COMMIT in the pushed copy, or sets FERRISRES_COMMIT in
 # the session environment. The sentinel fails closed rather than guessing.
-DEFAULT_COMMIT = "11db0c1d64f9282c57d67ae67d59e4a297f47e61"
+DEFAULT_COMMIT = "fc8f887244091dda03cb05d7c773cefd4d6d1c34"
 PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
 if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
         PINNED_COMMIT == "0000000000000000000000000000000000000000":
@@ -179,7 +179,7 @@ RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
 # Exchange smoke: skip periodic checkpointing. 1000 is above the 20-step
 # ceiling, so the only checkpoint is the trainer's mandatory end-of-loop save.
 # A 1.34 GB write every few steps would spend the training window on IO.
-CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "1000"))
+CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "1"))
 # Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
 # At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 100 halves it.
 # Exchange smoke: skip periodic validation; 1000 is above the 20-step ceiling.
@@ -231,6 +231,8 @@ LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
 # Exchange smoke: 1, so the exchange runs on the very first step and every
 # step after it. At the campaign's 100 no average would happen in 20 steps.
 AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "1"))
+# The worst case: every step is both an exchange and a checkpoint.
+EXCHANGE_TIMEOUT_SEC = int(os.environ.get("EXCHANGE_TIMEOUT_SEC", "300"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -1006,6 +1008,7 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
         # directory defaults to /dev/shm. Average whole f32 weights every
         # AVERAGE_EVERY local steps.
         cmd += ["--average-every", str(AVERAGE_EVERY)]
+        cmd += ["--exchange-timeout", str(EXCHANGE_TIMEOUT_SEC)]
         # Everything after `--` is the child program and its argv. The program
         # must be the binary itself: `workers` does not resolve a bare `train`
         # subcommand, and passing one fails with "could not start train".
