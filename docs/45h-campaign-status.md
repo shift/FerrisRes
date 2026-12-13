@@ -11,6 +11,16 @@ what is running, and what an operator must do next.
 Do not run the campaign on an older commit: everything below was measured on
 this hash.
 
+## Cards
+
+- **Model card:** [`model-card.md`](model-card.md) — the 111M `frs-s`
+  orchestrator, full-attention lineage, step-50 smoke checkpoint.
+- **Dataset cards:** [`dataset-cards/README.md`](dataset-cards/README.md) —
+  index of the Common Pile shard, the agentic procedure dataset and the
+  workflow-pairs dataset, each with the version it describes.
+- **Corrections:** see [Corrections, 2026-12-12](#corrections-2026-12-12) for the
+  numbers this page predates.
+
 ## Measured (full causal attention, seq 4096)
 
 | arm | step | tok/s | note |
@@ -122,3 +132,26 @@ while stdout had one point.
    `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=39600`, `CHECKPOINT_EVERY=25`,
    `VAL_EVERY=100`, `UPLOAD_EVERY_SEC=1800`, `AGENTIC_FRACTION=0.10`.
 4. Do not start a second GPU kernel: the account cap is two sessions.
+
+## Corrections, 2026-12-12
+
+The step-50 full-attention smoke landed after this page was written. Its summary
+(`sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` v9,
+`frs-s-pretrain-summary.json`) is the newer evidence:
+
+| item | value |
+|---|---|
+| batch size | **1**, fixed; the batch probe is skipped |
+| two-rank local SGD | average every **5** local steps |
+| step time / throughput | **26.201 s/step, 156.33 tok/s per rank** (156.72 excluding checkpoint writes) |
+| wall clock | **2,468.5 s**, 49 logged steps, 200,704 tokens on rank 0 |
+| loss | train 10.538807 → 7.902685; val 9.649267 → 8.842371 |
+| mixed stream | 107,353,664 train / 2,094,707 val; agentic fraction 0.0909, 4 repeats |
+| procedure rows appended | **2,212** (this page's "128 rows + 37 traces" is stale) |
+
+The batch-8 probe in *Throughput correction* above belongs to an earlier kernel
+version; it is not the configuration of the current full-attention lineage. The
+common-pile shard contains 7 source files, not 11; see
+[`dataset-cards/ferrisres-common-pile-packed.md`](dataset-cards/ferrisres-common-pile-packed.md)
+for the four dropped subsets and the empty val/held-out shards.
+
