@@ -1,15 +1,97 @@
 # 45-hour campaign — live status
 
-Last updated: 2026-12-11 evening. This is the handover page: what is validated,
-what is running, and what an operator must do next.
+Last updated: 2026-12-13. This is the handover page: what is validated, what is
+running, and what an operator must do next.
+
+> **Read this section before anything below it.** The pin, the step constants
+> and the session budget all changed on 2026-12-13 after session 1 failed at
+> step 100 and the step-75 checkpoint was destroyed. Everything after
+> [Session 1, 2026-12-13](#session-1-2026-12-13) is history, not instructions.
 
 ## Pin
 
-**`19f3723b5e7d25df5666fe24370bb3d53f885c62`** on `main`
-(`perf(train): 1.86x step from uninitialised activation gradients`, PR #141).
+**`fc8f887244091dda03cb05d7c773cefd4d6d1c34`** on `main`
+(`feat(train): make the local-SGD exchange deadline a CLI option`, PR #163).
 
-Do not run the campaign on an older commit: everything below was measured on
-this hash.
+The previous pin, `19f3723b`, cannot pass `--exchange-timeout` and carries the
+step constants that failed. Do not run the campaign on it.
+
+## Session 1, 2026-12-13
+
+### What failed, and why it is not the trainer
+
+Session 1 ran 99 steps, loss 10.507 → 7.432, at ~162 tok/s per rank and 25.2 s
+per step, then died at the first exchange:
+
+```
+weight exchange timed out after 60000 ms at step 100 … missing rank(s): [1]
+```
+
+Rank 1 never reported an error of its own (`exit_status: null`); rank 0 exited 1
+and the launcher killed rank 1. `CHECKPOINT_EVERY=25` made step 100 **both** an
+exchange and a checkpoint, so a 60 s barrier had to cover finishing the step
+plus publishing ~1.3 GB of weights. Wall clock 43.7 min = **1.46 GPU-hours**.
+
+Fixes, all merged and pinned:
+
+| PR | Change | Why |
+|---|---|---|
+| #163 | `--exchange-timeout <secs>` on `ferrisres train`, default 60, minimum 10 | the deadline was a hardcoded constant with no escape |
+| #162 | campaign `CHECKPOINT_EVERY=33`, `MIN_RESUME_STEP=75`, both kernels `--exchange-timeout 300` | 33 does not divide 100; first collision is lcm(33,100)=3300 |
+| #164 | one checkpoint dataset per kernel (campaign / validation / smoke) | the smoke inherited the campaign's slug and its upload deleted the campaign's newest version |
+| #165 | kernel metadata ids point at kernels the account owns | campaign named a kernel returning 403, validation and smoke 404 |
+
+### Worst-case proof
+
+`sectionme/ferrisres-frs-s-pile60k-exchange-smoke` version 2 forced an exchange
+**and** a checkpoint on every step with the 300 s deadline: `COMPLETE`, 15 steps,
+loss 10.522 → 9.711, exchanges 10.3–10.8 s each, no timeouts, `v6_features_preserved:
+true`. That is the exact shape of the failure, so the barrier is no longer the
+open risk.
+
+### The cost we did not plan for
+
+The smoke published to the campaign's checkpoint dataset with
+`--delete-old-versions`. Kaggle deleted the step-75 version. The dataset now holds
+only version 17 (the smoke's step 15) and version 0 (creation), so the newest
+checkpoint is below `MIN_RESUME_STEP=75`; the kernel skips it by design with a
+logged reason and the campaign starts from step 0. Cost: ~1.4 GPU-hours to redo
+steps 0–75, about 3 % of the budget.
+
+### Quota arithmetic (this is the constraint)
+
+42 h 50 m of GPU time remained after session 1's loss. Two T4s consume **two**
+GPU-hours per wall hour, so:
+
+| quantity | value |
+|---|---|
+| wall clock available | **21 h 25 m** |
+| steps at 25.2 s + 32-window validation (~+25 %) | ~2 400 |
+| steps with `VAL_WINDOWS=8` (~+6 %) | ~2 800 |
+| tokens at 162 tok/s × 2 ranks | ~24 M |
+| tokens per parameter (111 M model) | **0.22** |
+
+0.22 tokens per parameter is roughly 1 % of a Chinchilla-optimal budget. **This
+campaign cannot produce a converged orchestrator.** It produces a validated
+pipeline (resume, barrier, 2-hourly upload, validation gate) and a weakly trained
+checkpoint. That was the accepted scope of the run; it is recorded here so that
+no later reader mistakes the loss curve for a training result.
+
+Session 1 was started with the unchanged 11 h budget (22 GPU-hours), leaving
+20 h 50 m — one more session, not two.
+
+### Parked, with the reason
+
+- **Throughput.** 25.2 s/step for a 111 M model on a T4 is the cost of the
+  wgpu/WGSL ternary matmul path, not a configuration error. bf16 activations,
+  fused ternary matmul and gradient accumulation would raise tokens per
+  GPU-hour substantially; none of it fits around a running campaign on four
+  cores. Parked until the quota is spent, not abandoned.
+- **A third session.** Not possible: 42 h 50 m at two ranks is two sessions.
+  A single-rank run would double wall clock and halve nothing else; it buys the
+  same tokens, which is why two ranks were kept.
+- **Host-mediated plugin network.** Belongs to agentic-loop, not this repository;
+  design recorded in `agentic-loop` `docs/wasm-plugin-network.md`.
 
 ## Cards
 
