@@ -140,7 +140,9 @@ If two-rank at 4096 fails or is slower, set `LOCAL_SGD_WORLD=1` and run one rank
 ## 5. Session procedure
 
 1. Kernel settings: `FERRISRES_COMMIT=<pinned hash>`, `LOCAL_SGD_WORLD=2|1`,
-   `TOTAL_BUDGET_SEC=39600`, `UPLOAD_EVERY_SEC=1800`, `CHECKPOINT_EVERY=25`.
+   `TOTAL_BUDGET_SEC=39600`, `UPLOAD_EVERY_SEC=1800`, `CHECKPOINT_EVERY=33`,
+   `EXCHANGE_TIMEOUT_SEC=300`. 33 does not divide the 100-step exchange, so a
+   checkpoint never shares the step that averages weights.
 2. Attach `ferrisres-pile-60k` and the checkpoint dataset. The kernel discovers
    the newest `frs-s-pretrain*.ckpt` under `/kaggle/input`.
 3. Start. The kernel stops itself at 11 h, waits for the next checkpoint, uploads,
