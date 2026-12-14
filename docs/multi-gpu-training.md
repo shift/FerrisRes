@@ -1,7 +1,10 @@
 # Multi-GPU training (process-per-GPU local-SGD)
 
 Status: **implemented and verified on the local Intel HD 530 + llvmpipe pair,
-2026-12-07. Two T4s are wired but not yet run.** This is the scheme the Kaggle
+2026-12-07, and on two physical T4s at seq 2048 (two ranks start, both write,
+a two-rank checkpoint resumes at rank 2, and a world-size-1 resume is refused).
+The seq-4096 production run is measured by the pre-flight kernel, not assumed.**
+This is the scheme the Kaggle
 quota makes worthwhile: quota is per clock hour, so two cards doing disjoint
 work nearly doubles tokens per quota-hour.
 
@@ -97,6 +100,21 @@ writer is already atomic, so even SIGKILL cannot leave a truncated checkpoint.
   `--world-size 1` (or the reverse) is refused before training, naming both
   sizes. Changing world size changes the effective batch and optimizer schedule,
   so a silent scale factor would be worse than a refusal.
+
+## Measured on two T4s (2026-12-11)
+
+Kaggle two-session run, `--device gpu --world-size 2`, exchange directory on
+`/dev/shm`, seq 2048, 111M f32 model:
+
+- both T4s enumerated and one worker per card succeeded;
+- the 443 MB weight round took **14.8 s** when the exchange directory was on
+  `/kaggle/working`; `/dev/shm` is the default and is the intended path;
+- a two-rank checkpoint **resumed at rank 2**;
+- a single-rank resume of that checkpoint was **refused**, naming both world
+  sizes.
+
+The seq-4096 production shape is measured by
+`scripts/kaggle/frs_45h_preflight/`; this record does not claim it.
 
 ## Measured overhead (this host, 2026-12-07)
 

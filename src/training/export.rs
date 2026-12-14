@@ -41,6 +41,11 @@
 //! - The CPU loader hardcodes RMSNorm `eps = 1e-6`. A checkpoint with another
 //!   `eps` cannot be represented, so export refuses with a named error instead
 //!   of silently changing the maths.
+//! - The CPU loader applies full-causal RoPE over absolute positions and has no
+//!   block-local reindexed decode. A RiRoPE-trained checkpoint is therefore
+//!   refused by default; `--allow-attention-mismatch` writes the weights and
+//!   records the full spec, with a warning that generation will not reproduce
+//!   the trained attention distribution.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -50,9 +55,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{FerrisResError, Result};
-use crate::model::checkpoint::{BlockMoeResConfig, LayerConfig};
+use crate::model::checkpoint::{BlockMoeResConfig, LayerConfig, RiRopeConfig, RiRopeKind};
 use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
+use crate::training::rirope::{ReindexKind, RopeReindexSpec};
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
 const CHECKPOINT_VERSION: u32 = 6;
@@ -68,8 +74,21 @@ pub struct TrainedCheckpoint {
     pub block_config: F32BlockConfig,
     /// Auxiliary MTP loss weight when the checkpoint carries `mtp.norm`/`mtp.proj`.
     pub mtp_loss_weight: Option<f32>,
+    /// RiRoPE reindexing spec recorded in a version 6 checkpoint. `None` means
+    /// the model was trained with standard absolute-position RoPE.
+    pub rirope: Option<RopeReindexSpec>,
     /// Tensors in the checkpoint's declared order, with flat f32 data.
     pub tensors: Vec<(String, Vec<f32>)>,
+}
+
+/// Export policy for an attention spec the inference path cannot honour.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExportOptions {
+    /// Write the checkpoint anyway when it was trained with RiRoPE. The spec is
+    /// still recorded in the config, but the CPU inference path applies
+    /// full-causal absolute-position RoPE, so sampling will not reproduce the
+    /// trained attention distribution. Off by default: export refuses.
+    pub allow_attention_mismatch: bool,
 }
 
 /// What one export wrote. Serialized as the CLI's JSON summary.
@@ -169,6 +188,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
     // spec. The MTP tensors follow the normal tensor section; this header is
     // what tells the layout to expect them.
     let mut mtp_loss_weight = None;
+    let mut rirope = None;
     if version >= 6 {
         match read_u32(&mut r)? {
             0 => {}
@@ -186,17 +206,30 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
             0 => {}
             1 => {
                 let code = read_u32(&mut r)?;
-                if crate::training::rirope::ReindexKind::from_code(code).is_none() {
-                    return Err(export_error(
+                let kind = ReindexKind::from_code(code).ok_or_else(|| {
+                    export_error(
                         "checkpoint_rirope_kind",
                         format!("unknown RiRoPE kind code {code}"),
+                    )
+                })?;
+                let block_size = read_u64(&mut r)? as usize;
+                if block_size == 0 {
+                    return Err(export_error(
+                        "checkpoint_rirope_block_size",
+                        "RiRoPE block size must be positive".into(),
                     ));
                 }
-                let _block_size = read_u64(&mut r)?;
-                match read_u32(&mut r)? {
-                    0 => {}
+                let anchor_stride = match read_u32(&mut r)? {
+                    0 => None,
                     1 => {
-                        let _anchor_stride = read_u64(&mut r)?;
+                        let stride = read_u64(&mut r)? as usize;
+                        if stride == 0 {
+                            return Err(export_error(
+                                "checkpoint_rirope_anchor",
+                                "RiRoPE anchor stride must be positive".into(),
+                            ));
+                        }
+                        Some(stride)
                     }
                     other => {
                         return Err(export_error(
@@ -204,7 +237,12 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
                             format!("invalid RiRoPE anchor presence {other}"),
                         ))
                     }
-                }
+                };
+                rirope = Some(RopeReindexSpec {
+                    kind,
+                    block_size,
+                    anchor_stride,
+                });
             }
             other => {
                 return Err(export_error(
@@ -267,6 +305,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         config,
         block_config,
         mtp_loss_weight,
+        rirope,
         tensors,
     })
 }
@@ -276,9 +315,53 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
 /// Every checkpoint tensor is either written under its `load_model` name or
 /// carried by the config (`layer_scalar`). An unmapped tensor is an error, not
 /// a warning.
+///
+/// A checkpoint trained with RiRoPE is refused by default: the CPU inference
+/// path applies full-causal absolute-position RoPE, so exporting it would
+/// silently evaluate a different attention distribution. Use
+/// [`export_checkpoint_with_options`] with
+/// [`ExportOptions::allow_attention_mismatch`] to write the weights and the
+/// spec anyway.
 pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result<ExportReport> {
+    export_checkpoint_with_options(checkpoint_path, output_prefix, ExportOptions::default())
+}
+
+/// [`export_checkpoint`] with an explicit policy for an attention mismatch.
+pub fn export_checkpoint_with_options(
+    checkpoint_path: &Path,
+    output_prefix: &Path,
+    options: ExportOptions,
+) -> Result<ExportReport> {
     let checkpoint = read_checkpoint(checkpoint_path)?;
     let cfg = &checkpoint.config;
+
+    if let Some(spec) = checkpoint.rirope {
+        if !options.allow_attention_mismatch {
+            return Err(export_error(
+                "rirope_attention_not_representable",
+                format!(
+                    "{} was trained with RiRoPE {:?} (block_size {}, anchor_stride {:?}), but \
+                     the CPU inference path applies full-causal RoPE over absolute positions; \
+                     exporting would silently sample a different attention distribution. Pass \
+                     --allow-attention-mismatch to export the weights and record the spec anyway",
+                    checkpoint_path.display(),
+                    spec.kind,
+                    spec.block_size,
+                    spec.anchor_stride
+                ),
+            ));
+        }
+        tracing::warn!(
+            event = "export_attention_mismatch_forced",
+            checkpoint = %checkpoint_path.display(),
+            rirope_kind = spec.kind.code(),
+            block_size = spec.block_size,
+            anchor_stride = ?spec.anchor_stride,
+            "exporting a RiRoPE-trained checkpoint although CPU inference applies full-causal \
+             absolute-position RoPE; the spec is recorded in the config but generation will not \
+             reproduce the trained attention distribution"
+        );
+    }
 
     validate_mapping(&checkpoint)?;
 
@@ -670,11 +753,24 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         // trainer feature yet, so an exported checkpoint is per-visit.
         kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
         local_window: 0,
+        rirope: checkpoint.rirope.map(rirope_config),
         tie_embeddings: cfg.tie_embeddings,
         mtp_present: checkpoint.mtp_loss_weight.is_some(),
         mtp_loss_weight: checkpoint.mtp_loss_weight,
         layer_configs,
     })
+}
+
+/// Translate the trainer's RiRoPE spec into the inference config's vocabulary.
+fn rirope_config(spec: RopeReindexSpec) -> RiRopeConfig {
+    RiRopeConfig {
+        kind: match spec.kind {
+            ReindexKind::BlockLocal => RiRopeKind::BlockLocal,
+            ReindexKind::SlidingWindow => RiRopeKind::SlidingWindow,
+        },
+        block_size: spec.block_size,
+        anchor_stride: spec.anchor_stride,
+    }
 }
 
 /// Names and flat lengths of every tensor the trainer writes, in its order.

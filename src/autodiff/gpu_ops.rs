@@ -1334,6 +1334,73 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+const ROUTER_TOP1_FWD: &str = r#"
+struct P { rows: u32, experts: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> probs: array<f32>;
+@group(0) @binding(2) var<storage, read_write> selected: array<u32>;
+@group(0) @binding(3) var<storage, read_write> gate: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x * 256u + lid.x;
+    if (t >= p.rows) { return; }
+    let base = t * p.experts;
+    var m = -3.0e38;
+    for (var e: u32 = 0u; e < p.experts; e = e + 1u) {
+        m = max(m, logits[base + e]);
+    }
+    var total = 0.0;
+    for (var e: u32 = 0u; e < p.experts; e = e + 1u) {
+        total = total + exp(logits[base + e] - m);
+    }
+    var best: u32 = 0u;
+    var best_p = -1.0;
+    for (var e: u32 = 0u; e < p.experts; e = e + 1u) {
+        let pr = exp(logits[base + e] - m) / total;
+        probs[base + e] = pr;
+        // Strict `>` keeps the first index on a tie, exactly as the CPU
+        // `top1_routing` does.
+        if (pr > best_p) {
+            best_p = pr;
+            best = e;
+        }
+    }
+    selected[t] = best;
+    gate[t] = best_p;
+}
+"#;
+
+const ROUTER_MASK_FWD: &str = r#"
+struct P { rows: u32, expert: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> selected: array<u32>;
+@group(0) @binding(1) var<storage, read> gate: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mask: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x * 256u + lid.x;
+    if (t >= p.rows) { return; }
+    mask[t] = select(0.0, gate[t], selected[t] == p.expert);
+}
+"#;
+
+const ROUTER_MASK_BWD: &str = r#"
+struct P { rows: u32, expert: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> dmask: array<f32>;
+@group(0) @binding(1) var<storage, read> selected: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dgate: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x * 256u + lid.x;
+    if (t >= p.rows) { return; }
+    if (selected[t] == p.expert) {
+        dgate[t] = dgate[t] + dmask[t];
+    }
+}
+"#;
+
 const ROUTER_TOP1_BWD: &str = r#"
 struct P { numel: u32, experts: u32, _pad: u32, _pad2: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
 @group(0) @binding(0) var<storage, read> dgate: array<f32>;
@@ -1474,6 +1541,9 @@ pub struct TrainOps {
     row_scatter_scale_fwd: Kernel,
     row_scatter_scale_bwd_a: Kernel,
     row_scatter_scale_bwd_s: Kernel,
+    router_top1_fwd: Kernel,
+    router_mask_fwd: Kernel,
+    router_mask_bwd: Kernel,
     router_top1_bwd: Kernel,
     loss_rows: Kernel,
     loss_mean: Kernel,
@@ -1691,6 +1761,30 @@ impl TrainOps {
                 ROW_SCATTER_SCALE_BWD_S,
                 "main",
                 &[true, true, true, false],
+                true,
+            ),
+            router_top1_fwd: kernel(
+                d,
+                "router_top1_fwd",
+                ROUTER_TOP1_FWD,
+                "main",
+                &[true, false, false, false],
+                true,
+            ),
+            router_mask_fwd: kernel(
+                d,
+                "router_mask_fwd",
+                ROUTER_MASK_FWD,
+                "main",
+                &[true, true, false],
+                true,
+            ),
+            router_mask_bwd: kernel(
+                d,
+                "router_mask_bwd",
+                ROUTER_MASK_BWD,
+                "main",
+                &[true, true, false],
                 true,
             ),
             router_top1_bwd: kernel(
@@ -2474,6 +2568,70 @@ impl TrainOps {
         )
     }
 
+    pub fn router_top1_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        logits: &GpuBuffer,
+        probs: &GpuBuffer,
+        selected: &GpuBuffer,
+        gate: &GpuBuffer,
+        rows: u32,
+        experts: u32,
+    ) -> Result<()> {
+        let gx = rows.div_ceil(256).max(1);
+        let p = params_router_fwd(rows, experts);
+        self.dispatch(
+            &self.router_top1_fwd,
+            enc,
+            &[logits, probs, selected, gate],
+            &p,
+            rows,
+            (gx, 1, 1),
+        )
+    }
+
+    pub fn router_mask_forward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        selected: &GpuBuffer,
+        gate: &GpuBuffer,
+        mask: &GpuBuffer,
+        rows: u32,
+        expert: u32,
+    ) -> Result<()> {
+        let gx = rows.div_ceil(256).max(1);
+        let p = params_router_mask(rows, expert);
+        self.dispatch(
+            &self.router_mask_fwd,
+            enc,
+            &[selected, gate, mask],
+            &p,
+            rows,
+            (gx, 1, 1),
+        )
+    }
+
+    pub fn router_mask_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dmask: &GpuBuffer,
+        selected: &GpuBuffer,
+        dgate: &GpuBuffer,
+        rows: u32,
+        expert: u32,
+    ) -> Result<()> {
+        let gx = rows.div_ceil(256).max(1);
+        let p = params_router_mask(rows, expert);
+        self.dispatch(
+            &self.router_mask_bwd,
+            enc,
+            &[dmask, selected, dgate],
+            &p,
+            rows,
+            (gx, 1, 1),
+        )
+    }
+
     pub fn router_top1_backward(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -2535,6 +2693,26 @@ impl TrainOps {
         self.sgemm
             .dispatch_tn(enc, dlogits, hidden, dembed, m, n, k)
     }
+}
+
+fn params_router_fwd(rows: u32, experts: u32) -> Vec<u8> {
+    [
+        rows.to_le_bytes(),
+        experts.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_router_mask(rows: u32, expert: u32) -> Vec<u8> {
+    [
+        rows.to_le_bytes(),
+        expert.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
 }
 
 fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {

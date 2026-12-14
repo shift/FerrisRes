@@ -283,6 +283,13 @@ enum Commands {
         /// Local optimizer steps between local-SGD weight averages.
         #[arg(long, default_value_t = 25)]
         average_every: u64,
+        /// Deadline in seconds for one local-SGD weight-exchange barrier.
+        /// The 60 s default is unchanged; raise it when a rank's checkpoint
+        /// write can outlast one minute (a campaign checkpoint at step 100
+        /// timed out at 60 s and was killed). The 10 s floor stops a typo
+        /// from disabling the deadline.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..))]
+        exchange_timeout: u64,
     },
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
@@ -296,6 +303,12 @@ enum Commands {
         /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
         #[arg(long)]
         output: String,
+        /// Export even when the checkpoint's attention spec (RiRoPE) cannot be
+        /// honoured by CPU inference. The spec is still written to the config,
+        /// but generation will use full-causal absolute-position RoPE and will
+        /// not reproduce the trained attention distribution.
+        #[arg(long)]
+        allow_attention_mismatch: bool,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -378,10 +391,26 @@ enum Commands {
         /// can be reused from `--prefix-cache`.
         #[arg(long)]
         tools: Option<String>,
-        /// System prompt for the `--tools` agentic template. Ignored when
-        /// `--tools` is absent.
+        /// System prompt for the request. Replaces the default British English
+        /// persona. Applies to the agentic `--tools` template and to plain or
+        /// templated prompts.
         #[arg(long)]
         system_prompt: Option<String>,
+        /// Disable the default British English persona. An explicit
+        /// `--system-prompt` still applies.
+        #[arg(long)]
+        no_default_persona: bool,
+        /// Principal the run acts for, as `nick!roles@project`, for example
+        /// `alice!approver+admin@ferrisres`. It becomes the first line of the
+        /// user turn and supplies the project for the default agent identity.
+        /// Roles are member, approver, admin and service.
+        #[arg(long)]
+        principal: Option<String>,
+        /// The model's own identity, as `nick!roles@project`. Defaults to
+        /// `ferrisres!service@<project>` when `--principal` is given. It is the
+        /// first line of the system turn and is never emitted by the model.
+        #[arg(long)]
+        agent: Option<String>,
         #[arg(long)]
         yarn_scale: Option<f32>,
         #[arg(long)]
@@ -598,6 +627,55 @@ enum Commands {
         converge_patience: usize,
     },
 
+    /// Evaluate an `FRTRAIN1` checkpoint with the exact native training
+    /// forward.
+    ///
+    /// Builds the model from the checkpoint’s stored config (RiRoPE, MTP,
+    /// visits and MoE intact), scores the first `--windows` fixed windows of a
+    /// packed token shard, and reports mean cross-entropy and perplexity
+    /// `exp(CE)`. Windows are deterministic from the shard start, so repeated
+    /// runs score the same examples.
+    EvalNative {
+        /// `FRTRAIN1` checkpoint written by `train`.
+        #[arg(long)]
+        checkpoint: String,
+        /// Packed little-endian `u16` token shard, the same format
+        /// `--data-format tokens` reads for training.
+        #[arg(long)]
+        data: String,
+        /// Evaluation-data format. Only `tokens` is supported.
+        #[arg(long, default_value = "tokens")]
+        data_format: DataFormat,
+        /// Window length in tokens. Must not exceed the checkpoint’s stored
+        /// `max_seq`.
+        #[arg(long, default_value_t = 4096)]
+        seq_len: usize,
+        /// Evaluate at most this many windows, in token order from the shard
+        /// start.
+        #[arg(long, default_value_t = 64)]
+        windows: usize,
+        /// Evaluation device. Only `gpu` runs the native training graph.
+        #[arg(long, default_value = "gpu")]
+        device: String,
+        /// Assert the checkpoint precision (`f32`, `bf16` or `ternary`).
+        /// Omitted, the checkpoint’s stored precision is used.
+        #[arg(long)]
+        precision: Option<String>,
+        /// Ternary weight group size. Not stored in the checkpoint; the
+        /// trainer default is 64.
+        #[arg(long, default_value_t = 64)]
+        ternary_group_size: usize,
+        /// Write a machine-readable JSON summary here.
+        #[arg(long)]
+        json: Option<String>,
+        /// Optional output directory for the existing `.eval_results` writer.
+        /// A `cross_entropy` entry is written under `<path>/.eval_results/`;
+        /// perplexity is recorded in its notes because the Hub schema has one
+        /// metric value per entry.
+        #[arg(long)]
+        eval_results: Option<String>,
+    },
+
     /// Evaluate teacher/student perplexity.
     /// Evaluate teacher/student perplexity.
     Evaluate {
@@ -704,6 +782,21 @@ enum Commands {
         /// Optional Bearer token required by /v1/* endpoints.
         #[arg(long)]
         api_key: Option<String>,
+        /// Disable the default British English persona. It is prepended to a
+        /// chat request only when the request has no system message.
+        #[arg(long)]
+        no_default_persona: bool,
+        /// Principal applied to every request, as `nick!roles@project`. It is
+        /// the first line of every user turn. Requests cannot override it in
+        /// the OpenAI adapter; a per-request principal is a native-protocol
+        /// feature and is not implemented here.
+        #[arg(long)]
+        principal: Option<String>,
+        /// The model's own identity applied to every request, as
+        /// `nick!roles@project`. Defaults to `ferrisres!service@<project>` when
+        /// `--principal` is given.
+        #[arg(long)]
+        agent: Option<String>,
         /// Permit a non-loopback bind without --api-key. Without this and
         /// without a key, startup refuses. Trusted networks only.
         #[arg(long)]
@@ -732,6 +825,33 @@ enum Commands {
         /// Draft tokens per MTP speculative round (K). Ignored unless --mtp.
         #[arg(long, default_value_t = 4, value_name = "K")]
         mtp_draft_tokens: usize,
+        /// Load-time weights overlay manifest (`ferrisres.overlay.v1`).
+        /// Safetensors only; a GGUF base is refused by name.
+        #[arg(long)]
+        overlay: Option<String>,
+        /// Run the overlay-v1 evaluation gate before binding the port
+        /// (default), or skip it explicitly. Skipping is logged as a warning
+        /// and reported by /v1/models and /v1/capabilities.
+        #[arg(long, value_enum, default_value_t = ferrisres::overlay::OverlayEvalMode::Required)]
+        overlay_eval: ferrisres::overlay::OverlayEvalMode,
+        /// Fixed perplexity text for the overlay gate. Defaults to a built-in
+        /// short text.
+        #[arg(long)]
+        overlay_eval_data: Option<String>,
+        /// Write the gate evidence JSON to this path before binding the port.
+        #[arg(long)]
+        overlay_evidence: Option<String>,
+        /// Serve BF16/F16 safetensors from the read-only mapping instead of
+        /// materialising f32 copies (dense-LLaMA decode path). Needed for a
+        /// 2B model on a 16 GB host.
+        #[arg(long)]
+        mmap_weights: bool,
+    },
+
+    /// Inspect, apply, or evaluate a `ferrisres.overlay.v1` weights overlay.
+    Overlay {
+        #[command(subcommand)]
+        command: ferrisres::overlay::OverlayCommand,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -956,6 +1076,7 @@ async fn main() -> anyhow::Result<()> {
             world_size,
             exchange_dir,
             average_every,
+            exchange_timeout,
         } => {
             cmd_train(
                 hidden_dim,
@@ -1004,10 +1125,15 @@ async fn main() -> anyhow::Result<()> {
                 world_size,
                 exchange_dir,
                 average_every,
+                exchange_timeout,
             )
             .await
         }
-        Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
+        Commands::Export {
+            checkpoint,
+            output,
+            allow_attention_mismatch,
+        } => cmd_export(&checkpoint, &output, allow_attention_mismatch).await,
         Commands::Infer {
             model_path,
             config,
@@ -1033,6 +1159,9 @@ async fn main() -> anyhow::Result<()> {
             template,
             tools,
             system_prompt,
+            no_default_persona,
+            principal,
+            agent,
             yarn_scale,
             image,
             armor,
@@ -1080,6 +1209,9 @@ async fn main() -> anyhow::Result<()> {
                 template,
                 tools,
                 system_prompt,
+                no_default_persona,
+                principal,
+                agent,
                 yarn_scale,
                 image,
                 armor,
@@ -1182,6 +1314,32 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Commands::EvalNative {
+            checkpoint,
+            data,
+            data_format,
+            seq_len,
+            windows,
+            device,
+            precision,
+            ternary_group_size,
+            json,
+            eval_results,
+        } => {
+            cmd_eval_native(
+                checkpoint,
+                data,
+                data_format,
+                seq_len,
+                windows,
+                device,
+                precision,
+                ternary_group_size,
+                json,
+                eval_results,
+            )
+            .await
+        }
         Commands::Evaluate {
             model_path,
             config,
@@ -1228,6 +1386,9 @@ async fn main() -> anyhow::Result<()> {
             stop_sequences,
             chat_template,
             api_key,
+            no_default_persona,
+            principal,
+            agent,
             allow_insecure_bind,
             prefix_cache,
             cache_budget_bytes,
@@ -1235,6 +1396,11 @@ async fn main() -> anyhow::Result<()> {
             engine,
             mtp,
             mtp_draft_tokens,
+            overlay,
+            overlay_eval,
+            overlay_eval_data,
+            overlay_evidence,
+            mmap_weights,
         } => {
             ferrisres::netguard::require_token_for_public_bind(
                 &format!("{}:{}", host, port),
@@ -1257,15 +1423,24 @@ async fn main() -> anyhow::Result<()> {
                 stop_sequences,
                 chat_template,
                 api_key,
+                no_default_persona,
+                principal,
+                agent,
                 prefix_cache,
                 cache_budget_bytes,
                 kv_cache,
                 engine,
                 mtp,
                 mtp_draft_tokens,
+                overlay,
+                overlay_eval,
+                overlay_eval_data,
+                overlay_evidence,
+                mmap_weights,
             )
             .await
         }
+        Commands::Overlay { command } => ferrisres::overlay::run(command).await,
         Commands::Corpus { command } => ferrisres::corpus::run(command).await,
         Commands::Cluster { command } => match command {
             ClusterCommand::Controller {
@@ -1606,6 +1781,7 @@ async fn cmd_train(
     world_size: u32,
     exchange_dir: Option<String>,
     average_every: u64,
+    exchange_timeout: u64,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
     use ferrisres::training::ternary::{Precision, TernaryConfig};
@@ -1954,6 +2130,7 @@ async fn cmd_train(
         world_size: world_size as usize,
         exchange_dir: exchange_dir.map(std::path::PathBuf::from),
         average_every,
+        exchange_timeout: std::time::Duration::from_secs(exchange_timeout),
     };
 
     let report = match device.as_str() {
@@ -1983,10 +2160,17 @@ async fn cmd_train(
     Ok(())
 }
 
-async fn cmd_export(checkpoint: &str, output: &str) -> anyhow::Result<()> {
-    let report = ferrisres::training::export::export_checkpoint(
+async fn cmd_export(
+    checkpoint: &str,
+    output: &str,
+    allow_attention_mismatch: bool,
+) -> anyhow::Result<()> {
+    let report = ferrisres::training::export::export_checkpoint_with_options(
         std::path::Path::new(checkpoint),
         std::path::Path::new(output),
+        ferrisres::training::export::ExportOptions {
+            allow_attention_mismatch,
+        },
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -2226,6 +2410,123 @@ async fn run_qwen4_infer(
     Ok(())
 }
 
+/// Build the text `infer` sends to the tokenizer.
+///
+/// An explicit system prompt replaces the default British English persona. The
+/// persona is added only when the caller gave no system prompt, and only once:
+/// the agentic tool path, the named chat templates and the plain path all go
+/// through this function.
+fn build_infer_prompt(
+    prompt: &str,
+    template: Option<&str>,
+    tools: Option<&serde_json::Value>,
+    system_prompt: Option<&str>,
+    no_default_persona: bool,
+    agent: Option<&ferrisres::training::Identity>,
+    principal: Option<&ferrisres::training::Identity>,
+) -> String {
+    use ferrisres::inference::persona;
+    use ferrisres::training::{ChatTemplate, Message, TrainingExample};
+
+    let system = persona::effective_system_prompt(system_prompt, !no_default_persona);
+
+    if let Some(tools) = tools {
+        let mut messages = Vec::new();
+        if let Some(system) = system {
+            messages.push(Message::new("system", system));
+        }
+        messages.push(Message::new("user", prompt));
+        let example = TrainingExample::Chat {
+            messages,
+            tools: Some(tools.clone()),
+            reasoning: None,
+            agent: agent.cloned(),
+            principal: principal.cloned(),
+            source: None,
+            licence: None,
+            redacted: None,
+        };
+        return example.render(ChatTemplate::Agentic);
+    }
+
+    // Plain and templated prompts have no `<system>`/`<user>` spans, so the
+    // identity speaks its line as the first utterance. It is never dropped
+    // silently: a supplied identity always reaches the prompt.
+    let system_with_identity = match (agent, system) {
+        (Some(agent), Some(system)) => Some(ferrisres::training::speaker_line(agent, system)),
+        (Some(agent), None) => Some(ferrisres::training::speaker_line(agent, "")),
+        (None, Some(system)) => Some(system.to_string()),
+        (None, None) => None,
+    };
+    let prompt_with_identity = match principal {
+        Some(principal) => ferrisres::training::speaker_line(principal, prompt),
+        None => prompt.to_string(),
+    };
+
+    if let Some(template_name) = template {
+        if let Some(format) = ferrisres::TemplateFormat::from_name(template_name) {
+            return persona::render_templated_prompt(
+                &prompt_with_identity,
+                format,
+                system_with_identity.as_deref(),
+            );
+        }
+        info!(
+            event = "unknown_template",
+            "Unknown template '{}', using the plain prompt", template_name
+        );
+    }
+
+    persona::render_plain_prompt(&prompt_with_identity, system_with_identity.as_deref())
+}
+
+/// Resolve `--principal` and `--agent`.
+///
+/// A supplied `--agent` always wins. When it is absent and `--principal` names
+/// a project, the agent defaults to `ferrisres!service@<project>`. With neither
+/// flag there is no identity line, which is the v1-compatible shape; the
+/// renderer still emits `<system>`/`<user>` (see the v2 contract).
+fn resolve_identities(
+    principal: Option<&str>,
+    agent: Option<&str>,
+) -> anyhow::Result<(
+    Option<ferrisres::training::Identity>,
+    Option<ferrisres::training::Identity>,
+)> {
+    use ferrisres::training::Identity;
+
+    let principal = principal
+        .map(Identity::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--principal: {e}"))?;
+    let agent = match agent {
+        Some(raw) => Some(Identity::parse(raw).map_err(|e| anyhow::anyhow!("--agent: {e}"))?),
+        None => principal
+            .as_ref()
+            .map(|principal| Identity::default_agent(principal.project()))
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("--agent default: {e}"))?,
+    };
+    Ok((agent, principal))
+}
+
+/// Compose the `<system>` span body used by the tool-prefix cache.
+///
+/// The cache hashes and renders this body; the agentic renderer builds the
+/// same bytes from the identity and persona separately. Keep the two in one
+/// place so a prefix hit can never describe a different prompt.
+fn tool_system_body(
+    system: Option<&str>,
+    agent: Option<&ferrisres::training::Identity>,
+) -> Option<String> {
+    match (system, agent) {
+        (Some(system), Some(agent)) => Some(ferrisres::training::speaker_line(agent, system)),
+        (Some(system), None) => Some(system.to_string()),
+        (None, Some(agent)) => Some(ferrisres::training::speaker_line(agent, "")),
+        (None, None) => None,
+    }
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -2243,6 +2544,9 @@ async fn cmd_infer(
     template: Option<String>,
     tools: Option<String>,
     system_prompt: Option<String>,
+    no_default_persona: bool,
+    principal: Option<String>,
+    agent: Option<String>,
     yarn_scale: Option<f32>,
     image: Option<String>,
     armor: bool,
@@ -2269,6 +2573,16 @@ async fn cmd_infer(
         event = "initializing_inference_pipeline",
         "Initializing inference pipeline"
     );
+
+    let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
+    if let (Some(agent), Some(principal)) = (agent.as_ref(), principal.as_ref()) {
+        info!(
+            event = "principal_identity",
+            agent = %agent.render(),
+            principal = %principal.render(),
+            "Rendering identity lines on the system and user turns"
+        );
+    }
 
     let engine_cfg = resolve_engine(engine, kv_cache)?;
 
@@ -2300,9 +2614,21 @@ async fn cmd_infer(
             || config_name.eq_ignore_ascii_case("qwen4exp")
             || config_name.eq_ignore_ascii_case("qwen4")
         {
+            // The Qwen4 path has never applied a chat template; add only the
+            // persona (or an explicit system prompt) so its prompt shape is
+            // otherwise unchanged.
+            let persona_prompt = build_infer_prompt(
+                &prompt,
+                None,
+                None,
+                system_prompt.as_deref(),
+                no_default_persona,
+                agent.as_ref(),
+                principal.as_ref(),
+            );
             return run_qwen4_infer(
                 path,
-                &prompt,
+                &persona_prompt,
                 max_tokens,
                 temperature,
                 &sampling,
@@ -2332,66 +2658,53 @@ async fn cmd_infer(
         let canonical_tool_defs = tool_request
             .as_ref()
             .map(ferrisres::inference::tool_prefix_cache::canonical_tools);
-        let tool_system = if canonical_tool_defs.is_some() {
-            system_prompt.as_deref().filter(|s| !s.is_empty())
-        } else {
-            None
-        };
         let effective_template = if canonical_tool_defs.is_some() {
             "agentic".to_string()
         } else {
             template.clone().unwrap_or_default()
         };
+        // The prefix cache reconstructs the canonical tool boundary from the
+        // same system block the prompt was rendered with, so pass the resolved
+        // persona and the agent identity line, not the raw flags. The body is
+        // exactly the `<system>` span content the renderer produces.
+        let tool_system = tool_system_body(
+            ferrisres::inference::persona::effective_system_prompt(
+                system_prompt.as_deref(),
+                !no_default_persona,
+            ),
+            agent.as_ref(),
+        );
+        let tools_value = canonical_tool_defs
+            .as_ref()
+            .map(|defs| serde_json::Value::Array(defs.clone()));
 
-        // Tokenize
-        let formatted_prompt = if let Some(defs) = canonical_tool_defs.as_ref() {
-            let mut messages = Vec::new();
-            if let Some(system) = tool_system {
-                messages.push(ferrisres::training::Message::new("system", system));
-            }
-            messages.push(ferrisres::training::Message::new("user", prompt.clone()));
-            let example = ferrisres::training::TrainingExample::Chat {
-                messages,
-                tools: Some(serde_json::Value::Array(defs.clone())),
-                reasoning: None,
-                source: None,
-                licence: None,
-                redacted: None,
-            };
-            let rendered = example.render(ferrisres::training::ChatTemplate::Agentic);
+        // Tokenize. The persona is applied here, once, for every CPU path:
+        // native checkpoint, GGUF/teacher, student and plain prompts.
+        let formatted_prompt = build_infer_prompt(
+            &prompt,
+            template.as_deref(),
+            tools_value.as_ref(),
+            system_prompt.as_deref(),
+            no_default_persona,
+            agent.as_ref(),
+            principal.as_ref(),
+        );
+        if let Some(defs) = canonical_tool_defs.as_ref() {
             info!(
                 event = "applied_template",
                 template = "agentic",
                 tools = defs.len(),
-                prompt_chars = rendered.len(),
+                prompt_chars = formatted_prompt.len(),
                 "Rendered the canonical agentic tool prompt"
             );
-            rendered
         } else if let Some(ref template_name) = template {
-            match ferrisres::TemplateFormat::from_name(template_name) {
-                Some(fmt) => {
-                    let registry = ferrisres::PromptTemplateRegistry::new(fmt);
-                    let result = registry.apply_single(&prompt);
-                    info!(
-                        event = "applied_template",
-                        "Applied {} template: {} chars → {} chars",
-                        template_name,
-                        prompt.len(),
-                        result.len()
-                    );
-                    result
-                }
-                None => {
-                    info!(
-                        event = "unknown_template",
-                        "Unknown template '{}', using raw prompt", template_name
-                    );
-                    prompt.clone()
-                }
-            }
-        } else {
-            prompt.clone()
-        };
+            info!(
+                event = "applied_template",
+                template = template_name,
+                prompt_chars = formatted_prompt.len(),
+                "Applied chat template"
+            );
+        }
 
         // Tokenize — save the tokenizer for decoding later. Stop sequences are
         // resolved to token ids here, while the tokenizer is still owned.
@@ -3073,7 +3386,7 @@ async fn cmd_infer(
                 &decoder,
                 armor_layer.as_mut(),
                 prefix_session.as_mut(),
-                tool_system,
+                tool_system.as_deref(),
                 canonical_tool_defs.as_deref(),
                 &*encode_text,
             ) {
@@ -3129,7 +3442,7 @@ async fn cmd_infer(
             None,
             &stop_token_sequences,
             prefix_session.as_mut(),
-            tool_system,
+            tool_system.as_deref(),
             canonical_tool_defs.as_deref(),
             &*encode_text,
             engine_cfg.kv_cache,
@@ -3175,29 +3488,17 @@ async fn cmd_infer(
     let device = Arc::new(compute.device().clone());
     let queue = Arc::new(compute.queue().clone());
 
-    // Apply chat template if specified
-    let formatted_prompt = if let Some(ref template_name) = template {
-        match ferrisres::TemplateFormat::from_name(template_name) {
-            Some(fmt) => {
-                let registry = ferrisres::PromptTemplateRegistry::new(fmt);
-                let result = registry.apply_single(&prompt);
-                info!(
-                    event = "applied_template",
-                    "Applied {} template", template_name
-                );
-                result
-            }
-            None => {
-                info!(
-                    event = "unknown_template",
-                    "Unknown template '{}', using raw prompt", template_name
-                );
-                prompt.clone()
-            }
-        }
-    } else {
-        prompt.clone()
-    };
+    // Apply the default persona and any chat template. This skeleton path has
+    // no tool registry, so tool definitions are not rendered here.
+    let formatted_prompt = build_infer_prompt(
+        &prompt,
+        template.as_deref(),
+        None,
+        system_prompt.as_deref(),
+        no_default_persona,
+        agent.as_ref(),
+        principal.as_ref(),
+    );
 
     let tok = SimpleTokenizer::new();
     let tokens = tok.encode(&formatted_prompt);
@@ -5398,34 +5699,158 @@ async fn cmd_serve(
     stop_sequences: Vec<String>,
     chat_template_name: String,
     api_key: Option<String>,
+    no_default_persona: bool,
+    principal: Option<String>,
+    agent: Option<String>,
     prefix_cache: Option<String>,
     cache_budget_bytes: usize,
     kv_cache: Option<KvCacheKind>,
     engine: EnginePreset,
     mtp: bool,
     mtp_draft_tokens: usize,
+    overlay: Option<String>,
+    overlay_eval: ferrisres::overlay::OverlayEvalMode,
+    overlay_eval_data: Option<String>,
+    overlay_evidence: Option<String>,
+    mmap_weights: bool,
 ) -> anyhow::Result<()> {
     let engine_cfg = resolve_engine(engine, kv_cache)?;
+    let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
+    if let (Some(agent), Some(principal)) = (agent.as_ref(), principal.as_ref()) {
+        info!(
+            event = "principal_identity",
+            agent = %agent.render(),
+            principal = %principal.render(),
+            "Applying an identity to every request"
+        );
+    }
+
+    if overlay.is_some() && model_path.is_none() {
+        anyhow::bail!("--overlay requires --model-path pointing at the base file");
+    }
+
+    let mut overlay_manifest_label: Option<String> = None;
+    let mut overlay_manifest_format: Option<String> = None;
+    let mut overlay_base_sha: Option<String> = None;
+    let mut overlay_delta_count = 0usize;
+    let mut overlay_tensor_count = 0usize;
+    let mut overlay_baseline_ppl: Option<f64> = None;
+    let mut overlay_serving: Option<String> = None;
+    let mut overlay_applied: Vec<ferrisres::overlay::AppliedTensor> = Vec::new();
 
     // Load real model if provided
     let loaded_model = if let Some(ref path) = model_path {
         let gemma_config = resolve_model_config(&config_name)?;
         let model_path = std::path::Path::new(path);
 
+        // Verify once, before a single weight is read. The base format is part
+        // of the manifest, so a GGUF manifest cannot be accepted for a
+        // safetensors file and vice versa.
+        let verified_overlay = if let Some(ref overlay_manifest) = overlay {
+            let verified =
+                ferrisres::overlay::verify(std::path::Path::new(overlay_manifest), model_path)
+                    .map_err(|e| anyhow::anyhow!("overlay refused: {e:#}"))?;
+            if verified.manifest.eval.suite != ferrisres::overlay::OVERLAY_SUITE {
+                anyhow::bail!(
+                    "overlay eval suite is {:?}, not {:?}",
+                    verified.manifest.eval.suite,
+                    ferrisres::overlay::OVERLAY_SUITE
+                );
+            }
+            if overlay_eval == ferrisres::overlay::OverlayEvalMode::Required
+                && verified.manifest.eval.result != "pass"
+            {
+                anyhow::bail!(
+                    "overlay evidence says result={:?}; the author's gate did not pass, \
+                     so this server refuses the overlay",
+                    verified.manifest.eval.result
+                );
+            }
+            info!(
+                event = "overlay_verified",
+                manifest = %overlay_manifest,
+                base_format = %verified.manifest.base.format,
+                base_sha256 = %verified.manifest.base.sha256,
+                deltas = verified.manifest.deltas.len(),
+                tensors = verified.deltas.len(),
+                base_ppl = verified.manifest.eval.ppl,
+                "Overlay verified against the exact base"
+            );
+            overlay_manifest_label = Some(overlay_manifest.clone());
+            overlay_manifest_format = Some(verified.manifest.base.format.clone());
+            overlay_base_sha = Some(verified.manifest.base.sha256.clone());
+            overlay_delta_count = verified.manifest.deltas.len();
+            overlay_tensor_count = verified.deltas.len();
+            overlay_baseline_ppl = verified
+                .manifest
+                .eval
+                .base_ppl
+                .or(Some(verified.manifest.eval.ppl));
+            Some(verified)
+        } else {
+            None
+        };
+
         let model = match model_format.as_str() {
             "gguf" => {
                 info!(event = "loading_gguf", path = %model_path.display(), "Loading GGUF model");
-                model_mapper::load_gguf_model(model_path, gemma_config)
-                    .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
+                if let Some(verified) = verified_overlay.as_ref() {
+                    if verified.manifest.base.format != "gguf" {
+                        anyhow::bail!(
+                            "overlay declares a {} base but --model-format is gguf",
+                            verified.manifest.base.format
+                        );
+                    }
+                    let (model, applied) = ferrisres::overlay::load_gguf_overlaid_model(
+                        gemma_config,
+                        model_path,
+                        verified,
+                        ferrisres::overlay::ServingPath::CpuF32Delta,
+                    )?;
+                    overlay_serving = Some("cpu_f32_delta".to_string());
+                    overlay_applied = applied;
+                    info!(
+                        event = "overlay_applied_gguf",
+                        serving = "cpu_f32_delta",
+                        tensors = overlay_applied.len(),
+                        "GGUF overlay applied to dequantised tensor replacements"
+                    );
+                    model
+                } else {
+                    model_mapper::load_gguf_model(model_path, gemma_config)
+                        .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
+                }
             }
             "safetensors" => {
-                info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
-                let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(model_path)
-                    .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
-                model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
-                    .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
+                if let Some(verified) = verified_overlay.as_ref() {
+                    if verified.manifest.base.format != "safetensors" {
+                        anyhow::bail!(
+                            "overlay declares a {} base but --model-format is safetensors",
+                            verified.manifest.base.format
+                        );
+                    }
+                    info!(
+                        event = "loading_safetensors",
+                        path = %model_path.display(),
+                        "Loading base safetensors with overlay"
+                    );
+                    ferrisres::overlay::load_overlaid_model(gemma_config, model_path, verified)?
+                } else if mmap_weights {
+                    info!(
+                        event = "loading_safetensors_mmap",
+                        path = %model_path.display(),
+                        "Loading safetensors from the mapping (no f32 copy)"
+                    );
+                    ferrisres::overlay::lowmem::load(gemma_config, model_path, None)?
+                } else {
+                    info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
+                    let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(model_path)
+                        .map_err(|e| anyhow::anyhow!("mmap failed: {:?}", e))?;
+                    model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
+                        .map_err(|e| anyhow::anyhow!("safetensors load failed: {}", e))?
+                }
             }
             other => anyhow::bail!(
                 "Unknown model format: '{}'. Use 'gguf' or 'safetensors'.",
@@ -5498,6 +5923,105 @@ async fn cmd_serve(
         resolved = stop_token_sequences.len(),
         "Resolved stop sequences to token ids"
     );
+
+    // Load-time overlay gate. The applied model is already in memory; no
+    // socket exists yet, so a failed gate cannot leave a serving port behind.
+    let mut overlay_gate_cases: Option<(usize, usize)> = None;
+    let mut overlay_gate_ppl: Option<f64> = None;
+    let overlay_eval_status: Option<String> = if overlay.is_some() {
+        match overlay_eval {
+            ferrisres::overlay::OverlayEvalMode::Required => {
+                let tok_path = tokenizer_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--overlay with the required gate needs --tokenizer <tokenizer.json>: \
+                         the gate renders chat prompts and decodes its own output"
+                    )
+                })?;
+                let gate_tokenizer =
+                    HfTokenizer::from_tokenizer_json(std::path::Path::new(tok_path))
+                        .map_err(|e| anyhow::anyhow!("overlay gate tokenizer: {}", e))?;
+                let eval_text = match overlay_eval_data.as_deref() {
+                    Some(path) => std::fs::read_to_string(path)
+                        .map_err(|e| anyhow::anyhow!("read --overlay-eval-data {}: {}", path, e))?,
+                    None => ferrisres::overlay::DEFAULT_EVAL_TEXT.to_string(),
+                };
+                let teacher = loaded_model
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("overlay gate needs a loaded model"))?;
+                let gate_context = ferrisres::overlay::GateContext {
+                    serving: overlay_serving.clone(),
+                    applied_tensors: overlay_applied.clone(),
+                };
+                let outcome = ferrisres::overlay::run_gate(
+                    teacher,
+                    &gate_tokenizer,
+                    &eval_text,
+                    overlay_baseline_ppl,
+                    &gate_context,
+                );
+                if let Some(path) = overlay_evidence.as_deref() {
+                    let json = serde_json::to_string_pretty(&outcome.eval)?;
+                    std::fs::write(path, json)
+                        .map_err(|e| anyhow::anyhow!("write --overlay-evidence {}: {}", path, e))?;
+                }
+                let total = outcome.eval.cases.len();
+                let passed = outcome.eval.cases.iter().filter(|case| case.pass).count();
+                overlay_gate_cases = Some((passed, total));
+                overlay_gate_ppl = Some(outcome.eval.ppl);
+                for case in &outcome.eval.cases {
+                    if case.pass {
+                        info!(event = "overlay_gate_case", case = %case.id, "pass: {}", case.reason);
+                    } else {
+                        warn!(event = "overlay_gate_case", case = %case.id, "FAIL: {}", case.reason);
+                    }
+                }
+                info!(
+                    event = "overlay_gate",
+                    result = %outcome.eval.result,
+                    cases_passed = passed,
+                    cases_total = total,
+                    ppl = outcome.eval.ppl,
+                    base_ppl = ?overlay_baseline_ppl,
+                    tokens = outcome.tokens_generated,
+                    seconds = outcome.seconds,
+                    "{}",
+                    outcome.summary()
+                );
+                if !outcome.passed() {
+                    anyhow::bail!(
+                        "overlay-v1 gate FAILED on the applied model; refusing to bind the port. {}",
+                        outcome.summary()
+                    );
+                }
+                Some("passed".to_string())
+            }
+            ferrisres::overlay::OverlayEvalMode::Skip => {
+                warn!(
+                    event = "overlay_eval_skipped",
+                    "OVERLAY EVALUATION SKIPPED by request: this overlay has NOT been validated \
+                     on this model. /v1/models and /v1/capabilities report overlay_eval=skipped."
+                );
+                Some("skipped".to_string())
+            }
+        }
+    } else {
+        None
+    };
+
+    let overlay_capabilities = serde_json::json!({
+        "manifest": overlay_manifest_label,
+        "base_sha256": overlay_base_sha,
+        "base_format": overlay_manifest_format,
+        "deltas": overlay_delta_count,
+        "tensors": overlay_tensor_count,
+        "base_ppl": overlay_baseline_ppl,
+        "applied_ppl": overlay_gate_ppl,
+        "cases_passed": overlay_gate_cases.map(|(p, _)| p),
+        "cases_total": overlay_gate_cases.map(|(_, t)| t),
+        "serving": overlay_serving,
+        "applied_tensors": overlay_applied,
+        "eval": overlay_eval_status,
+    });
 
     let chat_template = chat_template_name
         .parse::<ChatTemplate>()
@@ -5610,13 +6134,19 @@ async fn cmd_serve(
     // Create the API handler
     let handler = Box::new(FerrisResApiHandler {
         model_name: model_name.clone(),
+        checkpoint: model_path.clone(),
         tokenizer,
         loaded_model,
         _armor: armor,
         stop_token_sequences,
         chat_template,
+        default_persona: !no_default_persona,
+        agent,
+        principal,
         prefix_cache: prefix_cache_session,
         kv_cache_kind: engine_cfg.kv_cache,
+        overlay_eval: overlay_eval_status.clone(),
+        overlay_capabilities: overlay_capabilities.clone(),
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -5647,6 +6177,8 @@ async fn cmd_serve(
 /// API handler that wires the model to the server routes.
 struct FerrisResApiHandler {
     model_name: String,
+    /// Path of the loaded checkpoint, reported by `/native/v1/capabilities`.
+    checkpoint: Option<String>,
     /// Used for BOTH prompt encoding and output decoding.
     tokenizer: ferrisres::server::PromptTokenizer,
     loaded_model: Option<ModelTeacher>,
@@ -5655,11 +6187,24 @@ struct FerrisResApiHandler {
     stop_token_sequences: Vec<Vec<u32>>,
     /// Renderer for /v1/chat/completions.
     chat_template: ChatTemplate,
+    /// Add the default British English persona when a chat request carries no
+    /// system message.
+    default_persona: bool,
+    /// The model's own identity applied to every rendered request.
+    agent: Option<ferrisres::training::Identity>,
+    /// The principal applied to every rendered user turn. A per-request
+    /// principal is a native-protocol feature, not part of this OpenAI
+    /// adapter, so this is fixed at startup.
+    principal: Option<ferrisres::training::Identity>,
     /// Opt-in GGUF teacher prefix KV cache. The server already serialises
     /// generation behind this handler's mutex, so the session lives here.
     prefix_cache: Option<ferrisres::inference::tool_prefix_cache::ToolPrefixSession>,
     /// KV backend resolved from `--engine` / `--kv-cache` at startup.
     kv_cache_kind: KvCacheKind,
+    /// `"passed"`, `"skipped"`, or `None` when no overlay is loaded.
+    overlay_eval: Option<String>,
+    /// Overlay facts reported by `/v1/capabilities`.
+    overlay_capabilities: serde_json::Value,
 }
 
 impl FerrisResApiHandler {
@@ -5760,11 +6305,53 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
         self.loaded_model.is_some()
     }
 
+    fn native_capabilities(&self) -> ferrisres::server::native::NativeCapabilities {
+        let mut capabilities = ferrisres::server::native::NativeCapabilities::default();
+        capabilities.checkpoint = self.checkpoint.clone();
+        capabilities.tokenizer_id = Some(if self.tokenizer.is_hf() {
+            format!("hf:{}", self.tokenizer.vocab_size())
+        } else {
+            format!("byte:{}", self.tokenizer.vocab_size())
+        });
+        if let Some(model) = self.loaded_model.as_ref() {
+            let config = &model.model().config;
+            capabilities.context_length = Some(config.max_position_embeddings);
+            let has_full = config
+                .layer_types
+                .iter()
+                .any(|layer| layer == "full_attention");
+            let has_sliding = config
+                .layer_types
+                .iter()
+                .any(|layer| layer == "sliding_attention");
+            capabilities.attention_mode = if has_full && has_sliding {
+                "hybrid".to_string()
+            } else if has_full {
+                "dense".to_string()
+            } else if has_sliding {
+                "sliding-window".to_string()
+            } else if config.num_kv_shared_layers > 0 {
+                "shared-kv".to_string()
+            } else {
+                "dense".to_string()
+            };
+        }
+        // `mtp` stays `None`: the serve path has no MTP head, so the server
+        // must not advertise draft events it cannot emit.
+        capabilities
+    }
+
     fn chat_completion(
         &mut self,
         req: &ferrisres::server::ChatCompletionRequest,
     ) -> Result<ferrisres::server::GenerationOutput, ferrisres::server::ApiError> {
-        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let prompt = ferrisres::server::render_chat_request_with_identity(
+            req,
+            self.chat_template,
+            self.default_persona,
+            self.agent.as_ref(),
+            self.principal.as_ref(),
+        );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
             .max_tokens
@@ -5820,7 +6407,13 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
     ) -> Result<(), ferrisres::server::ApiError> {
         use ferrisres::server::StreamEvent;
 
-        let prompt = ferrisres::server::render_chat_request(req, self.chat_template);
+        let prompt = ferrisres::server::render_chat_request_with_identity(
+            req,
+            self.chat_template,
+            self.default_persona,
+            self.agent.as_ref(),
+            self.principal.as_ref(),
+        );
         let stops = self.resolve_stops(req.stop.as_ref());
         let max_tokens = req
             .max_tokens
@@ -5929,7 +6522,16 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             owned_by: "ferrisres".into(),
+            overlay_eval: self.overlay_eval.clone(),
         }]
+    }
+
+    fn capabilities(&self) -> serde_json::Value {
+        serde_json::json!({
+            "object": "capabilities",
+            "overlay_eval": self.overlay_eval,
+            "overlay": self.overlay_capabilities,
+        })
     }
 }
 
@@ -7117,6 +7719,197 @@ fn cmd_eval_results(
     Ok(())
 }
 
+async fn cmd_eval_native(
+    checkpoint: String,
+    data: String,
+    data_format: DataFormat,
+    seq_len: usize,
+    windows: usize,
+    device: String,
+    precision: Option<String>,
+    ternary_group_size: usize,
+    json: Option<String>,
+    eval_results: Option<String>,
+) -> anyhow::Result<()> {
+    use ferrisres::training::native_eval::{evaluate, NativeEvalOptions};
+    use ferrisres::training::ternary::Precision;
+
+    let data_format = match data_format {
+        DataFormat::Tokens => "tokens".to_string(),
+        other => format!("{:?}", other).to_lowercase(),
+    };
+    let precision = precision
+        .map(|value| value.parse::<Precision>())
+        .transpose()
+        .map_err(|error: String| anyhow::anyhow!(error))?;
+
+    let options = NativeEvalOptions {
+        checkpoint: std::path::PathBuf::from(&checkpoint),
+        data: std::path::PathBuf::from(&data),
+        data_format,
+        seq_len,
+        windows,
+        device,
+        precision,
+        ternary_group_size,
+        expect_mtp_loss_weight: None,
+        expect_rirope: None,
+    };
+    let report = evaluate(&options)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", error))?;
+
+    let rirope = report
+        .rirope
+        .map(|spec| {
+            format!(
+                "{:?}(block_size={}, anchor_stride={:?})",
+                spec.kind, spec.block_size, spec.anchor_stride
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let mtp = report
+        .mtp_loss_weight
+        .map(|weight| format!("{weight}"))
+        .unwrap_or_else(|| "none".to_string());
+    let config = &report.config;
+
+    println!(
+        "native eval: checkpoint={} step={}",
+        report.checkpoint.display(),
+        report.step
+    );
+    println!(
+        "precision={} adapter=\"{}\"",
+        report.precision.as_str(),
+        report.adapter
+    );
+    println!(
+        "model: hidden={} layers={} heads={} kv_heads={} head_dim={} intermediate={} vocab={} max_seq={} visits={} experts={} tied={} attention={}",
+        config.hidden,
+        config.num_layers,
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim,
+        config.intermediate,
+        config.vocab,
+        config.max_seq,
+        config.visits,
+        config.experts,
+        config.tie_embeddings,
+        config.attention.name()
+    );
+    println!("features: mtp_loss_weight={} rirope={}", mtp, rirope);
+    println!(
+        "data: path={} seq_len={} windows={} tokens={}",
+        report.data.display(),
+        report.seq_len,
+        report.windows,
+        report.tokens_evaluated
+    );
+    println!(
+        "cross_entropy: mean={:.6} min={:.6} max={:.6} perplexity={:.6}",
+        report.mean_ce, report.min_ce, report.max_ce, report.perplexity
+    );
+    println!(
+        "windows_ce: [{}]",
+        report
+            .per_window_ce
+            .iter()
+            .map(|value| format!("{value:.6}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    if let Some(path) = json {
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let value = serde_json::json!({
+            "command": "eval-native",
+            "checkpoint": report.checkpoint.display().to_string(),
+            "data": report.data.display().to_string(),
+            "step": report.step,
+            "precision": report.precision.as_str(),
+            "adapter": report.adapter,
+            "config": {
+                "hidden": config.hidden,
+                "num_layers": config.num_layers,
+                "num_heads": config.num_heads,
+                "num_kv_heads": config.num_kv_heads,
+                "head_dim": config.head_dim,
+                "intermediate": config.intermediate,
+                "vocab": config.vocab,
+                "max_seq": config.max_seq,
+                "visits": config.visits,
+                "experts": config.experts,
+                "tie_embeddings": config.tie_embeddings,
+                "attention": config.attention.name(),
+            },
+            "mtp_loss_weight": report.mtp_loss_weight,
+            "rirope": report.rirope.map(|spec| serde_json::json!({
+                "kind": match spec.kind {
+                    ferrisres::training::rirope::ReindexKind::BlockLocal => "block_local",
+                    ferrisres::training::rirope::ReindexKind::SlidingWindow => "sliding_window",
+                },
+                "block_size": spec.block_size,
+                "anchor_stride": spec.anchor_stride,
+            })),
+            "seq_len": report.seq_len,
+            "windows": report.windows,
+            "tokens_evaluated": report.tokens_evaluated,
+            "mean_cross_entropy": report.mean_ce,
+            "perplexity": report.perplexity,
+            "min_window_cross_entropy": report.min_ce,
+            "max_window_cross_entropy": report.max_ce,
+            "per_window_cross_entropy": report.per_window_ce,
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&value)?)?;
+        println!("wrote {}", path.display());
+    }
+
+    if let Some(out_dir) = eval_results {
+        let notes = format!(
+            "{}. native eval: step={} precision={} seq_len={} windows={} tokens={} \
+             perplexity={:.6} min_window_ce={:.6} max_window_ce={:.6} mtp_loss_weight={} \
+             rirope={} adapter={} data={}",
+            "Held-out cross-entropy from ferrisres eval-native",
+            report.step,
+            report.precision.as_str(),
+            report.seq_len,
+            report.windows,
+            report.tokens_evaluated,
+            report.perplexity,
+            report.min_ce,
+            report.max_ce,
+            mtp,
+            rirope,
+            report.adapter,
+            report.data.display()
+        );
+        let result = EvalResult {
+            dataset: EvalDataset {
+                id: "ferrisres/native-heldout".to_string(),
+                task_id: "cross_entropy".to_string(),
+                revision: None,
+            },
+            value: report.mean_ce as f64,
+            verify_token: None,
+            date: None,
+            source: None,
+            notes: Some(notes),
+        };
+        let path =
+            eval_results::write_entry(&out_dir, None, &result).map_err(anyhow::Error::from)?;
+        println!("wrote {}", path.display());
+    }
+
+    Ok(())
+}
+
 async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {
     info!(
         event = "ferrisres_evaluation",
@@ -7354,6 +8147,188 @@ mod cli_tests {
         args
     }
 
+    fn assert_persona_once(prompt: &str) {
+        assert_eq!(
+            prompt
+                .matches(ferrisres::inference::persona::DEFAULT_PERSONA)
+                .count(),
+            1,
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn infer_plain_prompt_gets_the_default_persona_once() {
+        let prompt = build_infer_prompt("Hello.", None, None, None, false, None, None);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("Hello."));
+    }
+
+    #[test]
+    fn infer_template_prompt_gets_the_default_persona_once() {
+        let prompt = build_infer_prompt("Hello.", Some("chatml"), None, None, false, None, None);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("Hello."));
+    }
+
+    #[test]
+    fn infer_agentic_tool_prompt_gets_the_default_persona_once() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "math_eval", "parameters": {"type": "object"}}
+        }]);
+        let prompt = build_infer_prompt("Hello.", None, Some(&tools), None, false, None, None);
+        assert_persona_once(&prompt);
+        assert!(prompt.contains("math_eval"), "{prompt}");
+    }
+
+    #[test]
+    fn infer_explicit_system_prompt_replaces_the_default_persona() {
+        let prompt = build_infer_prompt(
+            "Hello.",
+            Some("chatml"),
+            None,
+            Some("Be terse."),
+            false,
+            None,
+            None,
+        );
+        assert!(prompt.contains("Be terse."), "{prompt}");
+        assert!(
+            !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn infer_no_default_persona_flag_removes_it() {
+        let prompt = build_infer_prompt("Hello.", None, None, None, true, None, None);
+        assert!(
+            !prompt.contains(ferrisres::inference::persona::DEFAULT_PERSONA),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Hello."));
+    }
+
+    fn identity(nick: &str, roles: &str, project: &str) -> ferrisres::training::Identity {
+        ferrisres::training::Identity::parse(&format!("{nick}!{roles}@{project}")).unwrap()
+    }
+
+    #[test]
+    fn infer_identity_defaults_the_agent_from_the_principal_project() {
+        let (agent, principal) =
+            resolve_identities(Some("alice!approver+admin@ferrisres"), None).unwrap();
+        assert_eq!(
+            principal.unwrap().render(),
+            "alice!approver+admin@ferrisres"
+        );
+        assert_eq!(agent.unwrap().render(), "ferrisres!service@ferrisres");
+
+        let (agent, principal) =
+            resolve_identities(Some("bob!member@other"), Some("helper!service@other")).unwrap();
+        assert_eq!(principal.unwrap().render(), "bob!member@other");
+        assert_eq!(
+            agent.unwrap().render(),
+            "helper!service@other",
+            "an explicit --agent wins over the default"
+        );
+
+        let (agent, principal) = resolve_identities(None, None).unwrap();
+        assert!(agent.is_none() && principal.is_none());
+        assert!(resolve_identities(Some("Alice!admin@ferrisres"), None).is_err());
+        assert!(resolve_identities(None, Some("agent!wizard@ferrisres")).is_err());
+    }
+
+    #[test]
+    fn infer_tool_prompt_carries_identity_lines_in_v2_system_and_user_spans() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "math_eval", "parameters": {"type": "object"}}
+        }]);
+        let agent = identity("ferrisres", "service", "ferrisres");
+        let principal = identity("alice", "admin+approver", "ferrisres");
+        let prompt = build_infer_prompt(
+            "What is 2+3*4?",
+            None,
+            Some(&tools),
+            None,
+            false,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert!(
+            prompt.starts_with("<system>\nferrisres!service@ferrisres> "),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("<user>\nalice!approver+admin@ferrisres> "),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("<plan>"), "{prompt}");
+        assert!(prompt.contains("<tool>"), "{prompt}");
+    }
+
+    #[test]
+    fn infer_plain_and_templated_prompts_carry_identity_lines() {
+        let agent = identity("ferrisres", "service", "ferrisres");
+        let principal = identity("alice", "admin+approver", "ferrisres");
+
+        let plain = build_infer_prompt(
+            "What is 2+2?",
+            None,
+            None,
+            Some("Be terse."),
+            false,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert_eq!(
+            plain,
+            "ferrisres!service@ferrisres> Be terse.\n\nalice!approver+admin@ferrisres> What is 2+2?"
+        );
+
+        let templated = build_infer_prompt(
+            "What is 2+2?",
+            Some("chatml"),
+            None,
+            Some("Be terse."),
+            false,
+            Some(&agent),
+            Some(&principal),
+        );
+        assert!(
+            templated
+                .contains("<|im_start|>system\nferrisres!service@ferrisres> Be terse.<|im_end|>"),
+            "{templated}"
+        );
+        assert!(
+            templated.contains(
+                "<|im_start|>user\nalice!approver+admin@ferrisres> What is 2+2?<|im_end|>"
+            ),
+            "{templated}"
+        );
+    }
+
+    #[test]
+    fn infer_parses_principal_and_agent_flags() {
+        let cli = Cli::try_parse_from(infer_args(&[
+            "--principal",
+            "alice!admin@ferrisres",
+            "--agent",
+            "ferrisres!service@ferrisres",
+        ]))
+        .unwrap();
+        match cli.command {
+            Commands::Infer {
+                principal, agent, ..
+            } => {
+                assert_eq!(principal.as_deref(), Some("alice!admin@ferrisres"));
+                assert_eq!(agent.as_deref(), Some("ferrisres!service@ferrisres"));
+            }
+            _ => panic!("expected infer"),
+        }
+    }
+
     #[test]
     fn parses_kv_cache_and_engine_flags() {
         let cli = Cli::try_parse_from(infer_args(&[
@@ -7399,6 +8374,44 @@ mod cli_tests {
     #[test]
     fn rejects_unknown_kv_cache() {
         assert!(Cli::try_parse_from(infer_args(&["--kv-cache", "magic"])).is_err());
+    }
+
+    fn train_exchange_timeout(extra: &[&str]) -> Result<u64, clap::Error> {
+        let mut args = vec!["ferrisres".to_string(), "train".to_string()];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        match Cli::try_parse_from(&args)?.command {
+            Commands::Train {
+                exchange_timeout, ..
+            } => Ok(exchange_timeout),
+            _ => panic!("expected train"),
+        }
+    }
+
+    #[test]
+    fn exchange_timeout_defaults_to_the_unchanged_sixty_seconds() {
+        let secs = train_exchange_timeout(&[]).expect("train parses without the flag");
+        assert_eq!(secs, 60);
+        assert_eq!(
+            std::time::Duration::from_secs(secs),
+            ferrisres::multi_gpu::DEFAULT_EXCHANGE_TIMEOUT,
+            "the CLI default must stay the historical barrier deadline"
+        );
+    }
+
+    #[test]
+    fn exchange_timeout_parses_seconds() {
+        let secs = train_exchange_timeout(&["--exchange-timeout", "300"]).expect("parse 300");
+        assert_eq!(secs, 300);
+    }
+
+    #[test]
+    fn exchange_timeout_below_ten_seconds_is_refused() {
+        let error = train_exchange_timeout(&["--exchange-timeout", "9"])
+            .expect_err("a deadline below the floor must not parse");
+        assert!(
+            error.to_string().contains("exchange-timeout"),
+            "the refusal must name the flag: {error}"
+        );
     }
 
     #[test]

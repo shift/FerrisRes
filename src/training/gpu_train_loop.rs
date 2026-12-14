@@ -39,6 +39,43 @@ pub(crate) fn needs_visit_checkpointing(seq_len: usize, visits: usize) -> bool {
     seq_len >= 2048 && visits > 1
 }
 
+/// Enable visit-level checkpointing when a forward pass cannot hold every
+/// visit's activations at once.
+///
+/// Long sequences hold every visit's activation buffers at once, and the
+/// logits block is allocated on top of them. Measured on a 16 GB T4:
+/// seq 1024 (2 visits) peaks at 8.5 GiB and fits; seq 4096 OOMs while
+/// allocating the 512 MiB logits block after both visits, even with the
+/// attention-backward scratch chunked. Keeping one visit's activations and
+/// recomputing them in backward peaks at 9.5 GiB and passes. The threshold
+/// sits at 2048 so the production 4096 run never takes the path that does
+/// not fit. `FERRISRES_CHECKPOINT_VISITS=0` disables it for a measurement.
+///
+/// Evaluation shares this decision so it runs the same forward graph the
+/// trainer does.
+pub(crate) fn configure_visit_checkpointing(model: &mut GpuModel, seq_len: usize, visits: usize) {
+    let visits_env = std::env::var("FERRISRES_CHECKPOINT_VISITS").ok();
+    let force_off = matches!(
+        visits_env.as_deref(),
+        Some("0") | Some("false") | Some("FALSE")
+    );
+    let force_on = matches!(
+        visits_env.as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    );
+    let long_sequence = needs_visit_checkpointing(seq_len, visits);
+    if !force_off && (force_on || long_sequence) {
+        model.set_visit_checkpointing(true);
+        tracing::info!(
+            event = "visit_checkpointing_enabled",
+            seq_len,
+            visits,
+            forced = force_on,
+            "visit checkpointing enabled: seq 4096 does not hold both visits' activations"
+        );
+    }
+}
+
 /// Train on the GPU and write the same `FRTRAIN1` checkpoint the CPU path does.
 pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
@@ -161,34 +198,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     };
 
-    // Long sequences hold every visit's activation buffers at once, and the
-    // logits block is allocated on top of them. Measured on a 16 GB T4:
-    // seq 1024 (2 visits) peaks at 8.5 GiB and fits; seq 4096 OOMs while
-    // allocating the 512 MiB logits block after both visits, even with the
-    // attention-backward scratch chunked. Keeping one visit's activations and
-    // recomputing them in backward peaks at 9.5 GiB and passes. The threshold
-    // sits at 2048 so the production 4096 run never takes the path that does
-    // not fit. `FERRISRES_CHECKPOINT_VISITS=0` disables it for a measurement.
-    let visits_env = std::env::var("FERRISRES_CHECKPOINT_VISITS").ok();
-    let force_off = matches!(
-        visits_env.as_deref(),
-        Some("0") | Some("false") | Some("FALSE")
-    );
-    let force_on = matches!(
-        visits_env.as_deref(),
-        Some("1") | Some("true") | Some("TRUE")
-    );
-    let long_sequence = needs_visit_checkpointing(options.seq_len, cfg.visits);
-    if !force_off && (force_on || long_sequence) {
-        model.set_visit_checkpointing(true);
-        tracing::info!(
-            event = "visit_checkpointing_enabled",
-            seq_len = options.seq_len,
-            visits = cfg.visits,
-            forced = force_on,
-            "visit checkpointing enabled: seq 4096 does not hold both visits' activations"
-        );
-    }
+    configure_visit_checkpointing(&mut model, options.seq_len, cfg.visits);
 
     let windows_per_epoch = (tokens.len() - 1) / options.seq_len;
     if let Some(val) = &options.val_data {
@@ -557,21 +567,35 @@ fn validation_loss(
     options: &TrainOptions,
     step: u64,
 ) -> Result<f32> {
-    let mut total = 0.0f32;
-    let mut count = 0u32;
-    for window in data.windows(options.seq_len) {
+    let losses = validation_window_losses(model, data, options.seq_len, step)?;
+    Ok(losses.iter().sum::<f32>() / losses.len() as f32)
+}
+
+/// Per-window held-out NLL for the fixed validation windows.
+///
+/// The training, GPU and native-evaluation paths all call this one loop, so
+/// there is a single definition of "the exact training forward on a validation
+/// window". It never calls `backward` and drops the activations immediately, so
+/// no validation gradient can reach the optimizer.
+pub(crate) fn validation_window_losses(
+    model: &mut GpuModel,
+    data: &ValidationData,
+    seq_len: usize,
+    step: u64,
+) -> Result<Vec<f32>> {
+    let mut losses = Vec::with_capacity(data.window_count(seq_len));
+    for window in data.windows(seq_len) {
         let (_logits_node, loss_node) = model.forward(window)?;
         let loss = model.read_scalar(loss_node)?;
         ensure_finite_loss(step, loss)?;
         model.clear_activations();
-        total += loss;
-        count += 1;
+        losses.push(loss);
     }
     assert!(
-        count > 0,
+        !losses.is_empty(),
         "validation data was validated to have one window"
     );
-    Ok(total / count as f32)
+    Ok(losses)
 }
 
 /// On divergence, say which on-disk checkpoint is the usable one. The writer
@@ -692,6 +716,9 @@ fn sharded_windows(
 /// Resolve the exchange directory and refuse to start when one round cannot
 /// fit. A default `/dev/shm` directory that is too small falls back to the
 /// system temp directory, which is normally disk-backed.
+///
+/// The barrier deadline is [`TrainOptions::exchange_timeout`], set by
+/// `--exchange-timeout`: the historical 60 s when the flag is absent.
 fn build_exchange(options: &TrainOptions) -> Result<WeightExchange> {
     let world_size = options.world_size;
     let weights_bytes = options.config.param_count() * std::mem::size_of::<f32>();
@@ -745,7 +772,8 @@ fn build_exchange(options: &TrainOptions) -> Result<WeightExchange> {
             }));
         }
     }
-    WeightExchange::with_default_timeout(dir, world_size, options.rank).map_err(multi_gpu_error)
+    WeightExchange::new(dir, world_size, options.rank, options.exchange_timeout)
+        .map_err(multi_gpu_error)
 }
 
 fn multi_gpu_error(error: MultiGpuError) -> FerrisResError {
@@ -778,10 +806,75 @@ fn install_sigterm_handler() -> &'static AtomicBool {
 
 #[cfg(test)]
 mod tests {
-    use super::{sharded_windows, should_refresh};
+    use super::{build_exchange, sharded_windows, should_refresh};
+    use crate::model::linear_attention::AttentionPattern;
     use crate::multi_gpu::ShardPlan;
+    use crate::training::f32_trainer::F32Config;
     use crate::training::sampler::WindowSampler;
+    use crate::training::ternary::Precision;
+    use crate::training::train_loop::TrainOptions;
     use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    fn exchange_options(dir: &std::path::Path, exchange_timeout: Duration) -> TrainOptions {
+        TrainOptions {
+            config: F32Config {
+                hidden: 8,
+                num_layers: 1,
+                num_heads: 2,
+                num_kv_heads: 1,
+                head_dim: 4,
+                intermediate: 16,
+                vocab: 16,
+                max_seq: 8,
+                rope_theta: 10_000.0,
+                eps: 1e-6,
+                visits: 1,
+                experts: 1,
+                tie_embeddings: false,
+                attention: AttentionPattern::Full,
+            },
+            seq_len: 8,
+            batch_size: 1,
+            epochs: 0,
+            tokens: Some(8),
+            val_data: None,
+            val_every: 0,
+            learning_rate: 1e-3,
+            seed: 1,
+            checkpoint_every: 0,
+            output: dir.join("unused.bin"),
+            resume: None,
+            log_every: 0,
+            precision: Precision::F32,
+            ternary_group_size: 64,
+            ternary_refresh_every: 10,
+            ternary_quantise_device: true,
+            rirope_block_size: None,
+            rirope_anchor_stride: None,
+            mtp_loss_weight: None,
+            rank: 0,
+            world_size: 2,
+            exchange_dir: Some(dir.to_path_buf()),
+            average_every: 100,
+            exchange_timeout,
+        }
+    }
+
+    #[test]
+    fn exchange_barrier_uses_the_configured_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrisres-exchange-timeout-{}", std::process::id()));
+        let exchange = build_exchange(&exchange_options(&dir, Duration::from_secs(300)))
+            .expect("construct the exchange");
+        assert_eq!(
+            exchange.timeout(),
+            Duration::from_secs(300),
+            "the CLI's --exchange-timeout must reach WeightExchange"
+        );
+        assert_eq!(exchange.dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refresh_every_one_is_every_step() {
