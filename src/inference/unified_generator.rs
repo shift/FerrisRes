@@ -14,7 +14,11 @@ use crate::compute::buffer::GpuBuffer;
 use crate::error::Result;
 use crate::inference::context_extension::ContextExtensionEngine;
 use crate::inference::kv_cache::ModelKVCache;
-use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
+use crate::inference::logit_processors::{argmax_token, LogitProcessor, LogitProcessorConfig};
+use crate::inference::speculative::{
+    validate_greedy_compat, verify_greedy_drafts, SpeculativeConfig, SpeculativeDecoder,
+    SpeculativeStats,
+};
 use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
 use crate::model::dispatcher::{AnyModel, DetectedArchitecture};
 use crate::model::embedding::TokenEmbedding;
@@ -41,6 +45,9 @@ pub struct UnifiedGenerateConfig {
     pub cognitive_pipeline: Option<
         std::sync::Arc<std::sync::Mutex<crate::inference::cognitive_pipeline::CognitivePipeline>>,
     >,
+    /// Optional greedy speculative decoding configuration. `None` (default)
+    /// keeps the existing decode loop unchanged.
+    pub speculative: Option<SpeculativeConfig>,
 }
 
 impl Default for UnifiedGenerateConfig {
@@ -60,6 +67,7 @@ impl Default for UnifiedGenerateConfig {
             rag_config: None,
             tool_registry: None,
             cognitive_pipeline: None,
+            speculative: None,
         }
     }
 }
@@ -106,6 +114,7 @@ pub struct UnifiedTokenGenerator {
     device: Arc<Device>,
     queue: Arc<Queue>,
     max_seq_len: u32,
+    last_speculative_stats: std::sync::Mutex<Option<SpeculativeStats>>,
 }
 
 // SAFETY: Same rationale as TokenGenerator — single-threaded access via Arc<Self>.
@@ -130,7 +139,7 @@ fn readback_buffer(device: &Device, queue: &Queue, buffer: &GpuBuffer) -> Vec<f3
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    let _ = device.poll(wgpu::PollType::Poll);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     let _ = rx.recv().unwrap();
 
     let data = slice.get_mapped_range();
@@ -143,6 +152,15 @@ fn readback_buffer(device: &Device, queue: &Queue, buffer: &GpuBuffer) -> Vec<f3
 fn sample_token(processor: &mut LogitProcessor, logits: &[f32]) -> usize {
     let mut logits = logits.to_vec();
     processor.process_and_sample(&mut logits)
+}
+
+fn push_generated_token_unified(
+    output: &mut Vec<u32>,
+    token: u32,
+    config: &UnifiedGenerateConfig,
+) -> bool {
+    output.push(token);
+    config.eos_token == Some(token) || output.len() >= config.max_tokens
 }
 
 impl UnifiedTokenGenerator {
@@ -177,6 +195,7 @@ impl UnifiedTokenGenerator {
             device,
             queue,
             max_seq_len,
+            last_speculative_stats: std::sync::Mutex::new(None),
         })
     }
 
@@ -201,6 +220,12 @@ impl UnifiedTokenGenerator {
         prompt_tokens: &[u32],
         config: &UnifiedGenerateConfig,
     ) -> Result<Vec<u32>> {
+        if config.speculative.is_some() {
+            return self.generate_speculative(prompt_tokens, config);
+        }
+        if let Ok(mut slot) = self.last_speculative_stats.lock() {
+            *slot = None;
+        }
         // --- RAG augmentation ---
         let final_tokens = if config.rag_config.is_some() {
             tracing::debug!(
@@ -391,6 +416,185 @@ impl UnifiedTokenGenerator {
             }
         }
 
+        Ok(output_tokens)
+    }
+
+    /// Last speculative stats from this generator (None if last call was non-spec).
+    pub fn last_speculative_stats(&self) -> Option<SpeculativeStats> {
+        self.last_speculative_stats
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    fn prefill_last_logits(&self, prompt_tokens: &[u32]) -> Result<Vec<f32>> {
+        let hidden_dim = self.model.hidden_dim();
+        let f32_size = std::mem::size_of::<f32>();
+        let seq_len = prompt_tokens.len() as u32;
+        self.kv_cache.reset_all();
+        let hidden_states = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * hidden_dim * f32_size,
+            Some("uspec_prefill_hidden"),
+        )?;
+        let token_ids_buf = GpuBuffer::new(
+            &self.device,
+            prompt_tokens.len() * std::mem::size_of::<u32>(),
+            Some("uspec_prefill_ids"),
+        )?;
+        let mut encoder =
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Unified Spec Prefill"),
+                });
+        self.queue.write_buffer(
+            token_ids_buf.buffer(),
+            0,
+            bytemuck::cast_slice(prompt_tokens),
+        );
+        self.embedding
+            .forward(&mut encoder, &token_ids_buf, &hidden_states, seq_len)?;
+        let mut current_hidden = hidden_states;
+        for i in 0..self.model.num_layers() {
+            current_hidden = self.model.forward_prefill_layer(
+                &mut encoder,
+                &current_hidden,
+                &self.kv_cache,
+                i,
+                seq_len,
+            )?;
+        }
+        let last_hidden_bytes = hidden_dim * f32_size;
+        let last_hidden =
+            GpuBuffer::new(&self.device, last_hidden_bytes, Some("uspec_prefill_last"))?;
+        let last_offset = ((seq_len - 1) as u64) * (hidden_dim as u64) * (f32_size as u64);
+        encoder.copy_buffer_to_buffer(
+            current_hidden.buffer(),
+            last_offset,
+            last_hidden.buffer(),
+            0,
+            Some(last_hidden_bytes as u64),
+        );
+        let vocab_size = self.lm_head.vocab_size();
+        let logits_buf =
+            GpuBuffer::new(&self.device, vocab_size * f32_size, Some("uspec_prefill_logits"))?;
+        self.lm_head
+            .forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(readback_buffer(&self.device, &self.queue, &logits_buf))
+    }
+
+    fn decode_single_gpu(&self, token: u32, effective_pos: Option<u32>) -> Result<Vec<f32>> {
+        let hidden_dim = self.model.hidden_dim();
+        let f32_size = std::mem::size_of::<f32>();
+        let vocab_size = self.lm_head.vocab_size();
+        let token_buf = GpuBuffer::new(
+            &self.device,
+            std::mem::size_of::<u32>(),
+            Some("uspec_decode_id"),
+        )?;
+        let embed_buf = GpuBuffer::new(
+            &self.device,
+            hidden_dim * f32_size,
+            Some("uspec_decode_embed"),
+        )?;
+        let mut encoder =
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Unified Spec Decode"),
+                });
+        self.queue
+            .write_buffer(token_buf.buffer(), 0, &token.to_le_bytes());
+        self.embedding
+            .forward(&mut encoder, &token_buf, &embed_buf, 1)?;
+        let mut current = embed_buf;
+        for i in 0..self.model.num_layers() {
+            current = self.model.forward_decode_layer(
+                &mut encoder,
+                &current,
+                &self.kv_cache,
+                i,
+                effective_pos,
+            )?;
+        }
+        let logits_buf =
+            GpuBuffer::new(&self.device, vocab_size * f32_size, Some("uspec_decode_logits"))?;
+        self.lm_head
+            .forward(&mut encoder, &current, &logits_buf, 1)?;
+        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(readback_buffer(&self.device, &self.queue, &logits_buf))
+    }
+
+    /// Greedy speculative path for the unified GPU generator. Same minimal
+    /// correct verification loop as `TokenGenerator`; no speedup is claimed
+    /// until a batched incremental-attention verification kernel exists.
+    fn generate_speculative(
+        &self,
+        prompt_tokens: &[u32],
+        config: &UnifiedGenerateConfig,
+    ) -> Result<Vec<u32>> {
+        if prompt_tokens.is_empty() {
+            if let Ok(mut slot) = self.last_speculative_stats.lock() {
+                *slot = Some(SpeculativeStats::default());
+            }
+            return Ok(Vec::new());
+        }
+        validate_greedy_compat(&config.to_logit_config())?;
+        if config.has_context_extension() {
+            return Err(crate::error::FerrisResError::Unsupported(
+                "spec_context_extension_unsupported: speculative decoding cannot roll back StreamingLLM/YaRN KV compaction; disable context extension".to_string(),
+            ));
+        }
+        let spec_config = config
+            .speculative
+            .as_ref()
+            .expect("generate_speculative called without config");
+        let mut decoder = SpeculativeDecoder::new(spec_config.clone())?;
+        decoder.reset_for_prompt(prompt_tokens);
+
+        let mut base_logits = self.prefill_last_logits(prompt_tokens)?;
+        let mut output_tokens = Vec::new();
+        while output_tokens.len() < config.max_tokens {
+            let draft = decoder.propose_draft();
+            if draft.is_empty() {
+                let token = argmax_token(&base_logits) as u32;
+                let stopped = push_generated_token_unified(&mut output_tokens, token, config);
+                if stopped {
+                    break;
+                }
+                base_logits = self.decode_single_gpu(token, None)?;
+                decoder.record_output_tokens(&[token]);
+                continue;
+            }
+            let initial_len = self.kv_cache.layer(0).current_len();
+            let mut logits_after = Vec::with_capacity(draft.len());
+            for &token in &draft {
+                logits_after.push(self.decode_single_gpu(token, None)?);
+            }
+            let result = verify_greedy_drafts(&base_logits, &draft, &logits_after);
+            decoder.record_verify(&result);
+            self.kv_cache
+                .truncate_all(initial_len + result.accepted_drafts as u32);
+
+            let mut stopped = false;
+            for &token in &result.tokens {
+                if push_generated_token_unified(&mut output_tokens, token, config) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+            let last_token = *result.tokens.last().expect("draft produced a token");
+            base_logits = self.decode_single_gpu(last_token, None)?;
+            decoder.record_output_tokens(&result.tokens);
+        }
+        let stats = decoder.stats();
+        decoder.publish_stats();
+        if let Ok(mut slot) = self.last_speculative_stats.lock() {
+            *slot = Some(stats);
+        }
         Ok(output_tokens)
     }
 
@@ -610,6 +814,7 @@ mod tests {
         assert_eq!(config.temperature, 1.0);
         assert_eq!(config.max_tokens, 128);
         assert!(!config.has_context_extension());
+        assert!(config.speculative.is_none());
     }
 
     #[test]

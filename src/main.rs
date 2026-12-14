@@ -42,6 +42,14 @@ impl From<KvSharingArg> for ferrisres::model::cpu_block_attn_res::KvSharing {
     }
 }
 
+/// CLI spelling of the speculative draft type. Default is off; only the
+/// fixed-pool ngram-mod drafter is implemented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SpecTypeArg {
+    #[value(name = "ngram-mod")]
+    NgramMod,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     Info,
@@ -314,6 +322,25 @@ enum Commands {
         /// visits: the ring is per layer, not per visit.
         #[arg(long, default_value_t = 0)]
         local_window: usize,
+        /// Speculative draft type (default off). Currently only `ngram-mod`.
+        /// Greedy-only: requires --temperature 0 and no sampling/penalty knobs.
+        #[arg(long, value_enum)]
+        spec_type: Option<SpecTypeArg>,
+        /// ngram-mod context length (tokens hashed together).
+        #[arg(long, default_value_t = 4)]
+        spec_ngram_mod_n_match: usize,
+        /// ngram-mod minimum draft length (shorter chains are discarded).
+        #[arg(long, default_value_t = 1)]
+        spec_ngram_mod_n_min: usize,
+        /// ngram-mod maximum draft length.
+        #[arg(long, default_value_t = 8)]
+        spec_ngram_mod_n_max: usize,
+        /// log2 of the fixed ngram-mod hash-pool size (22 = 16 MiB).
+        #[arg(long, default_value_t = 22)]
+        spec_ngram_mod_table_bits: u32,
+        /// Share one ngram-mod hash pool across requests (serve path).
+        #[arg(long)]
+        spec_ngram_mod_shared_pool: bool,
     },
 
     /// GPU microbenchmark: matmul, RMSNorm, softmax and elementwise kernels.
@@ -493,6 +520,25 @@ enum Commands {
         /// Path to persist concept memory.
         #[arg(long)]
         concepts_path: Option<String>,
+        /// Speculative draft type (default off). Currently only `ngram-mod`.
+        /// Serve requests run greedy (temperature 0) when speculative is on.
+        #[arg(long, value_enum)]
+        spec_type: Option<SpecTypeArg>,
+        /// ngram-mod context length (tokens hashed together).
+        #[arg(long, default_value_t = 4)]
+        spec_ngram_mod_n_match: usize,
+        /// ngram-mod minimum draft length (shorter chains are discarded).
+        #[arg(long, default_value_t = 1)]
+        spec_ngram_mod_n_min: usize,
+        /// ngram-mod maximum draft length.
+        #[arg(long, default_value_t = 8)]
+        spec_ngram_mod_n_max: usize,
+        /// log2 of the fixed ngram-mod hash-pool size (22 = 16 MiB).
+        #[arg(long, default_value_t = 22)]
+        spec_ngram_mod_table_bits: u32,
+        /// Share one ngram-mod hash pool across requests.
+        #[arg(long)]
+        spec_ngram_mod_shared_pool: bool,
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
@@ -692,7 +738,21 @@ async fn main() -> anyhow::Result<()> {
             visits,
             kv_sharing,
             local_window,
+            spec_type,
+            spec_ngram_mod_n_match,
+            spec_ngram_mod_n_min,
+            spec_ngram_mod_n_max,
+            spec_ngram_mod_table_bits,
+            spec_ngram_mod_shared_pool,
         } => {
+            let speculative = build_speculative_config(
+                spec_type,
+                spec_ngram_mod_n_match,
+                spec_ngram_mod_n_min,
+                spec_ngram_mod_n_max,
+                spec_ngram_mod_table_bits,
+                spec_ngram_mod_shared_pool,
+            )?;
             cmd_infer(
                 model_path,
                 config,
@@ -719,6 +779,7 @@ async fn main() -> anyhow::Result<()> {
                 visits,
                 kv_sharing,
                 local_window,
+                speculative,
             )
             .await
         }
@@ -813,7 +874,21 @@ async fn main() -> anyhow::Result<()> {
             armor,
             cognitive,
             concepts_path,
+            spec_type,
+            spec_ngram_mod_n_match,
+            spec_ngram_mod_n_min,
+            spec_ngram_mod_n_max,
+            spec_ngram_mod_table_bits,
+            spec_ngram_mod_shared_pool,
         } => {
+            let speculative = build_speculative_config(
+                spec_type,
+                spec_ngram_mod_n_match,
+                spec_ngram_mod_n_min,
+                spec_ngram_mod_n_max,
+                spec_ngram_mod_table_bits,
+                spec_ngram_mod_shared_pool,
+            )?;
             cmd_serve(
                 model_path,
                 config,
@@ -825,6 +900,7 @@ async fn main() -> anyhow::Result<()> {
                 armor,
                 cognitive,
                 concepts_path,
+                speculative,
             )
             .await
         }
@@ -1392,6 +1468,56 @@ fn native_checkpoint_prefix(path: &std::path::Path) -> Option<std::path::PathBuf
     Some(std::path::PathBuf::from(prefix))
 }
 
+/// Build and validate speculative-decoding config from CLI flags.
+/// Default (no --spec-type) returns None, leaving every generation path unchanged.
+fn build_speculative_config(
+    spec_type: Option<SpecTypeArg>,
+    n_match: usize,
+    n_min: usize,
+    n_max: usize,
+    table_bits: u32,
+    shared_pool: bool,
+) -> anyhow::Result<Option<ferrisres::inference::speculative::SpeculativeConfig>> {
+    use ferrisres::inference::speculative::{
+        NgramModConfig, NgramModPool, SpeculativeConfig,
+    };
+    let Some(kind) = spec_type else {
+        if shared_pool {
+            anyhow::bail!(
+                "spec_invalid_params: --spec-ngram-mod-shared-pool requires --spec-type ngram-mod"
+            );
+        }
+        return Ok(None);
+    };
+    match kind {
+        SpecTypeArg::NgramMod => {
+            let ngram_mod = NgramModConfig {
+                table_bits,
+                n_match,
+                n_min,
+                n_max,
+                shared_pool,
+            };
+            ngram_mod
+                .validate()
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let pool = if shared_pool {
+                let pool = NgramModPool::new(table_bits)
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                Some(std::sync::Arc::new(std::sync::Mutex::new(pool)))
+            } else {
+                None
+            };
+            Ok(Some(SpeculativeConfig {
+                ngram_mod,
+                draft_length: n_max,
+                pool,
+                ..Default::default()
+            }))
+        }
+    }
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -1418,11 +1544,18 @@ async fn cmd_infer(
     visits: Option<usize>,
     kv_sharing: KvSharingArg,
     local_window: usize,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<()> {
     info!(
         event = "initializing_inference_pipeline",
         "Initializing inference pipeline"
     );
+    if speculative.is_some() && temperature != 0.0 {
+        anyhow::bail!(
+            "spec_sampling_unsupported: speculative decoding is greedy-only; pass --temperature 0 (got {})",
+            temperature
+        );
+    }
 
     // Initialize Armor if enabled
     let mut armor_layer = if armor {
@@ -1565,15 +1698,26 @@ async fn cmd_infer(
                     layers = model.layers.len(),
                     "Decoding the shared-KV checkpoint on the CpuBlockAttnResModel path"
                 );
-                let gen_tokens = generate_student(
-                    &model,
-                    &tokens,
-                    max_tokens,
-                    temperature as f32,
-                    None,
-                    None,
-                    None,
-                );
+                let gen_tokens = if speculative.is_some() {
+                    generate_speculative_full_forward(
+                        &tokens,
+                        max_tokens,
+                        None,
+                        model.vocab_size,
+                        speculative.as_ref(),
+                        |ids| model.forward(ids),
+                    )?
+                } else {
+                    generate_student(
+                        &model,
+                        &tokens,
+                        max_tokens,
+                        temperature as f32,
+                        None,
+                        None,
+                        None,
+                    )
+                };
                 let output_text = decoder(&gen_tokens);
                 let display_output = if let Some(ref mut layer) = armor_layer {
                     match layer.sanitize_output(&output_text) {
@@ -1605,6 +1749,7 @@ async fn cmd_infer(
                 max_tokens,
                 temperature as f32,
                 effective_visits,
+                speculative.clone(),
             )?;
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -1821,6 +1966,7 @@ async fn cmd_infer(
                     max_tokens,
                     temperature as f32,
                     effective_visits,
+                    speculative.clone(),
                 )?
             } else {
                 if visits.is_some() {
@@ -1829,15 +1975,26 @@ async fn cmd_infer(
                         "--visits applies to a loaded checkpoint's trained visits; this path has none"
                     );
                 }
-                generate_student(
-                    &student_model,
-                    &tokens,
-                    max_tokens,
-                    temperature as f32,
-                    None,
-                    gpu_accel.as_ref(),
-                    gpu_dispatch.as_ref(),
-                )
+                if speculative.is_some() {
+                    generate_speculative_full_forward(
+                        &tokens,
+                        max_tokens,
+                        None,
+                        student_model.vocab_size,
+                        speculative.as_ref(),
+                        |ids| student_model.forward(ids),
+                    )?
+                } else {
+                    generate_student(
+                        &student_model,
+                        &tokens,
+                        max_tokens,
+                        temperature as f32,
+                        None,
+                        gpu_accel.as_ref(),
+                        gpu_dispatch.as_ref(),
+                    )
+                }
             };
 
             let output_text = decoder(&gen_tokens);
@@ -1870,7 +2027,18 @@ async fn cmd_infer(
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
 
         // Autoregressive generation on CPU
-        let gen_tokens = generate_cpu(&teacher, &tokens, max_tokens, temperature as f32, None);
+        let gen_tokens = generate_cpu(
+            &teacher,
+            &tokens,
+            max_tokens,
+            temperature as f32,
+            None,
+            speculative.as_ref(),
+        )
+        .unwrap_or_else(|e| {
+            tracing::error!(event = "speculative_generation_refused", error = %e, "{e}");
+            Vec::new()
+        });
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
         let output_text = decoder(&gen_tokens);
@@ -2147,6 +2315,7 @@ async fn cmd_infer(
             )
         }),
         cognitive_pipeline,
+        speculative: speculative.clone(),
         ..Default::default()
     };
 
@@ -2160,6 +2329,7 @@ async fn cmd_infer(
                 &ferrisres::inference::generator::GenerateConfig {
                     temperature: temperature as f32,
                     max_tokens,
+                    speculative: speculative.clone(),
                     ..Default::default()
                 },
             ) {
@@ -3552,6 +3722,7 @@ async fn cmd_serve(
     armor: bool,
     cognitive: bool,
     concepts_path: Option<String>,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<()> {
     info!(event = "ferrisres_serve", "=== FerrisRes API Server ===");
     info!(event = "server_config", host = %host, port = port, model = %model_name, "Starting server");
@@ -3657,6 +3828,7 @@ async fn cmd_serve(
         tokenizer,
         loaded_model,
         _armor: armor,
+        speculative,
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -3687,6 +3859,7 @@ struct FerrisResApiHandler {
     tokenizer: Arc<dyn Send + Sync + Fn(&str) -> Vec<u32>>,
     loaded_model: Option<Gemma4Teacher>,
     _armor: bool,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 }
 
 impl ferrisres::server::ApiHandler for FerrisResApiHandler {
@@ -3708,7 +3881,15 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference
-            let gen_tokens = generate_cpu(model, &tokens, 256, 0.7, None);
+            let gen_tokens = if self.speculative.is_some() {
+                generate_cpu(model, &tokens, 256, 0.0, None, self.speculative.as_ref())
+                    .unwrap_or_else(|e| {
+                        tracing::error!(event = "speculative_generation_refused", error = %e, "{e}");
+                        Vec::new()
+                    })
+            } else {
+                generate_cpu(model, &tokens, 256, 0.7, None, None).unwrap_or_default()
+            };
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -3768,7 +3949,22 @@ impl ferrisres::server::ApiHandler for FerrisResApiHandler {
 
         if let Some(ref model) = self.loaded_model {
             // Real CPU inference
-            let gen_tokens = generate_cpu(model, &tokens, req.max_tokens, 0.7, None);
+            let gen_tokens = if self.speculative.is_some() {
+                generate_cpu(
+                    model,
+                    &tokens,
+                    req.max_tokens,
+                    0.0,
+                    None,
+                    self.speculative.as_ref(),
+                )
+                .unwrap_or_else(|e| {
+                    tracing::error!(event = "speculative_generation_refused", error = %e, "{e}");
+                    Vec::new()
+                })
+            } else {
+                generate_cpu(model, &tokens, req.max_tokens, 0.7, None, None).unwrap_or_default()
+            };
             let simple_tok = SimpleTokenizer::new();
             let generated_text = simple_tok.decode(&gen_tokens);
 
@@ -3836,7 +4032,25 @@ fn generate_cpu(
     max_new_tokens: usize,
     temperature: f32,
     eos_token_id: Option<u32>,
-) -> Vec<u32> {
+    speculative: Option<&ferrisres::inference::speculative::SpeculativeConfig>,
+) -> anyhow::Result<Vec<u32>> {
+    if let Some(spec) = speculative {
+        if temperature >= 1e-6 {
+            anyhow::bail!(
+                "spec_sampling_unsupported: speculative decoding is greedy-only; temperature must be 0 (got {temperature})"
+            );
+        }
+        let vs = model.model().config.vocab_size;
+        let teacher = model;
+        return generate_speculative_full_forward(
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            vs,
+            Some(spec),
+            |ids| teacher.forward(ids),
+        );
+    }
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
     let prompt_len = prompt_tokens.len();
     let vs = model.model().config.vocab_size;
@@ -3944,7 +4158,87 @@ fn generate_cpu(
         generated = all_tokens.len() - prompt_len,
         "Generation complete"
     );
-    all_tokens[prompt_len..].to_vec()
+    Ok(all_tokens[prompt_len..].to_vec())
+}
+
+/// Greedy speculative generation over a full-sequence forward function.
+///
+/// Verification runs the target forward once over `all_tokens + draft`, so the
+/// draft block is checked in a single full-sequence pass (the prefix is
+/// recomputed on each round; there is no KV cache on this path). Rejected
+/// draft suffixes are simply never appended to `all_tokens`.
+fn generate_speculative_full_forward<F>(
+    prompt_tokens: &[u32],
+    max_new_tokens: usize,
+    eos_token_id: Option<u32>,
+    vocab_size: usize,
+    speculative: Option<&ferrisres::inference::speculative::SpeculativeConfig>,
+    forward: F,
+) -> anyhow::Result<Vec<u32>>
+where
+    F: Fn(&[u32]) -> Vec<f32>,
+{
+    use ferrisres::inference::logit_processors::argmax_token;
+    use ferrisres::inference::speculative::{
+        validate_greedy_compat, verify_greedy_drafts, SpeculativeDecoder,
+    };
+    if prompt_tokens.is_empty() || max_new_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let spec_cfg = speculative.ok_or_else(|| {
+        anyhow::anyhow!("spec_invalid_params: generate_speculative_full_forward needs a config")
+    })?;
+    validate_greedy_compat(&ferrisres::inference::LogitProcessorConfig::greedy())
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let mut decoder = SpeculativeDecoder::new(spec_cfg.clone())
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    decoder.reset_for_prompt(prompt_tokens);
+    let mut all_tokens = prompt_tokens.to_vec();
+    let mut output = Vec::new();
+    while output.len() < max_new_tokens {
+        let draft = decoder.propose_draft();
+        if draft.is_empty() {
+            let logits = forward(&all_tokens);
+            let start = (all_tokens.len() - 1) * vocab_size;
+            let base = &logits[start..start + vocab_size];
+            let token = argmax_token(base) as u32;
+            output.push(token);
+            all_tokens.push(token);
+            decoder.record_output_tokens(&[token]);
+            if eos_token_id == Some(token) || output.len() >= max_new_tokens {
+                break;
+            }
+            continue;
+        }
+        let mut verify_tokens = all_tokens.clone();
+        verify_tokens.extend_from_slice(&draft);
+        let logits = forward(&verify_tokens);
+        let prefix = all_tokens.len();
+        let base_start = (prefix - 1) * vocab_size;
+        let base_logits = logits[base_start..base_start + vocab_size].to_vec();
+        let mut logits_after = Vec::with_capacity(draft.len());
+        for i in 0..draft.len() {
+            let start = (prefix + i) * vocab_size;
+            logits_after.push(logits[start..start + vocab_size].to_vec());
+        }
+        let result = verify_greedy_drafts(&base_logits, &draft, &logits_after);
+        decoder.record_verify(&result);
+        let mut stopped = false;
+        for &token in &result.tokens {
+            output.push(token);
+            all_tokens.push(token);
+            if eos_token_id == Some(token) || output.len() >= max_new_tokens {
+                stopped = true;
+                break;
+            }
+        }
+        decoder.record_output_tokens(&result.tokens);
+        if stopped {
+            break;
+        }
+    }
+    decoder.publish_stats();
+    Ok(output)
 }
 
 /// Resolve the effective looped depth for `infer`.
@@ -3988,6 +4282,7 @@ fn generate_cpu_generator(
     max_new_tokens: usize,
     temperature: f32,
     visits: usize,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<Vec<u32>> {
     use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
 
@@ -3998,6 +4293,7 @@ fn generate_cpu_generator(
         max_tokens: max_new_tokens,
         max_kv_len,
         visits,
+        speculative,
         ..Default::default()
     };
     info!(
