@@ -26,6 +26,8 @@ pub mod matryoshka;
 pub mod mirror_test;
 pub mod paca;
 pub mod paged_attention;
+pub mod prefix_cache_wiring;
+pub mod prefix_kv_cache;
 pub mod pdf_ingestion;
 pub mod plan_cache;
 pub mod plan_executor;
