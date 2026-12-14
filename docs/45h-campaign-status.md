@@ -77,8 +77,48 @@ pipeline (resume, barrier, 2-hourly upload, validation gate) and a weakly traine
 checkpoint. That was the accepted scope of the run; it is recorded here so that
 no later reader mistakes the loss curve for a training result.
 
-Session 1 was started with the unchanged 11 h budget (22 GPU-hours), leaving
-20 h 50 m — one more session, not two.
+### Restarted session 1, 2026-12-13 21:10Z → 2026-12-14 08:06Z
+
+The run that actually ran: the full 11 h budget (10 h 56 m wall plus 497 s build
+and parity), world_size 2 on one T4 pair, pin `fc8f887`. It started fresh
+(`resumed_from: 0`) because the only artefact in the dataset was the smoke's
+step 15, skipped below `MIN_RESUME_STEP` as designed.
+
+| quantity | result |
+|---|---:|
+| steps | **1,353** |
+| loss | 10.522 → **4.928** |
+| val loss | 8.053 (step 100) → **5.467** (step 1300) |
+| s/step | 26.08 |
+| tok/s per rank | 157.07 |
+| GPU parity | 13/13 |
+
+Uploads succeeded at steps 33, 297, 561 and 825. At step 1089 (05:59Z) and step
+1353 (08:06Z) `kaggle datasets version` failed in under a second:
+
+```
+401 Client Error: Unauthorized for url: https://api.kaggle.com/v1/blobs.BlobApiService/StartBlobUpload
+```
+
+The credentials dataset had not changed and the same key uploaded successfully
+from a workstation. The cause is not established; Kaggle returned 401 twice, two
+hours apart, for the kernel's session. The helper captured the CLI output in
+state but did not log it, so the error was invisible until the final summary in
+the kernel output was read. That is fixed by the upload-visibility change.
+
+**Recovery.** The final checkpoint (step 1353) was still among the kernel's
+output files. It was downloaded through the output API and published as the next
+version of the checkpoint dataset from a workstation; that upload succeeded. The
+dataset now holds step 1353, so session 2 resumes from **1353**, not 825. The
+528 steps in the tail were never lost in the end.
+
+### Quota after session 1
+
+Session 1 consumed 10 h 56 m wall × 2 ranks ≈ **21 h 52 m** of the 42 h 50 m, so
+**~20 h 58 m** remains — about **10 h 29 m** of wall clock at two ranks, one more
+session and no third. Session 2 is budgeted at **10 h 20 m** (`TOTAL_BUDGET_SEC`
+37200) and uploads every **1 h** (`UPLOAD_EVERY_SEC` 3600): a failed upload now
+costs at most an hour rather than the 3.8 h tail it cost this time.
 
 ### Parked, with the reason
 
