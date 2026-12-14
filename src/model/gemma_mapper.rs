@@ -1116,6 +1116,7 @@ impl Gemma4Config {
             num_experts: self.num_experts,
             top_k: self.top_k,
             use_moe: self.num_experts > 1,
+            ..BlockAttnResConfig::new(self.hidden_dim)
         }
     }
 

@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::inference::kv_cache::LayerKVCache;
 use crate::model::config::BlockAttnResConfig;
 use crate::model::linear::Linear;
-use crate::model::moe_linear::MoELinear;
+use crate::model::moe_linear::{MoELinear, MoELinearOptions, MoeExpertFormat};
 use crate::training::{CheckpointGranularity, CheckpointStore};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -287,13 +287,23 @@ impl BlockAttnResLayer {
         )?;
 
         let (ff_up, ff_gate, ff_down, moe_linear) = if config.use_moe {
-            let moe = MoELinear::new(
+            let moe = MoELinear::new_with_options(
                 &device,
                 &queue,
                 config.hidden_dim,
                 intermediate_dim,
                 config.num_experts,
                 config.top_k,
+                MoELinearOptions {
+                    format: if config.use_packed_moe_experts {
+                        MoeExpertFormat::Packed2Bit
+                    } else {
+                        MoeExpertFormat::F32
+                    },
+                    skip_expert: config.moe_skip_expert,
+                    skip_bias: config.moe_skip_bias,
+                    ..Default::default()
+                },
             )?;
             (None, None, None, Some(RefCell::new(moe)))
         } else {
