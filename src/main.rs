@@ -510,6 +510,40 @@ enum Commands {
         json: bool,
     },
 
+    /// Run one evaluation suite and write the fixed record shape.
+    ///
+    /// Currently implements `--suite tokenizer` (round-trip and fertility on
+    /// fixtures; no trained model required). Writes the record described in
+    /// `docs/eval-runner.md` to `--out`, prints counts, and exits non-zero when
+    /// any case fails.
+    Eval {
+        /// Suite name (`tokenizer`). Unknown and empty suites are refused.
+        #[arg(long)]
+        suite: String,
+        /// Model/config/tokenizer artefact path. For the tokenizer suite this
+        /// may be a tokenizer artefact directory or tokenizer.json.
+        #[arg(long)]
+        model: std::path::PathBuf,
+        /// Path to tokenizer.json or its artefact directory.
+        #[arg(long)]
+        tokenizer: Option<std::path::PathBuf>,
+        /// Optional tokenizer fixture suite JSON; defaults to built-in fixtures.
+        #[arg(long)]
+        fixtures: Option<std::path::PathBuf>,
+        /// Repeats of every case; a single run is one data point.
+        #[arg(long, default_value_t = 1)]
+        repeats: u32,
+        /// Seed recorded in the record (tokenizer cases are deterministic).
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Device recorded in the record.
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        /// Destination JSON record.
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+
     /// Start the OpenAI-compatible API server.
     Serve {
         /// Path to model file (safetensors or GGUF).
@@ -895,6 +929,18 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Commands::Eval {
+            suite,
+            model,
+            tokenizer,
+            fixtures,
+            repeats,
+            seed,
+            device,
+            out,
+        } => cmd_eval(
+            suite, model, tokenizer, fixtures, repeats, seed, device, out,
+        ),
         Commands::Serve {
             model_path,
             config,
@@ -938,6 +984,45 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Corpus { command } => ferrisres::corpus::run(command),
     }
+}
+
+fn cmd_eval(
+    suite: String,
+    model: std::path::PathBuf,
+    tokenizer: Option<std::path::PathBuf>,
+    fixtures: Option<std::path::PathBuf>,
+    repeats: u32,
+    seed: u64,
+    device: String,
+    out: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    let options = ferrisres::eval::EvalRunOptions {
+        suite,
+        model,
+        tokenizer,
+        fixtures,
+        repeats,
+        seed,
+        device,
+    };
+    let record = ferrisres::eval::run_suite_to_file(&options, &out)?;
+    println!(
+        "suite={} cases={} passed={} failed={}",
+        record.suite, record.cases, record.passed, record.failed
+    );
+    println!("out={}", out.display());
+    for failure in &record.failures {
+        println!("failure {}: {}", failure.case, failure.reason);
+    }
+    if record.failed > 0 {
+        return Err(anyhow::anyhow!(
+            "eval_suite_failed: {} of {} case(s) failed; record written to {}",
+            record.failed,
+            record.cases,
+            out.display()
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
