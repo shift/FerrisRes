@@ -17,9 +17,10 @@ re-tokenizes it with 0.2.0 in-run.
 This is the **smoke run** for the 45-hour, multi-session production kernel. It
 bakes in a 25-minute budget, frequent validation and checkpoints, a fixed batch
 size, and two-T4 local SGD so one push proves the summary assembly and the
-upload path end to end. The campaign copy (`frs_45h_campaign`) keeps the 11 h
-session defaults. A resume that refuses a checkpoint lacking MTP/RiRoPE still
-applies; a resumed run that does not re-persist both fails hard.
+upload path end to end. The campaign copy (`frs_45h_campaign`) keeps its own
+10 h 20 m session budget and 1 h upload defaults. A resume that refuses a
+checkpoint lacking MTP/RiRoPE still applies; a resumed run that does not
+re-persist both fails hard.
 
 What it does, in order:
 
@@ -151,8 +152,8 @@ CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
 TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "2700"))
 EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "300"))
 # Periodic checkpoint upload. A crashed session can lose at most this much.
-# Two hours is the campaign default: each version upload is a multi-GB transfer,
-# so uploading at every 25-step checkpoint would spend the session on IO.
+# The campaign default is one hour: each version upload is a multi-GB transfer,
+# so uploading at every 33-step checkpoint would spend the session on IO.
 UPLOAD_EVERY_SEC = float(os.environ.get("UPLOAD_EVERY_SEC", "600"))
 # A fixed batch size skips the throughput probe entirely. The probe is only
 # useful when the hardware or the model changed; a known-good campaign pins the
@@ -1112,6 +1113,45 @@ def ensure_kaggle_credentials():
     return True, source
 
 
+MAX_CONSECUTIVE_UPLOAD_FAILURES = 3
+
+
+def checkpoint_upload_due(now, last_upload, upload_every_sec, retry_pending):
+    """True when a periodic upload is due at this checkpoint boundary.
+
+    A failed upload sets retry_pending so the next checkpoint retries instead
+    of waiting a full `UPLOAD_EVERY_SEC`.
+    """
+    return bool(retry_pending) or (now - last_upload >= upload_every_sec)
+
+
+def note_upload_result(upload, now, consecutive_failures):
+    """Update upload scheduling state after an attempt.
+
+    Returns (last_upload, retry_pending, consecutive_failures). A successful
+    upload clears the retry and resets the failure count. An attempted but
+    failed upload retries at the next checkpoint. A skipped upload (missing
+    credentials or CLI) waits for the normal interval and does not count.
+    """
+    if upload.get("ok"):
+        return now, False, 0
+    if not upload.get("attempted"):
+        return now, False, consecutive_failures
+    return now, True, consecutive_failures + 1
+
+
+def upload_failure_escalation(consecutive_failures):
+    """Return a loud line once consecutive upload attempts reach the limit."""
+    if consecutive_failures < MAX_CONSECUTIVE_UPLOAD_FAILURES:
+        return None
+    return (
+        f"PERSISTENT UPLOAD FAILURE: {consecutive_failures} consecutive "
+        "checkpoint uploads failed; see the `upload failed:` lines above. "
+        "Training continues and the final upload still runs, but prepare to "
+        "download the checkpoint from kernel output."
+    )
+
+
 def maybe_publish_checkpoint():
     """Best-effort Kaggle dataset version so the next session can resume.
 
@@ -1165,6 +1205,12 @@ def maybe_publish_checkpoint():
         if r.returncode == 0:
             upload["ok"] = True
         else:
+            detail = (r.stdout + r.stderr)[-600:]
+            detail = " | ".join(
+                line.strip() for line in detail.splitlines() if line.strip()
+            )
+            log(f"upload failed: datasets version rc={r.returncode}: "
+                f"{detail or '<no output>'}")
             # First run: the dataset does not exist yet. Create it, then a
             # later session's version command is the normal path.
             log("dataset version failed; trying `datasets create` for the first upload")
@@ -1173,6 +1219,13 @@ def maybe_publish_checkpoint():
             upload["create_rc"] = r.returncode
             upload["create_tail"] = (r.stdout + r.stderr)[-2000:]
             upload["ok"] = r.returncode == 0
+            if r.returncode != 0:
+                detail = (r.stdout + r.stderr)[-600:]
+                detail = " | ".join(
+                    line.strip() for line in detail.splitlines() if line.strip()
+                )
+                log(f"upload failed: datasets create rc={r.returncode}: "
+                    f"{detail or '<no output>'}")
     if upload["ok"]:
         log(f"checkpoint published to Kaggle dataset {CKPT_DATASET_SLUG}")
     else:
@@ -1212,6 +1265,8 @@ stop_reason = None
 stop_deadline = None
 train_started = time.time()
 last_upload = 0.0
+upload_retry_pending = False
+consecutive_upload_failures = 0
 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, bufsize=1, env=ENV)
 with (LOG_DIR / "train.log").open("w") as lf:
@@ -1253,12 +1308,24 @@ with (LOG_DIR / "train.log").open("w") as lf:
             STATE["live"].pop("timings", None)
             write_state()
             now_ck = time.time()
-            if now_ck - last_upload >= UPLOAD_EVERY_SEC:
+            if checkpoint_upload_due(now_ck, last_upload, UPLOAD_EVERY_SEC,
+                                     upload_retry_pending):
                 # The trainer writes the checkpoint atomically (tmp + rename), so
                 # a copy taken right after this line is a complete checkpoint.
-                log(f"periodic upload at step {checkpoints[-1]['step']}")
+                retry_note = " (retry after failure)" if upload_retry_pending else ""
+                log(f"periodic upload at step {checkpoints[-1]['step']}{retry_note}")
                 maybe_publish_checkpoint()
-                last_upload = now_ck
+                last_upload, upload_retry_pending, consecutive_upload_failures = (
+                    note_upload_result(
+                        STATE.get("checkpoint_upload") or {},
+                        now_ck,
+                        consecutive_upload_failures,
+                    )
+                )
+                persistent = upload_failure_escalation(
+                    consecutive_upload_failures)
+                if persistent:
+                    log(persistent)
         now = time.time()
         if stop_reason is None and now >= deadline:
             stop_reason = "wall_clock_budget"
