@@ -8,6 +8,7 @@
 //! See `docs/tokenizer.md` for the design and the gates.
 
 pub mod train;
+pub mod validate;
 
 use std::path::Path;
 

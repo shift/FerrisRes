@@ -72,7 +72,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `ferrisres export --checkpoint … --output …` | in 0.2.4 (`int/kaggle-deb` `efdde0b`) | writes `.safetensors` + `.json`; `infer --model-format safetensors` loads it |
 | `ferrisres corpus build/verify/stats/sample` | `corpus-builder.md` |
 | `ferrisres eval --suite …` | `eval-runner.md` |
-| `ferrisres tokenizer train/inspect/fertility` | `tokenizer.md` |
+| `ferrisres evaluate --checkpoint … --tokenizer … --data …` | eval foundation | held-out native loss/perplexity; validates tokenizer, reports ablation flags |
+| `ferrisres tokenizer train/inspect/fertility/validate` | tokenizer | deterministic BPE trainer + fail-closed validation |
 | `ferrisres identity` | `model-identity.md` |
 | `ferrisres embed --head …` | `embedding-head.md` |
 

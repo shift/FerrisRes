@@ -28,6 +28,7 @@
 //!
 //! Config is stored as a separate JSON file alongside the safetensors.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{FerrisResError, Result};
@@ -85,6 +86,19 @@ pub struct BlockMoeResConfig {
     pub eda_router_state_dim: usize,
     #[serde(default = "default_router_states_scale")]
     pub router_states_scale: f32,
+    /// Tokenizer artefact name recorded in the config (docs/tokenizer.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<String>,
+    /// Tokenizer artefact version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_version: Option<String>,
+    /// Lowercase hex SHA-256 of `tokenizer.json`; checked by
+    /// `ferrisres tokenizer validate` and before held-out evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_sha256: Option<String>,
+    /// Optional expected special-token ids (`token -> id`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub special_tokens: BTreeMap<String, u32>,
     // Per-layer config (compressed — only stores deviations from defaults)
     pub layer_configs: Vec<LayerConfig>,
 }
@@ -890,6 +904,10 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
                 })
             })
             .unwrap_or(1.0),
+        tokenizer: None,
+        tokenizer_version: None,
+        tokenizer_sha256: None,
+        special_tokens: BTreeMap::new(),
         layer_configs,
     }
 }
@@ -923,6 +941,10 @@ mod tests {
             eda_router_hidden: 0,
             eda_router_state_dim: 0,
             router_states_scale: 1.0,
+            tokenizer: None,
+            tokenizer_version: None,
+            tokenizer_sha256: None,
+            special_tokens: Default::default(),
             layer_configs: vec![],
         };
         let json = serde_json::to_string(&config).unwrap();

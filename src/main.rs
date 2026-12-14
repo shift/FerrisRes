@@ -412,18 +412,53 @@ enum Commands {
         converge_patience: usize,
     },
 
-    /// Evaluate teacher/student perplexity.
-    /// Evaluate teacher/student perplexity.
+    /// Evaluate teacher/student perplexity or a held-out native checkpoint.
+    ///
+    /// Held-out mode: `--checkpoint <prefix> --tokenizer <tokenizer.json>
+    /// --data <file.txt|file.jsonl>`. It validates the tokenizer against the
+    /// checkpoint config, scores deterministic windows with the CPU forward (or
+    /// GPU when no opt-in MoE flag is active), and reports tokens scored,
+    /// mean NLL, perplexity, tokens/s and the active ablation flags.
+    ///
+    /// The legacy Gemma path (`--model-path ... --config e2b --text ...`)
+    /// remains available when no `--data`/`--tokenizer`/`--checkpoint` is given.
     Evaluate {
-        /// Path to Gemma 4 safetensors file.
+        /// Path to Gemma 4 safetensors file (legacy inline path).
         #[arg(long)]
-        model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b.
+        model_path: Option<String>,
+        /// Legacy Gemma config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b.
         #[arg(long, default_value = "e2b")]
         config: String,
-        /// Text to evaluate on.
+        /// Text to evaluate on (legacy inline Gemma path).
         #[arg(long)]
-        text: String,
+        text: Option<String>,
+        /// Native Block-Moe-Res checkpoint prefix or .safetensors path.
+        #[arg(long, alias = "model")]
+        checkpoint: Option<String>,
+        /// Path to tokenizer.json (or its artefact directory).
+        #[arg(long)]
+        tokenizer: Option<String>,
+        /// Held-out text, JSONL or packed token-shard file.
+        #[arg(long)]
+        data: Option<String>,
+        /// Data format: `auto`, `text`, `jsonl` or `tokens`.
+        #[arg(long, default_value = "auto")]
+        data_format: DataFormat,
+        /// Chat template for structured JSONL examples.
+        #[arg(long, default_value = "gemma")]
+        chat_template: ChatTemplate,
+        /// Input window length in tokens for held-out evaluation.
+        #[arg(long, default_value_t = 128)]
+        seq_len: usize,
+        /// Window stride; defaults to `seq_len - 1`.
+        #[arg(long)]
+        stride: Option<usize>,
+        /// Held-out device: `cpu` (default) or `gpu`.
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        /// Emit the evaluation record as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Start the OpenAI-compatible API server.
@@ -503,11 +538,36 @@ enum TokenizerCommand {
         #[arg(long)]
         text: std::path::PathBuf,
     },
+    /// Fail-closed check that a tokenizer matches a model config/checkpoint.
+    ///
+    /// Checks vocab size, optional `tokenizer_sha256`, the fixed special-token
+    /// ids, and encode/decode round trips on deterministic sample text. Any
+    /// mismatch exits non-zero with a named error such as
+    /// `tokenizer_vocab_mismatch` or `tokenizer_special_id_mismatch`.
+    Validate {
+        /// Path to tokenizer.json or the tokenizer artefact directory.
+        #[arg(long, default_value = "tokenizer.json")]
+        tokenizer: std::path::PathBuf,
+        /// Native checkpoint prefix, .safetensors or .json config path.
+        #[arg(long)]
+        checkpoint: Option<std::path::PathBuf>,
+        /// Model config JSON path (alternative to --checkpoint).
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Extra UTF-8 sample file to include in the round-trip check.
+        #[arg(long)]
+        sample: Option<std::path::PathBuf>,
+        /// Emit the validation report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
 
     let cli = Cli::parse();
 
@@ -716,7 +776,32 @@ async fn main() -> anyhow::Result<()> {
             model_path,
             config,
             text,
-        } => cmd_evaluate(model_path, config, text).await,
+            checkpoint,
+            tokenizer,
+            data,
+            data_format,
+            chat_template,
+            seq_len,
+            stride,
+            device,
+            json,
+        } => {
+            cmd_evaluate(
+                model_path,
+                config,
+                text,
+                checkpoint,
+                tokenizer,
+                data,
+                data_format,
+                chat_template,
+                seq_len,
+                stride,
+                device,
+                json,
+            )
+            .await
+        }
         Commands::Serve {
             model_path,
             config,
@@ -749,6 +834,7 @@ async fn main() -> anyhow::Result<()> {
 
 fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
     use ferrisres::tokenizer::train::{train, TrainConfig};
+    use ferrisres::tokenizer::validate::validate_tokenizer;
     use ferrisres::tokenizer::{fertility, inspect};
 
     match command {
@@ -789,6 +875,49 @@ fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
             println!("tokens       {}", report.tokens);
             println!("bytes        {}", report.bytes);
             println!("tokens/byte  {:.6}", report.tokens_per_byte);
+            Ok(())
+        }
+        TokenizerCommand::Validate {
+            tokenizer,
+            checkpoint,
+            config,
+            sample,
+            json,
+        } => {
+            let model_path = match (checkpoint, config) {
+                (Some(c), Some(cfg)) => anyhow::bail!(
+                    "tokenizer_validate_ambiguous: pass only one of --checkpoint ({}) or --config ({})",
+                    c.display(),
+                    cfg.display()
+                ),
+                (Some(c), None) => c,
+                (None, Some(cfg)) => cfg,
+                (None, None) => anyhow::bail!(
+                    "tokenizer_validate_model_required: pass --checkpoint <prefix|.json|.safetensors> or --config <config.json>"
+                ),
+            };
+            let report = validate_tokenizer(&tokenizer, &model_path, sample.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("tokenizer           {}", report.tokenizer.display());
+                println!("tokenizer_sha256    {}", report.tokenizer_sha256);
+                println!("vocab_size          {}", report.vocab_size);
+                println!("model_source        {}", report.model_source);
+                println!("model_vocab_size    {}", report.model_vocab_size);
+                if let Some(rows) = report.checkpoint_vocab_size {
+                    println!("checkpoint_rows     {rows}");
+                }
+                if let Some(name) = &report.tokenizer_name {
+                    println!("tokenizer_name      {name}");
+                }
+                if let Some(version) = &report.tokenizer_version {
+                    println!("tokenizer_version   {version}");
+                }
+                println!("special_tokens      {}", report.special_tokens_checked);
+                println!("roundtrip_samples   {}", report.roundtrip_samples);
+                println!("status              ok");
+            }
             Ok(())
         }
     }
@@ -4148,7 +4277,102 @@ fn chrono_hash(s: &str) -> String {
     format!("{:x}", hasher.finish())
 }
 
-async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {
+async fn cmd_evaluate(
+    model_path: Option<String>,
+    config_name: String,
+    text: Option<String>,
+    checkpoint: Option<String>,
+    tokenizer: Option<String>,
+    data: Option<String>,
+    data_format: DataFormat,
+    chat_template: ChatTemplate,
+    seq_len: usize,
+    stride: Option<usize>,
+    device: String,
+    json: bool,
+) -> anyhow::Result<()> {
+    let heldout = checkpoint.is_some() || data.is_some() || tokenizer.is_some() || text.is_none();
+    if heldout {
+        let checkpoint = checkpoint.or(model_path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "eval_checkpoint_required: pass --checkpoint <prefix|.safetensors> (or --model-path)"
+            )
+        })?;
+        let tokenizer = tokenizer.ok_or_else(|| {
+            anyhow::anyhow!("eval_tokenizer_required: pass --tokenizer <tokenizer.json>")
+        })?;
+        let data = data.ok_or_else(|| {
+            anyhow::anyhow!("eval_data_required: pass --data <held-out text|jsonl|tokens file>")
+        })?;
+        let mut options = ferrisres::eval::EvalOptions::new(&checkpoint, &tokenizer, &data);
+        options.data_format = data_format;
+        options.chat_template = chat_template;
+        options.seq_len = seq_len;
+        options.stride = stride;
+        options.device = device;
+        let report = ferrisres::eval::evaluate_heldout(&options)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("checkpoint      {}", report.checkpoint);
+            println!("tokenizer       {}", report.tokenizer);
+            println!("tokenizer_sha   {}", report.tokenizer_sha256);
+            println!("vocab_size      {}", report.tokenizer_vocab_size);
+            println!("data            {}", report.data);
+            println!("data_format     {}", report.data_format);
+            println!("chat_template   {}", report.chat_template);
+            println!("device          {}", report.device);
+            println!("seq_len         {}", report.seq_len);
+            println!("stride          {}", report.stride);
+            println!("tokens_total    {}", report.tokens_total);
+            println!("tokens_scored   {}", report.tokens_scored);
+            println!("chunks          {}", report.chunks);
+            println!("mean_nll        {:.6}", report.mean_nll);
+            println!("perplexity      {:.6}", report.perplexity);
+            println!("elapsed_ms      {:.3}", report.elapsed_ms);
+            println!("tokens/sec      {:.2}", report.tokens_per_sec);
+            let f = &report.ablation_flags;
+            println!(
+                "ablation_flags  use_packed_moe_experts={} moe_skip_expert={} moe_skip_bias={} use_eda_router={} eda_router_hidden={} eda_router_state_dim={} router_states_scale={}",
+                f.use_packed_moe_experts,
+                f.moe_skip_expert,
+                f.moe_skip_bias,
+                f.use_eda_router,
+                f.eda_router_hidden,
+                f.eda_router_state_dim,
+                f.router_states_scale
+            );
+            println!(
+                "effective_flags packed_moe_experts={} moe_skip_expert={} eda_router={} visits={} kv_sharing={}",
+                f.effective_packed_moe_experts,
+                f.effective_moe_skip_expert,
+                f.effective_eda_router,
+                f.visits,
+                f.kv_sharing
+            );
+            if report.active_flags.is_empty() {
+                println!("active_flags    none");
+            } else {
+                println!("active_flags    {}", report.active_flags.join(","));
+            }
+        }
+        return Ok(());
+    }
+
+    // Legacy Gemma teacher/student perplexity on inline text.
+    cmd_evaluate_legacy_gemma(
+        model_path.expect("legacy path requires --model-path"),
+        config_name,
+        text.expect("legacy path requires --text"),
+    )
+    .await
+}
+
+async fn cmd_evaluate_legacy_gemma(
+    model_path: String,
+    config_name: String,
+    text: String,
+) -> anyhow::Result<()> {
     info!(
         event = "ferrisres_evaluation",
         "=== FerrisRes Evaluation ==="
