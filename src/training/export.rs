@@ -53,6 +53,7 @@ use crate::error::{FerrisResError, Result};
 use crate::model::checkpoint::{BlockMoeResConfig, LayerConfig};
 use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
+use crate::training::ternary::Precision;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
 const CHECKPOINT_VERSION: u32 = 3;
@@ -64,6 +65,9 @@ const CPU_RMS_EPS: f32 = 1e-6;
 #[derive(Debug, Clone)]
 pub struct TrainedCheckpoint {
     pub step: u64,
+    /// Precision recorded in the checkpoint header (v2+; v1 is `F32`). The
+    /// stored tensors are always the f32 master weights.
+    pub precision: Precision,
     pub config: F32Config,
     pub block_config: F32BlockConfig,
     /// Tensors in the checkpoint's declared order, with flat f32 data.
@@ -116,11 +120,17 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
     let step = read_u64(&mut r)?;
-    if version >= 2 {
-        // Precision code. The checkpoint stores the f32 master weights, so the
-        // export is well-defined regardless; the code is validated elsewhere.
-        let _precision = read_u32(&mut r)?;
-    }
+    let precision = if version >= 2 {
+        let code = read_u32(&mut r)?;
+        Precision::from_code(code).ok_or_else(|| {
+            export_error(
+                "checkpoint_precision",
+                format!("unknown precision code {}", code),
+            )
+        })?
+    } else {
+        Precision::F32
+    };
     if version >= 3 {
         // stored layers, visits, experts, tie_embeddings; the config repeats
         // them and is checked below by the layout.
@@ -188,22 +198,23 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
 
     Ok(TrainedCheckpoint {
         step,
+        precision,
         config,
         block_config,
         tensors,
     })
 }
 
-/// Convert an `FRTRAIN1` checkpoint into `<output>.safetensors` + `<output>.json`.
+/// Map an `FRTRAIN1` checkpoint into the `load_model` tensor set and config.
 ///
-/// Every checkpoint tensor is either written under its `load_model` name or
-/// carried by the config (`layer_scalar`). An unmapped tensor is an error, not
-/// a warning.
-pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result<ExportReport> {
-    let checkpoint = read_checkpoint(checkpoint_path)?;
+/// Shared by the safetensors writer and the GGUF writer so both apply the same
+/// orientation rules, synthetic identity `attn_res_proj`, tied-head handling
+/// and validation.
+pub(crate) fn build_export_tensors(
+    checkpoint: &TrainedCheckpoint,
+) -> Result<(BlockMoeResConfig, Vec<TensorToWrite>)> {
+    validate_mapping(checkpoint)?;
     let cfg = &checkpoint.config;
-
-    validate_mapping(&checkpoint)?;
 
     let mut by_name: HashMap<&str, &[f32]> = HashMap::with_capacity(checkpoint.tensors.len());
     for (name, values) in &checkpoint.tensors {
@@ -408,7 +419,18 @@ pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result
         ));
     }
 
-    let config = build_config(&checkpoint)?;
+    let config = build_config(checkpoint)?;
+    Ok((config, tensors))
+}
+
+/// Convert an `FRTRAIN1` checkpoint into `<output>.safetensors` + `<output>.json`.
+///
+/// Every checkpoint tensor is either written under its `load_model` name or
+/// carried by the config (`layer_scalar`). An unmapped tensor is an error, not
+/// a warning.
+pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result<ExportReport> {
+    let checkpoint = read_checkpoint(checkpoint_path)?;
+    let (config, tensors) = build_export_tensors(&checkpoint)?;
 
     let safetensors_path = with_suffix(output_prefix, ".safetensors");
     let config_path = with_suffix(output_prefix, ".json");
