@@ -4,6 +4,7 @@ use ferrisres::compute::{
     MatMulDoubleBufferOp, MatMulOp, MoEExpertOp, MoEGatingOp, RmsNormOp, SoftmaxOp, WgpuCompute,
 };
 use ferrisres::inference::rag::{Document, ElasticRagStore, EmbedProfile};
+use ferrisres::model::moe_packed::PackedMoEExperts;
 use ferrisres::model::{BlockAttnResConfig, BlockAttnResLayer};
 use std::sync::Arc;
 
@@ -30,6 +31,28 @@ fn create_filled_buffer(device: &wgpu::Device, data: &[f32]) -> GpuBuffer {
         .copy_from_slice(bytemuck::cast_slice(data));
     buffer.unmap();
     GpuBuffer::from_existing(buffer, bytes)
+}
+
+fn create_filled_bytes_buffer(device: &wgpu::Device, data: &[u8]) -> GpuBuffer {
+    assert!(
+        data.len() >= 4 && data.len() % 4 == 0,
+        "buffer size must be 4-byte aligned"
+    );
+    let size = data.len();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test bytes buffer"),
+        size: size as u64,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .copy_from_slice(data);
+    buffer.unmap();
+    GpuBuffer::from_existing(buffer, size)
 }
 
 fn create_output_buffer(device: &wgpu::Device, size: usize) -> GpuBuffer {
@@ -1682,4 +1705,91 @@ fn test_bipartart_match_r_clamped() {
     // r=10 but only 2 tokens, should clamp to n_tokens/2 = 1
     let result = bipartite_match(&keys, 2, 1, 10);
     assert_eq!(result.n_out, 1);
+}
+
+/// GPU numeric parity for the packed 2-bit expert kernel against the CPU
+/// reference. Skips cleanly when no wgpu adapter is available.
+#[tokio::test]
+async fn test_moe_packed_gather_matches_cpu_reference() {
+    let compute = match WgpuCompute::new().await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping packed MoE GPU parity: no adapter ({e})");
+            return;
+        }
+    };
+    let device = Arc::new(compute.device().clone());
+    let queue = Arc::new(compute.queue().clone());
+
+    let hidden = 4usize;
+    let inter = 8usize;
+    let experts = 2usize;
+    let block = 4usize;
+    let up: Vec<Vec<f32>> = (0..experts)
+        .map(|e| {
+            (0..inter * hidden)
+                .map(|i| ((i as f32 + e as f32 * 7.0) * 0.37).sin() * 0.5)
+                .collect()
+        })
+        .collect();
+    let down: Vec<Vec<f32>> = (0..experts)
+        .map(|e| {
+            (0..hidden * inter)
+                .map(|i| ((i as f32 + e as f32 * 3.0) * 0.53).cos() * 0.5)
+                .collect()
+        })
+        .collect();
+    let moe = PackedMoEExperts::from_fp32(&up, &down, hidden, inter, block);
+    let input: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.7).sin()).collect();
+
+    let mut up_packed = moe.up_packed_concat();
+    let mut down_packed = moe.down_packed_concat();
+    up_packed.resize((up_packed.len() + 3) & !3, 0);
+    down_packed.resize((down_packed.len() + 3) & !3, 0);
+
+    let input_buf = create_filled_buffer(&device, &input);
+    let selected_buf = create_filled_bytes_buffer(&device, bytemuck::cast_slice(&[1u32]));
+    let weights_buf = create_filled_buffer(&device, &[1.0f32]);
+    let up_buf = create_filled_bytes_buffer(&device, &up_packed);
+    let down_buf = create_filled_bytes_buffer(&device, &down_packed);
+    let up_scales_buf = create_filled_buffer(&device, &moe.up_scales_concat());
+    let down_scales_buf = create_filled_buffer(&device, &moe.down_scales_concat());
+    let output_buf = create_output_buffer(&device, hidden * std::mem::size_of::<f32>());
+    let scratch_buf = create_output_buffer(&device, inter * std::mem::size_of::<f32>());
+
+    let op = ferrisres::compute::MoePackedExpertOp::new(&device).unwrap();
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("moe packed parity"),
+    });
+    op.gather_expert_outputs(
+        &mut encoder,
+        &input_buf,
+        &selected_buf,
+        &weights_buf,
+        &up_buf,
+        &up_scales_buf,
+        &down_buf,
+        &down_scales_buf,
+        &output_buf,
+        &scratch_buf,
+        1,
+        experts as u32,
+        1,
+        hidden as u32,
+        inter as u32,
+        block as u32,
+    )
+    .unwrap();
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let got = read_buffer(&device, &queue, &output_buf);
+    let want = moe.expert_forward(1, &input);
+    for i in 0..hidden {
+        assert!(
+            (got[i] - want[i]).abs() < 1e-3,
+            "packed GPU[{i}]={} CPU={}",
+            got[i],
+            want[i]
+        );
+    }
 }
