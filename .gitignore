@@ -28,3 +28,7 @@ training_data.txt
 # Python bytecode (never commit notebook/Kaggle caches)
 __pycache__/
 *.pyc
+
+# Local hosted-generator provider config (may contain an API key)
+.ferris-hosted.json
+ferris-hosted.local.json

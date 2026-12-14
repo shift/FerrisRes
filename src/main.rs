@@ -568,6 +568,17 @@ enum Commands {
         #[command(subcommand)]
         command: ferrisres::corpus::CorpusCommand,
     },
+
+    /// Generate or validate synthetic SFT/tool-trace text via a hosted endpoint.
+    ///
+    /// Hosted text generation produces SFT/tool-trace text ONLY; it cannot
+    /// produce teacher hidden states or KD logits. Provider base URL/API key/
+    /// model come from env vars or a local gitignored config file, never CLI
+    /// flags, and are not written into provenance.
+    Synthetic {
+        #[command(subcommand)]
+        command: ferrisres::synthetic::SyntheticCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -937,6 +948,7 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Commands::Corpus { command } => ferrisres::corpus::run(command),
+        Commands::Synthetic { command } => ferrisres::synthetic::run(command),
     }
 }
 
