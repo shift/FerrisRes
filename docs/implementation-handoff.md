@@ -52,6 +52,7 @@ up one task at a time without making design decisions. If a task needs a decisio
 | `feat/gpu-train-loop` | wgpu training loop | agent running, not pushed |
 | `int/train-multi-gpu` | multi-process local SGD | **landed (CPU only)** at `11fb681`; GPU wiring still needs the wgpu loop |
 | `feat/prefix-kv-cache` | prefix KV cache | **landed** at `9960441`, 12/12; CLI wiring is `tasks/prefix-cache-wiring.md` |
+| `feat/prefix-cache-wiring` | infer prefix cache wiring | `--prefix-cache <dir>` / `--cache-budget-bytes` opt-in; native-checkpoint (CpuTokenGenerator) and student (CpuGenerator + generate_student) paths; equality, scope, invalidation, budget, corruption and CLI e2e tests |
 | `perf/parallel-prefill` | parallel prefill | agent running, not pushed |
 
 If one of these stalls, its task file is the specification: use the same one
