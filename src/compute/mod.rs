@@ -15,6 +15,7 @@ pub use buffer::GpuBuffer;
 pub use cache::{BlockCache, PipelineScheduler, PipelineStage};
 pub use kernels::causal_conv1d::{CausalConv1d, CausalConv1dOp, CausalConv1dRef};
 pub use kernels::causal_mask::CausalMaskOp;
+pub use kernels::eda::EdaRouterOp;
 pub use kernels::elementwise::ElementWiseOp;
 pub use kernels::flash_decode::FlashDecodeOp;
 pub use kernels::flash_decode::FlashDecodeTiledOp;

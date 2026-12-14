@@ -1793,3 +1793,358 @@ async fn test_moe_packed_gather_matches_cpu_reference() {
         );
     }
 }
+
+// =============================================================================
+// MoE wiring: EDA router in MoELinear::forward
+// =============================================================================
+
+fn deterministic_router(
+    edcfgs: (usize, usize, usize, usize),
+    skip_low: bool,
+) -> ferrisres::model::eda_router::EdaRouter {
+    use ferrisres::model::eda_router::{EdaRouter, EdaRouterConfig};
+    let (hidden_dim, router_hidden, state_dim, route_count) = edcfgs;
+    let cfg = EdaRouterConfig {
+        enabled: true,
+        hidden_dim,
+        router_hidden,
+        state_dim,
+        num_experts: route_count,
+        router_states_scale: 0.5,
+    };
+    let in_dim = hidden_dim + state_dim;
+    let h = router_hidden;
+    let w1: Vec<f32> = (0..in_dim * h)
+        .map(|i| ((i as f32 * 0.37).sin()) * 0.3)
+        .collect();
+    let b1: Vec<f32> = (0..h).map(|i| (i as f32 * 0.11).cos() * 0.1).collect();
+    let w2: Vec<f32> = (0..h * h)
+        .map(|i| ((i as f32 * 0.53).cos()) * 0.25)
+        .collect();
+    let b2: Vec<f32> = (0..h).map(|i| (i as f32 * 0.17).sin() * 0.1).collect();
+    let w3: Vec<f32> = (0..h * route_count)
+        .map(|i| ((i as f32 * 0.29).sin()) * 0.4)
+        .collect();
+    let mut b3 = vec![0.0f32; route_count];
+    if skip_low {
+        b3[route_count - 1] = -10.0;
+    }
+    EdaRouter::from_parts(cfg, w1, b1, w2, b2, w3, b3)
+}
+
+async fn run_moe_and_read(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    moe: &mut ferrisres::model::MoELinear,
+    input: &GpuBuffer,
+    batch: usize,
+) -> Vec<f32> {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("moe wire forward"),
+    });
+    let out_buf = moe.forward(&mut encoder, input, batch).unwrap().clone();
+    queue.submit(std::iter::once(encoder.finish()));
+    read_buffer(device, queue, &out_buf)
+}
+
+#[tokio::test]
+async fn test_moe_linear_eda_router_wiring_and_disable_parity() {
+    let compute = match WgpuCompute::new().await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping EDA MoE wiring GPU test: no adapter ({e})");
+            return;
+        }
+    };
+    let device = Arc::new(compute.device().clone());
+    let queue = Arc::new(compute.queue().clone());
+
+    use ferrisres::model::eda_router::router_logits;
+    use ferrisres::model::moe_linear::{MoELinear, MoELinearOptions, MoeExpertFormat};
+
+    let hidden = 4usize;
+    let inter = 8usize;
+    let experts = 3usize;
+    let top_k = 1usize;
+    let block = 4usize;
+    let gate: Vec<f32> = (0..experts * hidden)
+        .map(|i| ((i as f32 * 0.41).sin()) * 0.7)
+        .collect();
+    let up: Vec<Vec<f32>> = (0..experts)
+        .map(|e| {
+            (0..inter * hidden)
+                .map(|i| ((i as f32 + e as f32 * 5.0) * 0.31).sin() * 0.6)
+                .collect()
+        })
+        .collect();
+    let down: Vec<Vec<f32>> = (0..experts)
+        .map(|e| {
+            (0..hidden * inter)
+                .map(|i| ((i as f32 + e as f32 * 3.0) * 0.47).cos() * 0.6)
+                .collect()
+        })
+        .collect();
+    let input_vec: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.7).sin() + 0.3).collect();
+    let input_buf = create_filled_buffer(&device, &input_vec);
+
+    // 1. EDA disabled must be byte-identical to the historical constructor.
+    let mut base = MoELinear::new(&device, &queue, hidden, inter, experts, top_k).unwrap();
+    let mut off = MoELinear::new_with_options(
+        &device,
+        &queue,
+        hidden,
+        inter,
+        experts,
+        top_k,
+        MoELinearOptions::default(),
+    )
+    .unwrap();
+    for m in [&mut base, &mut off] {
+        m.upload_gate_weights(&gate).unwrap();
+        m.upload_f32_experts(&up, &down).unwrap();
+    }
+    let base_out = run_moe_and_read(&device, &queue, &mut base, &input_buf, 1).await;
+    let off_out = run_moe_and_read(&device, &queue, &mut off, &input_buf, 1).await;
+    assert_eq!(base_out, off_out, "EDA off must match the dense gate path");
+    assert!(base_out.iter().any(|v| v.abs() > 1e-6));
+
+    // 2. EDA on: shapes, top-k selection and state carry (f32 path).
+    let opts = MoELinearOptions {
+        format: MoeExpertFormat::F32,
+        skip_expert: true,
+        skip_bias: 0.0,
+        use_eda_router: true,
+        eda_router_hidden: 4,
+        eda_router_state_dim: 2,
+        router_states_scale: 0.5,
+        ..Default::default()
+    };
+    let mut eda =
+        MoELinear::new_with_options(&device, &queue, hidden, inter, experts, top_k, opts).unwrap();
+    assert_eq!(eda.route_count(), experts + 1);
+    eda.upload_gate_weights(&gate).unwrap();
+    eda.upload_f32_experts(&up, &down).unwrap();
+    let router = deterministic_router((hidden, 4, 2, experts + 1), true);
+    eda.set_eda_router(router.clone()).unwrap();
+
+    // Reference: top-k from the CPU EDA router and the selected expert's f32 output.
+    let mut cpu_router = router.clone();
+    let cpu_logits = router_logits(Some(&mut cpu_router), &[], &input_vec, experts + 1);
+    let mut order: Vec<(usize, f32)> = cpu_logits.iter().copied().enumerate().collect();
+    order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let best_expert = order[0].0;
+    assert!(best_expert < experts, "skip bias was set low");
+    let mut up_out = vec![0.0f32; inter];
+    for r in 0..inter {
+        let mut acc = 0.0;
+        for c in 0..hidden {
+            acc += up[best_expert][r * hidden + c] * input_vec[c];
+        }
+        up_out[r] = acc.max(0.0);
+    }
+    let mut expected = vec![0.0f32; hidden];
+    for r in 0..hidden {
+        let mut acc = 0.0;
+        for c in 0..inter {
+            acc += down[best_expert][r * inter + c] * up_out[c];
+        }
+        expected[r] = acc; // top-1 softmax weight is 1.0
+    }
+    let eda_out = run_moe_and_read(&device, &queue, &mut eda, &input_buf, 1).await;
+    for i in 0..hidden {
+        assert!(
+            (eda_out[i] - expected[i]).abs() < 1e-3,
+            "EDA f32 out[{i}]={} expected={}",
+            eda_out[i],
+            expected[i]
+        );
+    }
+    // State carried to the next call: the first call's state feeds the second
+    // call's router MLP, so the carried state advances again.
+    let state1 = eda.read_eda_state(1).unwrap();
+    assert_eq!(state1.len(), 2);
+    assert!(state1.iter().any(|v| v.abs() > 0.0));
+    let eda_out2 = run_moe_and_read(&device, &queue, &mut eda, &input_buf, 1).await;
+    assert_eq!(eda_out2.len(), hidden);
+    let state2 = eda.read_eda_state(1).unwrap();
+    assert_ne!(
+        state1, state2,
+        "carried EDA state must advance on next forward"
+    );
+    eda.reset_eda_state();
+    let state_reset = eda.read_eda_state(1).unwrap();
+    assert!(state_reset.iter().all(|v| v.abs() < 1e-6));
+
+    // 3. Skip class selected through the EDA router contributes zero output.
+    let mut skip_opts = opts;
+    skip_opts.skip_bias = 10.0;
+    let mut skip_eda =
+        MoELinear::new_with_options(&device, &queue, hidden, inter, experts, top_k, skip_opts)
+            .unwrap();
+    skip_eda.upload_gate_weights(&gate).unwrap();
+    skip_eda.upload_f32_experts(&up, &down).unwrap();
+    let mut skip_router = deterministic_router((hidden, 4, 2, experts + 1), false);
+    skip_router.b3[experts] = 100.0;
+    skip_eda.set_eda_router(skip_router).unwrap();
+    let skip_out = run_moe_and_read(&device, &queue, &mut skip_eda, &input_buf, 1).await;
+    assert!(
+        skip_out.iter().all(|v| v.abs() < 1e-6),
+        "skip class must produce zero output, got {skip_out:?}"
+    );
+
+    // 4. Packed expert path with EDA enabled matches the packed CPU reference.
+    let pack_opts = MoELinearOptions {
+        format: MoeExpertFormat::Packed2Bit,
+        packed_block_size: block,
+        ..skip_opts
+    };
+    let mut packed =
+        MoELinear::new_with_options(&device, &queue, hidden, inter, experts, top_k, pack_opts)
+            .unwrap();
+    packed.upload_gate_weights(&gate).unwrap();
+    packed.upload_packed_experts(&up, &down).unwrap();
+    let mut packed_router = deterministic_router((hidden, 4, 2, experts + 1), true);
+    packed_router.reset_state();
+    packed.set_eda_router(packed_router.clone()).unwrap();
+    let packed_out = run_moe_and_read(&device, &queue, &mut packed, &input_buf, 1).await;
+    assert_eq!(packed_out.len(), hidden);
+    assert!(packed_out.iter().all(|v| v.is_finite()));
+
+    let packed_cpu = PackedMoEExperts::from_fp32(&up, &down, hidden, inter, block);
+    let mut cpu_router = packed_router;
+    let cpu_logits = router_logits(Some(&mut cpu_router), &[], &input_vec, experts + 1);
+    let mut order: Vec<(usize, f32)> = cpu_logits.iter().copied().enumerate().collect();
+    order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let best = order[0].0;
+    let packed_expected = if best >= experts {
+        vec![0.0f32; hidden]
+    } else {
+        packed_cpu.expert_forward(best, &input_vec)
+    };
+    for i in 0..hidden {
+        assert!(
+            (packed_out[i] - packed_expected[i]).abs() < 2e-3,
+            "EDA packed out[{i}]={} expected={}",
+            packed_out[i],
+            packed_expected[i]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_checkpoint_upload_moe_packed_and_f32() {
+    let compute = match WgpuCompute::new().await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping MoE upload GPU test: no adapter ({e})");
+            return;
+        }
+    };
+    let device = Arc::new(compute.device().clone());
+    let queue = Arc::new(compute.queue().clone());
+
+    use ferrisres::model::block_attn_res::BlockAttnResLayer;
+    use ferrisres::model::cpu_block_attn_res::CpuBlockAttnResLayer;
+    use ferrisres::model::cpu_moe::{CpuMoELayer, TernaryExpert};
+    use ferrisres::model::moe_linear::MoeExpertFormat;
+    use ferrisres::model::moe_packed::PackedMoEExperts;
+    use ferrisres::model::upload;
+
+    let hidden = 8usize;
+    let inter = 12usize;
+    let experts = 2usize;
+    let gate: Vec<f32> = (0..experts * hidden)
+        .map(|i| ((i as f32 * 0.23).sin()) * 0.5)
+        .collect();
+    let up: Vec<Vec<f32>> = (0..experts)
+        .map(|e| {
+            (0..inter * hidden)
+                .map(|i| ((i as f32 + e as f32 * 4.0) * 0.31).sin() * 0.5)
+                .collect()
+        })
+        .collect();
+    let down: Vec<Vec<f32>> = (0..experts)
+        .map(|e| {
+            (0..hidden * inter)
+                .map(|i| ((i as f32 + e as f32 * 2.0) * 0.43).cos() * 0.5)
+                .collect()
+        })
+        .collect();
+
+    let build_cpu = |packed: bool| {
+        let mut moe = CpuMoELayer::new(hidden, inter, experts, 1);
+        moe.gate_weights = gate.clone();
+        for e in 0..experts {
+            moe.expert_gate[e] = TernaryExpert::from_fp32(&up[e], inter, hidden);
+            moe.expert_up[e] = TernaryExpert::from_fp32(&up[e], inter, hidden);
+            moe.expert_down[e] = TernaryExpert::from_fp32(&down[e], hidden, inter);
+        }
+        if packed {
+            moe.packed_experts = Some(PackedMoEExperts::from_fp32(
+                &up,
+                &down,
+                hidden,
+                inter,
+                ferrisres::model::ternary::DEFAULT_BLOCK_SIZE,
+            ));
+        }
+        let mut layer = CpuBlockAttnResLayer::new(hidden, 2, 1, 4, inter);
+        layer.moe = Some(moe);
+        layer
+    };
+
+    let mut config = BlockAttnResConfig::new(hidden);
+    config.use_moe = true;
+    config.use_packed_moe_experts = true;
+    config.num_experts = experts;
+    config.top_k = 1;
+    config.attention_heads = 2;
+    config.intermediate_dim = inter;
+
+    let input_vec: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.5).sin() + 0.2).collect();
+    let input_buf = create_filled_buffer(&device, &input_vec);
+
+    // Packed upload path.
+    let gpu_packed =
+        BlockAttnResLayer::new(Arc::clone(&device), Arc::clone(&queue), &config, 0).unwrap();
+    upload::try_upload_layer(&gpu_packed, &build_cpu(true), &queue).unwrap();
+    let packed_out = {
+        let cell = gpu_packed.moe_accessor().unwrap();
+        let mut moe = cell.borrow_mut();
+        assert_eq!(moe.format(), MoeExpertFormat::Packed2Bit);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("packed upload forward"),
+        });
+        let out = moe.forward(&mut enc, &input_buf, 1).unwrap().clone();
+        queue.submit(std::iter::once(enc.finish()));
+        read_buffer(&device, &queue, &out)
+    };
+    assert!(packed_out.iter().all(|v| v.is_finite()));
+    assert!(packed_out.iter().any(|v| v.abs() > 1e-5));
+
+    // f32 upload path.
+    config.use_packed_moe_experts = false;
+    let gpu_f32 =
+        BlockAttnResLayer::new(Arc::clone(&device), Arc::clone(&queue), &config, 0).unwrap();
+    upload::try_upload_layer(&gpu_f32, &build_cpu(false), &queue).unwrap();
+    let f32_out = {
+        let cell = gpu_f32.moe_accessor().unwrap();
+        let mut moe = cell.borrow_mut();
+        assert_eq!(moe.format(), MoeExpertFormat::F32);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("f32 upload forward"),
+        });
+        let out = moe.forward(&mut enc, &input_buf, 1).unwrap().clone();
+        queue.submit(std::iter::once(enc.finish()));
+        read_buffer(&device, &queue, &out)
+    };
+    assert!(f32_out.iter().all(|v| v.is_finite()));
+    for i in 0..hidden {
+        assert!(
+            (packed_out[i] - f32_out[i]).abs() < 1e-3,
+            "uploaded packed[{i}]={} f32={}",
+            packed_out[i],
+            f32_out[i]
+        );
+    }
+}

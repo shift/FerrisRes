@@ -580,6 +580,13 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
         local_window: 0,
         tie_embeddings: cfg.tie_embeddings,
+        use_packed_moe_experts: false,
+        moe_skip_expert: false,
+        moe_skip_bias: 0.0,
+        use_eda_router: false,
+        eda_router_hidden: 0,
+        eda_router_state_dim: 0,
+        router_states_scale: 1.0,
         layer_configs,
     })
 }

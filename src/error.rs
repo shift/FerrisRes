@@ -38,6 +38,12 @@ pub enum FerrisResError {
     #[error("kv sharing mismatch: {0}")]
     KvSharingMismatch(String),
 
+    /// A checkpoint tensor required by an opt-in loader feature is missing or
+    /// ambiguous. Refusing is safer than silently falling back to another
+    /// weight format.
+    #[error("checkpoint tensor error: {0}")]
+    CheckpointTensor(String),
+
     /// Training produced a non-finite metric. This is a terminal condition:
     /// the run stops here rather than spending more compute on a model whose
     /// loss or activations already contain NaN or infinity.
