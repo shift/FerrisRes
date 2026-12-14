@@ -37,7 +37,7 @@ pub mod vision;
 pub mod vqvae;
 
 pub use block_attn_res::BlockAttnResLayer;
-pub use config::BlockAttnResConfig;
+pub use config::{BlockAttnResConfig, Conv1dMixerConfig};
 pub use dispatcher::{
     AnyModel, AnyModelConfig, ArchitectureDetector, ArchitectureHint, DetectedArchitecture,
 };
