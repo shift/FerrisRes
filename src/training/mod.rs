@@ -1,6 +1,7 @@
 pub mod async_offload;
 pub mod backward;
 pub mod bit_moe;
+pub mod block_backward;
 pub mod checkpoint;
 pub mod checkpointing;
 pub mod cpu_offload;
