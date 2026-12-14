@@ -31,6 +31,12 @@ KERNELS = {
     "validation": HERE / "frs_45h_campaign_validate" / "train_frs_s_pretrain.py",
     "smoke": HERE / "frs_45h_exchange_smoke" / "train_frs_s_pretrain.py",
 }
+EXTRA_KERNEL_COPIES = {
+    "campaign_smoke": (
+        HERE / "frs_45h_campaign_smoke" / "train_frs_s_pretrain.py"
+    ),
+}
+ALL_KERNELS = {**KERNELS, **EXTRA_KERNEL_COPIES}
 CAMPAIGN_SLUG = "sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt"
 SMOKE_SLUG = "sectionme/ferrisres-frs-s-pretrain-fullattn-smoke-ckpt"
 VALIDATION_SLUG = "sectionme/ferrisres-frs-s-pretrain-fullattn-validation-ckpt"
@@ -51,11 +57,21 @@ slug = json.loads((dataset_dir / "dataset-metadata.json").read_text())["id"]
 marker = state / "slug"
 existing = marker.read_text().strip() if marker.exists() else ""
 if args[:2] == ["datasets", "version"]:
+    if (state / "fail_version").exists():
+        print(
+            "401 Client Error: Unauthorized for url: "
+            "https://api.kaggle.com/v1/blobs.BlobApiService/StartBlobUpload",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if slug != existing:
         print(f"404 Not Found - Dataset {slug} does not exist", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
 if args[:2] == ["datasets", "create"]:
+    if (state / "fail_create").exists():
+        print("403 Forbidden - create fallback failed", file=sys.stderr)
+        sys.exit(1)
     if slug == existing:
         print(f"409 Conflict - Dataset {slug} already exists", file=sys.stderr)
         sys.exit(1)
@@ -66,7 +82,7 @@ sys.exit(9)
 
 
 def kernel_source(kernel):
-    return KERNELS[kernel].read_text()
+    return ALL_KERNELS[kernel].read_text()
 
 
 def top_level_function(source, name):
@@ -194,7 +210,8 @@ class CheckpointDatasetIsolationTest(unittest.TestCase):
     # --- publish path -------------------------------------------------------
 
     def publish_namespace(self, kernel, slug):
-        facts = kernel_facts(kernel)
+        publisher = top_level_function(
+            kernel_source(kernel), "maybe_publish_checkpoint")
         work = self.root / kernel
         work.mkdir()
         ckpt = work / "frs-s-pretrain-fullattn.ckpt"
@@ -229,7 +246,7 @@ class CheckpointDatasetIsolationTest(unittest.TestCase):
             "write_state": lambda: None,
             "run": run,
         }
-        exec(facts["publisher"], namespace)
+        exec(publisher, namespace)
         return namespace, state_dir, logs
 
     def test_a_fresh_slug_creates_the_dataset(self):
@@ -268,6 +285,103 @@ class CheckpointDatasetIsolationTest(unittest.TestCase):
                                  ["version"])
                 self.assertNotIn("--public", calls[0])
                 self.assertIn("--delete-old-versions", calls[0])
+
+    # --- failure visibility -------------------------------------------------
+
+    def test_failed_upload_logs_cli_error_text(self):
+        """A 401 from the CLI must reach the run log, not only STATE."""
+        for kernel in ALL_KERNELS:
+            if kernel in KERNELS:
+                slug = kernel_facts(kernel)["default"]
+            else:
+                slug = CAMPAIGN_SLUG
+            with self.subTest(kernel=kernel):
+                namespace, state_dir, logs = self.publish_namespace(
+                    kernel, slug)
+                (state_dir / "fail_version").touch()
+                (state_dir / "fail_create").touch()
+                namespace["maybe_publish_checkpoint"]()
+                upload = namespace["STATE"]["checkpoint_upload"]
+                self.assertFalse(upload["ok"], upload)
+                self.assertEqual(upload["version_rc"], 1, upload)
+                self.assertEqual(upload["create_rc"], 1, upload)
+                self.assertIn("401 Client Error: Unauthorized",
+                              upload["version_tail"])
+                failure_lines = [
+                    line for line in logs
+                    if line.startswith("upload failed:")
+                ]
+                self.assertTrue(
+                    any("datasets version" in line
+                        and "401 Client Error: Unauthorized" in line
+                        for line in failure_lines),
+                    failure_lines,
+                )
+                self.assertTrue(
+                    any("datasets create" in line
+                        and "403 Forbidden - create fallback failed" in line
+                        for line in failure_lines),
+                    failure_lines,
+                )
+
+    def test_failed_upload_retries_at_next_checkpoint(self):
+        """A failure schedules a retry at the next boundary, not one interval later."""
+        for kernel in ALL_KERNELS:
+            with self.subTest(kernel=kernel):
+                source = kernel_source(kernel)
+                namespace = {
+                    "MAX_CONSECUTIVE_UPLOAD_FAILURES": module_value(
+                        source, "MAX_CONSECUTIVE_UPLOAD_FAILURES"),
+                }
+                for name in ("checkpoint_upload_due", "note_upload_result",
+                             "upload_failure_escalation"):
+                    exec(top_level_function(source, name), namespace)
+                due = namespace["checkpoint_upload_due"]
+                note = namespace["note_upload_result"]
+                escalate = namespace["upload_failure_escalation"]
+                interval = 3600.0
+                now = 10_000.0
+                last_upload = now - 60.0
+                self.assertFalse(due(now, last_upload, interval, False))
+                last_upload, retry, failures = note(
+                    {"attempted": True, "ok": False}, now, 0)
+                self.assertEqual(last_upload, now)
+                self.assertTrue(retry)
+                self.assertEqual(failures, 1)
+                next_checkpoint = now + 33 * 26.0
+                self.assertLess(next_checkpoint - last_upload, interval)
+                self.assertTrue(
+                    due(next_checkpoint, last_upload, interval, retry))
+                last_upload, retry, failures = note(
+                    {"attempted": True, "ok": True}, next_checkpoint,
+                    failures)
+                self.assertFalse(retry)
+                self.assertEqual(failures, 0)
+                self.assertFalse(
+                    due(next_checkpoint + 60, last_upload, interval, retry))
+                self.assertIsNone(escalate(0))
+                self.assertIsNone(escalate(1))
+                self.assertIsNone(escalate(2))
+                self.assertIn("PERSISTENT UPLOAD FAILURE", escalate(3))
+                # Skipped uploads (no credentials/CLI) do not schedule a retry.
+                _, retry, failures = note(
+                    {"attempted": False, "ok": False}, now, 0)
+                self.assertFalse(retry)
+                self.assertEqual(failures, 0)
+
+    # --- campaign defaults --------------------------------------------------
+
+    def test_campaign_upload_and_budget_defaults(self):
+        class EmptyEnv:
+            def get(self, key, default=None):
+                return default
+
+        names = {"os": type("FakeOS", (), {"environ": EmptyEnv()})}
+        source = kernel_source("campaign")
+        self.assertEqual(
+            module_value(source, "UPLOAD_EVERY_SEC", names), 3600.0)
+        self.assertEqual(
+            module_value(source, "TOTAL_BUDGET_SEC", names), 37200.0)
 
 
 if __name__ == "__main__":
