@@ -230,15 +230,28 @@ enum Commands {
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
     ///
-    /// Writes `<output>.safetensors` and `<output>.json` in the convention
-    /// `model::checkpoint::load_model` reads.
+    /// With `--format safetensors` (default) writes `<output>.safetensors` and
+    /// `<output>.json` in the convention `model::checkpoint::load_model` reads.
+    /// With `--format gguf` writes a single GGUF v3 file `<output>.gguf`.
     Export {
         /// FRTRAIN1 checkpoint written by `train`.
         #[arg(long)]
         checkpoint: String,
-        /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
+        /// Output prefix. Writes `<output>.safetensors` + `<output>.json`, or
+        /// `<output>.gguf` for `--format gguf`.
         #[arg(long)]
         output: String,
+        /// Output format: `safetensors` (default) or `gguf`.
+        #[arg(long, default_value = "safetensors")]
+        format: String,
+        /// Tensor storage: `f32` (default), `f16` or `q8_0`. GGUF only;
+        /// `q4_k_m` and ternary are not implemented and are refused by name.
+        #[arg(long, default_value = "f32")]
+        quant: String,
+        /// Optional `tokenizer.json` (or its artefact directory) to record
+        /// tokenizer name/version/sha256 metadata in a GGUF export.
+        #[arg(long)]
+        tokenizer: Option<String>,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -711,7 +724,13 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
-        Commands::Export { checkpoint, output } => cmd_export(&checkpoint, &output).await,
+        Commands::Export {
+            checkpoint,
+            output,
+            format,
+            quant,
+            tokenizer,
+        } => cmd_export(&checkpoint, &output, &format, &quant, tokenizer.as_deref()).await,
         Commands::Infer {
             model_path,
             config,
@@ -1447,13 +1466,56 @@ async fn cmd_train(
     Ok(())
 }
 
-async fn cmd_export(checkpoint: &str, output: &str) -> anyhow::Result<()> {
-    let report = ferrisres::training::export::export_checkpoint(
-        std::path::Path::new(checkpoint),
-        std::path::Path::new(output),
-    )?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+async fn cmd_export(
+    checkpoint: &str,
+    output: &str,
+    format: &str,
+    quant: &str,
+    tokenizer: Option<&str>,
+) -> anyhow::Result<()> {
+    match format {
+        "safetensors" => {
+            if !quant.eq_ignore_ascii_case("f32") {
+                anyhow::bail!(
+                    "export: quant_not_supported_for_format: `--format safetensors` only writes f32 tensors, got --quant {}",
+                    quant
+                );
+            }
+            if tokenizer.is_some() {
+                anyhow::bail!(
+                    "export: tokenizer_metadata_unsupported_for_format: tokenizer metadata is only recorded in GGUF export"
+                );
+            }
+            let report = ferrisres::training::export::export_checkpoint(
+                std::path::Path::new(checkpoint),
+                std::path::Path::new(output),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "gguf" => {
+            use ferrisres::training::export_gguf::{
+                export_checkpoint_gguf, read_tokenizer_metadata, GgufQuant,
+            };
+            let quant = GgufQuant::parse(quant)?;
+            let tokenizer_meta = match tokenizer {
+                Some(path) => Some(read_tokenizer_metadata(std::path::Path::new(path))?),
+                None => None,
+            };
+            let report = export_checkpoint_gguf(
+                std::path::Path::new(checkpoint),
+                std::path::Path::new(output),
+                quant,
+                tokenizer_meta.as_ref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "export: format_not_supported: format `{}` is not supported; use `safetensors` or `gguf`",
+            other
+        ),
+    }
 }
 
 /// A FerrisRes-native checkpoint sits next to a JSON config in the
@@ -1658,22 +1720,32 @@ async fn cmd_infer(
             };
 
         // FerrisRes-native artefact exported from a training checkpoint.
-        // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
-        if let Some(prefix) = native_checkpoint_prefix(model_path) {
+        // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config; a
+        // native GGUF carries `general.architecture = "ferrisres"`.
+        let native_prefix = native_checkpoint_prefix(model_path);
+        let native_gguf = model_format == "gguf"
+            && ferrisres::training::export_gguf::is_native_gguf(model_path);
+        if native_prefix.is_some() || native_gguf {
             info!(
                 event = "native_checkpoint_inference_path",
                 path = %model_path.display(),
+                format = if native_gguf { "gguf" } else { "safetensors" },
                 "Loading FerrisRes-native checkpoint"
             );
-            let prefix = prefix.to_string_lossy();
-            let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
-                kv_sharing.into();
-            let model = ferrisres::model::checkpoint::load_model_with_kv_sharing(
-                &prefix,
-                expected_kv_sharing,
-                local_window,
-            )
-            .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
+            let model = if let Some(prefix) = native_prefix {
+                let prefix = prefix.to_string_lossy();
+                let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
+                    kv_sharing.into();
+                ferrisres::model::checkpoint::load_model_with_kv_sharing(
+                    &prefix,
+                    expected_kv_sharing,
+                    local_window,
+                )
+                .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?
+            } else {
+                ferrisres::training::export_gguf::load_gguf_model(model_path)
+                    .map_err(|e| anyhow::anyhow!("native GGUF load failed: {}", e))?
+            };
             let checkpoint_visits = model.visits.max(1);
             let effective_visits = resolve_visits(visits, checkpoint_visits)?;
             if model.kv_sharing == ferrisres::model::cpu_block_attn_res::KvSharing::FirstVisitShared

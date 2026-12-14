@@ -153,7 +153,10 @@ input and `--vocab` produce the same `tokenizer.json` hash.
 
 To pair the artefact with a native checkpoint config, record these fields in
 its JSON (already present in `BlockMoeResConfig` with serde defaults so old
-checkpoints still load):
+checkpoints still load). For GGUF, `ferrisres export --format gguf --tokenizer
+<tokenizer.json|artefact-dir>` validates the vocabulary and records
+`tokenizer.ferrisres.{name,version,sha256,vocab_size}` plus
+`tokenizer.ggml.model = "gpt2"`:
 
 ```json
 {
