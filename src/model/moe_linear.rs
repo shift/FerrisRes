@@ -1,6 +1,8 @@
+use crate::compute::kernels::eda::EdaRouterOp;
 use crate::compute::kernels::moe::{MoEExpertOp, MoEGatingOp, MoePackedExpertOp};
 use crate::compute::GpuBuffer;
-use crate::error::Result;
+use crate::error::{FerrisResError, Result};
+use crate::model::eda_router::{EdaRouter, EdaRouterConfig};
 use crate::model::moe_packed::PackedMoEExperts;
 use crate::model::Linear;
 use std::sync::Arc;
@@ -25,6 +27,14 @@ pub struct MoELinearOptions {
     pub skip_bias: f32,
     /// Weights per absmean scale for packed experts.
     pub packed_block_size: usize,
+    /// Use the three-layer EDA router instead of the dense gate projection.
+    pub use_eda_router: bool,
+    /// EDA router hidden width (ignored when `use_eda_router` is false).
+    pub eda_router_hidden: usize,
+    /// EDA router carried-state width.
+    pub eda_router_state_dim: usize,
+    /// Scale on the carried router state between layers.
+    pub router_states_scale: f32,
 }
 
 impl Default for MoELinearOptions {
@@ -34,6 +44,10 @@ impl Default for MoELinearOptions {
             skip_expert: false,
             skip_bias: 0.0,
             packed_block_size: crate::model::ternary::DEFAULT_BLOCK_SIZE,
+            use_eda_router: false,
+            eda_router_hidden: 0,
+            eda_router_state_dim: 0,
+            router_states_scale: 1.0,
         }
     }
 }
@@ -49,6 +63,10 @@ pub struct MoELinear {
     packed_up_scales: Option<GpuBuffer>,
     packed_down_scales: Option<GpuBuffer>,
     packed_expert_op: Option<MoePackedExpertOp>,
+    eda_router: Option<EdaRouter>,
+    eda_gpu: Option<EdaGpuRouter>,
+    eda_state_buf: Option<GpuBuffer>,
+    eda_external_state: Option<GpuBuffer>,
     moe_gating_op: MoEGatingOp,
     moe_expert_op: MoEExpertOp,
     gate_logits_buf: Option<GpuBuffer>,
@@ -65,6 +83,53 @@ pub struct MoELinear {
     options: MoELinearOptions,
     device: Arc<Device>,
     queue: Arc<Queue>,
+}
+
+struct EdaGpuRouter {
+    op: EdaRouterOp,
+    w1: GpuBuffer,
+    b1: GpuBuffer,
+    w2: GpuBuffer,
+    b2: GpuBuffer,
+    w3: GpuBuffer,
+    b3: GpuBuffer,
+}
+
+fn upload_f32_buffer(
+    device: &Arc<Device>,
+    queue: &Arc<Queue>,
+    data: &[f32],
+    label: &str,
+) -> Result<GpuBuffer> {
+    let buf = GpuBuffer::zeros(
+        device,
+        queue,
+        (data.len().max(1)) * std::mem::size_of::<f32>(),
+        Some(label),
+    )?;
+    queue.write_buffer(buf.buffer(), 0, bytemuck::cast_slice(data));
+    Ok(buf)
+}
+
+impl EdaGpuRouter {
+    fn new(device: &Arc<Device>, queue: &Arc<Queue>, router: &EdaRouter) -> Result<Self> {
+        let op = EdaRouterOp::new(device)?;
+        let w1 = upload_f32_buffer(device, queue, &router.w1, "EDA w1")?;
+        let b1 = upload_f32_buffer(device, queue, &router.b1, "EDA b1")?;
+        let w2 = upload_f32_buffer(device, queue, &router.w2, "EDA w2")?;
+        let b2 = upload_f32_buffer(device, queue, &router.b2, "EDA b2")?;
+        let w3 = upload_f32_buffer(device, queue, &router.w3, "EDA w3")?;
+        let b3 = upload_f32_buffer(device, queue, &router.b3, "EDA b3")?;
+        Ok(Self {
+            op,
+            w1,
+            b1,
+            w2,
+            b2,
+            w3,
+            b3,
+        })
+    }
 }
 
 fn packed_bytes_per_expert(rows: usize, cols: usize) -> usize {
@@ -227,6 +292,41 @@ impl MoELinear {
             None
         };
 
+        let eda_router = if options.use_eda_router {
+            if options.eda_router_hidden == 0 {
+                return Err(FerrisResError::Shape(
+                    "use_eda_router requires eda_router_hidden > 0".into(),
+                ));
+            }
+            if options.eda_router_state_dim > options.eda_router_hidden {
+                return Err(FerrisResError::Shape(format!(
+                    "eda_router_state_dim ({}) must be <= eda_router_hidden ({})",
+                    options.eda_router_state_dim, options.eda_router_hidden
+                )));
+            }
+            let mut cfg = EdaRouterConfig {
+                enabled: true,
+                hidden_dim,
+                router_hidden: options.eda_router_hidden,
+                state_dim: options.eda_router_state_dim,
+                num_experts: route_count,
+                router_states_scale: options.router_states_scale,
+            };
+            cfg.enabled = true;
+            let mut router = EdaRouter::new(cfg);
+            if options.skip_expert {
+                let skip_idx = route_count - 1;
+                router.b3[skip_idx] = options.skip_bias;
+            }
+            Some(router)
+        } else {
+            None
+        };
+        let eda_gpu = match eda_router.as_ref() {
+            Some(router) => Some(EdaGpuRouter::new(device, queue, router)?),
+            None => None,
+        };
+
         let moe_gating_op = MoEGatingOp::new(device)?;
         let moe_expert_op = MoEExpertOp::new(device)?;
 
@@ -239,6 +339,10 @@ impl MoELinear {
             packed_up_scales,
             packed_down_scales,
             packed_expert_op,
+            eda_router,
+            eda_gpu,
+            eda_state_buf: None,
+            eda_external_state: None,
             moe_gating_op,
             moe_expert_op,
             gate_logits_buf: None,
@@ -333,6 +437,21 @@ impl MoELinear {
             )?);
         }
 
+        // EDA router scratch/state. Allocated before borrowing the cached
+        // buffers so the state buffer can grow when the batch size grows.
+        let eda_buffers = if self.options.use_eda_router {
+            let state_dim = self.options.eda_router_state_dim;
+            let router_hidden = self.options.eda_router_hidden;
+            let state_buf = self.eda_state_buffer(batch_size)?;
+            let h_bytes = batch_size * router_hidden * std::mem::size_of::<f32>();
+            let h1 = GpuBuffer::new(&self.device, h_bytes.max(4), Some("EDA h1"))?;
+            let h2 = GpuBuffer::new(&self.device, h_bytes.max(4), Some("EDA h2"))?;
+            let _ = state_dim;
+            Some((state_buf, h1, h2))
+        } else {
+            None
+        };
+
         let gate_logits = self.gate_logits_buf.as_ref().unwrap();
         let selected_experts = self.selected_experts_buf.as_ref().unwrap();
         let expert_weights = self.expert_weights_buf.as_ref().unwrap();
@@ -347,7 +466,32 @@ impl MoELinear {
         let hd = self.hidden_dim as u32;
         let id = self.intermediate_dim as u32;
 
-        self.gate_proj.forward(encoder, input, gate_logits, bs)?;
+        if self.options.use_eda_router {
+            let (ref state_buf, ref h1, ref h2) = eda_buffers.as_ref().unwrap();
+            let eda_gpu = self.eda_gpu.as_ref().unwrap();
+            eda_gpu.op.dispatch(
+                encoder,
+                input,
+                state_buf,
+                &eda_gpu.w1,
+                &eda_gpu.b1,
+                &eda_gpu.w2,
+                &eda_gpu.b2,
+                &eda_gpu.w3,
+                &eda_gpu.b3,
+                h1,
+                h2,
+                gate_logits,
+                bs,
+                hd,
+                self.options.eda_router_state_dim as u32,
+                self.options.eda_router_hidden as u32,
+                routes,
+                self.options.router_states_scale,
+            )?;
+        } else {
+            self.gate_proj.forward(encoder, input, gate_logits, bs)?;
+        }
 
         self.moe_expert_op.dispatch_top_k(
             encoder,
@@ -404,6 +548,197 @@ impl MoELinear {
         }
 
         Ok(output)
+    }
+
+    fn eda_state_buffer(&mut self, batch_size: usize) -> Result<GpuBuffer> {
+        let state_dim = self.options.eda_router_state_dim;
+        let bytes = batch_size * state_dim * std::mem::size_of::<f32>();
+        if let Some(ext) = &self.eda_external_state {
+            if ext.size() < bytes {
+                return Err(FerrisResError::Shape(format!(
+                    "shared EDA router state buffer is {} bytes, need {}",
+                    ext.size(),
+                    bytes
+                )));
+            }
+            return Ok(ext.clone());
+        }
+        if self
+            .eda_state_buf
+            .as_ref()
+            .map_or(true, |b| b.size() < bytes)
+        {
+            self.eda_state_buf = Some(GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                bytes.max(4),
+                Some("EDA Router State"),
+            )?);
+        }
+        Ok(self.eda_state_buf.as_ref().unwrap().clone())
+    }
+
+    /// Install a router after construction (for checkpoint mapping). The
+    /// router must be enabled and match this layer's dimensions.
+    pub fn set_eda_router(&mut self, router: EdaRouter) -> Result<()> {
+        if !self.options.use_eda_router {
+            return Err(FerrisResError::Shape(
+                "set_eda_router requires use_eda_router = true".into(),
+            ));
+        }
+        if router.config.hidden_dim != self.hidden_dim
+            || router.config.num_experts != self.route_count
+            || router.config.router_hidden != self.options.eda_router_hidden
+            || router.config.state_dim != self.options.eda_router_state_dim
+        {
+            return Err(FerrisResError::Shape(format!(
+                "EDA router shape mismatch: got hidden={} experts={} hidden_width={} state={}, expected hidden={} experts={} hidden_width={} state={}",
+                router.config.hidden_dim,
+                router.config.num_experts,
+                router.config.router_hidden,
+                router.config.state_dim,
+                self.hidden_dim,
+                self.route_count,
+                self.options.eda_router_hidden,
+                self.options.eda_router_state_dim
+            )));
+        }
+        self.eda_gpu = Some(EdaGpuRouter::new(&self.device, &self.queue, &router)?);
+        self.eda_router = Some(router);
+        self.eda_state_buf = None;
+        Ok(())
+    }
+
+    /// Re-upload host router weights after mutating `eda_router_mut()`.
+    pub fn sync_eda_weights(&mut self) -> Result<()> {
+        let Some(router) = self.eda_router.as_ref() else {
+            return Err(FerrisResError::Shape(
+                "EDA router is not enabled on this MoE layer".into(),
+            ));
+        };
+        self.eda_gpu = Some(EdaGpuRouter::new(&self.device, &self.queue, router)?);
+        Ok(())
+    }
+
+    pub fn eda_router(&self) -> Option<&EdaRouter> {
+        self.eda_router.as_ref()
+    }
+
+    pub fn eda_router_mut(&mut self) -> Option<&mut EdaRouter> {
+        self.eda_router.as_mut()
+    }
+
+    /// Zero the carried router state.
+    pub fn reset_eda_state(&mut self) {
+        if let Some(router) = self.eda_router.as_mut() {
+            router.reset_state();
+        }
+        let mut zero = Vec::new();
+        if let Some(buf) = self
+            .eda_external_state
+            .as_ref()
+            .or(self.eda_state_buf.as_ref())
+        {
+            zero.resize(buf.size(), 0u8);
+            self.queue.write_buffer(buf.buffer(), 0, &zero);
+        }
+    }
+
+    /// Share a router-state buffer across layers (used by the model forward so
+    /// layer `l` consumes layer `l-1`'s state). Passing `None` returns the
+    /// layer to its private state buffer.
+    pub fn set_eda_state_buffer(&mut self, buffer: Option<GpuBuffer>) {
+        self.eda_external_state = buffer;
+    }
+
+    /// Read back the carried router state `[batch_size * state_dim]`.
+    pub fn read_eda_state(&self, batch_size: usize) -> Result<Vec<f32>> {
+        let buf = self
+            .eda_external_state
+            .as_ref()
+            .or(self.eda_state_buf.as_ref())
+            .ok_or_else(|| {
+                FerrisResError::Shape("EDA router state buffer is not allocated".into())
+            })?;
+        let mut bytes = vec![0u8; buf.size()];
+        buf.read(&self.device, &self.queue, &mut bytes)?;
+        let count = (batch_size * self.options.eda_router_state_dim)
+            .min(bytes.len() / std::mem::size_of::<f32>());
+        Ok(bytes[..count * std::mem::size_of::<f32>()]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// Upload the dense router/gate projection weights. `weights` is
+    /// `[num_experts, hidden_dim]`, or already includes the skip row.
+    pub fn upload_gate_weights(&mut self, weights: &[f32]) -> Result<()> {
+        let expected_route = self.route_count * self.hidden_dim;
+        let expected_experts = self.num_experts * self.hidden_dim;
+        let mut data = weights.to_vec();
+        if data.len() == expected_experts && self.route_count > self.num_experts {
+            data.resize(expected_route, 0.0);
+        }
+        if data.len() != expected_route {
+            return Err(FerrisResError::Shape(format!(
+                "router weight size mismatch: got {}, expected {} (or {})",
+                weights.len(),
+                expected_route,
+                expected_experts
+            )));
+        }
+        self.queue.write_buffer(
+            self.gate_proj.weight().buffer(),
+            0,
+            bytemuck::cast_slice(&data),
+        );
+        Ok(())
+    }
+
+    /// Upload f32 experts (`up[e] = [intermediate_dim, hidden_dim]`,
+    /// `down[e] = [hidden_dim, intermediate_dim]`).
+    pub fn upload_f32_experts(&mut self, up: &[Vec<f32>], down: &[Vec<f32>]) -> Result<()> {
+        if self.options.format != MoeExpertFormat::F32 {
+            return Err(FerrisResError::Shape(
+                "upload_f32_experts requires the F32 format".into(),
+            ));
+        }
+        if up.len() != self.num_experts || down.len() != self.num_experts {
+            return Err(FerrisResError::Shape(format!(
+                "expert count mismatch: up={} down={} expected {}",
+                up.len(),
+                down.len(),
+                self.num_experts
+            )));
+        }
+        let up_elems = self.hidden_dim * self.intermediate_dim;
+        for (e, w) in up.iter().enumerate() {
+            if w.len() != up_elems {
+                return Err(FerrisResError::Shape(format!(
+                    "expert {e} up length {} expected {up_elems}",
+                    w.len()
+                )));
+            }
+            self.queue.write_buffer(
+                self.expert_up_weights.as_ref().unwrap().buffer(),
+                (e * up_elems * std::mem::size_of::<f32>()) as u64,
+                bytemuck::cast_slice(w),
+            );
+        }
+        for (e, w) in down.iter().enumerate() {
+            if w.len() != up_elems {
+                return Err(FerrisResError::Shape(format!(
+                    "expert {e} down length {} expected {up_elems}",
+                    w.len()
+                )));
+            }
+            self.queue.write_buffer(
+                self.expert_down_weights.as_ref().unwrap().buffer(),
+                (e * up_elems * std::mem::size_of::<f32>()) as u64,
+                bytemuck::cast_slice(w),
+            );
+        }
+        Ok(())
     }
 
     /// Upload packed experts from host-side f32 matrices. Each `up[e]` is

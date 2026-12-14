@@ -1,4 +1,5 @@
 use crate::model::gemma_mapper::matmul;
+use crate::model::moe_packed::PackedMoEExperts;
 use crate::model::ternary::{pack_ternary, quantize_ternary, ternary_matmul};
 
 /// Routing data collected during MoE forward pass.
@@ -133,6 +134,12 @@ pub struct CpuMoELayer {
     /// trainer checkpoint set this to false; existing models default to true.
     pub renormalize_topk: bool,
     pub use_gelu: bool,
+    /// Optional packed 2-bit up/down experts loaded from a checkpoint.
+    pub packed_experts: Option<PackedMoEExperts>,
+    /// Optional zero-output skip route with constant bias.
+    pub skip_bias: Option<f32>,
+    /// Optional EDA router. Its state advances on each forward call.
+    pub eda_router: Option<std::sync::Mutex<crate::model::eda_router::EdaRouter>>,
 }
 
 impl CpuMoELayer {
@@ -167,6 +174,62 @@ impl CpuMoELayer {
             top_k,
             renormalize_topk: true,
             use_gelu: false,
+            packed_experts: None,
+            skip_bias: None,
+            eda_router: None,
+        }
+    }
+
+    /// Router logits [seq, num_experts], via the optional EDA MLP or the
+    /// historical dense gate projection.
+    fn router_logits(&self, input: &[f32], seq: usize) -> Vec<f32> {
+        let h = self.hidden_dim;
+        let ne = self.num_experts;
+        if let Some(router_cell) = &self.eda_router {
+            let mut router = router_cell.lock().unwrap();
+            assert_eq!(router.config.hidden_dim, h, "EDA router hidden dim");
+            assert_eq!(router.config.num_experts, ne, "EDA router experts");
+            let mut out = vec![0.0f32; seq * ne];
+            for t in 0..seq {
+                let token = &input[t * h..(t + 1) * h];
+                let logits = router.forward_layer(token);
+                out[t * ne..(t + 1) * ne].copy_from_slice(&logits);
+            }
+            out
+        } else {
+            matmul(input, &self.gate_weights, seq, h, ne)
+        }
+    }
+
+    fn expert_up_forward(&self, expert_idx: usize, input: &[f32], seq: usize) -> Vec<f32> {
+        if let Some(p) = &self.packed_experts {
+            p.up[expert_idx].matmul(input, seq)
+        } else {
+            self.expert_up[expert_idx].forward_batch(input, seq)
+        }
+    }
+
+    fn expert_up_single(&self, expert_idx: usize, input: &[f32]) -> Vec<f32> {
+        if let Some(p) = &self.packed_experts {
+            p.up[expert_idx].matmul(input, 1)
+        } else {
+            self.expert_up[expert_idx].forward_single(input)
+        }
+    }
+
+    fn expert_down_batch(&self, expert_idx: usize, input: &[f32], seq: usize) -> Vec<f32> {
+        if let Some(p) = &self.packed_experts {
+            p.down[expert_idx].matmul(input, seq)
+        } else {
+            self.expert_down[expert_idx].forward_batch(input, seq)
+        }
+    }
+
+    fn expert_down_single(&self, expert_idx: usize, input: &[f32]) -> Vec<f32> {
+        if let Some(p) = &self.packed_experts {
+            p.down[expert_idx].matmul(input, 1)
+        } else {
+            self.expert_down[expert_idx].forward_single(input)
         }
     }
 
@@ -211,7 +274,7 @@ impl CpuMoELayer {
         let ne = self.num_experts;
         let tk = self.top_k;
 
-        let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
+        let gate_logits = self.router_logits(input, seq);
         let (selected_experts, expert_weights, _gate_probs) =
             self.top_k_select_with_probs(&gate_logits, seq);
 
@@ -228,7 +291,11 @@ impl CpuMoELayer {
                 if expert_weights[t * tk + k_idx].abs() < 1e-8 {
                     continue;
                 }
-                groups[selected_experts[t * tk + k_idx]].push(t);
+                let expert_idx = selected_experts[t * tk + k_idx];
+                if expert_idx >= ne {
+                    continue;
+                }
+                groups[expert_idx].push(t);
             }
 
             for (expert_idx, toks) in groups.iter().enumerate() {
@@ -270,14 +337,14 @@ impl CpuMoELayer {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
 
-        let upped = self.expert_up[expert_idx].forward_batch(input, rows);
+        let upped = self.expert_up_forward(expert_idx, input, rows);
 
         let mut combined = vec![0.0f32; rows * id];
         for i in 0..combined.len() {
             combined[i] = gated[i] * upped[i];
         }
 
-        self.expert_down[expert_idx].forward_batch(&combined, rows)
+        self.expert_down_batch(expert_idx, &combined, rows)
     }
 
     /// Forward pass that also collects routing data for loss/gradient computation.
@@ -293,7 +360,7 @@ impl CpuMoELayer {
         let ne = self.num_experts;
         let tk = self.top_k;
 
-        let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
+        let gate_logits = self.router_logits(input, seq);
         let (selected_experts, expert_weights, gate_probs) =
             self.top_k_select_with_probs(&gate_logits, seq);
 
@@ -308,7 +375,7 @@ impl CpuMoELayer {
             for k_idx in 0..tk {
                 let expert_idx = selected_experts[t * tk + k_idx];
                 let weight = expert_weights[t * tk + k_idx];
-                if weight.abs() < 1e-8 {
+                if weight.abs() < 1e-8 || expert_idx >= ne {
                     continue;
                 }
 
@@ -355,7 +422,7 @@ impl CpuMoELayer {
         let ne = self.num_experts;
         let tk = self.top_k;
 
-        let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
+        let gate_logits = self.router_logits(input, seq);
         let (selected_experts, expert_weights, _gate_probs) =
             self.top_k_select_with_probs(&gate_logits, seq);
 
@@ -365,7 +432,7 @@ impl CpuMoELayer {
             for k_idx in 0..tk {
                 let expert_idx = selected_experts[t * tk + k_idx];
                 let weight = expert_weights[t * tk + k_idx];
-                if weight.abs() < 1e-8 {
+                if weight.abs() < 1e-8 || expert_idx >= ne {
                     continue;
                 }
 
@@ -399,7 +466,7 @@ impl CpuMoELayer {
         let ne = self.num_experts;
         let tk = self.top_k;
 
-        let gate_logits = matmul(input, &self.gate_weights, seq, h, ne);
+        let gate_logits = self.router_logits(input, seq);
         let (selected_experts, expert_weights, _gate_probs) =
             self.top_k_select_with_probs(&gate_logits, seq);
 
@@ -409,7 +476,7 @@ impl CpuMoELayer {
             for k_idx in 0..tk {
                 let expert_idx = selected_experts[t * tk + k_idx];
                 let weight = expert_weights[t * tk + k_idx];
-                if weight.abs() < 1e-8 {
+                if weight.abs() < 1e-8 || expert_idx >= ne {
                     continue;
                 }
 
@@ -458,7 +525,10 @@ impl CpuMoELayer {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
 
-        let mut upped = self.expert_up[expert_idx].forward_parallel(token, 1);
+        let mut upped = match &self.packed_experts {
+            Some(p) => p.up[expert_idx].matmul(token, 1),
+            None => self.expert_up[expert_idx].forward_parallel(token, 1),
+        };
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
@@ -473,7 +543,10 @@ impl CpuMoELayer {
             combined[i] = gated[i] * upped[i];
         }
 
-        let mut down_out = self.expert_down[expert_idx].forward_parallel(&combined, 1);
+        let mut down_out = match &self.packed_experts {
+            Some(p) => p.down[expert_idx].matmul(&combined, 1),
+            None => self.expert_down[expert_idx].forward_parallel(&combined, 1),
+        };
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
@@ -514,7 +587,10 @@ impl CpuMoELayer {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
 
-        let mut upped = self.expert_up[expert_idx].forward_packed_parallel(token, 1);
+        let mut upped = match &self.packed_experts {
+            Some(p) => p.up[expert_idx].matmul(token, 1),
+            None => self.expert_up[expert_idx].forward_packed_parallel(token, 1),
+        };
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
@@ -529,7 +605,10 @@ impl CpuMoELayer {
             combined[i] = gated[i] * upped[i];
         }
 
-        let mut down_out = self.expert_down[expert_idx].forward_packed_parallel(&combined, 1);
+        let mut down_out = match &self.packed_experts {
+            Some(p) => p.down[expert_idx].matmul(&combined, 1),
+            None => self.expert_down[expert_idx].forward_packed_parallel(&combined, 1),
+        };
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
@@ -567,6 +646,32 @@ impl CpuMoELayer {
                 }
             }
 
+            if let Some(skip_bias) = self.skip_bias {
+                let mut indexed: Vec<(usize, f32)> = logits
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .chain(std::iter::once((ne, skip_bias)))
+                    .collect();
+                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                let k = tk.min(indexed.len());
+                let max_l = indexed[0].1;
+                let mut top_sum = 0.0f32;
+                for j in 0..k {
+                    let exp_val = (indexed[j].1 - max_l).exp();
+                    top_sum += exp_val;
+                    selected[t * tk + j] = indexed[j].0;
+                    weights[t * tk + j] = exp_val;
+                }
+                if self.renormalize_topk && top_sum > 0.0 {
+                    for j in 0..k {
+                        weights[t * tk + j] /= top_sum;
+                    }
+                }
+                continue;
+            }
+
+            // Historical top-k path (no skip route), unchanged.
             let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
             indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             let max_l = indexed[0].1;
@@ -617,7 +722,7 @@ impl CpuMoELayer {
         };
 
         // up: ternary matmul + LoRA
-        let mut upped = self.expert_up[expert_idx].forward_single(token);
+        let mut upped = self.expert_up_single(expert_idx, token);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
@@ -634,7 +739,7 @@ impl CpuMoELayer {
         }
 
         // down: ternary matmul + LoRA
-        let mut down_out = self.expert_down[expert_idx].forward_single(&combined);
+        let mut down_out = self.expert_down_single(expert_idx, &combined);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
@@ -675,7 +780,7 @@ impl CpuMoELayer {
             gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
 
-        let mut upped = self.expert_up[expert_idx].forward_single(token);
+        let mut upped = self.expert_up_single(expert_idx, token);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.up", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
@@ -690,7 +795,7 @@ impl CpuMoELayer {
             combined[i] = gated[i] * upped[i];
         }
 
-        let mut down_out = self.expert_down[expert_idx].forward_single(&combined);
+        let mut down_out = self.expert_down_single(expert_idx, &combined);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.down", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, &combined, 1) {
