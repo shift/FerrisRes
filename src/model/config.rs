@@ -122,10 +122,44 @@ pub struct BlockAttnResConfig {
     /// Scale applied to the carried router state between layers.
     #[serde(default = "default_router_states_scale")]
     pub router_states_scale: f32,
+    /// Optional causal depthwise/grouped conv mixer on the Q/K projections
+    /// (the useful part of a compressed convolutional attention). Default
+    /// `None` keeps the model exactly as before. See `docs/cca-mixer.md`.
+    #[serde(default)]
+    pub qk_conv_mixer: Option<Conv1dMixerConfig>,
 }
 
 fn default_router_states_scale() -> f32 {
     1.0
+}
+
+/// Configuration for the optional pre-attention Q/K causal conv mixer.
+///
+/// The conv is applied after the Q/K projection and before the per-head norm
+/// (prefill/decode) or RoPE (legacy decode). Weights are *not* part of the
+/// checkpoint format yet; a layer starts with identity weights, so enabling the
+/// flag without loading trained weights is a no-op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conv1dMixerConfig {
+    /// Number of channel groups. `groups == channels` is depthwise.
+    pub groups: usize,
+    /// Kernel size. Only 2 is exercised by the tests; `>= 1` is accepted.
+    pub kernel_size: usize,
+    /// Apply the mixer to Q.
+    pub apply_q: bool,
+    /// Apply the mixer to K.
+    pub apply_k: bool,
+}
+
+impl Default for Conv1dMixerConfig {
+    fn default() -> Self {
+        Self {
+            groups: 1,
+            kernel_size: 2,
+            apply_q: true,
+            apply_k: true,
+        }
+    }
 }
 
 impl BlockAttnResConfig {
@@ -150,6 +184,7 @@ impl BlockAttnResConfig {
             eda_router_hidden: 0,
             eda_router_state_dim: 0,
             router_states_scale: 1.0,
+            qk_conv_mixer: None,
         }
     }
 
