@@ -3,8 +3,13 @@
 The runner, record format and CI hook are in `eval-runner.md`; a metric here
 without a record there is not evidence.
 
-Status: **designed.** No model has been evaluated. This is the fixed suite that
-decides whether one ships, so that "it looks better" is never the argument.
+Status: **language-modelling foundation implemented; no real model has been
+evaluated.** `ferrisres evaluate` now has a held-out native-checkpoint mode
+that validates the tokenizer, scores deterministic text/JSONL windows with the
+existing CPU forward (GPU only when no opt-in MoE flag is active), and reports
+tokens scored, mean NLL, perplexity, tokens/sec and the active ablation flags.
+The rest of the suite remains designed. This is the fixed suite that decides
+whether one ships, so that "it looks better" is never the argument.
 
 ## Principles
 
@@ -23,7 +28,22 @@ decides whether one ships, so that "it looks better" is never the argument.
 | per-language perplexity | English and German held-out | German not more than 15% worse than English |
 | quantisation gap | same held-out, f32 vs ternary/NF4 | ≤ 5% perplexity increase |
 
-Command: `ferrisres evaluate --model … --data …`.
+Command:
+
+```
+ferrisres evaluate --checkpoint <native-prefix|.safetensors> \
+  --tokenizer <tokenizer.json> --data <held-out.txt|.jsonl> \
+  --seq-len 128 [--stride N] [--device cpu|gpu] [--json]
+```
+
+`--model` is accepted as an alias for `--checkpoint`. Tokenisation matches
+training; windows are deterministic and the default stride `seq_len - 1` scores
+every token after position 0 exactly once. The command refuses empty files,
+files shorter than `seq_len + 1` tokens, unknown/out-of-vocabulary tokens, and
+any tokenizer/config/checkpoint mismatch by named error. The output always
+reports `use_packed_moe_experts`, `moe_skip_expert` and `use_eda_router` as
+configured and effective; `--device gpu` refuses those flags by name until a
+GPU ablation path exists. See `eval-foundation.md`.
 
 ## 2. Interface conformance
 

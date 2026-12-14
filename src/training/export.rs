@@ -587,6 +587,10 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         eda_router_hidden: 0,
         eda_router_state_dim: 0,
         router_states_scale: 1.0,
+        tokenizer: None,
+        tokenizer_version: None,
+        tokenizer_sha256: None,
+        special_tokens: Default::default(),
         layer_configs,
     })
 }

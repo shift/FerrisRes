@@ -1106,6 +1106,7 @@ impl Gemma4Config {
         let layers_per_block = self.num_layers;
 
         BlockAttnResConfig {
+            vocab_size: self.vocab_size,
             hidden_dim: self.hidden_dim,
             num_blocks,
             block_size,
