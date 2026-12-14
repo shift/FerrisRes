@@ -1797,6 +1797,13 @@ async fn cmd_infer(
         let native_prefix = native_checkpoint_prefix(model_path);
         let native_gguf = model_format == "gguf"
             && ferrisres::training::export_gguf::is_native_gguf(model_path);
+        let native_cache_artifacts: Vec<std::path::PathBuf> = match native_prefix.as_ref() {
+            Some(prefix) => vec![
+                std::path::PathBuf::from(format!("{}.json", prefix.to_string_lossy())),
+                std::path::PathBuf::from(format!("{}.safetensors", prefix.to_string_lossy())),
+            ],
+            None => vec![model_path.to_path_buf()],
+        };
         if native_prefix.is_some() || native_gguf {
             info!(
                 event = "native_checkpoint_inference_path",
@@ -1821,11 +1828,10 @@ async fn cmd_infer(
             let checkpoint_visits = model.visits.max(1);
             let effective_visits = resolve_visits(visits, checkpoint_visits)?;
             let mut prefix_session = if prefix_cache.is_some() {
-                let artifacts = [
-                    std::path::PathBuf::from(format!("{}.json", prefix)),
-                    std::path::PathBuf::from(format!("{}.safetensors", prefix)),
-                ];
-                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
+                let refs: Vec<&std::path::Path> = native_cache_artifacts
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect();
                 Some(open_prefix_cache(&refs)?)
             } else {
                 None
