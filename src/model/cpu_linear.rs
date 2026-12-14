@@ -300,6 +300,10 @@ impl CpuRmsNorm {
     pub fn hidden_dim(&self) -> usize {
         self.hidden_dim
     }
+
+    pub fn eps(&self) -> f32 {
+        self.eps
+    }
 }
 
 #[cfg(test)]

@@ -654,25 +654,25 @@ impl CpuMoELayer {
         token: &[f32],
         lora_manager: Option<&crate::training::lora::LoraManager>,
         layer_idx: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         let id = self.intermediate_dim;
 
-        let mut gated = self.expert_gate[expert_idx].forward_single(token);
+        let mut gate_pre = self.expert_gate[expert_idx].forward_single(token);
         if let Some(lm) = lora_manager {
             let name = format!("moe.expert.{}.gate", expert_idx);
             if let Some(lo) = lm.forward(layer_idx, &name, token, 1) {
                 for (i, v) in lo.iter().enumerate() {
-                    gated[i] += v;
+                    gate_pre[i] += v;
                 }
             }
         }
         let gated: Vec<f32> = if self.use_gelu {
-            gated
+            gate_pre
                 .iter()
                 .map(|&x| crate::model::gemma_mapper::gelu_tanh(x))
                 .collect()
         } else {
-            gated.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
+            gate_pre.iter().map(|&x| x / (1.0 + (-x).exp())).collect()
         };
 
         let mut upped = self.expert_up[expert_idx].forward_single(token);
@@ -700,7 +700,7 @@ impl CpuMoELayer {
             }
         }
 
-        (down_out, gated, upped, combined)
+        (down_out, gate_pre, gated, upped, combined)
     }
 
     /// Total memory for expert weights (ternary).
