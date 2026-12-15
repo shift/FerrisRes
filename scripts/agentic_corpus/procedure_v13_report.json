@@ -1,0 +1,62 @@
+{
+  "version": 13,
+  "dataset": "sectionme/ferrisres-agentic-procedure",
+  "intended_campaign_dataset": true,
+  "input": {
+    "version": 12,
+    "rows": 2466,
+    "bytes": 4047036,
+    "sha256": "0c16a2a1102b784381c505ebf6d782b3cb2a6daa541fa0abf75bd3e3ea72e672"
+  },
+  "detector": {
+    "module": "scripts/agentic_corpus/heldout_similarity.py",
+    "jaccard_threshold": 0.55,
+    "min_phrase_words": 6,
+    "min_phrase_content_words": 2,
+    "comparison": "Feature name, id and Description per held-out workflow; normalised content-token Jaccard over every line and sentence, plus the longest contiguous shared phrase."
+  },
+  "flagged_rows": [
+    {
+      "row_index": 2198,
+      "workflow": "web_research",
+      "trace_id": "workflow-002",
+      "feature": "web-research-report",
+      "jaccard": 0.2222,
+      "matched_phrase": "a question on the web and",
+      "decision": "remove",
+      "reason": "paraphrases the held-out web_research prompt and answer under a different name"
+    }
+  ],
+  "reviewed_but_kept": [
+    {"row_index": 2399, "workflow": "testing", "jaccard": 0.3077, "reason": "Code Review Workflow names tests as one review dimension"},
+    {"row_index": 2402, "workflow": "testing", "jaccard": 0.3077, "reason": "Code Review Workflow names tests as one review dimension"},
+    {"row_index": 2292, "workflow": "web_research", "jaccard": 0.2727, "reason": "tool names only; generic research rows are retained"},
+    {"row_index": 2396, "workflow": "web_research", "jaccard": 0.2727, "reason": "tool names only; generic research rows are retained"},
+    {"row_index": 40, "workflow": "testing", "jaccard": 0.2667, "reason": "generic code-review workflow row"}
+  ],
+  "output": {
+    "rows": 2465,
+    "bytes": 4044941,
+    "sha256": "894bd880d6b736d3b1758fdd78ac9a13eee10903c570f09a66a113ca728057ad",
+    "retained_v11_rows": 2197,
+    "workflow_traces": 268,
+    "removed_rows_sha256": "c6df0f535e082751bfac645bd4401cdebf7a9cbf51d14fd3eabc55759c111593"
+  },
+  "validation": {
+    "system_bodies": 1,
+    "identity_lines": 2465,
+    "trailing_after_done": 0,
+    "non_frozen_tags": 0,
+    "exact_held_out_references": 0,
+    "semantic_held_out_references": 0,
+    "duplicate_hashes": 0,
+    "retained_rows_byte_identical_to_v12": true
+  },
+  "kaggle": {
+    "status": "ready",
+    "files_size": 4044941,
+    "redownload_sha256": "894bd880d6b736d3b1758fdd78ac9a13eee10903c570f09a66a113ca728057ad",
+    "v12_still_downloadable": true,
+    "v12_redownload_sha256": "0c16a2a1102b784381c505ebf6d782b3cb2a6daa541fa0abf75bd3e3ea72e672"
+  }
+}

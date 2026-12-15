@@ -1,0 +1,18 @@
+{
+  "id": "sectionme/ferrisres-frs-s-pretrain-45h",
+  "title": "FerrisRes frs s pretrain 45h",
+  "code_file": "train_frs_s_45h.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "sectionme/ferrisres-common-pile-packed",
+    "sectionme/ferrisres-agentic-procedure",
+    "sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

@@ -35,3 +35,6 @@ vendor/cactus/
 
 # Generated training corpora (regenerate with scripts/agentic_corpus/generate.py)
 runs/
+
+# Procedure v7 build scratch (downloaded v6, training split, generated rows)
+.work/
