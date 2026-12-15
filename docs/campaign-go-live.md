@@ -161,17 +161,17 @@ Campaign defaults in `scripts/kaggle/frs_45h_campaign/train_frs_s_pretrain.py`:
 
 | constant | value | effect |
 |---|---:|---|
-| `TOTAL_BUDGET_SEC` | 39,600 (11 h) | clean stop inside a 12 h session |
+| `TOTAL_BUDGET_SEC` | 31,200 (8 h 40 m) | final session budget: ~18 GPU-hours left / 2 ranks ≈ 9 h, 20 m upload margin |
 | `EXPORT_RESERVE_SEC` | 900 | final checkpoint, summary and upload |
-| `UPLOAD_EVERY_SEC` | 7,200 (2 h) | at most one upload per 2 h at a checkpoint boundary |
+| `UPLOAD_EVERY_SEC` | 3,600 (1 h) | bounds the tail to ~1 h if the upload fails (sessions 1–2 lost tails at 2 h cadence) |
 | `CHECKPOINT_EVERY` | 33 | ~1.3 GB write every 33 steps (~10.6 s measured); not a divisor of the 100-step exchange, so no step both checkpoints and averages |
-| `VAL_EVERY` | 100 | validation is ~140-150 s per 32-window pass |
+| `VAL_EVERY` | 90 | validation is ~140-150 s per 32-window pass on rank 0 only; 90 does not share multiples with the 100-step exchange (first at 900) |
 | `VAL_WINDOWS` | 32 | usable val estimate; the validation kernel uses 1 |
 | `FIXED_BATCH_SIZE` | 1 | skips the probe; the measured 27.6 s/step is batch 1 |
 | `LOCAL_SGD_WORLD` | 2 | two T4s through `ferrisres workers`, exchange in `/dev/shm` |
 | `AVERAGE_EVERY` | 100 | amortises the Adam-moment reset caused by averaging |
-| `MIN_RESUME_STEP` | 75 | resumes the step-75 checkpoint (loss 7.43) into session 2; still refuses the smoke's step-2 artefact |
-| `EXCHANGE_TIMEOUT_SEC` | 300 | a checkpoint write can outlast the trainer's 60 s barrier default |
+| `MIN_RESUME_STEP` | 75 | resumes the newest checkpoint at or above step 75 (session 3 resumes step 1386); still refuses the smoke's step-15 artefact |
+| `EXCHANGE_TIMEOUT_SEC` | 1,800 | rank 0 alone uploads ~1.3 GB inline and was 5 m 16 s behind in session 2; rank 1 died at a 300 s barrier |
 | `TRAIN_TOKENS` | 400,000,000 | ceiling only; the wall clock stops the session |
 | `ATTENTION` | `full` | the orchestrator needs the 4096-token window |
 
