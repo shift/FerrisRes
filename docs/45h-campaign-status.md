@@ -112,13 +112,27 @@ version of the checkpoint dataset from a workstation; that upload succeeded. The
 dataset now holds step 1353, so session 2 resumes from **1353**, not 825. The
 528 steps in the tail were never lost in the end.
 
-### Quota after session 1
+### Session 2, 2026-12-14 23:01Z → 2026-12-15 01:16Z
 
-Session 1 consumed 10 h 56 m wall × 2 ranks ≈ **21 h 52 m** of the 42 h 50 m, so
-**~20 h 58 m** remains — about **10 h 29 m** of wall clock at two ranks, one more
-session and no third. Session 2 is budgeted at **10 h 20 m** (`TOTAL_BUDGET_SEC`
-37200) and uploads every **1 h** (`UPLOAD_EVERY_SEC` 3600): a failed upload now
-costs at most an hour rather than the 3.8 h tail it cost this time.
+Resumed at **step 1354** from the recovered checkpoint, uploaded once at step
+1386, and ran to step 1499 before failing. Two defects, both in the kernel:
+
+| what | evidence | fix |
+|---|---|---|
+| rank-0 upload blocks the barrier | rank 1 finished step 1499 at 00:09:02Z, rank 0 at 00:14:18Z — **5 m 16 s behind** from the inline 1.3 GB upload; rank 1 waited at the 1500 exchange and exited 1 at the 300 s deadline | `EXCHANGE_TIMEOUT_SEC` 300 → **1800** |
+| validation shares the exchange step | `VAL_EVERY=100` and `AVERAGE_EVERY=100` coincide every 100 steps; validation runs on rank 0 only and adds to the skew | `VAL_EVERY` 100 → **90** (`lcm(90,100)=900`) |
+| loss guard fires on noise | it failed the stage on `4.264 → 4.408` between two single batches while validation **improved** 5.467 → 5.447 | guard now prefers validation (>10 % regression to fail), else medians of first/last 20 train losses with 25 % tolerance |
+
+The upload itself worked (step 1386, version 23); only the barrier and the guard
+were wrong. Cost of session 2: 1 h 29 m wall × 2 = **~2 h 58 m**.
+
+### Quota after session 2
+
+Session 1 used ~21 h 52 m and session 2 ~2 h 58 m of the 42 h 50 m, so
+**~18 h 0 m** remains — about **9 h** of wall clock at two ranks. That is the
+**last session**: budget `TOTAL_BUDGET_SEC=31200` (8 h 40 m, 20 minutes' margin
+for the final upload), `UPLOAD_EVERY_SEC=3600`, `EXCHANGE_TIMEOUT_SEC=1800`,
+`VAL_EVERY=90`. It resumes from **step 1386**.
 
 ### Parked, with the reason
 
@@ -251,8 +265,8 @@ while stdout had one point.
 2. Confirm the smoke's `checkpoint_upload.ok` before trusting a multi-session
    campaign.
 3. Push the real kernel only after the smoke passes: `LOCAL_SGD_WORLD=2`,
-   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=39600`, `CHECKPOINT_EVERY=33`,
-   `EXCHANGE_TIMEOUT_SEC=300`, `VAL_EVERY=100`, `UPLOAD_EVERY_SEC=1800`,
+   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=31200`, `CHECKPOINT_EVERY=33`,
+   `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`, `UPLOAD_EVERY_SEC=3600`,
    `AGENTIC_FRACTION=0.10`.
 4. Do not start a second GPU kernel: the account cap is two sessions.
 
