@@ -21,6 +21,13 @@
 //! reset to zero, so a chunk does not inherit router state from the previous
 //! chunk. Within a chunk the state still carries across layers as designed.
 
+pub mod runner;
+
+pub use runner::{
+    EvalRecord, EvalRunOptions, Failure, FixtureCase, FixtureSuite, Metric, ModelInfo, DeviceInfo,
+    run_suite, run_suite_to_file, TOKENIZER_SUITE_VERSION,
+};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;

@@ -296,6 +296,34 @@ pub fn default_sample_texts() -> Vec<String> {
     ]
 }
 
+/// Encode and decode one UTF-8 sample, refusing out-of-vocabulary ids, `<unk>`
+/// and any byte/character mismatch. Shared by validation and the eval runner.
+pub fn check_roundtrip(
+    tokenizer: &Tokenizer,
+    sample: &str,
+) -> Result<(), TokenizerValidationError> {
+    let vocab_size = tokenizer.get_vocab_size(true);
+    let unk_id = tokenizer.get_vocab(true).get("<unk>").copied();
+    let encoding = tokenizer.encode(sample, false).map_err(|e| {
+        TokenizerValidationError::EncodeFailed(format!("{e} (sample {sample:?})"))
+    })?;
+    for &id in encoding.get_ids() {
+        if id as usize >= vocab_size || Some(id) == unk_id {
+            return Err(TokenizerValidationError::UnknownToken { id, vocab_size });
+        }
+    }
+    let decoded = tokenizer.decode(encoding.get_ids(), false).map_err(|e| {
+        TokenizerValidationError::DecodeFailed(format!("{e} (sample {sample:?})"))
+    })?;
+    if decoded != sample {
+        return Err(TokenizerValidationError::RoundTripMismatch {
+            sample: sample.to_string(),
+            actual: decoded,
+        });
+    }
+    Ok(())
+}
+
 /// Validate the tokenizer at `tokenizer_path` against the model config or
 /// checkpoint at `model_path`.
 pub fn validate_tokenizer(
@@ -391,34 +419,8 @@ pub fn validate_tokenizer(
         })?;
         samples.push(text);
     }
-    let unk_id = tokenizer.get_vocab(true).get("<unk>").copied();
     for sample in &samples {
-        let encoding = tokenizer.encode(sample.as_str(), false).map_err(|e| {
-            TokenizerValidationError::EncodeFailed(format!("{e} (sample {sample:?})"))
-        })?;
-        for &id in encoding.get_ids() {
-            if id as usize >= actual_vocab {
-                return Err(TokenizerValidationError::UnknownToken {
-                    id,
-                    vocab_size: actual_vocab,
-                });
-            }
-            if Some(id) == unk_id {
-                return Err(TokenizerValidationError::UnknownToken {
-                    id,
-                    vocab_size: actual_vocab,
-                });
-            }
-        }
-        let decoded = tokenizer.decode(encoding.get_ids(), false).map_err(|e| {
-            TokenizerValidationError::DecodeFailed(format!("{e} (sample {sample:?})"))
-        })?;
-        if &decoded != sample {
-            return Err(TokenizerValidationError::RoundTripMismatch {
-                sample: sample.clone(),
-                actual: decoded,
-            });
-        }
+        check_roundtrip(&tokenizer, sample)?;
     }
 
     Ok(ValidationReport {
