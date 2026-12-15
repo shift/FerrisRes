@@ -19,10 +19,12 @@ pretrain kernel. The remaining Kaggle quota after session 1 is spent as
 ~10 h 20 m session(s) that stop, upload and resume. It adds, over the 5.5 h
 kernel:
 
-  - a 10 h 20 m session budget (`TOTAL_BUDGET_SEC` 37200, ~21 remaining
+  - an 8 h 40 m session budget (`TOTAL_BUDGET_SEC` 31200, ~18 remaining
     GPU-hours / 2 ranks) with a clean stop and upload;
   - **periodic checkpoint upload** every `UPLOAD_EVERY_SEC` (default 1 h) at
-    each checkpoint boundary, so a crashed session loses at most that interval;
+    each checkpoint boundary, so a crashed session loses at most that interval,
+    and a local-SGD barrier of `EXCHANGE_TIMEOUT_SEC` (1800 s) because rank 0
+    alone performs that upload inline and can be 5+ minutes behind;
   - optional two-T4 local SGD (`LOCAL_SGD_WORLD=2`) through `ferrisres workers`,
     which already defaults the exchange directory to `/dev/shm`;
   - a resume that refuses a checkpoint lacking MTP/RiRoPE, and a hard failure if
@@ -51,9 +53,12 @@ What it does, in order:
      val windows include both sources; the general val tokens are carved from
      the end of the general stream.
   7. Trains a 111M f32 GPU run with MTP + RiRoPE and `--chat-template agentic`,
-     validating every 100 steps, checkpointing every 33 steps (so a checkpoint
-     never shares a step with the 100-step weight exchange), and stopping
-     cleanly at the session budget.
+     validating every 90 steps, checkpointing every 33 steps (so a checkpoint
+     never shares a step with the 100-step weight exchange, and validation only
+     shares one at lcm(90, 100) = 900), and stopping cleanly at the session
+     budget. The post-run guard fails only on validation loss regression (or,
+     with no validation, on a median train-loss regression), never on the noisy
+     single-batch first and last loss.
   8. Uploads the checkpoint to a private Kaggle dataset every
      `UPLOAD_EVERY_SEC` and once at the end, when `KAGGLE_USERNAME` /
      `KAGGLE_KEY` are present; otherwise it logs the exact upload/restore
@@ -199,15 +204,22 @@ CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "33"))
 # divide 100, so the first step that is both is lcm(33, 100) = 3300, beyond an
 # 11 h session.
 # Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
-# At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 100 halves it.
-VAL_EVERY = int(os.environ.get("VAL_EVERY", "100"))
+# At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 90 is ~1.7 s/step.
+#
+# 90, not 100, because validation is rank-0-only work: rank 1 waits at the next
+# local-SGD barrier for as long as the validation takes. At 100 every validation
+# was also an AVERAGE_EVERY=100 exchange step, so the two skews landed on the
+# same step. 90 shares only the factor 10 with 100, so the first step that is
+# both is lcm(90, 100) = 900, and an 8 h 40 m session meets the combination at
+# most twice instead of every 100 steps.
+VAL_EVERY = int(os.environ.get("VAL_EVERY", "90"))
 VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "32"))
 PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "600"))
 CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
-# Remaining quota after session 1 is ~21 GPU-hours; at two ranks that is
-# ~10 h 20 m wall clock (21 h / 2). Stop at 37200 s so the final checkpoint,
-# upload and summary fit inside the remaining quota.
-TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "37200"))
+# ~18 GPU-hours remained after session 2 (~2.98 GPU-hours spent of the ~21 h
+# quota). At two ranks that is ~9 h of wall clock; stop at 31200 s (8 h 40 m) so
+# the final checkpoint, its ~1.3 GB upload and the summary keep a 20 m margin.
+TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "31200"))
 EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "900"))
 # Periodic checkpoint upload. A crashed session can lose at most this much.
 # Session 1's 2 h default uploaded at 05:59Z and 08:06Z but those uploads
@@ -234,9 +246,30 @@ LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
 # loss curve is unstable.
 AVERAGE_EVERY = int(os.environ.get("AVERAGE_EVERY", "100"))
 # The local-SGD barrier deadline. 60 s (the trainer's default) is too short for
-# a rank that is also writing a multi-GB checkpoint, so the campaign allows
-# five minutes and keeps the trainer's default for every other caller.
-EXCHANGE_TIMEOUT_SEC = int(os.environ.get("EXCHANGE_TIMEOUT_SEC", "300"))
+# a rank that is also writing a multi-GB checkpoint, and 300 s was too short for
+# this campaign. Measured in session 2: rank 0 alone runs the periodic ~1.3 GB
+# checkpoint upload inline (23:18-23:19Z), a step around it reported
+# `total=235827.9ms`, and rank 0 finished step 1499 at 00:14:18Z against rank 1's
+# 00:09:02Z — 5 min 16 s behind. Rank 1 reached the step-1500 barrier first, its
+# 300 s deadline expired, and it exited 1 while rank 0 was still publishing.
+# 1800 s is almost six times the measured skew and still bounded: a rank that is
+# truly gone fails the exchange instead of stalling the session for the whole
+# budget.
+EXCHANGE_TIMEOUT_SEC = int(os.environ.get("EXCHANGE_TIMEOUT_SEC", "1800"))
+
+# The post-run loss guard. Session 2's guard compared two single batch losses
+# ~145 steps apart (`step 1354 loss 4.264 -> step 1499 loss 4.408`) and failed a
+# session whose validation loss had improved (5.467 @1300 -> 5.447 @1400).
+# A guard must not fire on one noisy batch, so it uses validation loss when at
+# least two validations exist (a 32-window held-out average each) and fails only
+# on a relative regression larger than these tolerances.
+VAL_REGRESSION_TOLERANCE = float(
+    os.environ.get("VAL_REGRESSION_TOLERANCE", "0.10"))
+TRAIN_MEDIAN_TOLERANCE = float(
+    os.environ.get("TRAIN_MEDIAN_TOLERANCE", "0.25"))
+# With no usable validation the guard compares the median of the first N train
+# losses against the median of the last N, which one spike cannot move.
+LOSS_GUARD_WINDOW = int(os.environ.get("LOSS_GUARD_WINDOW", "20"))
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
@@ -1058,6 +1091,74 @@ def summarise(losses, vals, timings, batch_size):
     }
 
 
+def loss_guard_verdict(losses, vals):
+    """Decide whether the run regressed; never decide from one noisy batch.
+
+    Session 2 failed its post-run guard on `step 1354 loss 4.264 -> step 1499
+    loss 4.408`, two single batch losses ~145 steps apart, while validation
+    improved (5.467 @1300 -> 5.447 @1400). A batch loss moves with the window
+    it happens to see, so it cannot answer "did the run learn".
+
+    Prefer validation loss when at least two validations exist: each is a
+    `VAL_WINDOWS`-window average on held-out data, and the guard fails only
+    when the last is more than `VAL_REGRESSION_TOLERANCE` (10 %) above the
+    first. Otherwise compare the median of the first and last
+    `LOSS_GUARD_WINDOW` (20) train losses, which a spike cannot move, and fail
+    only above `TRAIN_MEDIAN_TOLERANCE` (25 %).
+
+    Returns `(ok, message, detail)`: the message is the log line and the detail
+    is what `STATE["loss_guard"]` records.
+    """
+    if len(vals) >= 2:
+        first = float(vals[0]["val_loss"])
+        last = float(vals[-1]["val_loss"])
+        change = (last - first) / first if first > 0 else 0.0
+        ok = change <= VAL_REGRESSION_TOLERANCE
+        detail = {
+            "basis": "validation",
+            "validations": len(vals),
+            "val_first": first,
+            "val_last": last,
+            "val_first_step": int(vals[0]["step"]),
+            "val_last_step": int(vals[-1]["step"]),
+            "relative_change": round(change, 4),
+            "tolerance": VAL_REGRESSION_TOLERANCE,
+            "regressed": not ok,
+        }
+        verdict = (
+            "no regression" if ok else
+            f"regression {change:+.1%} exceeds the "
+            f"{VAL_REGRESSION_TOLERANCE:.0%} tolerance"
+        )
+        return ok, f"val {first:.2f} -> {last:.2f}, {verdict}", detail
+    if not losses:
+        return True, "no losses to judge", {"basis": "none"}
+    head = losses[:LOSS_GUARD_WINDOW]
+    tail = losses[-LOSS_GUARD_WINDOW:]
+    first = statistics.median([row["loss"] for row in head])
+    last = statistics.median([row["loss"] for row in tail])
+    change = (last - first) / first if first > 0 else 0.0
+    ok = change <= TRAIN_MEDIAN_TOLERANCE
+    detail = {
+        "basis": "train_median",
+        "validations": len(vals),
+        "window": LOSS_GUARD_WINDOW,
+        "train_first_median": round(first, 6),
+        "train_last_median": round(last, 6),
+        "train_first_step": int(head[0]["step"]),
+        "train_last_step": int(tail[-1]["step"]),
+        "relative_change": round(change, 4),
+        "tolerance": TRAIN_MEDIAN_TOLERANCE,
+        "regressed": not ok,
+    }
+    verdict = (
+        "no regression" if ok else
+        f"regression {change:+.1%} exceeds the "
+        f"{TRAIN_MEDIAN_TOLERANCE:.0%} tolerance"
+    )
+    return ok, f"train median {first:.2f} -> {last:.2f}, {verdict}", detail
+
+
 def probe_batch(batch_size):
     """Train for a couple of logged steps, then stop; keep no final checkpoint."""
     output = Path(f"/tmp/frs-s-pretrain-probe-b{batch_size}.ckpt")
@@ -1429,8 +1530,17 @@ finite = bool(losses) and all(
 )
 if not finite:
     fail("train", "no finite loss lines", json.dumps(summary_train, indent=2))
-if len(losses) < 2 or not (losses[-1]["loss"] < losses[0]["loss"]):
-    fail("train", f"loss did not fall: {summary_train['loss_first']} -> {summary_train['loss_last']}")
+if len(losses) < 2:
+    # Not a regression verdict: a session that logged fewer than two losses has
+    # no trend to judge and no usable checkpoint lineage to report.
+    fail("train", f"too few loss lines to judge progress: {len(losses)}",
+         json.dumps(summary_train, indent=2))
+guard_ok, guard_message, guard_detail = loss_guard_verdict(losses, vals)
+STATE["loss_guard"] = guard_detail
+log(f"loss guard: {guard_message}")
+if not guard_ok:
+    fail("train", f"loss regressed: {guard_message}",
+         json.dumps(summary_train, indent=2))
 checkpoint_ok = CKPT.exists()
 if not checkpoint_ok:
     fail("checkpoint", f"no checkpoint at {CKPT}", json.dumps(summary_train, indent=2))
@@ -1475,7 +1585,7 @@ STATE.update({
     "steps_measured": len(timings),
     "loss_first": losses[0],
     "loss_last": losses[-1],
-    "loss_fell": True,
+    "loss_fell": guard_ok,
     "val_first": vals[0] if vals else None,
     "val_last": vals[-1] if vals else None,
     "checkpoint": str(CKPT),

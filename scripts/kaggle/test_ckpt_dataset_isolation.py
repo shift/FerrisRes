@@ -380,8 +380,11 @@ class CheckpointDatasetIsolationTest(unittest.TestCase):
         source = kernel_source("campaign")
         self.assertEqual(
             module_value(source, "UPLOAD_EVERY_SEC", names), 3600.0)
+        # ~18 GPU-hours remained after session 2 (~2.98 spent), so ~9 h wall at
+        # two ranks with 20 m of margin. The barrier and validation defaults are
+        # covered by test_barrier_skew.py.
         self.assertEqual(
-            module_value(source, "TOTAL_BUDGET_SEC", names), 37200.0)
+            module_value(source, "TOTAL_BUDGET_SEC", names), 31200.0)
 
 
 if __name__ == "__main__":
