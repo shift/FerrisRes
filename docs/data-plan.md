@@ -13,8 +13,9 @@ Datasets whose licence is unclear may be used for evaluation only.
 | **Distillation** | teacher logits and hidden states on rendered text | a denser signal per token than hard labels |
 
 Distillation is the only verified path today (`distill`); `train` is being
-implemented. A hosted text generator can produce SFT text but not hidden
-states, so it belongs to SFT, not distillation.
+implemented. A hosted text generator (`synthetic generate`, see
+`synthetic-generator.md`) can produce SFT/tool-trace text but not hidden
+states or KD logits, so it belongs to SFT, not distillation.
 
 ## Candidate sources
 

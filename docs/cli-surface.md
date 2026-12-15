@@ -37,6 +37,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `--data`, `--data-format`, `--chat-template`, `--require-provenance` | release | |
 | `--output`, `--checkpoint-every`, `--resume`, `--log-every` | release | |
 | `--converge`, `--converge-patience` | release | stop on a plateau |
+| `ferrisres synthetic generate` | `feat/hosted-synthetic-generator` | OpenAI-compatible hosted SFT/tool-trace text only (no hidden states/KD logits); provider URL/key/model from env or gitignored config |
+| `ferrisres synthetic validate` | `feat/hosted-synthetic-generator` | dataset-format/provenance/tokenizer counts and rejections |
 
 ## Benchmarks
 

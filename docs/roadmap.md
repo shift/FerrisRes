@@ -79,7 +79,7 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 
 1. Measure L3 residency on the actual i5: peak vs sustained tokens/s, not the calculated 163.
 2. Pi 5: the Nano sibling, direct-kernel boot, USB.
-3. Telegram frontend on the free-first ladder (local → c-base → OpenRouter free).
+3. Telegram frontend on the free-first ladder (local → configured hosted endpoint → OpenRouter free).
 
 ## M6 — research options (not on the critical path)
 
