@@ -780,6 +780,7 @@ fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
         exchange_dir: None,
         average_every: 25,
         exchange_timeout: std::time::Duration::from_secs(60),
+        grad_clip: 0.0,
     };
 
     let first = cpu_run(&options(first_path.clone()), &toks).expect("seed run");

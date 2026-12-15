@@ -290,6 +290,10 @@ enum Commands {
         /// from disabling the deadline.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..))]
         exchange_timeout: u64,
+        /// Global L2 norm bound on the gradients before each optimizer step.
+        /// `0` (default) disables clipping; the GPU step is unchanged.
+        #[arg(long, default_value_t = 0.0)]
+        grad_clip: f32,
     },
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
@@ -1077,6 +1081,7 @@ async fn main() -> anyhow::Result<()> {
             exchange_dir,
             average_every,
             exchange_timeout,
+            grad_clip,
         } => {
             cmd_train(
                 hidden_dim,
@@ -1126,6 +1131,7 @@ async fn main() -> anyhow::Result<()> {
                 exchange_dir,
                 average_every,
                 exchange_timeout,
+                grad_clip,
             )
             .await
         }
@@ -1782,6 +1788,7 @@ async fn cmd_train(
     exchange_dir: Option<String>,
     average_every: u64,
     exchange_timeout: u64,
+    grad_clip: f32,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
     use ferrisres::training::ternary::{Precision, TernaryConfig};
@@ -2131,6 +2138,7 @@ async fn cmd_train(
         exchange_dir: exchange_dir.map(std::path::PathBuf::from),
         average_every,
         exchange_timeout: std::time::Duration::from_secs(exchange_timeout),
+        grad_clip,
     };
 
     let report = match device.as_str() {
