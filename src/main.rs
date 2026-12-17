@@ -858,6 +858,13 @@ enum Commands {
         command: ferrisres::overlay::OverlayCommand,
     },
 
+    /// Record, inspect, verify, apply, remove, or retrieve edit episodes in
+    /// the content-addressed, append-only diffset ledger.
+    Edit {
+        #[command(subcommand)]
+        command: ferrisres::edit::EditCommand,
+    },
+
     /// Build, verify, inspect, or sample a reproducible token corpus.
     Corpus {
         #[command(subcommand)]
@@ -1447,6 +1454,7 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Commands::Overlay { command } => ferrisres::overlay::run(command).await,
+        Commands::Edit { command } => ferrisres::edit::run(command).await,
         Commands::Corpus { command } => ferrisres::corpus::run(command).await,
         Commands::Cluster { command } => match command {
             ClusterCommand::Controller {
