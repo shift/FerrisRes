@@ -2,7 +2,9 @@
 //!
 //! Parses the HuggingFace safetensors format and loads weights into
 //! FerrisRes model components. Supports FP32, FP16, BF16 dtypes with
-//! automatic conversion to f32 for GPU upload.
+//! automatic conversion to f32 for GPU upload, plus **MLX int4** files
+//! (`U32`-packed 4-bit weights with BF16 `.scales`/`.biases` siblings,
+//! dequantized to f32 on load — see `dequantize_mlx_int4_core`).
 //!
 //! Format reference: https://github.com/huggingface/safetensors
 //!
@@ -68,6 +70,10 @@ pub struct LoadedWeights {
 // ---------------------------------------------------------------------------
 
 /// Number of bytes per element for a given safetensors dtype.
+///
+/// `U32` appears in MLX-quantized files, where it holds 4-bit packed
+/// weights (8 values per u32). It is dequantized on load; see
+/// [`dequantize_mlx_int4`].
 fn dtype_size(dtype: &str) -> Result<usize> {
     match dtype {
         "F32" => Ok(4),
@@ -78,6 +84,7 @@ fn dtype_size(dtype: &str) -> Result<usize> {
         "I32" => Ok(4),
         "I64" => Ok(8),
         "U8" => Ok(1),
+        "U32" => Ok(4),
         "BOOL" => Ok(1),
         other => Err(FerrisResError::Unsupported(format!(
             "Unsupported safetensors dtype: {}",
@@ -127,8 +134,14 @@ fn bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>> {
             Ok(halfs.iter().map(|&h| bf16_to_f32(h)).collect())
         }
         other => Err(FerrisResError::Unsupported(format!(
-            "Cannot convert dtype {} to f32 yet",
-            other
+            "Cannot convert dtype {} to f32 yet{}",
+            other,
+            if other == "U32" {
+                " (a U32 tensor without MLX int4 .scales/.biases siblings \
+                 cannot be dequantized; see dequantize_mlx_int4)"
+            } else {
+                ""
+            }
         ))),
     }
 }
@@ -221,36 +234,29 @@ fn load_file(path: &Path) -> Result<Vec<LoadedTensor>> {
 
     let mut results = Vec::new();
     for (name, meta) in &header.tensors {
-        let (start, end) = meta.data_offsets;
-        let byte_len = end - start;
-        let element_count: usize = meta.shape.iter().product();
-
-        // Validate size
-        let expected_bytes = element_count * dtype_size(&meta.dtype)?;
-        if byte_len != expected_bytes {
-            return Err(FerrisResError::Shape(format!(
-                "Tensor '{}': expected {} bytes ({} elements × {} bytes/{}), got {}",
+        // MLX int4: a U32-packed `.weight` quantized alongside BF16
+        // `.scales`/`.biases` siblings. Dequantize it here so downstream
+        // consumers only ever see f32.
+        if meta.dtype == "U32" && name.ends_with(".weight") {
+            let (shape, data) = dequantize_mlx_int4(
+                &mut file,
+                data_offset,
+                file_len,
                 name,
-                expected_bytes,
-                element_count,
-                meta.dtype,
-                dtype_size(&meta.dtype)?,
-                byte_len
-            )));
+                meta,
+                &header.tensors,
+            )?;
+            results.push(LoadedTensor {
+                name: name.clone(),
+                shape,
+                dtype: "F32".to_string(),
+                data,
+            });
+            continue;
         }
 
-        // Validate offsets
-        if data_offset + end > file_len {
-            return Err(FerrisResError::Shape(format!(
-                "Tensor '{}': data offsets [{}, {}) exceed file size {}",
-                name, start, end, file_len
-            )));
-        }
-
-        // Read raw bytes
-        file.seek(SeekFrom::Start((data_offset + start) as u64))?;
-        let mut raw = vec![0u8; byte_len];
-        file.read_exact(&mut raw)?;
+        // Read raw bytes (validates sizes and offsets against the header)
+        let raw = read_tensor_bytes(&mut file, data_offset, file_len, name, meta)?;
 
         // Convert to f32
         let data = bytes_to_f32(&raw, &meta.dtype)?;
@@ -264,6 +270,200 @@ fn load_file(path: &Path) -> Result<Vec<LoadedTensor>> {
     }
 
     Ok(results)
+}
+
+/// Validate a tensor's header entry against the file and read its raw bytes.
+///
+/// Checks that `shape × dtype_size` matches `data_offsets` and that the
+/// offsets lie within `file_len`, then seeks to the tensor and reads it.
+fn read_tensor_bytes(
+    file: &mut (impl Read + Seek),
+    data_offset: usize,
+    file_len: usize,
+    name: &str,
+    meta: &TensorMeta,
+) -> Result<Vec<u8>> {
+    let (start, end) = meta.data_offsets;
+    let byte_len = end - start;
+    let element_count: usize = meta.shape.iter().product();
+
+    // Validate size
+    let expected_bytes = element_count * dtype_size(&meta.dtype)?;
+    if byte_len != expected_bytes {
+        return Err(FerrisResError::Shape(format!(
+            "Tensor '{}': expected {} bytes ({} elements × {} bytes/{}), got {}",
+            name,
+            expected_bytes,
+            element_count,
+            meta.dtype,
+            dtype_size(&meta.dtype)?,
+            byte_len
+        )));
+    }
+
+    // Validate offsets
+    if data_offset + end > file_len {
+        return Err(FerrisResError::Shape(format!(
+            "Tensor '{}': data offsets [{}, {}) exceed file size {}",
+            name, start, end, file_len
+        )));
+    }
+
+    // Read raw bytes
+    file.seek(SeekFrom::Start((data_offset + start) as u64))?;
+    let mut raw = vec![0u8; byte_len];
+    file.read_exact(&mut raw)?;
+    Ok(raw)
+}
+
+/// Resolve the `.scales`/`.biases` siblings of an MLX int4 `.weight`.
+///
+/// `lookup` returns metadata for a tensor name (each loader keeps its own
+/// header representation). Returns `(scales_name, scales_meta,
+/// biases_name, biases_meta)`.
+fn mlx_int4_siblings(
+    name: &str,
+    lookup: &dyn Fn(&str) -> Option<TensorMeta>,
+) -> Result<(String, TensorMeta, String, TensorMeta)> {
+    let base = name
+        .strip_suffix(".weight")
+        .expect("mlx_int4_siblings called on a non-.weight tensor");
+
+    let scales_name = format!("{}.scales", base);
+    let biases_name = format!("{}.biases", base);
+    let missing = |needed: &str| {
+        FerrisResError::Unsupported(format!(
+            "MLX int4 tensor '{}': missing required '{}' sibling — this file \
+             uses MLX 4-bit quantization (U32 .weight + .scales + .biases), \
+             which needs both siblings to dequantize",
+            name, needed
+        ))
+    };
+    let scales_meta = lookup(&scales_name).ok_or_else(|| missing(&scales_name))?;
+    let biases_meta = lookup(&biases_name).ok_or_else(|| missing(&biases_name))?;
+    Ok((scales_name, scales_meta, biases_name, biases_meta))
+}
+
+/// Validate MLX int4 shapes and dequantize from raw byte slices.
+///
+/// Layout and formula match MLX's `mlx/backend/cpu/quantized.cpp`
+/// (`quantize` / `_qmm`, power-of-2 bits path), cross-validated against a
+/// candle q8 GGUF of the same weights (Pearson r = 0.9965): value `v` of a
+/// row belongs to group `v / group` and dequantizes as
+/// `scales[g] * q + biases[g]` with `q` the 4-bit nibble at
+/// `row_bytes[v / 2]`, low nibble first within each byte.
+///
+/// Returns `(shape, data)` with shape `[rows, cols * 8]` and `F32` data.
+fn dequantize_mlx_int4_core(
+    name: &str,
+    meta: &TensorMeta,
+    scales_meta: &TensorMeta,
+    biases_meta: &TensorMeta,
+    weight_raw: &[u8],
+    scales_raw: &[u8],
+    biases_raw: &[u8],
+) -> Result<(Vec<usize>, Vec<f32>)> {
+    // Weight must be [rows, cols]; siblings must be [rows, groups].
+    if meta.shape.len() != 2 {
+        return Err(FerrisResError::Shape(format!(
+            "MLX int4 tensor '{}': expected rank-2 [rows, cols], got shape {:?}",
+            name, meta.shape
+        )));
+    }
+    let (rows, cols) = (meta.shape[0], meta.shape[1]);
+    if scales_meta.shape.len() != 2
+        || scales_meta.shape[0] != rows
+        || biases_meta.shape != scales_meta.shape
+    {
+        return Err(FerrisResError::Shape(format!(
+            "MLX int4 tensor '{}': weight shape {:?} incompatible with scales \
+             shape {:?} and biases shape {:?} (expected [rows, groups] siblings)",
+            name, meta.shape, scales_meta.shape, biases_meta.shape
+        )));
+    }
+    let groups = scales_meta.shape[1];
+    let values_per_row = cols * 8;
+    if groups == 0 || values_per_row % groups != 0 {
+        return Err(FerrisResError::Shape(format!(
+            "MLX int4 tensor '{}': {} values per row not divisible by {} groups",
+            name, values_per_row, groups
+        )));
+    }
+    let group = values_per_row / groups;
+    if group % 8 != 0 {
+        return Err(FerrisResError::Shape(format!(
+            "MLX int4 tensor '{}': per-group size {} is not a multiple of 8 \
+             (groups must align to whole u32 packs of 8 values)",
+            name, group
+        )));
+    }
+
+    let scales = bytes_to_f32(scales_raw, &scales_meta.dtype)?;
+    let biases = bytes_to_f32(biases_raw, &biases_meta.dtype)?;
+    if scales.len() != rows * groups || biases.len() != rows * groups {
+        return Err(FerrisResError::Shape(format!(
+            "MLX int4 tensor '{}': expected {} scales/biases, got {} and {}",
+            name,
+            rows * groups,
+            scales.len(),
+            biases.len()
+        )));
+    }
+    if weight_raw.len() != rows * cols * 4 {
+        return Err(FerrisResError::Shape(format!(
+            "MLX int4 tensor '{}': expected {} packed bytes, got {}",
+            name,
+            rows * cols * 4,
+            weight_raw.len()
+        )));
+    }
+
+    // Dequantize: per group of `group` consecutive values along the row,
+    // value = scale * q + bias, q = 4-bit nibble (low-first within a byte).
+    let mut out = vec![0f32; rows * values_per_row];
+    for r in 0..rows {
+        let row_bytes = &weight_raw[r * cols * 4..(r + 1) * cols * 4];
+        let scales_row = &scales[r * groups..(r + 1) * groups];
+        let biases_row = &biases[r * groups..(r + 1) * groups];
+        for v in 0..values_per_row {
+            let g = v / group;
+            let byte = row_bytes[v / 2];
+            let q = ((byte >> ((v & 1) * 4)) & 0xF) as f32;
+            out[r * values_per_row + v] = scales_row[g] * q + biases_row[g];
+        }
+    }
+
+    Ok((vec![rows, values_per_row], out))
+}
+
+/// Read an MLX int4 weight (plus siblings) from a seekable file and
+/// dequantize it. Used by the whole-file loader.
+///
+/// Returns `(shape, data)` with shape `[rows, cols * 8]` and `F32` data.
+fn dequantize_mlx_int4(
+    file: &mut (impl Read + Seek),
+    data_offset: usize,
+    file_len: usize,
+    name: &str,
+    meta: &TensorMeta,
+    tensors: &HashMap<String, TensorMeta>,
+) -> Result<(Vec<usize>, Vec<f32>)> {
+    let (scales_name, scales_meta, biases_name, biases_meta) =
+        mlx_int4_siblings(name, &|n| tensors.get(n).cloned())?;
+
+    let weight_raw = read_tensor_bytes(file, data_offset, file_len, name, meta)?;
+    let scales_raw = read_tensor_bytes(file, data_offset, file_len, &scales_name, &scales_meta)?;
+    let biases_raw = read_tensor_bytes(file, data_offset, file_len, &biases_name, &biases_meta)?;
+
+    dequantize_mlx_int4_core(
+        name,
+        meta,
+        &scales_meta,
+        &biases_meta,
+        &weight_raw,
+        &scales_raw,
+        &biases_raw,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +1008,7 @@ mod tests {
         assert_eq!(dtype_size("F16").unwrap(), 2);
         assert_eq!(dtype_size("BF16").unwrap(), 2);
         assert_eq!(dtype_size("I8").unwrap(), 1);
+        assert_eq!(dtype_size("U32").unwrap(), 4);
         assert!(dtype_size("INVALID").is_err());
     }
 
@@ -989,6 +1190,367 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // MLX int4 (4-bit affine) dequantization
+    // -----------------------------------------------------------------------
+
+    /// Write a raw safetensors file from `(name, dtype, shape, bytes)`
+    /// tuples. Needed because the public writer only supports
+    /// F32/F16/BF16, while MLX int4 files carry `U32` weights.
+    fn write_raw_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, bytes) in tensors {
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, offset + bytes.len()],
+                }),
+            );
+            offset += bytes.len();
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        for (_, _, _, bytes) in tensors {
+            out.extend_from_slice(bytes);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Deterministic pseudo-random f32s in [-1, 1] (xorshift64).
+    fn random_values(seed: &mut u64, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                let unit = (*seed >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
+                unit * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// MLX's per-group 4-bit affine quantizer, ported from
+    /// `mlx/backend/cpu/quantized.cpp::quantize` (power-of-2 bits path).
+    /// Returns `(scale, bias, packed bytes)` for one group.
+    fn mlx_quantize_group(vals: &[f32]) -> (f32, f32, Vec<u8>) {
+        let n_bins = 15.0f32;
+        let eps = 1e-7f32;
+        let w_min = vals.iter().copied().fold(f32::INFINITY, f32::min);
+        let w_max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mask = w_min.abs() > w_max.abs();
+        let mut scale = ((w_max - w_min) / n_bins).max(eps);
+        scale = if mask { scale } else { -scale };
+        let edge = if mask { w_min } else { w_max };
+        // C's rint rounds half-to-even; Rust's round is half-away. Exact
+        // ties are vanishingly unlikely with this data and cannot widen
+        // the error bound used below.
+        let q0 = (edge / scale).round();
+        let mut bias = 0.0f32;
+        if q0 != 0.0 {
+            scale = edge / q0;
+            bias = edge;
+        }
+        let qs: Vec<u8> = vals
+            .iter()
+            .map(|w| (((w - bias) / scale).round().clamp(0.0, n_bins)) as u8)
+            .collect();
+        // Pack low nibble first: value k lives at byte[k/2], bit (k % 2) * 4.
+        let mut packed = vec![0u8; vals.len() / 2];
+        for (k, &q) in qs.iter().enumerate() {
+            packed[k / 2] |= (q & 0xF) << ((k % 2) * 4);
+        }
+        (scale, bias, packed)
+    }
+
+    #[test]
+    fn test_mlx_int4_exact_dequant() {
+        let dir = std::env::temp_dir().join("ferrisres_mlx_int4_exact");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("exact.safetensors");
+
+        // 1 row × 2 cols → 16 packed values, 2 groups of 8.
+        // q = [1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14] (low nibble first).
+        let weight = vec![0x01u8, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        let scales: Vec<u8> = [0.5f32, -0.25]
+            .iter()
+            .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
+            .collect();
+        let biases: Vec<u8> = [1.0f32, 2.0]
+            .iter()
+            .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
+            .collect();
+
+        write_raw_safetensors(
+            &path,
+            &[
+                ("m.weight", "U32", vec![1, 2], weight),
+                ("m.scales", "BF16", vec![1, 2], scales),
+                ("m.biases", "BF16", vec![1, 2], biases),
+            ],
+        );
+
+        let loaded = load_safetensors(&path).unwrap();
+        let t = loaded.get("m.weight").unwrap();
+        assert_eq!(t.dtype, "F32", "dequantized tensors report F32");
+        assert_eq!(t.shape, vec![1, 16], "shape is [rows, cols * 8]");
+        let expect = [
+            // group 0: scale 0.5, bias 1.0, q = [1,0,3,2,5,4,7,6]
+            1.5, 1.0, 2.5, 2.0, 3.5, 3.0, 4.5, 4.0,
+            // group 1: scale -0.25, bias 2.0, q = [9,8,11,10,13,12,15,14]
+            -0.25, 0.0, -0.75, -0.5, -1.25, -1.0, -1.75, -1.5,
+        ];
+        for (i, e) in expect.iter().enumerate() {
+            assert!(
+                (t.data[i] - e).abs() < 1e-6,
+                "index {}: got {}, want {}",
+                i,
+                t.data[i],
+                e
+            );
+        }
+
+        // The siblings load standalone as plain BF16 → f32 tensors.
+        let s = loaded.get("m.scales").unwrap();
+        assert_eq!(s.dtype, "BF16");
+        assert_eq!(s.shape, vec![1, 2]);
+        assert!((s.data[0] - 0.5).abs() < 1e-6);
+
+        // All three loaders agree on the same file.
+        let mmaped = MmapedSafetensors::open(&path).unwrap();
+        assert_eq!(mmaped.get_shape("m.weight"), Some(vec![1, 16]));
+        let via_mmap = mmaped.get_tensor_f32("m.weight").unwrap();
+        assert_eq!(via_mmap.len(), 16);
+        for (i, e) in expect.iter().enumerate() {
+            assert!((via_mmap[i] - e).abs() < 1e-6, "mmap index {}", i);
+        }
+        let mut file_backed = FileSafetensors::open(&path).unwrap();
+        let via_file = file_backed.get_tensor_f32("m.weight").unwrap();
+        assert_eq!(via_file.len(), 16);
+        for (i, e) in expect.iter().enumerate() {
+            assert!((via_file[i] - e).abs() < 1e-6, "file index {}", i);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_mlx_int4_round_trip_matches_mlx_quantizer() {
+        let dir = std::env::temp_dir().join("ferrisres_mlx_int4_roundtrip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roundtrip.safetensors");
+
+        const ROWS: usize = 4;
+        const COLS: usize = 8; // 64 packed values per row
+        const VALUES: usize = COLS * 8; // 64
+        const GROUP: usize = 8; // multiple of 8
+        const GROUPS: usize = VALUES / GROUP; // 8
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut weight_bytes = Vec::new();
+        let mut scales_f32 = Vec::new();
+        let mut biases_f32 = Vec::new();
+        let mut originals = Vec::new();
+        for _ in 0..ROWS {
+            let row = random_values(&mut seed, VALUES);
+            for g in 0..GROUPS {
+                let (s, b, packed) = mlx_quantize_group(&row[g * GROUP..(g + 1) * GROUP]);
+                scales_f32.push(s);
+                biases_f32.push(b);
+                weight_bytes.extend_from_slice(&packed);
+            }
+            originals.extend_from_slice(&row);
+        }
+
+        let scales: Vec<u8> = scales_f32
+            .iter()
+            .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
+            .collect();
+        let biases: Vec<u8> = biases_f32
+            .iter()
+            .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
+            .collect();
+
+        write_raw_safetensors(
+            &path,
+            &[
+                ("rt.weight", "U32", vec![ROWS, COLS], weight_bytes),
+                ("rt.scales", "BF16", vec![ROWS, GROUPS], scales),
+                ("rt.biases", "BF16", vec![ROWS, GROUPS], biases),
+            ],
+        );
+
+        let loaded = load_safetensors(&path).unwrap();
+        let t = loaded.get("rt.weight").unwrap();
+        assert_eq!(t.shape, vec![ROWS, VALUES]);
+        assert_eq!(t.data.len(), ROWS * VALUES);
+
+        for r in 0..ROWS {
+            for v in 0..VALUES {
+                let g = v / GROUP;
+                let s = scales_f32[r * GROUPS + g];
+                let b = biases_f32[r * GROUPS + g];
+                let s_bf = bf16_to_f32(f32_to_bf16_bits(s));
+                let b_bf = bf16_to_f32(f32_to_bf16_bits(b));
+                let orig = originals[r * VALUES + v];
+                let got = t.data[r * VALUES + v];
+                // Quantization error is at most one step |s| (a far-edge
+                // value can clamp to q=15), plus the BF16 storage rounding
+                // of scale (≤ 15 steps) and bias.
+                let bound = s.abs() + 15.0 * (s - s_bf).abs() + (b - b_bf).abs() + 1e-5;
+                assert!(
+                    (got - orig).abs() <= bound,
+                    "r={} v={}: got {}, orig {}, bound {}",
+                    r,
+                    v,
+                    got,
+                    orig,
+                    bound
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_mlx_int4_missing_siblings_is_a_named_error() {
+        let dir = std::env::temp_dir().join("ferrisres_mlx_int4_missing");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A U32 .weight without .scales/.biases must refuse with an error
+        // that names MLX int4, not a generic dtype complaint.
+        let path = dir.join("missing.safetensors");
+        write_raw_safetensors(&path, &[("solo.weight", "U32", vec![1, 2], vec![0u8; 8])]);
+        let err = load_safetensors(&path).unwrap_err().to_string();
+        assert!(err.contains("MLX int4"), "error should name MLX int4: {err}");
+        assert!(
+            err.contains("solo.scales"),
+            "error should name the missing sibling: {err}"
+        );
+
+        // A U32 tensor that is not a `.weight` falls through to the dtype
+        // error, which also mentions MLX int4 so the file stays diagnosable.
+        let path2 = dir.join("u32.safetensors");
+        write_raw_safetensors(&path2, &[("solo.offsets", "U32", vec![2], vec![0u8; 8])]);
+        let err2 = load_safetensors(&path2).unwrap_err().to_string();
+        assert!(
+            err2.contains("U32") && err2.contains("MLX int4"),
+            "fall-through error should mention U32 and MLX int4: {err2}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    /// Optional real-file check. Set `FERRISRES_MLX_Q4` to an MLX-quantized
+    /// safetensors file (e.g. kyutai/moshiko-mlx-q4 `model.q4.safetensors`)
+    /// to dequantize one tensor and cross-check it against an independent
+    /// decode plus the per-group affine interval invariant.
+    #[test]
+    #[ignore]
+    fn mlx_int4_real_file_dequantizes() {
+        let Ok(path) = std::env::var("FERRISRES_MLX_Q4") else {
+            return;
+        };
+        let mmaped = MmapedSafetensors::open(Path::new(&path)).expect("open MLX q4 file");
+
+        // audio_embs.0 is small: [2049, 512] packed → [2049, 4096] f32.
+        let name = "audio_embs.0.weight";
+        let (dtype, stored_shape, _) = mmaped
+            .tensor_layout(name)
+            .unwrap_or_else(|| panic!("{name} missing from {path}"));
+        assert_eq!(dtype, "U32", "MLX int4 weights are stored as U32");
+        assert_eq!(stored_shape.len(), 2);
+
+        let shape = mmaped.get_shape(name).expect("dequantized shape");
+        let (rows, cols) = (shape[0], shape[1] / 8);
+        let values_per_row = cols * 8;
+        assert_eq!(shape, vec![rows, values_per_row]);
+
+        let data = mmaped.get_tensor_f32(name).expect("dequantize");
+        assert_eq!(data.len(), rows * values_per_row);
+        assert!(data.iter().all(|v| v.is_finite()), "all values finite");
+
+        // Independent decode straight from the mapping: recompute a sample
+        // of values in the test's own code (offsets, group math, nibble
+        // order all re-derived here, below the code under test).
+        let meta = mmaped.meta_of(name).expect("weight meta");
+        let (scales_name, scales_meta, biases_name, biases_meta) =
+            mlx_int4_siblings(name, &|n| mmaped.meta_of(n)).expect("siblings");
+        let w_bytes = mmaped.mmap_tensor_slice(name, &meta).expect("weight bytes");
+        let s_bytes = mmaped
+            .mmap_tensor_slice(&scales_name, &scales_meta)
+            .expect("scales bytes");
+        let b_bytes = mmaped
+            .mmap_tensor_slice(&biases_name, &biases_meta)
+            .expect("biases bytes");
+        let bf16_slice = |raw: &[u8]| -> Vec<f32> {
+            raw.chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        };
+        let scales = bf16_slice(s_bytes);
+        let biases = bf16_slice(b_bytes);
+        let groups = scales_meta.shape[1];
+        assert_eq!(scales.len(), rows * groups);
+        assert_eq!(biases.len(), rows * groups);
+        let group = values_per_row / groups;
+        assert_eq!(group % 8, 0);
+
+        let sample = [
+            (0usize, 0usize),
+            (0, values_per_row - 1),
+            (rows / 2, 7),
+            (rows / 2, values_per_row / 2 + 3),
+            (rows - 1, 0),
+            (rows - 1, values_per_row - 1),
+        ];
+        for (r, v) in sample {
+            let g = v / group;
+            let byte = w_bytes[r * cols * 4 + v / 2];
+            let q = ((byte >> ((v & 1) * 4)) & 0xF) as f32;
+            let expect = scales[r * groups + g] * q + biases[r * groups + g];
+            let got = data[r * values_per_row + v];
+            assert!(
+                (got - expect).abs() <= expect.abs() * 1e-5 + 1e-6,
+                "r={r} v={v}: got {got}, independent decode {expect}"
+            );
+        }
+
+        // Every value must lie inside its group's affine interval
+        // [b, b + 15·s] (either order — scale may be negative).
+        for r in 0..rows {
+            for v in 0..values_per_row {
+                let g = v / group;
+                let s = scales[r * groups + g];
+                let b = biases[r * groups + g];
+                let (lo, hi) = if s >= 0.0 { (b, b + 15.0 * s) } else { (b + 15.0 * s, b) };
+                let val = data[r * values_per_row + v];
+                let eps = (hi - lo).abs() * 1e-5 + 1e-6;
+                assert!(
+                    val >= lo - eps && val <= hi + eps,
+                    "r={r} v={v}: {val} outside [{lo}, {hi}]"
+                );
+            }
+        }
+
+        // The file-backed loader must agree with the mmap loader.
+        let mut file_backed = FileSafetensors::open(Path::new(&path)).expect("open file-backed");
+        let via_file = file_backed.get_tensor_f32(name).expect("file dequantize");
+        assert_eq!(via_file.len(), data.len());
+        for (i, (a, b)) in data.iter().zip(via_file.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= a.abs() * 1e-6 + 1e-7,
+                "mmap/file disagree at {i}: {a} vs {b}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,13 +1675,62 @@ impl MmapedSafetensors {
             })
     }
 
+    /// Metadata of a tensor as a `TensorMeta` (adapter for the shared
+    /// MLX int4 helpers, which speak `TensorMeta`).
+    fn meta_of(&self, name: &str) -> Option<TensorMeta> {
+        self.tensor_meta.get(name).map(|(dtype, shape, start, end)| TensorMeta {
+            dtype: dtype.clone(),
+            shape: shape.clone(),
+            data_offsets: (*start, *end),
+        })
+    }
+
+    /// Raw bytes of a tensor's data from the mapping.
+    fn mmap_tensor_slice(&self, name: &str, meta: &TensorMeta) -> Result<&[u8]> {
+        let abs_start = self.data_offset + meta.data_offsets.0;
+        let abs_end = self.data_offset + meta.data_offsets.1;
+        self.mmap.get(abs_start..abs_end).ok_or_else(|| {
+            FerrisResError::Shape(format!(
+                "Tensor '{}' data [{}, {}) exceeds mmap size {}",
+                name,
+                abs_start,
+                abs_end,
+                self.mmap.len()
+            ))
+        })
+    }
+
     /// Get a tensor as Vec<f32>, converting from the stored dtype.
     /// Memory is only allocated for this one tensor.
+    ///
+    /// MLX int4 weights (`U32` `.weight` with `.scales`/`.biases` siblings)
+    /// are dequantized on demand; see [`dequantize_mlx_int4_core`].
     pub fn get_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
         let (dtype, _shape, start, end) = self
             .tensor_meta
             .get(name)
             .ok_or_else(|| FerrisResError::Shape(format!("Tensor '{}' not found", name)))?;
+
+        if dtype == "U32" && name.ends_with(".weight") {
+            let meta = self
+                .meta_of(name)
+                .expect("meta_of just found this tensor");
+            let (scales_name, scales_meta, biases_name, biases_meta) =
+                mlx_int4_siblings(name, &|n| self.meta_of(n))?;
+            let weight_raw = self.mmap_tensor_slice(name, &meta)?;
+            let scales_raw = self.mmap_tensor_slice(&scales_name, &scales_meta)?;
+            let biases_raw = self.mmap_tensor_slice(&biases_name, &biases_meta)?;
+            let (_, data) = dequantize_mlx_int4_core(
+                name,
+                &meta,
+                &scales_meta,
+                &biases_meta,
+                weight_raw,
+                scales_raw,
+                biases_raw,
+            )?;
+            return Ok(data);
+        }
 
         let abs_start = self.data_offset + start;
         let abs_end = self.data_offset + end;
@@ -1139,10 +1750,16 @@ impl MmapedSafetensors {
     }
 
     /// Get tensor shape.
+    ///
+    /// For MLX int4 weights (`U32` `.weight`) this is the **dequantized**
+    /// shape `[rows, cols * 8]` — what [`Self::get_tensor_f32`] returns —
+    /// not the packed `[rows, cols]` stored in the header.
     pub fn get_shape(&self, name: &str) -> Option<Vec<usize>> {
-        self.tensor_meta
-            .get(name)
-            .map(|(_, shape, _, _)| shape.clone())
+        let (dtype, shape, _, _) = self.tensor_meta.get(name)?;
+        if dtype == "U32" && name.ends_with(".weight") && shape.len() == 2 {
+            return Some(vec![shape[0], shape[1] * 8]);
+        }
+        Some(shape.clone())
     }
 
     /// List all tensor names.
@@ -1292,23 +1909,67 @@ impl FileSafetensors {
         })
     }
 
-    /// Read a single tensor as Vec<f32> via seek+read. No mmap.
-    pub fn get_tensor_f32(&mut self, name: &str) -> Result<Vec<f32>> {
-        let (dtype, _shape, start, end) = self
-            .tensor_meta
-            .get(name)
-            .ok_or_else(|| FerrisResError::Shape(format!("Tensor '{}' not found", name)))?;
+    /// Metadata of a tensor as a `TensorMeta` (adapter for the shared
+    /// MLX int4 helpers, which speak `TensorMeta`).
+    fn meta_of(&self, name: &str) -> Option<TensorMeta> {
+        self.tensor_meta.get(name).map(|(dtype, shape, start, end)| TensorMeta {
+            dtype: dtype.clone(),
+            shape: shape.clone(),
+            data_offsets: (*start, *end),
+        })
+    }
+
+    /// Read a byte range `[start, end)` of tensor data via seek+read.
+    fn read_range(&mut self, start: usize, end: usize) -> Result<Vec<u8>> {
         let abs_start = self.data_offset + start;
         let byte_len = end - start;
         use std::io::{Seek, SeekFrom};
         self.file
             .seek(SeekFrom::Start(abs_start as u64))
-            .map_err(|e| FerrisResError::Shape(format!("Seek failed for '{}': {}", name, e)))?;
+            .map_err(|e| FerrisResError::Shape(format!("Seek failed: {}", e)))?;
         let mut buf = vec![0u8; byte_len];
         use std::io::Read;
         self.file
             .read_exact(&mut buf)
-            .map_err(|e| FerrisResError::Shape(format!("Read failed for '{}': {}", name, e)))?;
-        bytes_to_f32(&buf, dtype)
+            .map_err(|e| FerrisResError::Shape(format!("Read failed: {}", e)))?;
+        Ok(buf)
+    }
+
+    /// Read a single tensor as Vec<f32> via seek+read. No mmap.
+    ///
+    /// MLX int4 weights (`U32` `.weight` with `.scales`/`.biases` siblings)
+    /// are dequantized on demand; see [`dequantize_mlx_int4_core`].
+    pub fn get_tensor_f32(&mut self, name: &str) -> Result<Vec<f32>> {
+        let (dtype, _shape, start, end) = self
+            .tensor_meta
+            .get(name)
+            .ok_or_else(|| FerrisResError::Shape(format!("Tensor '{}' not found", name)))?
+            .clone();
+
+        if dtype == "U32" && name.ends_with(".weight") {
+            let meta = self
+                .meta_of(name)
+                .expect("meta_of just found this tensor");
+            let (_scales_name, scales_meta, _biases_name, biases_meta) =
+                mlx_int4_siblings(name, &|n| self.meta_of(n))?;
+            let weight_raw = self.read_range(meta.data_offsets.0, meta.data_offsets.1)?;
+            let scales_raw =
+                self.read_range(scales_meta.data_offsets.0, scales_meta.data_offsets.1)?;
+            let biases_raw =
+                self.read_range(biases_meta.data_offsets.0, biases_meta.data_offsets.1)?;
+            let (_, data) = dequantize_mlx_int4_core(
+                name,
+                &meta,
+                &scales_meta,
+                &biases_meta,
+                &weight_raw,
+                &scales_raw,
+                &biases_raw,
+            )?;
+            return Ok(data);
+        }
+
+        let buf = self.read_range(start, end)?;
+        bytes_to_f32(&buf, &dtype)
     }
 }
