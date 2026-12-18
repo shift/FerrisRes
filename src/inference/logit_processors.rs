@@ -378,7 +378,8 @@ impl LogitProcessor {
     }
 }
 
-fn argmax(values: &[f32]) -> usize {
+/// Greedy argmax with the logit processor's tie rule: the first maximum wins.
+pub fn argmax_token(values: &[f32]) -> usize {
     let mut best_idx = 0;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &v) in values.iter().enumerate() {
@@ -388,6 +389,10 @@ fn argmax(values: &[f32]) -> usize {
         }
     }
     best_idx
+}
+
+fn argmax(values: &[f32]) -> usize {
+    argmax_token(values)
 }
 
 #[cfg(test)]

@@ -144,6 +144,16 @@ impl LayerKVCache {
         self.current_len.store(0, Ordering::Relaxed);
     }
 
+    /// Truncate the cache to `len` positions (speculative rollback). The GPU
+    /// buffers are fixed-size; later writes overwrite slots past `len`.
+    pub fn truncate(&self, len: u32) {
+        let len = len.min(self.max_seq_len);
+        let current = self.current_len.load(Ordering::Relaxed);
+        if len < current {
+            self.current_len.store(len, Ordering::Relaxed);
+        }
+    }
+
     /// Compact the KV cache by keeping only the entries at `indices`.
     ///
     /// Copies entries at the given indices into a contiguous prefix using a
@@ -278,6 +288,13 @@ impl ModelKVCache {
     pub fn reset_all(&self) {
         for layer in &self.layers {
             layer.reset();
+        }
+    }
+
+    /// Truncate every layer's cache to `len` positions (speculative rollback).
+    pub fn truncate_all(&self, len: u32) {
+        for layer in &self.layers {
+            layer.truncate(len);
         }
     }
 
