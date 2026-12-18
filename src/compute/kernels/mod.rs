@@ -1,3 +1,4 @@
+pub mod causal_conv1d;
 pub mod causal_mask;
 pub mod conv3d;
 pub mod coop_matmul;
