@@ -10,6 +10,23 @@ Pre-1.0 minor versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-18
+
+First alpha of the 0.3 line. Highlights of this release:
+
+### Added (alpha highlights)
+- Multi-Head Latent Attention (MLA) / GHLAT support: latent Q/K/V
+  projections, KV-cache sizing in latent space, safetensors + GGUF
+  detection and weight loading (`latent_dim` config)
+- Attention Residual Branch: optional `x @ W_resid` added to the
+  attention output (`attention_residual` config)
+- Value Residual Learning: fused `V @ W_resid` in the attention tail
+  (`value_residual` config)
+- Grouped-Tied Attention: K/V projections can share Q's weights
+  (`grouped_tied_attention` config)
+- Hyper-Connection / manifold skip projections: low-rank learned skip
+  (`hyper_connection_rank` config)
+
 ### Added
 - Structured training datasets for `ferrisres distill`: `--data` now accepts
   JSONL (`{"text": ...}` or `{"messages": [...]}` with optional `tools` and
