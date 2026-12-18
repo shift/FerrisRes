@@ -1,0 +1,20 @@
+The capital of France is
+The capital of Japan is
+def hello_world():
+2 + 2 =
+Once upon a time,
+The theory of relativity states that
+Translate "good morning" to French:
+The largest planet in our solar system is
+Write a haiku about the sea.
+The chemical symbol for gold is
+In the year 1066,
+The quick brown fox
+Explain gravity in one sentence.
+The derivative of x^2 is
+Who wrote "Romeo and Juliet"?
+The mitochondria is
+Convert 10 kilometers to miles: approximately
+The main ingredients in guacamole are
+print("Hello
+The speed of light in a vacuum is approximately

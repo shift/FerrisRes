@@ -11568,12 +11568,18 @@ mod tests {
     /// A, (d) correction parity vs a patched-F32-weight reference within the
     /// pre-registered `max|Δlogit| ≤ 1e-3` bound. Run on gw only:
     /// `FERRISRES_MINICPM_GGUF=~/models/MiniCPM5-1B-Q4_K_M.gguf \
+    ///  [FERRISRES_PROMPT_CORPUS=docs/research/diffset-prompt-corpus.txt] \
     ///  cargo test --release --ignored sparse_overlay_gw -- --nocapture`
+    ///
+    /// Without `FERRISRES_PROMPT_CORPUS` the gates run on the single P0
+    /// baseline prompt; with it, on every non-empty line of the corpus file
+    /// (tokenized with the GGUF's own tokenizer, BOS stripped).
     #[test]
     #[ignore]
     fn sparse_overlay_gw_identity_gates() {
         use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
         use crate::model::gguf::GgmlType;
+        use crate::model::gguf_tokenizer::GgufTokenizer;
         use crate::model::quant_gemv::QuantTensor;
 
         let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
@@ -11582,9 +11588,28 @@ mod tests {
         };
         let mut model =
             load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
-        // The P0 baseline prompt, verified identical to llama-tokenize on gw.
-        let tokens: Vec<u32> = vec![608, 4894, 304, 6918, 357];
-        let base = ModelTeacher::new(model.clone()).forward(&tokens);
+
+        // Prompts: the frozen corpus if given, else the P0 baseline prompt
+        // (verified identical to llama-tokenize on gw).
+        let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
+            Ok(path) => {
+                let tok = GgufTokenizer::from_path(std::path::Path::new(&gguf)).unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        let mut ids = tok.encode(line);
+                        // Match the GGUF metadata (add_bos_token=false).
+                        if ids.first() == Some(&0) {
+                            ids.remove(0);
+                        }
+                        ids
+                    })
+                    .collect()
+            }
+            Err(_) => vec![vec![608, 4894, 304, 6918, 357]],
+        };
+        eprintln!("running identity gates on {} prompt(s)", prompts.len());
 
         let entry = |tensor: &str, row: usize, col: usize, delta: f32| SparseEntry {
             tensor: tensor.into(),
@@ -11594,36 +11619,12 @@ mod tests {
             expected_old: None,
             expected_old_hash: None,
         };
-
-        // (a) Empty overlay: bit-identical to the base.
-        model.attach_sparse_overlay(SparseOverlaySidecar::new(
-            SparseDeltaOverlay::empty(),
-        ));
-        let empty = ModelTeacher::new(model.clone()).forward(&tokens);
-        assert_eq!(base, empty, "gate (a): empty overlay must be bit-identical");
-
         // Two distinct semantic targets, both present in the base.
         let overlay_a = SparseDeltaOverlay::new(vec![entry("blk.0.q_proj", 0, 0, 0.25)]);
         let overlay_b = SparseDeltaOverlay::new(vec![entry("blk.1.k_proj", 0, 0, -0.25)]);
-        model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
-        let logits_a = ModelTeacher::new(model.clone()).forward(&tokens);
-        assert_ne!(base, logits_a, "overlay A must change the forward");
 
-        // (c) A → B → A returns to A's logits bit-for-bit.
-        model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_b));
-        let _logits_b = ModelTeacher::new(model.clone()).forward(&tokens);
-        model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
-        let logits_a2 = ModelTeacher::new(model.clone()).forward(&tokens);
-        assert_eq!(logits_a, logits_a2, "gate (c): A→B→A must return to A");
-
-        // (b) apply → remove: dropping the correction is bit-identical.
-        model.sparse_overlay = None;
-        let removed = ModelTeacher::new(model.clone()).forward(&tokens);
-        assert_eq!(base, removed, "gate (b): apply→remove must be bit-identical");
-
-        // (d) Parity vs a patched-F32-weight reference: the reference model
-        // carries the same tensor as F32 with (dequant(base) + delta); the
-        // test model carries the base plus the output-space correction.
+        // (d) reference model, built once: the same tensor carried as F32
+        // with (dequant(base) + delta) at (0,0).
         let mut ref_model = model.clone();
         {
             let qw = ref_model.quant_weights.as_mut().unwrap();
@@ -11637,20 +11638,66 @@ mod tests {
             qw.layers[0].q_proj =
                 QuantTensor::from_owned(bytes, GgmlType::F32, t.rows, t.cols).unwrap();
         }
-        model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a));
-        let corrected = ModelTeacher::new(model.clone()).forward(&tokens);
-        let reference = ModelTeacher::new(ref_model).forward(&tokens);
-        let max_delta = corrected
-            .iter()
-            .zip(reference.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
-        println!("gate (d): max|Δlogit| vs patched-F32 reference = {max_delta}");
-        assert!(
-            max_delta <= 1e-3,
-            "gate (d): parity bound exceeded: {max_delta}"
+        let mut max_parity = 0.0f32;
+
+        for (i, tokens) in prompts.iter().enumerate() {
+            // Start each prompt from the pristine base: the previous
+            // iteration's gate (d) leaves overlay A attached.
+            model.sparse_overlay = None;
+            let base = ModelTeacher::new(model.clone()).forward(tokens);
+
+            // (a) Empty overlay: bit-identical to the base.
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(
+                SparseDeltaOverlay::empty(),
+            ));
+            let empty = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_eq!(
+                base, empty,
+                "gate (a) prompt {i}: empty overlay must be bit-identical"
+            );
+
+            // Overlay A must change the forward (sanity, not an identity).
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let logits_a = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_ne!(base, logits_a, "overlay A must change the forward (prompt {i})");
+
+            // (c) A → B → A returns to A's logits bit-for-bit.
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_b.clone()));
+            let _logits_b = ModelTeacher::new(model.clone()).forward(tokens);
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let logits_a2 = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_eq!(
+                logits_a, logits_a2,
+                "gate (c) prompt {i}: A→B→A must return to A"
+            );
+
+            // (b) apply → remove: dropping the correction is bit-identical.
+            model.sparse_overlay = None;
+            let removed = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_eq!(
+                base, removed,
+                "gate (b) prompt {i}: apply→remove must be bit-identical"
+            );
+
+            // (d) Parity vs the patched-F32-weight reference.
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let corrected = ModelTeacher::new(model.clone()).forward(tokens);
+            let reference = ModelTeacher::new(ref_model.clone()).forward(tokens);
+            let max_delta = corrected
+                .iter()
+                .zip(reference.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            max_parity = max_parity.max(max_delta);
+            assert!(
+                max_delta <= 1e-3,
+                "gate (d) prompt {i}: parity bound exceeded: {max_delta}"
+            );
+        }
+        println!(
+            "all gw identity gates (a)-(d) passed on {} prompt(s); worst parity max|Δlogit| = {max_parity}",
+            prompts.len()
         );
-        println!("all gw identity gates (a)-(d) passed");
     }
 
     #[test]
