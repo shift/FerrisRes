@@ -101,16 +101,14 @@ pub struct FertilityReport {
     pub tokens_per_byte: f64,
 }
 
-/// Tokenise `text` with the tokenizer at `tokenizer_path` and report
-/// tokens per byte.
-pub fn fertility(tokenizer_path: &Path, text_path: &Path) -> Result<FertilityReport> {
-    let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_path)
-        .map_err(|e| anyhow::anyhow!("parse tokenizer {}: {e}", tokenizer_path.display()))?;
-    let text = std::fs::read_to_string(text_path)
-        .with_context(|| format!("read text {}", text_path.display()))?;
+/// Measure tokens per byte for `text` with an already-loaded tokenizer.
+pub fn fertility_text(
+    tokenizer: &tokenizers::Tokenizer,
+    text: &str,
+) -> Result<FertilityReport> {
     let encoding = tokenizer
-        .encode(text.as_str(), false)
-        .map_err(|e| anyhow::anyhow!("encode {}: {e}", text_path.display()))?;
+        .encode(text, false)
+        .map_err(|e| anyhow::anyhow!("encode text: {e}"))?;
     let tokens = encoding.len();
     let bytes = text.len();
     let tokens_per_byte = if bytes == 0 {
@@ -123,4 +121,14 @@ pub fn fertility(tokenizer_path: &Path, text_path: &Path) -> Result<FertilityRep
         bytes,
         tokens_per_byte,
     })
+}
+
+/// Tokenise `text` with the tokenizer at `tokenizer_path` and report
+/// tokens per byte.
+pub fn fertility(tokenizer_path: &Path, text_path: &Path) -> Result<FertilityReport> {
+    let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_path)
+        .map_err(|e| anyhow::anyhow!("parse tokenizer {}: {e}", tokenizer_path.display()))?;
+    let text = std::fs::read_to_string(text_path)
+        .with_context(|| format!("read text {}", text_path.display()))?;
+    fertility_text(&tokenizer, &text)
 }

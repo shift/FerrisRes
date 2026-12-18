@@ -1234,6 +1234,14 @@ fn parse_jsonl_line(line_no: u64, line: &str) -> Result<TrainingExample, Dataset
     raw.into_example(line_no)
 }
 
+/// Parse one JSONL line using the same rules as `load_dataset`.
+///
+/// Exposed so validation tools can report every rejected line instead of
+/// stopping at the first error like the streaming loader does.
+pub fn parse_example_line(line_no: u64, line: &str) -> Result<TrainingExample, DatasetError> {
+    parse_jsonl_line(line_no, line)
+}
+
 /// Accept a JSON string, `null`, or a missing field; reject arrays/objects with
 /// a message that names the unsupported multimodal case.
 fn string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>

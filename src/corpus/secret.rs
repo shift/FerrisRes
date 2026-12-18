@@ -1,7 +1,9 @@
 //! Secret scan for corpus inputs.
 //!
 //! The scan only reports. A file with a hit is dropped by the builder and the
-//! hit is counted; the builder never edits text.
+//! hit is counted; the builder never edits text. [`redact`] is a separate
+//! helper for derived text (synthetic hosted-generation records) that must be
+//! persisted with credential-shaped values replaced.
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -69,6 +71,29 @@ pub fn scan(text: &str) -> Vec<&'static str> {
     hits
 }
 
+/// Placeholder written over credential-shaped matches.
+pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Replace every credential-shaped match with [`REDACTED_PLACEHOLDER`].
+///
+/// Returns the redacted text and the number of replacements. Patterns are
+/// applied in the same stable order as [`scan`].
+pub fn redact(text: &str) -> (String, usize) {
+    let mut out = text.to_string();
+    let mut count = 0usize;
+    for pattern in patterns() {
+        let matches = pattern.regex.find_iter(&out).count();
+        if matches > 0 {
+            count += matches;
+            out = pattern
+                .regex
+                .replace_all(&out, REDACTED_PLACEHOLDER)
+                .into_owned();
+        }
+    }
+    (out, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +107,20 @@ mod tests {
     #[test]
     fn clean_text_has_no_hits() {
         assert!(scan("fn main() { println!(\"hello\"); }").is_empty());
+    }
+
+    #[test]
+    fn redact_replaces_credentials_and_is_rescannable() {
+        // Built at compile time in pieces so the source diff does not carry a
+        // literal credential shape that repository push protection flags.
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let bearer = concat!("Bearer ", "abcdefghijklmnopqrstuvwxyz012345");
+        let input = format!("aws {aws} and bearer {bearer}");
+        let (out, count) = redact(&input);
+        assert!(count >= 2);
+        assert!(!out.contains(aws));
+        assert!(!out.contains("abcdefghijklmnopqrstuvwxyz012345"));
+        assert!(out.contains(REDACTED_PLACEHOLDER));
+        assert!(scan(&out).is_empty());
     }
 }

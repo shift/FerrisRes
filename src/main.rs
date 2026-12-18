@@ -820,6 +820,40 @@ enum Commands {
         filename: Option<String>,
     },
 
+    /// Run one evaluation suite and write the fixed record shape.
+    ///
+    /// Currently implements `--suite tokenizer` (round-trip and fertility on
+    /// fixtures; no trained model required). Writes the record described in
+    /// `docs/eval-runner.md` to `--out`, prints counts, and exits non-zero when
+    /// any case fails.
+    Eval {
+        /// Suite name (`tokenizer`). Unknown and empty suites are refused.
+        #[arg(long)]
+        suite: String,
+        /// Model/config/tokenizer artefact path. For the tokenizer suite this
+        /// may be a tokenizer artefact directory or tokenizer.json.
+        #[arg(long)]
+        model: std::path::PathBuf,
+        /// Path to tokenizer.json or its artefact directory.
+        #[arg(long)]
+        tokenizer: Option<std::path::PathBuf>,
+        /// Optional tokenizer fixture suite JSON; defaults to built-in fixtures.
+        #[arg(long)]
+        fixtures: Option<std::path::PathBuf>,
+        /// Repeats of every case; a single run is one data point.
+        #[arg(long, default_value_t = 1)]
+        repeats: u32,
+        /// Seed recorded in the record (tokenizer cases are deterministic).
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Device recorded in the record.
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        /// Destination JSON record.
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+
     /// Start the OpenAI-compatible API server.
     Serve {
         /// Path to model file (safetensors or GGUF).
@@ -969,6 +1003,17 @@ enum Commands {
     Corpus {
         #[command(subcommand)]
         command: ferrisres::corpus::CorpusCommand,
+    },
+
+    /// Generate or validate synthetic SFT/tool-trace text via a hosted endpoint.
+    ///
+    /// Hosted text generation produces SFT/tool-trace text ONLY; it cannot
+    /// produce teacher hidden states or KD logits. Provider base URL/API key/
+    /// model come from env vars or a local gitignored config file, never CLI
+    /// flags, and are not written into provenance.
+    Synthetic {
+        #[command(subcommand)]
+        command: ferrisres::synthetic::SyntheticCommand,
     },
 
     /// Run the phase-1 heterogeneous inference cluster.
@@ -1565,6 +1610,18 @@ async fn main() -> anyhow::Result<()> {
             out_dir,
             filename,
         ),
+        Commands::Eval {
+            suite,
+            model,
+            tokenizer,
+            fixtures,
+            repeats,
+            seed,
+            device,
+            out,
+        } => cmd_eval(
+            suite, model, tokenizer, fixtures, repeats, seed, device, out,
+        ),
         Commands::Serve {
             model_path,
             config,
@@ -1651,6 +1708,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Overlay { command } => ferrisres::overlay::run(command).await,
         Commands::Edit { command } => ferrisres::edit::run(command).await,
         Commands::Corpus { command } => ferrisres::corpus::run(command).await,
+        Commands::Synthetic { command } => ferrisres::synthetic::run(command),
         Commands::Cluster { command } => match command {
             ClusterCommand::Controller {
                 listen,
@@ -1740,6 +1798,45 @@ async fn main() -> anyhow::Result<()> {
             }
         },
     }
+}
+
+fn cmd_eval(
+    suite: String,
+    model: std::path::PathBuf,
+    tokenizer: Option<std::path::PathBuf>,
+    fixtures: Option<std::path::PathBuf>,
+    repeats: u32,
+    seed: u64,
+    device: String,
+    out: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    let options = ferrisres::eval::EvalRunOptions {
+        suite,
+        model,
+        tokenizer,
+        fixtures,
+        repeats,
+        seed,
+        device,
+    };
+    let record = ferrisres::eval::run_suite_to_file(&options, &out)?;
+    println!(
+        "suite={} cases={} passed={} failed={}",
+        record.suite, record.cases, record.passed, record.failed
+    );
+    println!("out={}", out.display());
+    for failure in &record.failures {
+        println!("failure {}: {}", failure.case, failure.reason);
+    }
+    if record.failed > 0 {
+        return Err(anyhow::anyhow!(
+            "eval_suite_failed: {} of {} case(s) failed; record written to {}",
+            record.failed,
+            record.cases,
+            out.display()
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
@@ -3865,6 +3962,13 @@ async fn cmd_infer(
 
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
+
+        if prefix_cache.is_some() {
+            warn!(
+                event = "prefix_cache_unsupported",
+                "Prefix cache is not used on this path: the teacher model runs a full forward per step. Use a native checkpoint or --student to get the KV-cached path."
+            );
+        }
 
         // Autoregressive generation on CPU
         let gen_tokens = generate_cpu(
