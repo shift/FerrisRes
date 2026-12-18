@@ -250,6 +250,22 @@ pub enum EditCommand {
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
+    /// Retrieve the top-k most semantically similar prior episodes for a
+    /// failure signature (Jaccard ranking over signature/target tokens). This
+    /// is the case-based repair-reuse retrieval baseline.
+    RetrieveSimilar {
+        /// Failure signature to match.
+        #[arg(long)]
+        query: String,
+        /// Number of hits to return (default: 5).
+        #[arg(long, default_value_t = 5)]
+        k: usize,
+        /// Only consider episodes with this status (default: accepted).
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
     /// List episodes in the ledger.
     Ledger {
         #[arg(long)]
@@ -380,6 +396,24 @@ pub async fn run(command: EditCommand) -> Result<()> {
                         h.episode.failure_signature,
                         h.episode.status.as_str()
                     );
+                }
+            }
+        }
+        EditCommand::RetrieveSimilar { query, k, status, ledger } => {
+            let dir = resolve_ledger(ledger)?;
+            let l = Ledger::open(&dir)?;
+            let want = status
+                .as_deref()
+                .map(parse_status)
+                .transpose()?
+                .unwrap_or(EpisodeStatus::Accepted);
+            let hits = super::retrieval::retrieve(&l, &query, want, k);
+            if hits.is_empty() {
+                println!("no episode matches query {query:?}");
+            } else {
+                println!("{} hit(s) for {query:?}:", hits.len());
+                for h in &hits {
+                    println!("  {:.4}  {}  sig={:?}", h.score, h.episode_id, h.signature);
                 }
             }
         }

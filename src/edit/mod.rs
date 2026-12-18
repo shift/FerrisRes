@@ -11,10 +11,12 @@ pub mod episode;
 pub mod ledger;
 pub mod oracle;
 pub mod overlay_sidecar;
+pub mod retrieval;
 pub mod sparse_delta;
 
 pub use cli::EditCommand;
 pub use oracle::{run_oracle, FixtureOutcome, OracleSummary};
+pub use retrieval::{retrieve, random_control, time_split, retrieve_in, Hit};
 pub use episode::{Candidate, CandidateKind, Cost, Controls, EditEpisode, EpisodeStatus, Oracle, StoredEpisode};
 pub use ledger::Ledger;
 pub use overlay_sidecar::SparseOverlaySidecar;
