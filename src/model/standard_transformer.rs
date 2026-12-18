@@ -39,6 +39,15 @@ pub struct StandardTransformerConfig {
     /// Enable the attention residual branch: after the attention output
     /// projection, add `input @ residual_proj` to the attention output.
     pub attention_residual: bool,
+    /// Grouped-Tied Attention: K/V projections share the Q projection's
+    /// weight allocation across head groups (fewer buffers, less bandwidth).
+    /// Weight loading should target `q_proj` (a checkpoint providing distinct
+    /// q/k/v tensors would have the last upload win).
+    pub grouped_tied_attention: bool,
+    /// Hyper-connection / manifold skip projection rank. When `Some(r)`, a
+    /// learned low-rank skip `up(down(x))` (hidden → r → hidden) is added to
+    /// the layer output.
+    pub hyper_connection_rank: Option<usize>,
 }
 
 impl StandardTransformerConfig {
@@ -55,6 +64,8 @@ impl StandardTransformerConfig {
             use_bias: false,
             latent_dim: None,
             attention_residual: false,
+            grouped_tied_attention: false,
+            hyper_connection_rank: None,
         }
     }
 
@@ -70,6 +81,8 @@ impl StandardTransformerConfig {
             use_bias: false,
             latent_dim: None,
             attention_residual: false,
+            grouped_tied_attention: false,
+            hyper_connection_rank: None,
         }
     }
 
@@ -85,6 +98,8 @@ impl StandardTransformerConfig {
             use_bias: false,
             latent_dim: None,
             attention_residual: false,
+            grouped_tied_attention: false,
+            hyper_connection_rank: None,
         }
     }
 
@@ -106,6 +121,8 @@ impl StandardTransformerConfig {
             use_bias: false,
             latent_dim: None,
             attention_residual: false,
+            grouped_tied_attention: false,
+            hyper_connection_rank: None,
         }
     }
 }
@@ -162,6 +179,14 @@ pub struct StandardTransformerLayer {
     // Attention residual branch projection (created only when enabled)
     residual_proj: Option<Linear>,
     attention_residual: bool,
+
+    // Grouped-Tied Attention (K/V share Q's weights)
+    grouped_tied_attention: bool,
+
+    // Hyper-connection low-rank skip (hidden → rank → hidden)
+    skip_down: Option<Linear>,
+    skip_up: Option<Linear>,
+    hyper_connection_rank: usize,
 
     // Device refs
     device: Arc<Device>,
@@ -239,20 +264,40 @@ impl StandardTransformerLayer {
             hidden_dim,
             config.use_bias,
         )?;
-        let k_proj = Linear::new(
-            Arc::clone(&device),
-            Arc::clone(&queue),
-            hidden_dim,
-            hidden_dim,
-            config.use_bias,
-        )?;
-        let v_proj = Linear::new(
-            Arc::clone(&device),
-            Arc::clone(&queue),
-            hidden_dim,
-            hidden_dim,
-            config.use_bias,
-        )?;
+        // Grouped-Tied Attention: K/V reuse the Q weight allocation.
+        let (k_proj, v_proj) = if config.grouped_tied_attention {
+            (
+                Linear::from_shared_weight(
+                    &q_proj,
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    config.use_bias,
+                )?,
+                Linear::from_shared_weight(
+                    &q_proj,
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    config.use_bias,
+                )?,
+            )
+        } else {
+            (
+                Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    hidden_dim,
+                    hidden_dim,
+                    config.use_bias,
+                )?,
+                Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    hidden_dim,
+                    hidden_dim,
+                    config.use_bias,
+                )?,
+            )
+        };
         let out_proj = Linear::new(
             Arc::clone(&device),
             Arc::clone(&queue),
@@ -320,6 +365,30 @@ impl StandardTransformerLayer {
             None
         };
 
+        // Hyper-connection / manifold skip: low-rank bottleneck
+        // (hidden → rank → hidden) added to the layer output.
+        let hyper_connection_rank = config.hyper_connection_rank.unwrap_or(0);
+        let (skip_down, skip_up) = if hyper_connection_rank > 0 {
+            (
+                Some(Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    hidden_dim,
+                    hyper_connection_rank,
+                    false,
+                )?),
+                Some(Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    hyper_connection_rank,
+                    hidden_dim,
+                    false,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+
         let ff_gate = Linear::new(
             Arc::clone(&device),
             Arc::clone(&queue),
@@ -374,6 +443,10 @@ impl StandardTransformerLayer {
             elementwise,
             residual_proj,
             attention_residual: config.attention_residual,
+            grouped_tied_attention: config.grouped_tied_attention,
+            skip_down,
+            skip_up,
+            hyper_connection_rank,
             device,
             queue,
         })
@@ -603,6 +676,38 @@ impl StandardTransformerLayer {
         self.elementwise
             .dispatch_add(encoder, &residual1, &ff_down, &output, numel)?;
 
+        // Hyper-connection / manifold skip: output += up(down(hidden_states))
+        let output = if self.hyper_connection_rank > 0 {
+            let low = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * self.hyper_connection_rank * f32_size,
+                Some("std_prefill_hc_low"),
+            )?;
+            self.skip_down
+                .as_ref()
+                .unwrap()
+                .forward(encoder, hidden_states, &low, seq_len)?;
+            let skip = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * hidden_dim * f32_size,
+                Some("std_prefill_hc_skip"),
+            )?;
+            self.skip_up
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &low, &skip, seq_len)?;
+            let combined = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * hidden_dim * f32_size,
+                Some("std_prefill_hc_out"),
+            )?;
+            self.elementwise
+                .dispatch_add(encoder, &output, &skip, &combined, numel)?;
+            combined
+        } else {
+            output
+        };
+
         Ok(output)
     }
 
@@ -814,6 +919,43 @@ impl StandardTransformerLayer {
         self.elementwise
             .dispatch_add(encoder, &residual1, &ff_down, &output, hidden_dim as u32)?;
 
+        // Hyper-connection / manifold skip: output += up(down(hidden_states))
+        let output = if self.hyper_connection_rank > 0 {
+            let low = GpuBuffer::new(
+                &self.device,
+                self.hyper_connection_rank * f32_size,
+                Some("std_decode_hc_low"),
+            )?;
+            self.skip_down
+                .as_ref()
+                .unwrap()
+                .forward(encoder, hidden_states, &low, 1u32)?;
+            let skip = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("std_decode_hc_skip"),
+            )?;
+            self.skip_up
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &low, &skip, 1u32)?;
+            let combined = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("std_decode_hc_out"),
+            )?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &output,
+                &skip,
+                &combined,
+                hidden_dim as u32,
+            )?;
+            combined
+        } else {
+            output
+        };
+
         Ok(output)
     }
 
@@ -888,6 +1030,18 @@ impl StandardTransformerLayer {
     /// Whether the attention residual branch is enabled.
     pub fn attention_residual(&self) -> bool {
         self.attention_residual
+    }
+    /// Whether K/V share the Q projection weights (Grouped-Tied Attention).
+    pub fn grouped_tied_attention(&self) -> bool {
+        self.grouped_tied_attention
+    }
+    /// Access the hyper-connection down-projection (for weight loading).
+    pub fn skip_down(&self) -> Option<&Linear> {
+        self.skip_down.as_ref()
+    }
+    /// Access the hyper-connection up-projection (for weight loading).
+    pub fn skip_up(&self) -> Option<&Linear> {
+        self.skip_up.as_ref()
     }
     /// Load MLA latent projection weights from loaded safetensors weights.
     /// Loads q_latent, k_latent, v_latent, and out_latent weights from the weights
@@ -1028,5 +1182,22 @@ mod tests {
         let mut config = StandardTransformerConfig::new(512, 8, 6);
         config.latent_dim = Some(64);
         assert_eq!(config.latent_dim, Some(64));
+    }
+
+    #[test]
+    fn test_config_experimental_flags_default_off() {
+        let config = StandardTransformerConfig::new(512, 8, 6);
+        assert!(!config.attention_residual);
+        assert!(!config.grouped_tied_attention);
+        assert_eq!(config.hyper_connection_rank, None);
+    }
+
+    #[test]
+    fn test_config_experimental_flags_enabled() {
+        let mut config = StandardTransformerConfig::new(512, 8, 6);
+        config.grouped_tied_attention = true;
+        config.hyper_connection_rank = Some(16);
+        assert!(config.grouped_tied_attention);
+        assert_eq!(config.hyper_connection_rank, Some(16));
     }
 }
