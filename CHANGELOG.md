@@ -10,6 +10,29 @@ Pre-1.0 minor versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2026-12-19
+
+Second alpha: eleven integration branches merged on top of alpha.1.
+
+### Added
+- Distillation gradients (`kl_divergence_loss_and_grad`, tied-embedding
+  LM-head fallback) - `feat/distill-grad`
+- Qwen4-35B-A3B preset integrated into the current `ModelConfig` - `feat/qwen4-ferrisres`
+- MoE expert wiring, packed MoE weights, EDA kernels - `feat/moe-wire`
+- N-gram speculative decoding behind an off flag - `feat/ngram-speculative`
+- GGUF v3 export and native GGUF inference loading - `feat/gguf-export`
+- Prefix KV cache reused across generation - `feat/prefix-cache-wiring`
+- Held-out eval runner, synthetic-data generator (`Eval`, `Synthetic`
+  subcommands) - `integrate/kernels`
+- MLX int4 safetensors loader - `feat/mlx-int4`
+- Entertainment/intent retrieval baseline - `feat/diffset-overlay`
+- T4 f32 SGEMM A/B harness - `perf/t4-f32-sgemm`
+
+### Changed
+- Licence: AGPL-3.0-or-later only, no commercial edition
+- `frs/verify` commit-status gate is enforced by `scripts/verify-ferrisres.sh`
+- `.cargo/config.toml`: `RUST_MIN_STACK=8 MiB` for the CLI binary tests
+
 ## [0.3.0-alpha.1] - 2026-12-18
 
 First alpha of the 0.3 line. Highlights of this release:
