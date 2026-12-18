@@ -36,6 +36,9 @@ pub struct StandardTransformerConfig {
     /// If `Some(d)`, the model uses Multi-Head Latent Attention (MLA).
     /// The latent dimension `d` is typically 1/8–1/16 of `hidden_dim`.
     pub latent_dim: Option<usize>,
+    /// Enable the attention residual branch: after the attention output
+    /// projection, add `input @ residual_proj` to the attention output.
+    pub attention_residual: bool,
 }
 
 impl StandardTransformerConfig {
@@ -51,6 +54,7 @@ impl StandardTransformerConfig {
             vocab_size: 32000,
             use_bias: false,
             latent_dim: None,
+            attention_residual: false,
         }
     }
 
@@ -65,6 +69,7 @@ impl StandardTransformerConfig {
             vocab_size: 32000,
             use_bias: false,
             latent_dim: None,
+            attention_residual: false,
         }
     }
 
@@ -79,6 +84,7 @@ impl StandardTransformerConfig {
             vocab_size: 32000,
             use_bias: false,
             latent_dim: None,
+            attention_residual: false,
         }
     }
 
@@ -99,6 +105,7 @@ impl StandardTransformerConfig {
             vocab_size,
             use_bias: false,
             latent_dim: None,
+            attention_residual: false,
         }
     }
 }
@@ -151,6 +158,10 @@ pub struct StandardTransformerLayer {
 
     // MLA latent dimension (0 when disabled)
     latent_dim: usize,
+
+    // Attention residual branch projection (created only when enabled)
+    residual_proj: Option<Linear>,
+    attention_residual: bool,
 
     // Device refs
     device: Arc<Device>,
@@ -296,6 +307,19 @@ impl StandardTransformerLayer {
             None
         };
 
+        // Attention residual branch: hidden_dim → hidden_dim projection.
+        let residual_proj = if config.attention_residual {
+            Some(Linear::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                hidden_dim,
+                hidden_dim,
+                config.use_bias,
+            )?)
+        } else {
+            None
+        };
+
         let ff_gate = Linear::new(
             Arc::clone(&device),
             Arc::clone(&queue),
@@ -348,6 +372,8 @@ impl StandardTransformerLayer {
             ff_down,
             ff_norm,
             elementwise,
+            residual_proj,
+            attention_residual: config.attention_residual,
             device,
             queue,
         })
@@ -476,6 +502,34 @@ impl StandardTransformerLayer {
             )?;
             self.out_proj
                 .forward(encoder, &attn_out, &proj_out, seq_len)?;
+            proj_out
+        };
+
+        // Attention residual branch: proj_out + normed @ W_resid
+        let proj_out = if self.attention_residual {
+            let residual_out = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * hidden_dim * f32_size,
+                Some("std_prefill_residual_out"),
+            )?;
+            self.residual_proj
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &normed, &residual_out, seq_len)?;
+            let combined = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * hidden_dim * f32_size,
+                Some("std_prefill_attn_res_combined"),
+            )?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &proj_out,
+                &residual_out,
+                &combined,
+                numel,
+            )?;
+            combined
+        } else {
             proj_out
         };
 
@@ -677,6 +731,34 @@ impl StandardTransformerLayer {
             proj_out
         };
 
+        // Attention residual branch: proj_out + normed @ W_resid
+        let proj_out = if self.attention_residual {
+            let residual_out = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("std_decode_residual_out"),
+            )?;
+            self.residual_proj
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &normed, &residual_out, 1u32)?;
+            let combined = GpuBuffer::new(
+                &self.device,
+                hidden_dim * f32_size,
+                Some("std_decode_attn_res_combined"),
+            )?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &proj_out,
+                &residual_out,
+                &combined,
+                hidden_dim as u32,
+            )?;
+            combined
+        } else {
+            proj_out
+        };
+
         let residual1 =
             GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_res1"))?;
         self.elementwise.dispatch_add(
@@ -798,6 +880,14 @@ impl StandardTransformerLayer {
     /// Get the latent dimension (0 when MLA is disabled).
     pub fn latent_dim(&self) -> usize {
         self.latent_dim
+    }
+    /// Access the attention residual projection (for weight loading).
+    pub fn residual_proj(&self) -> Option<&Linear> {
+        self.residual_proj.as_ref()
+    }
+    /// Whether the attention residual branch is enabled.
+    pub fn attention_residual(&self) -> bool {
+        self.attention_residual
     }
     /// Load MLA latent projection weights from loaded safetensors weights.
     /// Loads q_latent, k_latent, v_latent, and out_latent weights from the weights

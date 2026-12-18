@@ -101,6 +101,9 @@ pub struct BlockAttnResConfig {
     pub num_experts: usize,
     pub top_k: usize,
     pub use_moe: bool,
+    /// Enable value residual learning: fuse `V @ W_resid` into the attention
+    /// tail instead of a separate pass.
+    pub value_residual: bool,
 }
 
 impl BlockAttnResConfig {
@@ -118,6 +121,7 @@ impl BlockAttnResConfig {
             num_experts: 8,
             top_k: 2,
             use_moe: false,
+            value_residual: false,
         }
     }
 

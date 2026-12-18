@@ -183,6 +183,10 @@ pub struct BlockAttnResLayer {
     attn_res_proj: Linear,
     attn_res_norm: RmsNormOp,
 
+    // Value residual learning (ResFormer / SVFormer)
+    value_residual_proj: Option<Linear>,
+    value_residual: bool,
+
     elementwise: ElementWiseOp,
     matmul: MatMulOp,
     head_weight_mul: HeadWeightMulOp,
@@ -333,6 +337,19 @@ impl BlockAttnResLayer {
             false,
         )?;
 
+        // Value residual projection: kv_dim -> q_dim (only when enabled)
+        let value_residual_proj = if config.value_residual {
+            Some(Linear::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                kv_dim,
+                q_dim,
+                false,
+            )?)
+        } else {
+            None
+        };
+
         let elementwise = ElementWiseOp::new(&device, &queue);
         let softmax = SoftmaxOp::new(&device, &queue)?;
         let matmul = MatMulOp::new(&device, &queue);
@@ -399,6 +416,8 @@ impl BlockAttnResLayer {
             pseudo_query,
             attn_res_proj,
             attn_res_norm,
+            value_residual_proj,
+            value_residual: config.value_residual,
             elementwise,
             matmul,
             head_weight_mul,
@@ -453,6 +472,10 @@ impl BlockAttnResLayer {
 
     pub fn out_proj_accessor(&self) -> &Linear {
         &self.out_proj
+    }
+
+    pub fn value_residual_proj_accessor(&self) -> Option<&Linear> {
+        self.value_residual_proj.as_ref()
     }
 
     pub fn ffn_gate_accessor(&self) -> Option<&Linear> {
@@ -634,6 +657,26 @@ impl BlockAttnResLayer {
             num_heads,
             head_dim,
         )?;
+
+        // Value residual learning: fuse V @ W_resid into attention tail
+        if self.value_residual {
+            let value_residual_out = GpuBuffer::new(
+                &self.device,
+                batch_size as usize * q_dim * std::mem::size_of::<f32>(),
+                Some("intra_value_residual"),
+            )?;
+            self.value_residual_proj
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &v_buf, &value_residual_out, batch_size)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &attn_out,
+                &value_residual_out,
+                &attn_out,
+                batch_size * q_dim as u32,
+            )?;
+        }
 
         // 5. Output projection
         let proj_out = GpuBuffer::new(
@@ -1124,6 +1167,7 @@ impl BlockAttnResLayer {
             q_dim * f32_size,
             Some("decode_direct_attn_out"),
         )?;
+
         self.flash_decode.dispatch(
             encoder,
             &rope_q,
@@ -1134,6 +1178,26 @@ impl BlockAttnResLayer {
             num_heads,
             head_dim,
         )?;
+
+        // Value residual learning: fuse V @ W_resid into attention tail
+        if self.value_residual {
+            let value_residual_out = GpuBuffer::new(
+                &self.device,
+                q_dim * f32_size,
+                Some("decode_direct_value_residual"),
+            )?;
+            self.value_residual_proj
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &v_buf, &value_residual_out, 1u32)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &attn_out,
+                &value_residual_out,
+                &attn_out,
+                q_dim as u32,
+            )?;
+        }
 
         // Output projection
         let proj_out = GpuBuffer::new(
@@ -1452,6 +1516,26 @@ impl BlockAttnResLayer {
         self.prefill_attn.dispatch(
             encoder, &rope_q, &rope_k, &v_normed, &attn_out, seq_len, num_heads, head_dim,
         )?;
+
+        // Value residual learning: add V @ W_resid to attn_out
+        if self.value_residual {
+            let value_residual_out = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * q_dim * f32_size,
+                Some("prefill_value_residual"),
+            )?;
+            self.value_residual_proj
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &v_normed, &value_residual_out, seq_len)?;
+            self.elementwise.dispatch_add(
+                encoder,
+                &attn_out,
+                &value_residual_out,
+                &attn_out,
+                seq_len * q_dim as u32,
+            )?;
+        }
 
         // Output projection
         let proj_out = GpuBuffer::new(
