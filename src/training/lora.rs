@@ -307,20 +307,35 @@ impl LoraLayer {
     /// * `cached_input` — the input that was fed to forward(), shape [seq_len, in_features]
     /// * `seq_len` — sequence length
     pub fn backward(&mut self, grad_output: &[f32], cached_input: &[f32], seq_len: usize) {
+        let (ga, gb) = self.backward_grads(grad_output, cached_input, seq_len);
+        let (grad_a, grad_b) = self.gradients();
+        for (acc, add) in grad_a.iter_mut().zip(ga) {
+            *acc += add;
+        }
+        for (acc, add) in grad_b.iter_mut().zip(gb) {
+            *acc += add;
+        }
+    }
+
+    /// Pure LoRA parameter gradients, without touching the internal
+    /// accumulators. `grad_output` is `[seq, out_features]` and
+    /// `cached_input` is `[seq, in_features]`.
+    pub fn backward_grads(
+        &self,
+        grad_output: &[f32],
+        cached_input: &[f32],
+        seq_len: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
         let rank = self.rank;
         let in_f = self.in_features;
         let out_f = self.out_features;
         let sc = self.scaling;
-
-        // Clone lora weights to avoid borrow conflicts with gradient buffers
-        let lora_a = self.lora_a.clone();
-        let lora_b = self.lora_b.clone();
-
-        // Ensure gradient buffers exist
-        let (grad_a, grad_b) = self.gradients();
+        let lora_a = &self.lora_a;
+        let lora_b = &self.lora_b;
+        let mut grad_a = vec![0.0f32; rank * in_f];
+        let mut grad_b = vec![0.0f32; out_f * rank];
 
         for s in 0..seq_len {
-            // Compute A @ input for this position: [rank]
             let mut ax = vec![0.0f32; rank];
             for r in 0..rank {
                 let mut sum = 0.0f32;
@@ -329,16 +344,12 @@ impl LoraLayer {
                 }
                 ax[r] = sum;
             }
-
-            // dL/dB: accumulate for this position
             for i in 0..out_f {
                 let dy = grad_output[s * out_f + i];
                 for r in 0..rank {
                     grad_b[i * rank + r] += sc * dy * ax[r];
                 }
             }
-
-            // dL/dA: accumulate for this position
             for r in 0..rank {
                 let mut dy_br = 0.0f32;
                 for i in 0..out_f {
@@ -349,6 +360,7 @@ impl LoraLayer {
                 }
             }
         }
+        (grad_a, grad_b)
     }
 }
 
@@ -599,6 +611,14 @@ impl LoraManager {
     pub fn get(&self, layer_idx: usize, module_name: &str) -> Option<&LoraLayer> {
         self.adapters
             .iter()
+            .find(|(idx, name, _)| *idx == layer_idx && name == module_name)
+            .map(|(_, _, layer)| layer)
+    }
+
+    /// Get a mutable reference to a specific adapter.
+    pub fn get_mut(&mut self, layer_idx: usize, module_name: &str) -> Option<&mut LoraLayer> {
+        self.adapters
+            .iter_mut()
             .find(|(idx, name, _)| *idx == layer_idx && name == module_name)
             .map(|(_, _, layer)| layer)
     }
