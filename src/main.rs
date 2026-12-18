@@ -322,7 +322,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -566,7 +566,7 @@ enum Commands {
         /// Path to Gemma 4 safetensors file.
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -750,7 +750,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -4096,6 +4096,8 @@ async fn cmd_distill(
 
         "qwen3-30b-a3b" => { info!(event = "model_config_selected", config = "qwen3-30b-a3b", "Using Qwen3 30B A3B MoE config"); ModelConfig::qwen3_30b_a3b() }
 
+        "qwen4-35b-a3b" => { info!(event = "model_config_selected", config = "qwen4-35b-a3b", "Using Qwen 4.0 35B A3B config"); ModelConfig::qwen4_35b_a3b() }
+
         "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); ModelConfig::minicpm5_1b() }
 
         "minicpm5-2b" => { info!(event = "model_config_selected", config = "minicpm5-2b", "Using MiniCPM5 2B config"); ModelConfig::minicpm5_2b() }
@@ -4121,7 +4123,7 @@ async fn cmd_distill(
 
         "olmo2-7b" => { info!(event = "model_config_selected", config = "olmo2-7b", "Using OLMo-2 7B config (implemented-unverified)"); ModelConfig::olmo2_7b() }
 
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
+        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
     };
 
     info!(
@@ -4236,6 +4238,19 @@ async fn cmd_distill(
         );
         None
     };
+
+    if let Some(ref tok) = hf_tokenizer {
+        let tok_vocab = tok.vocab_size();
+        let model_vocab = teacher.model().embed_tokens.len() / config.hidden_dim.max(1);
+        if tok_vocab != config.vocab_size || tok_vocab != model_vocab {
+            anyhow::bail!(
+                "distill_tokenizer_mismatch: teacher/student tokenizer vocab_size={} but model config vocab_size={} and weights vocab_size={}; teacher and student must use the same tokenizer",
+                tok_vocab,
+                config.vocab_size,
+                model_vocab
+            );
+        }
+    }
 
     let token_ids = if let Some(ref dp) = data_path {
         info!(
@@ -4666,6 +4681,9 @@ async fn cmd_distill(
         ],
     );
     student.attach_lora(lora_config);
+    student
+        .validate_distill_gradient()
+        .map_err(|e| anyhow::anyhow!("distill_config_unsupported: {}", e))?;
     info!(
         event = "lora_attached",
         "LoRA adapters attached to student model"
@@ -4701,20 +4719,6 @@ async fn cmd_distill(
         state_mb = optimizer.state_bytes() as f64 / 1e6,
         "Optimizer created"
     );
-
-    // Cache transposed lm_head for backward pass (d_logits → d_hidden)
-    let lm_head_t: Vec<f32> = {
-        let lm_head = &student.lm_head;
-        let hd = config.hidden_dim;
-        let vs = config.vocab_size;
-        let mut t = vec![0.0f32; vs * hd];
-        for d in 0..hd {
-            for v in 0..vs {
-                t[v * hd + d] = lm_head.get(d * vs + v).copied().unwrap_or(0.0);
-            }
-        }
-        t
-    };
 
     // Training state
     let mut global_step: usize = 0;
@@ -4924,22 +4928,23 @@ async fn cmd_distill(
         // 2. GPU ternary matmul gives same results as CPU (same packed weights)
         // 3. Avoids double-forward (GPU logits + CPU activations = 2× cost)
         let train_output = student.forward_train(batch_tokens);
-        let student_logits = train_output.logits;
-        let routing_data = train_output.routing_data;
-        let _activations = train_output.activations;
-        let _final_hidden = train_output.final_hidden;
+        let student_logits = &train_output.logits;
+        let routing_data = &train_output.routing_data;
+        let _activations = &train_output.activations;
+        let _final_hidden = &train_output.final_hidden;
 
-        // KL divergence loss
-        let kl_loss = model_mapper::kl_divergence_loss(
+        // KL divergence loss and its gradient w.r.t. student logits.
+        let (kl_loss, d_logits) = model_mapper::kl_divergence_loss_and_grad(
             teacher_logits,
-            &student_logits,
+            student_logits,
             temperature as f32,
             vs,
             actual_seq,
         );
 
-        // Hidden state matching loss: MSE between teacher and student per-layer states
-        // Uses per_layer_hidden collected during forward_train (no extra forward pass)
+        // Hidden state matching loss: MSE between teacher and student per-layer states.
+        // Uses per_layer_hidden collected during forward_train (no extra forward pass).
+        let mut layer_output_grads: Vec<Vec<f32>> = vec![Vec::new(); student.num_layers];
         let hidden_mse_loss = if chunk_idx < frozen_states_per_chunk.len()
             && !train_output.per_layer_hidden.is_empty()
         {
@@ -4948,6 +4953,7 @@ async fn cmd_distill(
             if teacher_states.len() == student_states.len() && !teacher_states.is_empty() {
                 let mut total_mse = 0.0f32;
                 let mut num_layers_compared = 0usize;
+                let mut compared_layers: Vec<usize> = Vec::new();
                 for layer_idx in (0..teacher_states.len()).step_by(5) {
                     let t_state = &teacher_states[layer_idx];
                     let s_state = &student_states[layer_idx];
@@ -4960,10 +4966,24 @@ async fn cmd_distill(
                             / t_state.len() as f32;
                         total_mse += mse;
                         num_layers_compared += 1;
+                        compared_layers.push(layer_idx);
                     }
                 }
                 if num_layers_compared > 0 {
-                    total_mse / num_layers_compared as f32
+                    let avg = total_mse / num_layers_compared as f32;
+                    // loss term = 0.5 * avg; d/ds = (s - t) / (N * num_compared)
+                    for &layer_idx in &compared_layers {
+                        let t_state = &teacher_states[layer_idx];
+                        let s_state = &student_states[layer_idx];
+                        let n = t_state.len() as f32;
+                        let scale = 1.0 / (n * num_layers_compared as f32);
+                        layer_output_grads[layer_idx] = s_state
+                            .iter()
+                            .zip(t_state.iter())
+                            .map(|(s, t)| (s - t) * scale)
+                            .collect();
+                    }
+                    avg
                 } else {
                     0.0
                 }
@@ -4979,21 +4999,20 @@ async fn cmd_distill(
         // Uses routing data collected inline during student forward — no extra pass.
         let balance_loss = if !routing_data.is_empty() {
             let mut total_balance = 0.0f32;
-            for rd in &routing_data {
+            for rd in routing_data {
                 let ne = rd.gate_probs.len() / actual_seq.max(1);
                 if ne == 0 {
                     continue;
                 }
                 let mut f = vec![0.0f32; ne]; // fraction of tokens per expert
                 let mut p = vec![0.0f32; ne]; // mean router prob per expert
+                let tk = rd.selected_experts.len() / actual_seq.max(1);
                 for t in 0..actual_seq {
                     for e in 0..ne {
                         p[e] += rd.gate_probs[t * ne + e];
                     }
-                    // Count from selected experts
-                    for k in 0..rd.selected_experts.len() / actual_seq.max(1).max(1) {
-                        let idx = rd.selected_experts
-                            [t * (rd.selected_experts.len() / actual_seq.max(1).max(1)) + k];
+                    for k in 0..tk {
+                        let idx = rd.selected_experts[t * tk + k];
                         if idx < ne {
                             f[idx] += 1.0;
                         }
@@ -5024,387 +5043,20 @@ async fn cmd_distill(
             best_loss = loss;
         }
 
-        // Compute d_loss / d_student_logits (numerically stable)
-        // d_kl/d_s_logit = (softmax(s/T) - softmax(t/T)) / T
-        // Use log-softmax to avoid exp overflow on large logits
-        let mut d_logits = vec![0.0f32; actual_seq * vs];
-        let inv_temp = 1.0 / (temperature as f32);
-        for t in 0..actual_seq {
-            let offset = t * vs;
-            // Find max for numerical stability
-            let mut t_max = f32::NEG_INFINITY;
-            let mut s_max = f32::NEG_INFINITY;
-            for v in 0..vs {
-                let tl = teacher_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp;
-                let sl = student_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp;
-                if tl > t_max {
-                    t_max = tl;
-                }
-                if sl > s_max {
-                    s_max = sl;
-                }
-            }
-            // Compute stable softmax probabilities
-            let mut t_sum = 0.0f32;
-            let mut s_sum = 0.0f32;
-            let mut t_probs = vec![0.0f32; vs];
-            let mut s_probs = vec![0.0f32; vs];
-            for v in 0..vs {
-                t_probs[v] = (teacher_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp
-                    - t_max)
-                    .exp();
-                s_probs[v] = (student_logits.get(offset + v).copied().unwrap_or(0.0) * inv_temp
-                    - s_max)
-                    .exp();
-                t_sum += t_probs[v];
-                s_sum += s_probs[v];
-            }
-            for v in 0..vs {
-                t_probs[v] /= t_sum;
-                s_probs[v] /= s_sum;
-                d_logits[offset + v] = (s_probs[v] - t_probs[v]) * inv_temp;
-            }
-        }
-
-        // === Proper Layer-by-Layer Backward Pass ===
-        // Uses stored activations from forward_train() to compute per-layer gradients.
-        // Each LoRA module gets its correct layer-specific input and gradient signal.
-        //
-        // Chain: d_logits → lm_head^T → d_hidden
-        //   For each layer (reverse order):
-        //     d_hidden → [Attention] → d_attn_raw → LoRA O grad
-        //                          → LoRA Q/K/V grad (from pre_attn_normed)
-        //     d_hidden → [FFN/MoE] → d_expert_out → LoRA gate/up/down grad
-        //                          → Router grad (softmax → top-k chain)
-        //
-        // Memory: activations are already stored from forward_train().
-        // Cost: O(layers × seq × rank × (in_f + out_f)) for LoRA + O(seq × experts × hd) for router.
-        let d_hidden: Vec<f32> = {
-            gpu_matmul(
-                &d_logits,
-                &lm_head_t,
-                actual_seq,
-                vs,
-                config.hidden_dim,
-                &dispatch,
-            )
+        // === Real reverse-mode gradients (dense/MoE/PLE/KV-sharing) ===
+        let extras = ferrisres::training::block_backward::BackwardExtras {
+            layer_output_grads: &layer_output_grads,
+            balance_loss_weight: 0.01,
         };
-
-        let hd = config.hidden_dim;
-        let seq_for_grad = actual_seq.min(d_hidden.len() / hd);
-        let num_layers = student.num_layers;
-        let mut total_grad_norm = 0.0f32;
-
-        // Process layers in reverse order (layer N-1 → 0).
-        // Each layer receives d_hidden from the layer above and produces
-        // gradient for its LoRA modules using stored activations.
-        //
-        // For residual connections: d_hidden passes through unchanged
-        // (gradient of x + f(x) w.r.t. x is 1 + df/dx, but for LoRA-only training
-        // we only need df/dx for the LoRA parameters, not dx).
-        //
-        // For proper backprop through attention, we'd need to compute the full
-        // attention Jacobian. However, since we only train LoRA adapters (not
-        // full weights), the gradient signal for Q/K/V/O projections is:
-        //   - O projection: dL/d(attn_raw) = d_hidden (post-residual, from this layer's output)
-        //     Then: LoRA O grad uses post_attn_raw as input, d_hidden as gradient
-        //   - Q/K/V projections: dL/d(pre_attn_normed) flows through attention.
-        //     The full attention backward is O(seq² × heads × head_dim), which is expensive.
-        //     Simplification: use d_hidden as gradient signal (similar to O projection)
-        //     since the residual connection means d_hidden is the primary gradient source.
-        //
-        // For expert FFN: the chain is more direct since we stored per-expert intermediates.
-        //   dL/d(expert_out) = d_hidden * expert_weight (from top-k routing)
-        //   Then backward through down → combined → gate/up with stored intermediates.
-
-        // Collect gradient data for Phase 2 (optimizer step)
-        let mut lora_grads: Vec<(usize, String, Vec<f32>, Vec<f32>)> = Vec::new();
-        let mut router_grads: Vec<(usize, Vec<f32>)> = Vec::new();
-
-        // Phase 1: Compute all gradients (immutable reads of LoRA A, B and model weights)
-        if let Some(ref lora_m) = student.lora_manager {
-            for layer_idx in (0..num_layers).rev() {
-                let act = match _activations.get(layer_idx) {
-                    Some(a) => a,
-                    None => continue,
-                };
-                let layer = &student.layers[layer_idx];
-
-                // --- Attention LoRA gradients ---
-                // For q/k/v: input = pre_attn_normed, gradient signal = d_hidden
-                // For o_proj: input = post_attn_raw, gradient signal = d_hidden
-
-                // O projection LoRA
-                if let Some(lora_layer) = lora_m.get(layer_idx, "o_proj") {
-                    let (ga, gb) = compute_lora_grad(
-                        lora_layer,
-                        &act.post_attn_raw,
-                        &d_hidden,
-                        seq_for_grad,
-                        hd,
-                    );
-                    total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
-                    lora_grads.push((layer_idx, "o_proj".to_string(), ga, gb));
-                }
-
-                // Q projection LoRA
-                if let Some(lora_layer) = lora_m.get(layer_idx, "q_proj") {
-                    let q_dim = layer.num_heads * layer.head_dim;
-                    let d_q = truncate_grad(&d_hidden, seq_for_grad, q_dim, hd);
-                    let (ga, gb) =
-                        compute_lora_grad(lora_layer, &act.pre_attn_normed, &d_q, seq_for_grad, hd);
-                    total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
-                    lora_grads.push((layer_idx, "q_proj".to_string(), ga, gb));
-                }
-
-                // K projection LoRA
-                if let Some(lora_layer) = lora_m.get(layer_idx, "k_proj") {
-                    let kv_dim = layer.num_kv_heads * layer.head_dim;
-                    let d_kv = truncate_grad(&d_hidden, seq_for_grad, kv_dim, hd);
-                    let (ga, gb) = compute_lora_grad(
-                        lora_layer,
-                        &act.pre_attn_normed,
-                        &d_kv,
-                        seq_for_grad,
-                        hd,
-                    );
-                    total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
-                    lora_grads.push((layer_idx, "k_proj".to_string(), ga, gb));
-                }
-
-                // V projection LoRA
-                if let Some(lora_layer) = lora_m.get(layer_idx, "v_proj") {
-                    let kv_dim = layer.num_kv_heads * layer.head_dim;
-                    let d_kv = truncate_grad(&d_hidden, seq_for_grad, kv_dim, hd);
-                    let (ga, gb) = compute_lora_grad(
-                        lora_layer,
-                        &act.pre_attn_normed,
-                        &d_kv,
-                        seq_for_grad,
-                        hd,
-                    );
-                    total_grad_norm += ga.iter().chain(gb.iter()).map(|x| x * x).sum::<f32>();
-                    lora_grads.push((layer_idx, "v_proj".to_string(), ga, gb));
-                }
-
-                // --- Expert FFN LoRA gradients ---
-                // Each expert has gate, up, down projections with LoRA.
-                // We backward through: down ← combined ← gate/up using stored intermediates.
-                if let Some(ref moe) = layer.moe {
-                    let ne = moe.num_experts;
-                    let tk = moe.top_k;
-                    let id = moe.intermediate_dim;
-
-                    // Find routing data for this layer
-                    let rd = routing_data.iter().find(|r| r.layer_idx == layer_idx);
-
-                    for t in 0..seq_for_grad {
-                        let expert_acts = match act.expert_activations.get(t) {
-                            Some(ea) => ea,
-                            None => continue,
-                        };
-                        let d_out_t = &d_hidden[t * hd..];
-
-                        for k_idx in 0..tk {
-                            let ea = match expert_acts.get(k_idx) {
-                                Some(e) if !e.gated.is_empty() => e,
-                                _ => continue,
-                            };
-                            let ei = ea.expert_idx;
-                            let w = rd
-                                .map(|r| r.expert_weights[t * tk + k_idx])
-                                .unwrap_or(1.0 / tk as f32);
-
-                            // d_expert_out = d_hidden[t] * routing_weight
-                            let d_expert_out: Vec<f32> =
-                                d_out_t[..hd].iter().map(|&x| x * w).collect();
-
-                            // === Down projection backward ===
-                            // combined [id] → down [id, hd] → expert_out [hd]
-                            // d_combined = d_expert_out @ down^T  [hd] → [id]
-                            let down_fp32 = moe.expert_down[ei].to_fp32();
-                            let mut d_combined = vec![0.0f32; id];
-                            for i in 0..id {
-                                let mut s = 0.0f32;
-                                for o in 0..hd.min(d_expert_out.len()) {
-                                    s += d_expert_out[o] * down_fp32[i * hd + o];
-                                }
-                                d_combined[i] = s;
-                            }
-
-                            // LoRA down gradient:
-                            // input = combined [id], gradient = d_expert_out [hd]
-                            if let Some(lora_layer) =
-                                lora_m.get(layer_idx, &format!("moe.expert.{}.down", ei))
-                            {
-                                let (ga, gb) = compute_lora_grad_single(
-                                    lora_layer,
-                                    &ea.combined,
-                                    &d_expert_out,
-                                );
-                                // Accumulate into existing grads or push new
-                                accumulate_lora_grad(
-                                    &mut lora_grads,
-                                    layer_idx,
-                                    &format!("moe.expert.{}.down", ei),
-                                    ga,
-                                    gb,
-                                    &mut total_grad_norm,
-                                );
-                            }
-
-                            // === Gate + Up backward ===
-                            // combined = gated * upped
-                            // d_gated = d_combined * upped
-                            // d_upped = d_combined * gated
-                            let mut d_gated_pre = vec![0.0f32; id];
-                            let mut d_upped = vec![0.0f32; id];
-                            for i in 0..id {
-                                // Gate activation backward
-                                // For GeLU: derivative ≈ Φ(x) where Φ is standard normal CDF
-                                // Approximate from output: if g = gelu(x), g' ≈ 0.5 * (1 + tanh(√(2/π)(x + 0.044715x³)))
-                                // Simplified: use sigmoid approximation g' ≈ g * (1 - g) / x
-                                // Even simpler: g' ≈ 0.5 for the linear region
-                                let gate_deriv = if moe.use_gelu {
-                                    let g = ea.gated[i];
-                                    // gelu'(x) ≈ 0.5 * (1 + erf(x/√2))
-                                    // Approximate from output: crude but functional
-                                    let sigmoid_approx = 1.0 / (1.0 + (-g * 1.702).exp());
-                                    sigmoid_approx
-                                } else {
-                                    // silu'(x) = σ(x)(1 + x(1 - σ(x)))
-                                    // Approximate: σ(x) ≈ silu(x)/x but x unknown
-                                    0.5 // crude
-                                };
-                                d_gated_pre[i] = d_combined[i] * ea.upped[i] * gate_deriv;
-                                d_upped[i] = d_combined[i] * ea.gated[i];
-                            }
-
-                            // LoRA gate gradient: input = token [hd], gradient = d_gated_pre [id]
-                            if let Some(lora_layer) =
-                                lora_m.get(layer_idx, &format!("moe.expert.{}.gate", ei))
-                            {
-                                let (ga, gb) =
-                                    compute_lora_grad_single(lora_layer, &ea.input, &d_gated_pre);
-                                accumulate_lora_grad(
-                                    &mut lora_grads,
-                                    layer_idx,
-                                    &format!("moe.expert.{}.gate", ei),
-                                    ga,
-                                    gb,
-                                    &mut total_grad_norm,
-                                );
-                            }
-
-                            // LoRA up gradient: input = token [hd], gradient = d_upped [id]
-                            if let Some(lora_layer) =
-                                lora_m.get(layer_idx, &format!("moe.expert.{}.up", ei))
-                            {
-                                let (ga, gb) =
-                                    compute_lora_grad_single(lora_layer, &ea.input, &d_upped);
-                                accumulate_lora_grad(
-                                    &mut lora_grads,
-                                    layer_idx,
-                                    &format!("moe.expert.{}.up", ei),
-                                    ga,
-                                    gb,
-                                    &mut total_grad_norm,
-                                );
-                            }
-                        }
-                    }
-
-                    // === Router gradient (proper softmax → top-k chain) ===
-                    if let Some(rd) = rd {
-                        let mut router_grad = vec![0.0f32; ne * hd];
-
-                        for t in 0..seq_for_grad {
-                            let mut d_logit = vec![0.0f32; ne];
-
-                            for k in 0..tk {
-                                let ei = rd.selected_experts[t * tk + k];
-                                if ei >= ne {
-                                    continue;
-                                }
-                                let w = rd.expert_weights[t * tk + k];
-
-                                // dL/d_weight_k: signal from expert output contribution
-                                let mut d_weight_k = 0.0f32;
-                                for d in 0..hd.min(d_hidden.len() - t * hd) {
-                                    d_weight_k +=
-                                        d_hidden[t * hd + d] * moe.gate_weights[ei * hd + d];
-                                }
-
-                                // Softmax Jacobian: d_weight/d_logit_e = w * (δ_{e,ei} - P_e)
-                                for e in 0..ne {
-                                    let indicator = if e == ei { 1.0 } else { 0.0 };
-                                    d_logit[e] +=
-                                        d_weight_k * w * (indicator - rd.gate_probs[t * ne + e]);
-                                }
-                            }
-
-                            // Balance loss gradient
-                            for e in 0..ne {
-                                let pe = rd.gate_probs[t * ne + e];
-                                d_logit[e] +=
-                                    0.01 * ne as f32 * pe * (1.0 - pe) * (1.0 / ne as f32 - pe);
-                            }
-
-                            // Accumulate into router gradient
-                            for e in 0..ne {
-                                let dl = d_logit[e];
-                                if dl.abs() < 1e-10 {
-                                    continue;
-                                }
-                                for d in 0..hd {
-                                    router_grad[e * hd + d] += dl * rd.pre_ffn_input[t * hd + d];
-                                }
-                            }
-                        }
-
-                        let inv_seq = 1.0 / seq_for_grad.max(1) as f32;
-                        for g in router_grad.iter_mut() {
-                            *g *= inv_seq;
-                        }
-                        total_grad_norm += router_grad.iter().map(|x| x * x).sum::<f32>();
-                        router_grads.push((layer_idx, router_grad));
-                    }
-                }
-            }
-        }
-
-        // Phase 2: Apply optimizer steps (mutable writes to LoRA A, B, router weights)
-        if let Some(ref mut lora_m) = student.lora_manager {
-            for (layer_idx, module_name, ga, gb) in lora_grads {
-                if let Some(ll) = lora_m
-                    .adapters_iter_mut()
-                    .find(|(li, mn, _)| *li == layer_idx && *mn == module_name)
-                    .map(|(_, _, ll)| ll)
-                {
-                    let a = ll.lora_a_mut();
-                    optimizer.step(&format!("lora_a_{}_{}", layer_idx, module_name), &ga, a);
-                }
-                if let Some(ll) = lora_m
-                    .adapters_iter_mut()
-                    .find(|(li, mn, _)| *li == layer_idx && *mn == module_name)
-                    .map(|(_, _, ll)| ll)
-                {
-                    let b = ll.lora_b_mut();
-                    optimizer.step(&format!("lora_b_{}_{}", layer_idx, module_name), &gb, b);
-                }
-            }
-        }
-        for (layer_idx, rgrad) in router_grads {
-            if let Some(layer) = student.layers.get_mut(layer_idx) {
-                if let Some(ref mut moe) = layer.moe {
-                    let name = format!("router_{}", layer_idx);
-                    optimizer.step(&name, &rgrad, &mut moe.gate_weights);
-                }
-            }
-        }
-
-        // Gradient norm for logging
-        let grad_norm = total_grad_norm.sqrt();
+        let grads = student
+            .compute_distill_gradients(batch_tokens, &train_output, &d_logits, extras)
+            .map_err(|e| anyhow::anyhow!("distill_gradient_failed: {}", e))?;
+        let grad_norm_sq = ferrisres::training::block_backward::apply_model_gradients(
+            &mut student,
+            &grads,
+            &mut *optimizer,
+        );
+        let grad_norm = grad_norm_sq.sqrt();
 
         let lr = learning_rate as f32;
 

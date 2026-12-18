@@ -173,10 +173,9 @@ impl CpuBlockAttnResModel {
                 }
             };
 
-            // Attention scores — raw (before out_proj) for correct LoRA application
             let attn_raw =
                 layer.cpu_attention_raw(&q, &k, &v, seq, nh, nkv, head_d, q_dim, kv_dim_out);
-            let post_attn_raw = attn_raw.clone(); // Store for O-LoRA backward (input to out_proj)
+            let post_attn_raw = attn_raw.clone();
             let mut attn_out = layer.out_proj.forward(&attn_raw, seq);
             if let Some(ref lm) = lora_m {
                 if let Some(lo) = lm.forward(layer_idx, "o_proj", &attn_raw, seq) {
@@ -198,7 +197,7 @@ impl CpuBlockAttnResModel {
             let _residual_ffn = hidden.clone();
             let pre_ffn_normed = layer.pre_ffn_norm.forward(&hidden);
 
-            let (ffn_out, layer_routing, layer_expert_act) = if let Some(ref moe) = layer.moe {
+            let (ffn_out_raw, layer_routing, layer_expert_act) = if let Some(ref moe) = layer.moe {
                 let ne = moe.num_experts;
                 let tk = moe.top_k;
                 let gate_logits =
@@ -217,6 +216,7 @@ impl CpuBlockAttnResModel {
                         if w.abs() < 1e-8 {
                             token_expert_act.push(ExpertActivation {
                                 expert_idx: ei,
+                                gate_pre: vec![],
                                 gated: vec![],
                                 upped: vec![],
                                 combined: vec![],
@@ -225,13 +225,14 @@ impl CpuBlockAttnResModel {
                             continue;
                         }
                         let token = &pre_ffn_normed[t * hd..(t + 1) * hd];
-                        let (expert_out, gated, upped, combined) =
+                        let (expert_out, gate_pre, gated, upped, combined) =
                             moe.expert_forward_store_act(ei, token, lora_m, layer_idx);
                         for (i, &v) in expert_out.iter().enumerate() {
                             output[t * hd + i] += w * v;
                         }
                         token_expert_act.push(ExpertActivation {
                             expert_idx: ei,
+                            gate_pre,
                             gated,
                             upped,
                             combined,
@@ -255,12 +256,12 @@ impl CpuBlockAttnResModel {
                 (layer.cpu_ffn(&pre_ffn_normed, seq), None, None)
             };
 
-            let ffn_out = layer.post_ffn_norm.forward(&ffn_out);
+            let ffn_out_normed = layer.post_ffn_norm.forward(&ffn_out_raw);
             for i in 0..hidden.len() {
-                hidden[i] = _residual_ffn[i] + ffn_out[i] * layer.layer_scalar;
+                hidden[i] = _residual_ffn[i] + ffn_out_normed[i];
             }
 
-            // PLE injection
+            // PLE injection (canonical order: after FFN residual, before layer scalar)
             if let Some(ref ple_s) = ple_slice {
                 if let (Some(ref gate), Some(ref proj), Some(ref norm)) = (
                     &layer.ple_input_gate,
@@ -285,6 +286,13 @@ impl CpuBlockAttnResModel {
                 }
             }
 
+            // Layer scalar applies once to the whole layer output.
+            if layer.layer_scalar != 1.0 {
+                for h in hidden.iter_mut() {
+                    *h *= layer.layer_scalar;
+                }
+            }
+
             if let Some(rd) = layer_routing {
                 routing_data.push(rd);
             }
@@ -292,10 +300,10 @@ impl CpuBlockAttnResModel {
                 pre_attn_normed,
                 post_attn_raw,
                 pre_ffn_normed,
+                ffn_out_raw,
                 expert_activations: layer_expert_act.unwrap_or_default(),
             });
 
-            // Store per-layer hidden state for MSE loss
             per_layer_hidden.push(hidden.clone());
 
             // Causal block tracking (same rule as the inference model).
@@ -327,7 +335,23 @@ impl CpuBlockAttnResModel {
         // 4. Final norm + LM head
         hidden = model_mapper::rms_norm(&hidden, &self.final_norm, hd, 1e-6);
         let final_hidden = hidden.clone();
-        let mut logits = model_mapper::matmul(&hidden, &self.lm_head, seq, hd, vs);
+        let mut logits = if self.lm_head.is_empty() {
+            let mut out = vec![0.0f32; seq * vs];
+            for t in 0..seq {
+                let x = &hidden[t * hd..(t + 1) * hd];
+                for v in 0..vs {
+                    let w = &self.embed_tokens[v * hd..(v + 1) * hd];
+                    let mut acc = 0.0f32;
+                    for c in 0..hd {
+                        acc += x[c] * w[c];
+                    }
+                    out[t * vs + v] = acc;
+                }
+            }
+            out
+        } else {
+            model_mapper::matmul(&hidden, &self.lm_head, seq, hd, vs)
+        };
         if let Some(cap) = self.final_logit_softcapping {
             for l in logits.iter_mut() {
                 *l = (*l / cap).tanh() * cap;
