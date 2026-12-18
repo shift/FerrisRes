@@ -1545,6 +1545,29 @@ impl GgufFile {
         Ok(tensors)
     }
 
+    /// Find latent projection tensors by kind ("q", "k", "v", "out").
+    ///
+    /// GGUF stores latent projections under names containing
+    /// `group_q_latent`, `group_k_latent`, `group_v_latent`, or plain
+    /// `q_latent`, etc. (e.g. `blk.N.attn.q_latent.weight`).
+    pub fn find_latent_tensor(&self, kind: &str) -> Option<&GgufTensorInfo> {
+        let needle = format!("{}_latent", kind);
+        self.tensor_infos
+            .values()
+            .find(|info| info.name.contains(&needle))
+    }
+
+    /// Find all latent projection tensors, keyed by kind.
+    pub fn latent_tensors(&self) -> std::collections::HashMap<String, &GgufTensorInfo> {
+        let mut map = std::collections::HashMap::new();
+        for kind in ["q", "k", "v", "out"] {
+            if let Some(t) = self.find_latent_tensor(kind) {
+                map.insert(kind.to_string(), t);
+            }
+        }
+        map
+    }
+
     /// Upload a tensor to GPU.
     pub fn upload_tensor(
         &self,
@@ -1815,6 +1838,8 @@ impl GgufFile {
             "llama" => crate::model::safetensors::ModelArchitecture::Llama,
             "mistral" => crate::model::safetensors::ModelArchitecture::Mistral,
             "gpt-neox" | "gpt_neox" => crate::model::safetensors::ModelArchitecture::GptNeoX,
+            "mla" => crate::model::safetensors::ModelArchitecture::Mla,
+            "ghlat" => crate::model::safetensors::ModelArchitecture::Ghlat,
             _ => crate::model::safetensors::ModelArchitecture::Standard,
         }
     }
@@ -2361,6 +2386,46 @@ mod tests {
             name_map.get("blk.2.attn_q.weight"),
             Some(&"layers.2.q_proj.weight".to_string())
         );
+    }
+
+    #[test]
+    fn test_find_latent_tensor() {
+        let mut tensor_infos = HashMap::new();
+        for kind in ["q", "k", "v", "out"] {
+            let name = format!("layers.0.attn.{}_latent.weight", kind);
+            tensor_infos.insert(
+                name.clone(),
+                GgufTensorInfo {
+                    name,
+                    n_dimensions: 2,
+                    dimensions: vec![8, 16],
+                    ggml_type: GgmlType::F32,
+                    offset: 0,
+                },
+            );
+        }
+
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("mla".into()),
+        );
+
+        let file = GgufFile {
+            version: 3,
+            tensor_count: 5,
+            metadata,
+            tensor_infos,
+            data_offset: 4096,
+            alignment: 32,
+            path: PathBuf::from("test_mla.gguf"),
+        };
+
+        assert!(file.find_latent_tensor("q").is_some());
+        assert!(file.find_latent_tensor("v").is_some());
+        assert!(file.find_latent_tensor("k").is_some());
+        assert!(file.find_latent_tensor("out").is_some());
+        assert_eq!(file.latent_tensors().len(), 4);
     }
 
     fn moe_gguf_fixture() -> GgufFile {

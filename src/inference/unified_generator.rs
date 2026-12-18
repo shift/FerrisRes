@@ -162,6 +162,10 @@ impl UnifiedTokenGenerator {
         let config = model.any_config();
         let num_heads = config.num_heads as u32;
         let head_dim = config.head_dim as u32;
+        let kv_head_dim: u32 = match config.latent_dim {
+            Some(latent_dim) if latent_dim > 0 => latent_dim as u32 / num_heads,
+            _ => head_dim,
+        };
         let num_layers = config.num_layers as u32;
 
         let kv_cache = ModelKVCache::new(
@@ -170,7 +174,7 @@ impl UnifiedTokenGenerator {
             num_layers,
             max_seq_len,
             num_heads,
-            head_dim,
+            kv_head_dim,
         )?;
 
         Ok(Self {

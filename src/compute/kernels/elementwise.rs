@@ -2,7 +2,7 @@ use crate::compute::GpuBuffer;
 use crate::error::Result;
 use std::sync::Arc;
 use wgpu::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Device,
+    BindGroupLayoutEntry, BindingType, BufferBindingType, Device,
     Queue, ShaderStages,
 };
 

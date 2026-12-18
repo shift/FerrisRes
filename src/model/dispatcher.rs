@@ -79,6 +79,8 @@ impl ArchitectureDetector {
             ModelArchitecture::Llama
             | ModelArchitecture::Mistral
             | ModelArchitecture::GptNeoX
+            | ModelArchitecture::Mla
+            | ModelArchitecture::Ghlat
             | ModelArchitecture::Standard => DetectedArchitecture::Standard,
             ModelArchitecture::Unknown => {
                 // Heuristic: check tensor name patterns
@@ -100,7 +102,7 @@ impl ArchitectureDetector {
         match arch {
             "block-attn-res" | "block_attn_res" => DetectedArchitecture::BlockAttnRes,
             "qwen4exp" => DetectedArchitecture::Qwen4Exp,
-            "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" => {
+            "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" | "mla" | "ghlat" => {
                 DetectedArchitecture::Standard
             }
             _ => {
@@ -163,6 +165,7 @@ pub struct AnyModelConfig {
     pub num_layers: usize,
     pub intermediate_dim: usize,
     pub head_dim: usize,
+    pub latent_dim: Option<usize>,
     pub vocab_size: usize,
 }
 
@@ -300,13 +303,17 @@ impl AnyModel {
         queue: Arc<Queue>,
         max_seq_len: u32,
     ) -> Result<ModelKVCache> {
+        let kv_head_dim = match self {
+            Self::Standard(m) => m.config().latent_dim.unwrap_or(0),
+            Self::BlockAttnRes(m) => m.config().hidden_dim / m.config().attention_heads,
+        } as u32;
         ModelKVCache::new(
             device,
             queue,
             self.num_layers() as u32,
             max_seq_len,
             self.num_heads() as u32,
-            self.hidden_dim() as u32,
+            kv_head_dim,
         )
     }
 
@@ -329,6 +336,7 @@ impl AnyModel {
                     num_layers: c.num_layers,
                     intermediate_dim: c.intermediate_dim,
                     head_dim: c.hidden_dim / c.attention_heads,
+                    latent_dim: None,
                     vocab_size: 0, // BlockAttnResConfig doesn't track vocab_size
                 }
             }
@@ -340,6 +348,7 @@ impl AnyModel {
                     num_layers: c.num_layers,
                     intermediate_dim: c.intermediate_dim,
                     head_dim: c.head_dim,
+                    latent_dim: c.latent_dim,
                     vocab_size: c.vocab_size,
                 }
             }
