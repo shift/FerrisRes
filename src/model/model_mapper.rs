@@ -11700,6 +11700,53 @@ mod tests {
         );
     }
 
+    /// LoRA forward identity on the frozen Q4_K_M base (LoRA-lifecycle P1):
+    /// a freshly-initialised adapter (B = 0) must leave the forward
+    /// bit-identical to the base, and a non-zero B must change it. This is the
+    /// step-0 identity precondition for training — if B = 0 does not reproduce
+    /// the base logits, training is refused. Env-gated like the sparse gates:
+    ///
+    /// `FERRISRES_MINICPM_GGUF=~/models/MiniCPM5-1B-Q4_K_M.gguf \
+    ///  cargo test --release --ignored lora_gw_forward_identity -- --nocapture`
+    #[test]
+    #[ignore]
+    fn lora_gw_forward_identity() {
+        use crate::training::lora::{LoraConfig, LoraManager};
+
+        let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
+            eprintln!("set FERRISRES_MINICPM_GGUF to run the LoRA forward identity gate");
+            return;
+        };
+        let mut model =
+            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+
+        // The P0 baseline prompt (verified identical to llama-tokenize on gw).
+        let tokens = vec![608, 4894, 304, 6918, 357];
+        let base = ModelTeacher::new(model.clone()).forward(&tokens);
+
+        // (a) B = 0: a freshly-initialised adapter is bit-identical to base.
+        let mut mgr = LoraManager::new(LoraConfig::targeting(8, vec!["q_proj"]));
+        mgr.add_adapter(0, "q_proj", 1536, 2048);
+        model.attach_lora_sidecar(LoraSidecar::from_bytes(&mgr.serialize_adapters()).unwrap());
+        let zero_b = ModelTeacher::new(model.clone()).forward(&tokens);
+        assert_eq!(
+            base, zero_b,
+            "LoRA B=0 must be bit-identical to the frozen base"
+        );
+
+        // (b) B != 0: the adapter must change the forward (wiring sanity).
+        let mut mgr = LoraManager::new(LoraConfig::targeting(8, vec!["q_proj"]));
+        mgr.add_adapter(0, "q_proj", 1536, 2048);
+        for (_, _, layer) in mgr.adapters_iter_mut() {
+            layer.lora_b_mut()[0] = 1.0;
+        }
+        model.attach_lora_sidecar(LoraSidecar::from_bytes(&mgr.serialize_adapters()).unwrap());
+        let nonzero = ModelTeacher::new(model.clone()).forward(&tokens);
+        assert_ne!(base, nonzero, "LoRA B!=0 must change the forward");
+
+        println!("LoRA forward identity gate passed on the frozen Q4_K_M base (B=0 bit-identical, B!=0 changes output)");
+    }
+
     /// Multi-entry timing sweep (P4, criterion #8): per-forward wall time of
     /// the output-space correction over the unchanged fused quant GEMV, at
     /// increasing nnz, on the frozen Q4_K_M base. Env-gated like the identity
