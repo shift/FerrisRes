@@ -11700,6 +11700,88 @@ mod tests {
         );
     }
 
+    /// Multi-entry timing sweep (P4, criterion #8): per-forward wall time of
+    /// the output-space correction over the unchanged fused quant GEMV, at
+    /// increasing nnz, on the frozen Q4_K_M base. Env-gated like the identity
+    /// gates:
+    ///
+    /// `FERRISRES_MINICPM_GGUF=~/models/MiniCPM5-1B-Q4_K_M.gguf \
+    ///  cargo test --release --ignored sparse_overlay_gw_timing_sweep -- --nocapture`
+    ///
+    /// Coordinates are derived from the *loaded* tensor shapes, so every entry
+    /// is in range and actually applied (out-of-range entries would be
+    /// silently skipped and would measure nothing). Each level is warmed up
+    /// once, then averaged over `REPS` forwards of the P0 prompt.
+    #[test]
+    #[ignore]
+    fn sparse_overlay_gw_timing_sweep() {
+        use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
+        use std::time::Instant;
+
+        const REPS: usize = 7;
+
+        let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
+            eprintln!("set FERRISRES_MINICPM_GGUF to run the gw timing sweep");
+            return;
+        };
+        let mut model =
+            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+
+        // Real shapes from the loaded base, so coordinates are always in range.
+        let qw = model.quant_weights.as_ref().expect("quant weights");
+        let rows = qw.layers[0].q_proj.rows;
+        let cols = qw.layers[0].q_proj.cols;
+        eprintln!("blk.0.q_proj shape = {rows}x{cols}");
+
+        let tokens = vec![608u32, 4894, 304, 6918, 357]; // P0 baseline prompt
+
+        // Geometric nnz sweep, each level capped by the tensor capacity.
+        let capacity = rows.saturating_mul(cols);
+        let levels: Vec<usize> = [1usize, 8, 64, 512, 4096]
+            .into_iter()
+            .map(|n| n.min(capacity))
+            .collect();
+
+        // Baseline: no overlay at all.
+        model.sparse_overlay = None;
+        let mut base_best = f64::MAX;
+        for _ in 0..REPS {
+            let t = Instant::now();
+            let _ = ModelTeacher::new(model.clone()).forward(&tokens);
+            base_best = base_best.min(t.elapsed().as_secs_f64());
+        }
+        eprintln!("base (no overlay): best-of-{REPS} forward = {:.3} ms", base_best * 1e3);
+
+        println!("nnz | best forward (ms) | delta vs base (ms) | delta (%)");
+        println!("----+--------------------+--------------------+----------");
+        for &nnz in &levels {
+            // Spread entries across the tensor with prime strides so they land
+            // on distinct (row, col) pairs, all in range.
+            let entries: Vec<SparseEntry> = (0..nnz)
+                .map(|i| SparseEntry {
+                    tensor: "blk.0.q_proj".into(),
+                    row: (i * 7919) % rows,
+                    col: (i * 104729) % cols,
+                    delta: 0.25,
+                    expected_old: None,
+                    expected_old_hash: None,
+                })
+                .collect();
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(SparseDeltaOverlay::new(entries)));
+
+            let mut best = f64::MAX;
+            for _ in 0..REPS {
+                let t = Instant::now();
+                let _ = ModelTeacher::new(model.clone()).forward(&tokens);
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            let delta_ms = (best - base_best) * 1e3;
+            let pct = if base_best > 0.0 { delta_ms / (base_best * 1e3) * 100.0 } else { 0.0 };
+            println!("{nnz:>3} | {:>18.3} | {:>18.3} | {:>7.2}%", best * 1e3, delta_ms, pct);
+        }
+        model.sparse_overlay = None;
+    }
+
     #[test]
     fn test_student_forward_synthetic() {
         let dir = std::env::temp_dir().join("ferrisres_student_test");

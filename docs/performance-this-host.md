@@ -69,6 +69,15 @@ Notes:
 - MiniCPM5-1B and MiniCPM5-2B are the only dense GGUF rows with both a
   correctness record and a recorded throughput row. No Qwen2.5-7B throughput
   number is recorded, so none is quoted.
+- **Sparse-delta overlay correction cost (measured, `gw`).** The runtime
+  output-space correction `y[row] += delta·x[col]` over the unchanged fused
+  quant GEMV adds **no measurable overhead up to nnz=4096**: best-of-7
+  forwards of the P0 prompt at nnz = 1/8/64/512/4096 all sit within the
+  host's ±2–3% run-to-run noise band (several deltas are negative, the
+  signature of the 35 W clock swing, not signal). Base forward ≈ 455–458 ms.
+  Expected: the correction is O(nnz) over an O(rows×cols)=O(3.1M) GEMV per
+  layer. See `docs/research/diffset-p4-results.md`. This is a correction,
+  not an optimisation — no decode tok/s gain is claimed.
 
 ## Vulkan vs CPU (measured, local dev host — noisy)
 
