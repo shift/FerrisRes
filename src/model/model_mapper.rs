@@ -1661,6 +1661,7 @@ impl ModelConfig {
         let layers_per_block = self.num_layers;
 
         BlockAttnResConfig {
+            vocab_size: self.vocab_size,
             hidden_dim: self.hidden_dim,
             num_blocks,
             block_size,
@@ -1672,6 +1673,7 @@ impl ModelConfig {
             top_k: self.top_k,
             use_moe: self.num_experts > 1,
             value_residual: false,
+            ..BlockAttnResConfig::new(self.hidden_dim)
         }
     }
 
@@ -1970,6 +1972,56 @@ pub fn kl_divergence_loss(
     } else {
         0.0
     }
+}
+
+/// KL divergence between temperature-scaled teacher and student logits,
+/// together with its gradient w.r.t. `student_logits` (mean over positions).
+///
+/// `d_student_logits[t, v] = (softmax(student/T)[t, v] - softmax(teacher/T)[t, v]) / (T * seq)`.
+pub fn kl_divergence_loss_and_grad(
+    teacher_logits: &[f32],
+    student_logits: &[f32],
+    temperature: f32,
+    vocab_size: usize,
+    seq_len: usize,
+) -> (f32, Vec<f32>) {
+    let scale = 1.0 / temperature;
+    let inv_seq = 1.0 / seq_len.max(1) as f32;
+    let mut total_loss = 0.0f32;
+    let mut d_logits = vec![0.0f32; seq_len * vocab_size];
+    let mut t_probs = vec![0.0f32; vocab_size];
+    let mut s_probs = vec![0.0f32; vocab_size];
+
+    for t in 0..seq_len {
+        let offset = t * vocab_size;
+        let mut t_max = f32::NEG_INFINITY;
+        let mut s_max = f32::NEG_INFINITY;
+        for v in 0..vocab_size {
+            let tv = teacher_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            let sv = student_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            t_max = t_max.max(tv);
+            s_max = s_max.max(sv);
+        }
+        let mut t_sum = 0.0f32;
+        let mut s_sum = 0.0f32;
+        for v in 0..vocab_size {
+            let tv = teacher_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            let sv = student_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            t_probs[v] = (tv - t_max).exp();
+            s_probs[v] = (sv - s_max).exp();
+            t_sum += t_probs[v];
+            s_sum += s_probs[v];
+        }
+        for v in 0..vocab_size {
+            t_probs[v] /= t_sum;
+            s_probs[v] /= s_sum;
+            if t_probs[v] > 1e-10 {
+                total_loss += t_probs[v] * (t_probs[v].ln() - s_probs[v].max(1e-10).ln());
+            }
+            d_logits[offset + v] = (s_probs[v] - t_probs[v]) * scale * inv_seq;
+        }
+    }
+    (total_loss * inv_seq, d_logits)
 }
 
 /// Compute distillation gradients for Block Summary weights.

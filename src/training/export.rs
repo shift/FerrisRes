@@ -757,6 +757,17 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         tie_embeddings: cfg.tie_embeddings,
         mtp_present: checkpoint.mtp_loss_weight.is_some(),
         mtp_loss_weight: checkpoint.mtp_loss_weight,
+        use_packed_moe_experts: false,
+        moe_skip_expert: false,
+        moe_skip_bias: 0.0,
+        use_eda_router: false,
+        eda_router_hidden: 0,
+        eda_router_state_dim: 0,
+        router_states_scale: 1.0,
+        tokenizer: None,
+        tokenizer_version: None,
+        tokenizer_sha256: None,
+        special_tokens: Default::default(),
         layer_configs,
     })
 }

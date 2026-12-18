@@ -65,7 +65,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `--prompt`, `--max-tokens`, `--temperature`, `--template` | release | |
 | `--stop-sequences` | release | comma-separated or repeated; defaults to `<done>` (`infer` and `serve`) |
 | `--yarn-scale`, `--armor`, `--cognitive` | release | |
-| `--persist-kv`, `--kv-path` | release | prefix cache |
+| `--persist-kv`, `--kv-path` | release | Hull-KV persistence (skeleton path) |
+| `--prefix-cache <dir>`, `--cache-budget-bytes <n>` | `feat/prefix-cache-wiring` | opt-in prefix KV cache (default off; budget default 64 MiB); native-checkpoint and student paths, keyed by model/config + tokenizer + principal |
 
 ## Planned, not present
 
@@ -77,7 +78,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `ferrisres corpus build/verify/stats/sample` | `corpus-builder.md` |
 | `ferrisres eval --suite …` | `eval-runner.md` |
 | `ferrisres eval-results --dataset-id … --task-id … --value …` | `eval-results.md` |
-| `ferrisres tokenizer train/inspect/fertility` | `tokenizer.md` |
+| `ferrisres evaluate --checkpoint … --tokenizer … --data …` | eval foundation | held-out native loss/perplexity; validates tokenizer, reports ablation flags |
+| `ferrisres tokenizer train/inspect/fertility/validate` | tokenizer | deterministic BPE trainer + fail-closed validation |
 | `ferrisres identity` | `model-identity.md` |
 | `ferrisres embed --head …` | `embedding-head.md` |
 

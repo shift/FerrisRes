@@ -90,6 +90,34 @@ impl CpuLayerKVCache {
     pub fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }
+
+    /// Rebuild a cache slot from an exported snapshot buffer.
+    fn from_parts(
+        max_seq_len: usize,
+        kv_dim: usize,
+        len: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Option<Self> {
+        if len > max_seq_len || kv_dim == 0 {
+            return None;
+        }
+        let n = len.checked_mul(kv_dim)?;
+        if k.len() < n || v.len() < n {
+            return None;
+        }
+        let mut key_cache = vec![0.0f32; max_seq_len * kv_dim];
+        let mut value_cache = vec![0.0f32; max_seq_len * kv_dim];
+        key_cache[..n].copy_from_slice(&k[..n]);
+        value_cache[..n].copy_from_slice(&v[..n]);
+        Some(Self {
+            key_cache,
+            value_cache,
+            current_len: len,
+            max_seq_len,
+            kv_dim,
+        })
+    }
 }
 
 /// CPU model KV cache: one CpuLayerKVCache per layer.
@@ -535,6 +563,215 @@ impl CpuTokenGenerator {
         }
         let visits = validate_visits(config.visits)?;
         self.decode_impl(token_id, visits)
+    }
+
+    /// Check that a restored prefix snapshot matches this generator's model
+    /// and loop depth before any token is decoded from it.
+    fn can_restore_prefix(
+        &self,
+        cache: &crate::inference::student_kv_cache::ModelKVCache,
+        visits: usize,
+        prompt_tokens: &[u32],
+        covered_len: usize,
+    ) -> bool {
+        let expected_layers = self.model.num_layers * visits;
+        if cache.hidden_dim != self.model.hidden_dim
+            || cache.num_layers != self.model.num_layers
+            || cache.ple_dim != self.model.hidden_size_per_layer_input
+            || cache.layers_per_block != self.model.block_config.layers_per_block.max(1)
+            || cache.layers.len() != expected_layers
+            || cache.block_token_count != covered_len
+            || cache.cached_token_ids.len() != covered_len
+            || cache.cached_token_ids.as_slice() != &prompt_tokens[..covered_len]
+            || cache.layers.iter().any(|l| l.len != covered_len)
+        {
+            return false;
+        }
+        if !self.model.block_config.boundary_layers.is_empty()
+            && cache.block_reps.len() != visits
+        {
+            return false;
+        }
+        cache.layers.iter().enumerate().all(|(slot, layer)| {
+            let Some(model_layer) = self.model.layers.get(slot % self.model.layers.len()) else {
+                return false;
+            };
+            let kv_dim = model_layer.num_kv_heads * model_layer.head_dim;
+            layer.hidden_dim == self.model.hidden_dim
+                && layer.kv_dim == kv_dim
+                && layer.k.len() >= layer.len * kv_dim
+                && layer.v.len() >= layer.len * kv_dim
+        })
+    }
+
+    /// Restore the generator's loop state from a prefix snapshot.
+    fn restore_prefix_cache(
+        &mut self,
+        cache: &crate::inference::student_kv_cache::ModelKVCache,
+        visits: usize,
+    ) -> Result<()> {
+        let max_seq = self.kv_cache.max_seq_len;
+        let mut layers = Vec::with_capacity(cache.layers.len());
+        for layer in &cache.layers {
+            let restored =
+                CpuLayerKVCache::from_parts(max_seq, layer.kv_dim, layer.len, &layer.k, &layer.v)
+                    .ok_or_else(|| {
+                        FerrisResError::Shape(format!(
+                            "prefix_cache_snapshot_invalid: layer {} covers {} tokens with kv_dim {} (max {})",
+                            layers.len(),
+                            layer.len,
+                            layer.kv_dim,
+                            max_seq
+                        ))
+                    })?;
+            layers.push(restored);
+        }
+        self.kv_cache.layers = layers;
+        self.kv_cache.ensure_layers(self.model.num_layers * visits);
+        self.block_reps = cache.block_reps.clone();
+        self.partial_count = cache.block_token_count;
+        self.visits = visits.max(1);
+
+        // Rebuild the shared-KV source map from the restored source slots.
+        self.shared_kv.clear();
+        let first_shared = self
+            .model
+            .num_layers
+            .saturating_sub(self.model.num_kv_shared_layers);
+        if first_shared > 0 {
+            for visit in 0..visits {
+                for layer_idx in 0..self.model.num_layers {
+                    let is_shared = layer_idx >= first_shared
+                        && self.model.layers[layer_idx].kv_shared;
+                    if is_shared {
+                        continue;
+                    }
+                    let idx = visit * self.model.num_layers + layer_idx;
+                    let layer = &self.kv_cache.layers[idx];
+                    self.shared_kv
+                        .insert(idx, (layer.keys().to_vec(), layer.values().to_vec()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Export the current prefill state in the prefix-cache snapshot type.
+    fn export_prefix_cache(
+        &self,
+        prompt_tokens: &[u32],
+    ) -> crate::inference::student_kv_cache::ModelKVCache {
+        use crate::inference::student_kv_cache::{LayerKVCache, ModelKVCache};
+        let layers = self
+            .kv_cache
+            .layers
+            .iter()
+            .map(|layer| LayerKVCache {
+                k: layer.keys().to_vec(),
+                v: layer.values().to_vec(),
+                len: layer.len(),
+                hidden_dim: self.model.hidden_dim,
+                kv_dim: layer.kv_dim(),
+            })
+            .collect();
+        let ple_prefix = self.ple_prefix_for(prompt_tokens);
+        ModelKVCache {
+            layers,
+            block_reps: self.block_reps.clone(),
+            block_token_count: self.partial_count,
+            shared_kv_sources: HashMap::new(),
+            ple_prefix,
+            cached_token_ids: prompt_tokens.to_vec(),
+            hidden_dim: self.model.hidden_dim,
+            num_layers: self.model.num_layers,
+            ple_dim: self.model.hidden_size_per_layer_input,
+            layers_per_block: self.model.block_config.layers_per_block.max(1),
+        }
+    }
+
+    fn ple_prefix_for(&self, token_ids: &[u32]) -> Option<Vec<f32>> {
+        let ple_dim = self.model.hidden_size_per_layer_input;
+        if ple_dim == 0 || token_ids.is_empty() {
+            return None;
+        }
+        let hidden = self.embed_tokens(token_ids);
+        self.model
+            .precompute_ple(&hidden, token_ids, token_ids.len(), self.model.hidden_dim, ple_dim)
+    }
+
+    /// Generate with an opt-in prefix KV session.
+    ///
+    /// On a hit the longest cached prefix is restored and only the suffix is
+    /// decoded; on a miss (or an incompatible snapshot) the full prompt goes
+    /// through the batch prefill. In both cases the full prompt is inserted as
+    /// the next cached prefix. Returns `(generated_tokens, covered_len,
+    /// prefilled_tokens)`.
+    pub fn generate_with_prefix_session(
+        &mut self,
+        prompt_tokens: &[u32],
+        config: &CpuGenerateConfig,
+        session: &mut crate::inference::prefix_cache_wiring::PrefixSession,
+    ) -> Result<(Vec<u32>, usize, usize)> {
+        if prompt_tokens.is_empty() {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let visits = validate_visits(config.visits)?;
+        if visits != self.model.visits.max(1) {
+            tracing::warn!(
+                event = "cpu_generator_visits_mismatch",
+                checkpoint_visits = self.model.visits,
+                config_visits = visits,
+                "decode visits differ from the checkpoint's trained visits"
+            );
+        }
+
+        self.reset_state(visits);
+        let mut logit_processor = LogitProcessor::new(config.to_logit_config());
+        logit_processor.record_prompt(prompt_tokens);
+
+        let hit = session.lookup(prompt_tokens).filter(|hit| {
+            self.can_restore_prefix(&hit.cache, visits, prompt_tokens, hit.covered_len)
+        });
+        let (mut sample_logits, covered_len, prefilled_tokens) = if let Some(hit) = hit {
+            self.restore_prefix_cache(&hit.cache, visits)?;
+            let suffix = &prompt_tokens[hit.covered_len..];
+            let mut logits = Vec::new();
+            for &token in suffix {
+                logits = self.decode_impl(token, visits)?;
+            }
+            (logits, hit.covered_len, suffix.len())
+        } else {
+            let all = self.prefill_impl(prompt_tokens, visits)?;
+            let vs = self.model.vocab_size;
+            let last = all[all.len() - vs..].to_vec();
+            (last, 0, prompt_tokens.len())
+        };
+
+        let exported = self.export_prefix_cache(prompt_tokens);
+        // A cache insert failure (wrong shape, zero budget) must not fail the
+        // request; it simply means the next call is a fresh prefill.
+        if let Err(err) = session.insert(prompt_tokens, &exported) {
+            tracing::warn!(event = "prefix_cache_insert_rejected", error = %err);
+        }
+
+        let mut next_token = logit_processor.process_and_sample(&mut sample_logits) as u32;
+        logit_processor.record_token(next_token);
+
+        let mut output_tokens = vec![next_token];
+        if config.eos_token == Some(next_token) || output_tokens.len() >= config.max_tokens {
+            return Ok((output_tokens, covered_len, prefilled_tokens));
+        }
+
+        for _step in 0..config.max_tokens.saturating_sub(1) {
+            let token = self.decode_token(next_token, &mut logit_processor)?;
+            logit_processor.record_token(token);
+            output_tokens.push(token);
+            if config.eos_token == Some(token) {
+                break;
+            }
+            next_token = token;
+        }
+        Ok((output_tokens, covered_len, prefilled_tokens))
     }
 
     /// Prefill: process all prompt tokens in batch, fill KV cache.
