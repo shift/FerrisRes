@@ -5,7 +5,7 @@ use ferrisres::model::cpu_block_attn_res::{
 };
 use ferrisres::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use ferrisres::model::cpu_moe::{CpuMoELayer, TernaryExpert};
-use ferrisres::model::gemma_mapper;
+use ferrisres::model::model_mapper;
 use ferrisres::training::block_backward::{
     apply_model_gradients, BackwardExtras, DistillGradError, ModelGradients,
 };
@@ -82,6 +82,7 @@ fn model_with_layers(
         vocab_size: VOCAB,
         num_layers: n,
         visits: 1,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         final_logit_softcapping: None,
@@ -98,6 +99,7 @@ fn model_with_layers(
             attn_res_norm: vec![1.0; H],
         },
         lora_manager: None,
+        mtp: None,
     }
 }
 
@@ -485,12 +487,12 @@ fn tiny_distill_step_reduces_loss_on_fixed_batch() {
     };
     let loss = |m: &CpuBlockAttnResModel| -> f32 {
         let out = m.forward_train(&TOKENS);
-        gemma_mapper::kl_divergence_loss(&teacher_logits, &out.logits, 1.0, VOCAB, TOKENS.len())
+        model_mapper::kl_divergence_loss(&teacher_logits, &out.logits, 1.0, VOCAB, TOKENS.len())
     };
 
     let before = loss(&model);
     let fwd = model.forward_train(&TOKENS);
-    let (_kl, d_logits) = gemma_mapper::kl_divergence_loss_and_grad(
+    let (_kl, d_logits) = model_mapper::kl_divergence_loss_and_grad(
         &teacher_logits,
         &fwd.logits,
         1.0,
