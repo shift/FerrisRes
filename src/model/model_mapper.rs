@@ -1672,6 +1672,7 @@ impl ModelConfig {
             top_k: self.top_k,
             use_moe: self.num_experts > 1,
             value_residual: false,
+            ..BlockAttnResConfig::new(self.hidden_dim)
         }
     }
 

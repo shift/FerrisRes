@@ -37,13 +37,14 @@ pub fn upload_layer(
 
     // FFN projections
     match (&cpu_layer.moe, gpu_layer.moe_accessor()) {
-        (Some(_cpu_moe), Some(_gpu_moe)) => {
-            // MoE weight upload — expert weights, router, gate
-            // TODO: upload MoE experts when MoELinear has weight setters
-            tracing::warn!(
-                "MoE weight upload not yet implemented for layer {}",
-                cpu_layer.layer_number
-            );
+        (Some(cpu_moe), Some(gpu_moe)) => {
+            if let Err(e) = upload_moe_layer(gpu_moe, cpu_moe) {
+                tracing::error!(
+                    layer = cpu_layer.layer_number,
+                    error = %e,
+                    "MoE weight upload failed"
+                );
+            }
         }
         (None, None) => {
             // Dense FFN: gate, up, down
@@ -92,6 +93,92 @@ pub fn upload_layer(
         cpu_layer.num_heads,
         cpu_layer.head_dim,
     );
+}
+
+fn upload_moe_layer(
+    gpu_moe: &std::cell::RefCell<crate::model::moe_linear::MoELinear>,
+    cpu_moe: &crate::model::cpu_moe::CpuMoELayer,
+) -> crate::error::Result<()> {
+    let mut moe = gpu_moe.borrow_mut();
+    moe.upload_gate_weights(&cpu_moe.gate_weights)?;
+
+    let up_fp32: Vec<Vec<f32>> = cpu_moe.expert_up.iter().map(|e| e.to_fp32()).collect();
+    let down_fp32: Vec<Vec<f32>> = cpu_moe.expert_down.iter().map(|e| e.to_fp32()).collect();
+
+    match moe.format() {
+        crate::model::moe_linear::MoeExpertFormat::F32 => {
+            moe.upload_f32_experts(&up_fp32, &down_fp32)?;
+        }
+        crate::model::moe_linear::MoeExpertFormat::Packed2Bit => {
+            if let Some(packed) = &cpu_moe.packed_experts {
+                moe.upload_packed(packed)?;
+            } else {
+                moe.upload_packed_experts(&up_fp32, &down_fp32)?;
+            }
+        }
+    }
+
+    if let Some(cpu_router) = &cpu_moe.eda_router {
+        let router = cpu_router.lock().unwrap().clone();
+        if moe.eda_router().is_some() {
+            moe.set_eda_router(router)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fallible variant of [`upload_layer`] for callers that must surface a
+/// checkpoint/upload mismatch.
+pub fn try_upload_layer(
+    gpu_layer: &BlockAttnResLayer,
+    cpu_layer: &CpuBlockAttnResLayer,
+    queue: &Queue,
+) -> crate::error::Result<()> {
+    upload_linear(&gpu_layer.q_proj_accessor(), &cpu_layer.q_proj, queue);
+    upload_linear(&gpu_layer.k_proj_accessor(), &cpu_layer.k_proj, queue);
+    upload_linear(&gpu_layer.v_proj_accessor(), &cpu_layer.v_proj, queue);
+    upload_linear(&gpu_layer.out_proj_accessor(), &cpu_layer.out_proj, queue);
+
+    match (&cpu_layer.moe, gpu_layer.moe_accessor()) {
+        (Some(cpu_moe), Some(gpu_moe)) => upload_moe_layer(gpu_moe, cpu_moe)?,
+        (None, None) => {
+            if let (Some(ref cpu_gate), Some(ref gpu_gate)) =
+                (&cpu_layer.ffn_gate, gpu_layer.ffn_gate_accessor())
+            {
+                upload_linear(gpu_gate, cpu_gate, queue);
+            }
+            if let (Some(ref cpu_up), Some(ref gpu_up)) =
+                (&cpu_layer.ffn_up, gpu_layer.ffn_up_accessor())
+            {
+                upload_linear(gpu_up, cpu_up, queue);
+            }
+            if let (Some(ref cpu_down), Some(ref gpu_down)) =
+                (&cpu_layer.ffn_down, gpu_layer.ffn_down_accessor())
+            {
+                upload_linear(gpu_down, cpu_down, queue);
+            }
+        }
+        _ => {
+            return Err(crate::error::FerrisResError::ArchitectureMismatch(format!(
+                "layer {}: CPU/GPU FFN type mismatch (MoE vs dense)",
+                cpu_layer.layer_number
+            )));
+        }
+    }
+
+    if let (Some(ref cpu_gate), Some(ref gpu_gate)) = (
+        &cpu_layer.ple_input_gate,
+        gpu_layer.ple_input_gate_accessor(),
+    ) {
+        upload_linear(gpu_gate, cpu_gate, queue);
+    }
+    if let (Some(ref cpu_proj), Some(ref gpu_proj)) = (
+        &cpu_layer.ple_projection,
+        gpu_layer.ple_projection_accessor(),
+    ) {
+        upload_linear(gpu_proj, cpu_proj, queue);
+    }
+    Ok(())
 }
 
 /// Upload model-level weights (embeddings, LM head, final norm) to GPU buffers.

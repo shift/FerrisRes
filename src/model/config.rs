@@ -104,6 +104,31 @@ pub struct BlockAttnResConfig {
     /// Enable value residual learning: fuse `V @ W_resid` into the attention
     /// tail instead of a separate pass.
     pub value_residual: bool,
+    /// Opt-in: store MoE experts as packed 2-bit ternary. Default false (f32).
+    #[serde(default)]
+    pub use_packed_moe_experts: bool,
+    /// Opt-in: append a zero-output skip route so top-1 can choose "no expert".
+    #[serde(default)]
+    pub moe_skip_expert: bool,
+    /// Constant bias on the skip route logit (before any learned bias).
+    #[serde(default)]
+    pub moe_skip_bias: f32,
+    /// Opt-in: use the three-layer EDA router MLP. Default false.
+    #[serde(default)]
+    pub use_eda_router: bool,
+    /// EDA router hidden width. Ignored when `use_eda_router` is false.
+    #[serde(default)]
+    pub eda_router_hidden: usize,
+    /// EDA router carried-state width. Ignored when `use_eda_router` is false.
+    #[serde(default)]
+    pub eda_router_state_dim: usize,
+    /// Scale applied to the carried router state between layers.
+    #[serde(default = "default_router_states_scale")]
+    pub router_states_scale: f32,
+}
+
+fn default_router_states_scale() -> f32 {
+    1.0
 }
 
 impl BlockAttnResConfig {
@@ -122,6 +147,13 @@ impl BlockAttnResConfig {
             top_k: 2,
             use_moe: false,
             value_residual: false,
+            use_packed_moe_experts: false,
+            moe_skip_expert: false,
+            moe_skip_bias: 0.0,
+            use_eda_router: false,
+            eda_router_hidden: 0,
+            eda_router_state_dim: 0,
+            router_states_scale: 1.0,
         }
     }
 
