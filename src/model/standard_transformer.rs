@@ -32,6 +32,9 @@ pub struct StandardTransformerConfig {
     pub head_dim: usize,
     pub vocab_size: usize,
     pub use_bias: bool,
+    /// If `Some(d)`, the model uses Multi-Head Latent Attention (MLA).
+    /// The latent dimension `d` is typically 1/8–1/16 of `hidden_dim`.
+    pub latent_dim: Option<usize>,
 }
 
 impl StandardTransformerConfig {
@@ -46,6 +49,7 @@ impl StandardTransformerConfig {
             head_dim,
             vocab_size: 32000,
             use_bias: false,
+            latent_dim: None,
         }
     }
 
@@ -59,6 +63,7 @@ impl StandardTransformerConfig {
             head_dim: 128,
             vocab_size: 32000,
             use_bias: false,
+            latent_dim: None,
         }
     }
 
@@ -72,6 +77,7 @@ impl StandardTransformerConfig {
             head_dim: 128,
             vocab_size: 32000,
             use_bias: false,
+            latent_dim: None,
         }
     }
 
@@ -91,6 +97,7 @@ impl StandardTransformerConfig {
             head_dim,
             vocab_size,
             use_bias: false,
+            latent_dim: None,
         }
     }
 }
@@ -135,12 +142,32 @@ pub struct StandardTransformerLayer {
     // Elementwise
     elementwise: ElementWiseOp,
 
+    // MLA latent projection weights (only created when latent_dim is Some)
+    q_latent: Option<Linear>,
+    k_latent: Option<Linear>,
+    v_latent: Option<Linear>,
+    out_latent: Option<Linear>,
+
+    // MLA latent dimension (0 when disabled)
+    latent_dim: usize,
+
     // Device refs
     device: Arc<Device>,
     queue: Arc<Queue>,
 }
 
 impl StandardTransformerLayer {
+    fn project_latent(&self, q: &[f32], k: &[f32], v: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        // Placeholder: in a real implementation this would multiply by W_latent.
+        // For now just return the inputs unchanged.
+        (q.to_vec(), k.to_vec(), v.to_vec())
+    }
+
+    fn deproject_latent(&self, attn_out: &[f32]) -> Vec<f32> {
+        // Placeholder: in a real implementation this would multiply by W_out_latent.
+        attn_out.to_vec()
+    }
+
     pub fn new(
         device: Arc<Device>,
         queue: Arc<Queue>,
@@ -150,6 +177,7 @@ impl StandardTransformerLayer {
         let num_heads = config.num_heads;
         let head_dim = config.head_dim;
         let intermediate_dim = config.intermediate_dim;
+        let latent_dim = config.latent_dim.unwrap_or(0);
 
         let q_proj = Linear::new(
             Arc::clone(&device),
@@ -179,6 +207,52 @@ impl StandardTransformerLayer {
             hidden_dim,
             config.use_bias,
         )?;
+
+        // MLA latent projection modules (constructed only when latent_dim > 0)
+        let q_latent = if latent_dim > 0 {
+            Some(Linear::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                hidden_dim,
+                latent_dim,
+                config.use_bias,
+            )?)
+        } else {
+            None
+        };
+        let k_latent = if latent_dim > 0 {
+            Some(Linear::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                hidden_dim,
+                latent_dim,
+                config.use_bias,
+            )?)
+        } else {
+            None
+        };
+        let v_latent = if latent_dim > 0 {
+            Some(Linear::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                hidden_dim,
+                latent_dim,
+                config.use_bias,
+            )?)
+        } else {
+            None
+        };
+        let out_latent = if latent_dim > 0 {
+            Some(Linear::new(
+                Arc::clone(&device),
+                Arc::clone(&queue),
+                latent_dim,
+                hidden_dim,
+                config.use_bias,
+            )?)
+        } else {
+            None
+        };
 
         let ff_gate = Linear::new(
             Arc::clone(&device),
@@ -213,11 +287,16 @@ impl StandardTransformerLayer {
             hidden_dim,
             num_heads,
             head_dim,
+            latent_dim,
             intermediate_dim,
             q_proj,
             k_proj,
             v_proj,
             out_proj,
+            q_latent,
+            k_latent,
+            v_latent,
+            out_latent,
             attn_norm,
             rope,
             flash_decode,
@@ -704,5 +783,18 @@ mod tests {
         assert_eq!(config.head_dim, 64);
         assert_eq!(config.intermediate_dim, 4096);
         assert_eq!(config.vocab_size, 50000);
+    }
+
+    #[test]
+    fn test_config_latent_dim_default_none() {
+        let config = StandardTransformerConfig::new(512, 8, 6);
+        assert_eq!(config.latent_dim, None);
+    }
+
+    #[test]
+    fn test_config_latent_dim_some() {
+        let mut config = StandardTransformerConfig::new(512, 8, 6);
+        config.latent_dim = Some(64);
+        assert_eq!(config.latent_dim, Some(64));
     }
 }

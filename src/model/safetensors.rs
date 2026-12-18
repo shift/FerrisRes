@@ -394,6 +394,29 @@ impl LoadedWeights {
         self.tensors.values().map(|t| t.data.len()).sum()
     }
 
+    /// Find a latent projection tensor by kind ("q", "k", "v", or "out").
+    ///
+    /// MLA models store latent projections under names containing
+    /// `q_latent`, `k_latent`, `v_latent`, or `out_latent` (e.g.
+    /// `layers.0.attn.q_latent.weight`).
+    pub fn find_latent_tensor(&self, kind: &str) -> Option<&LoadedTensor> {
+        let needle = format!("{}_latent", kind);
+        self.tensors
+            .values()
+            .find(|t| t.name.contains(&needle))
+    }
+
+    /// Find all latent projection tensors, keyed by kind ("q", "k", "v", "out").
+    pub fn latent_tensors(&self) -> std::collections::HashMap<String, &LoadedTensor> {
+        let mut map = std::collections::HashMap::new();
+        for kind in ["q", "k", "v", "out"] {
+            if let Some(t) = self.find_latent_tensor(kind) {
+                map.insert(kind.to_string(), t);
+            }
+        }
+        map
+    }
+
     /// Detect the model architecture from tensor names.
     pub fn detect_architecture(&self) -> ModelArchitecture {
         let names = self.tensor_names();
@@ -404,6 +427,24 @@ impl LoadedWeights {
             .any(|n| n.contains("q_proj") && n.contains("block_attn"))
         {
             return ModelArchitecture::BlockAttnRes;
+        }
+
+        // Check for Multi-Head Latent Attention (MLA) — latent projections
+        // are stored under names like "layers.0.attn.q_latent.weight".
+        if names.iter().any(|n| n.contains("q_latent"))
+            || names.iter().any(|n| n.contains("k_latent"))
+            || names.iter().any(|n| n.contains("v_latent"))
+        {
+            return ModelArchitecture::Mla;
+        }
+
+        // Check for Grouped-Head Latent Attention (GHLAT) — each head group has
+        // its own latent bottleneck; tensor names contain "group_q_latent", etc.
+        if names.iter().any(|n| n.contains("group_q_latent"))
+            || names.iter().any(|n| n.contains("group_k_latent"))
+            || names.iter().any(|n| n.contains("group_v_latent"))
+        {
+            return ModelArchitecture::Ghlat;
         }
 
         // Check for standard transformer names (LLaMA, Mistral, etc.)
@@ -502,6 +543,8 @@ pub enum ModelArchitecture {
     Llama,
     Mistral,
     GptNeoX,
+    Mla,
+    Ghlat,
     Standard,
     Unknown,
 }
@@ -513,6 +556,8 @@ impl std::fmt::Display for ModelArchitecture {
             Self::Llama => write!(f, "LLaMA"),
             Self::Mistral => write!(f, "Mistral"),
             Self::GptNeoX => write!(f, "GPT-NeoX"),
+            Self::Mla => write!(f, "MLA"),
+            Self::Ghlat => write!(f, "GHLAT"),
             Self::Standard => write!(f, "Standard"),
             Self::Unknown => write!(f, "Unknown"),
         }
@@ -527,6 +572,19 @@ pub fn detect_architecture_from_names(names: &[&str]) -> ModelArchitecture {
         .any(|n| n.contains("q_proj") && n.contains("block_attn"))
     {
         return ModelArchitecture::BlockAttnRes;
+    }
+
+    // --- New: Multi-Head Latent Attention (MLA) — latent projections ---
+    //   q/k/v stored under "latent_*" tensors.
+    if names.iter().any(|n| n.contains("q_latent")) || names.iter().any(|n| n.contains("k_latent")) || names.iter().any(|n| n.contains("v_latent"))
+    {
+        return ModelArchitecture::Mla;
+    }
+
+    // --- New: Grouped-Head Latent Attention (GHLAT) — each head group has its own latent bottleneck ---
+    if names.iter().any(|n| n.contains("group_q_latent")) || names.iter().any(|n| n.contains("group_k_latent")) || names.iter().any(|n| n.contains("group_v_latent"))
+    {
+        return ModelArchitecture::Ghlat;
     }
 
     let has_attn_q = names
@@ -845,6 +903,97 @@ mod tests {
         assert_eq!(ModelArchitecture::Llama.to_string(), "LLaMA");
         assert_eq!(ModelArchitecture::BlockAttnRes.to_string(), "BlockAttnRes");
         assert_eq!(ModelArchitecture::Unknown.to_string(), "Unknown");
+        assert_eq!(ModelArchitecture::Mla.to_string(), "MLA");
+        assert_eq!(ModelArchitecture::Ghlat.to_string(), "GHLAT");
+    }
+
+    #[test]
+    fn test_detect_architecture_from_names_mla() {
+        let names = vec![
+            "model.embed_tokens.weight".to_string(),
+            "model.layers.0.attn.q_latent.weight".to_string(),
+            "model.layers.0.attn.k_latent.weight".to_string(),
+            "model.layers.0.attn.v_latent.weight".to_string(),
+        ];
+        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        assert_eq!(detect_architecture_from_names(&names), ModelArchitecture::Mla);
+    }
+
+    #[test]
+    fn test_detect_architecture_from_names_ghlat() {
+        let names = vec![
+            "model.layers.0.attn.group_q_latent.weight".to_string(),
+            "model.layers.0.attn.group_k_latent.weight".to_string(),
+            "model.layers.0.attn.group_v_latent.weight".to_string(),
+        ];
+        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        assert_eq!(detect_architecture_from_names(&names), ModelArchitecture::Ghlat);
+    }
+
+    #[test]
+    fn test_detect_architecture_from_names_standard() {
+        let names = vec![
+            "model.embed_tokens.weight".to_string(),
+            "model.layers.0.attn.q_proj.weight".to_string(),
+            "model.layers.0.attn.k_proj.weight".to_string(),
+            "model.layers.0.attn.v_proj.weight".to_string(),
+        ];
+        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        // Standard path with model.layers. prefix and no gate_proj -> Mistral
+        assert_eq!(detect_architecture_from_names(&names), ModelArchitecture::Mistral);
+    }
+
+    #[test]
+    fn test_find_latent_tensor() {
+        let mut tensors = HashMap::new();
+        let q = LoadedTensor {
+            name: "layers.0.attn.q_latent.weight".to_string(),
+            shape: vec![8, 16],
+            dtype: "F32".to_string(),
+            data: vec![0.0; 128],
+        };
+        let v = LoadedTensor {
+            name: "layers.0.attn.v_latent.weight".to_string(),
+            shape: vec![8, 16],
+            dtype: "F32".to_string(),
+            data: vec![0.0; 128],
+        };
+        tensors.insert(q.name.clone(), q);
+        tensors.insert(v.name.clone(), v);
+
+        let weights = LoadedWeights {
+            tensors,
+            source_files: vec![],
+        };
+
+        assert!(weights.find_latent_tensor("q").is_some());
+        assert!(weights.find_latent_tensor("v").is_some());
+        assert!(weights.find_latent_tensor("k").is_none());
+        assert_eq!(weights.find_latent_tensor("q").unwrap().name, "layers.0.attn.q_latent.weight");
+    }
+
+    #[test]
+    fn test_latent_tensors_map() {
+        let mut tensors = HashMap::new();
+        for kind in ["q", "k", "v"] {
+            let name = format!("layers.0.attn.{}_latent.weight", kind);
+            let t = LoadedTensor {
+                name: name.clone(),
+                shape: vec![8, 16],
+                dtype: "F32".to_string(),
+                data: vec![0.0; 128],
+            };
+            tensors.insert(name, t);
+        }
+        let weights = LoadedWeights {
+            tensors,
+            source_files: vec![],
+        };
+        let latent = weights.latent_tensors();
+        assert_eq!(latent.len(), 3);
+        assert!(latent.contains_key("q"));
+        assert!(latent.contains_key("k"));
+        assert!(latent.contains_key("v"));
     }
 
     #[test]

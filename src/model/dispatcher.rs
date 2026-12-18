@@ -79,6 +79,8 @@ impl ArchitectureDetector {
             ModelArchitecture::Llama
             | ModelArchitecture::Mistral
             | ModelArchitecture::GptNeoX
+            | ModelArchitecture::Mla
+            | ModelArchitecture::Ghlat
             | ModelArchitecture::Standard => DetectedArchitecture::Standard,
             ModelArchitecture::Unknown => {
                 // Heuristic: check tensor name patterns
@@ -100,7 +102,7 @@ impl ArchitectureDetector {
         match arch {
             "block-attn-res" | "block_attn_res" => DetectedArchitecture::BlockAttnRes,
             "qwen4exp" => DetectedArchitecture::Qwen4Exp,
-            "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" => {
+            "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" | "mla" | "ghlat" => {
                 DetectedArchitecture::Standard
             }
             _ => {
