@@ -470,6 +470,12 @@ enum Commands {
         /// Dequantize → merge LoRA → re-quantize, then run at full decode speed.
         #[arg(long)]
         lora_path: Option<String>,
+        /// Path to a sparse-delta overlay JSON. Applied as an output-space
+        /// correction over the unchanged fused quant GEMV (runtime only; the
+        /// base is never mutated). Entry preconditions are validated against
+        /// the loaded base and a mismatch refuses by name.
+        #[arg(long)]
+        sparse_overlay: Option<String>,
         /// Looped depth: how many times the stored layer stack is applied per
         /// token. Defaults to the loaded checkpoint's trained `visits`. A
         /// mismatch is logged and the flag wins.
@@ -1191,6 +1197,7 @@ async fn main() -> anyhow::Result<()> {
             student,
             moe_experts,
             lora_path,
+            sparse_overlay,
             visits,
             kv_sharing,
             local_window,
@@ -1241,6 +1248,7 @@ async fn main() -> anyhow::Result<()> {
                 student,
                 moe_experts,
                 lora_path,
+                sparse_overlay,
                 visits,
                 kv_sharing,
                 local_window,
@@ -2579,6 +2587,7 @@ async fn cmd_infer(
     student: bool,
     moe_experts: usize,
     lora_path: Option<String>,
+    sparse_overlay: Option<String>,
     visits: Option<usize>,
     kv_sharing: KvSharingArg,
     local_window: usize,
@@ -3084,7 +3093,7 @@ async fn cmd_infer(
             resolve_model_config(&config_name)?
         };
 
-        let loaded_model = match model_format.as_str() {
+        let mut loaded_model = match model_format.as_str() {
             "gguf" => {
                 info!(event = "loading_gguf", path = %model_path.display(), "Loading GGUF model");
                 model_mapper::load_gguf_model(model_path, gemma_config)
@@ -3109,6 +3118,34 @@ async fn cmd_infer(
             loaded_model.layers.len(),
             loaded_model.config.vocab_size
         );
+
+        // Sparse-delta overlay (diffset): runtime output-space correction over
+        // the unchanged fused quant GEMV. The base is never mutated; entry
+        // preconditions are validated against it and a mismatch refuses by
+        // name. Rollback is dropping the correction (omit this flag).
+        if let Some(ref overlay_path) = sparse_overlay {
+            info!(
+                event = "sparse_overlay_loading",
+                path = %overlay_path,
+                "Loading sparse-delta overlay"
+            );
+            loaded_model
+                .load_sparse_overlay(std::path::Path::new(overlay_path))
+                .map_err(|e| anyhow::anyhow!("sparse overlay load failed: {}", e))?;
+            loaded_model
+                .check_sparse_preconditions(1e-6)
+                .map_err(|e| anyhow::anyhow!("sparse overlay precondition check failed: {}", e))?;
+            let sidecar = loaded_model
+                .sparse_overlay
+                .as_ref()
+                .expect("load_sparse_overlay attaches a sidecar");
+            info!(
+                event = "sparse_overlay_attached",
+                entries = sidecar.overlay().len(),
+                tensors = ?sidecar.overlay().tensors(),
+                "Sparse-delta overlay attached; base weights untouched"
+            );
+        }
 
         // ========================================================================
         // Student (ternary Block AttnRes + MoE) inference path
@@ -3987,142 +4024,9 @@ async fn cmd_benchmark(
 /// Resolve a model config name to a ModelConfig.
 fn resolve_model_config(config_name: &str) -> anyhow::Result<model_mapper::ModelConfig> {
     use ferrisres::model::model_mapper::ModelConfig;
-    match config_name {
-        "e2b" => {
-            info!(event = "model_config_selected", config = "e2b", "Using Gemma 4 E2B config");
-            Ok(ModelConfig::gemma4_e2b())
-        }
-        "e4b" => {
-            info!(event = "model_config_selected", config = "e4b", "Using Gemma 4 E4B config");
-            Ok(ModelConfig::gemma4_e4b())
-        }
-        "12b" => {
-            info!(event = "model_config_selected", config = "12b", "Using Gemma 4 12B config");
-            Ok(ModelConfig::gemma4_12b())
-        }
-        "27b" => {
-            info!(event = "model_config_selected", config = "27b", "Using Gemma 4 27B config");
-            Ok(ModelConfig::gemma4_27b())
-        }
-        "27b-mm" => {
-            info!(event = "model_config_selected", config = "27b-mm", "Using Gemma 4 27B Multimodal config");
-            Ok(ModelConfig::gemma4_27b_mm())
-        }
-        "26b-a4b" => {
-            info!(event = "model_config_selected", config = "26b-a4b", "Using Gemma 4 26B A4B config");
-            Ok(ModelConfig::gemma4_26b_a4b())
-        }
-        "31b" => {
-            info!(event = "model_config_selected", config = "31b", "Using Gemma 4 31B config");
-            Ok(ModelConfig::gemma4_31b())
-        }
-        "llama3-8b" => {
-            info!(event = "model_config_selected", config = "llama3-8b", "Using LLaMA 3.1 8B config");
-            Ok(ModelConfig::llama3_8b())
-        }
-        "llama3-70b" => {
-            info!(event = "model_config_selected", config = "llama3-70b", "Using LLaMA 3.1 70B config");
-            Ok(ModelConfig::llama3_70b())
-        }
-        "mistral-7b" => {
-            info!(event = "model_config_selected", config = "mistral-7b", "Using Mistral 7B config");
-            Ok(ModelConfig::mistral_7b())
-        }
-        "mixtral-8x7b" => {
-            info!(event = "model_config_selected", config = "mixtral-8x7b", "Using Mixtral 8x7B config");
-            Ok(ModelConfig::mixtral_8x7b())
-        }
-        "phi3-mini" => {
-            info!(event = "model_config_selected", config = "phi3-mini", "Using Phi-3 Mini config");
-            Ok(ModelConfig::phi3_mini())
-        }
-        "qwen2-7b" => {
-            info!(event = "model_config_selected", config = "qwen2-7b", "Using legacy Qwen 2 7B config");
-            Ok(ModelConfig::qwen2_7b())
-        }
-        "qwen2-5-0.5b" | "qwen2-5-0_5b" => {
-            info!(event = "model_config_selected", config = "qwen2-5-0.5b", "Using Qwen 2.5 0.5B config");
-            Ok(ModelConfig::qwen2_5_0_5b())
-        }
-        "qwen2-5-1.5b" | "qwen2-5-1_5b" => {
-            info!(event = "model_config_selected", config = "qwen2-5-1.5b", "Using Qwen 2.5 1.5B config");
-            Ok(ModelConfig::qwen2_5_1_5b())
-        }
-        "qwen2-5-3b" => {
-            info!(event = "model_config_selected", config = "qwen2-5-3b", "Using Qwen 2.5 3B config");
-            Ok(ModelConfig::qwen2_5_3b())
-        }
-        "qwen2-5-7b" => {
-            info!(event = "model_config_selected", config = "qwen2-5-7b", "Using Qwen 2.5 7B config");
-            Ok(ModelConfig::qwen2_5_7b())
-        }
-        "qwen2-5-14b" => {
-            info!(event = "model_config_selected", config = "qwen2-5-14b", "Using Qwen 2.5 14B config");
-            Ok(ModelConfig::qwen2_5_14b())
-        }
-        "qwen2-5-32b" => {
-            info!(event = "model_config_selected", config = "qwen2-5-32b", "Using Qwen 2.5 32B config");
-            Ok(ModelConfig::qwen2_5_32b())
-        }
-        "qwen3-30b-a3b" => {
-            info!(event = "model_config_selected", config = "qwen3-30b-a3b", "Using Qwen3 30B A3B MoE config");
-            Ok(ModelConfig::qwen3_30b_a3b())
-        }
-        "minicpm5-1b" => {
-            info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config");
-            Ok(ModelConfig::minicpm5_1b())
-        }
-        "minicpm5-2b" => {
-            info!(event = "model_config_selected", config = "minicpm5-2b", "Using MiniCPM5 2B config");
-            Ok(ModelConfig::minicpm5_2b())
-        }
-        "minicpm5-15b-a2.5b" | "minicpm5-15b-a2_5b" => {
-            info!(event = "model_config_selected", config = "minicpm5-15b-a2.5b", "Using MiniCPM5 15B A2.5B MoE config");
-            Ok(ModelConfig::minicpm5_15b_a2_5b())
-        }
-        "llama3-2-1b" => {
-            info!(event = "model_config_selected", config = "llama3-2-1b", "Using LLaMA 3.2 1B config (implemented-unverified)");
-            Ok(ModelConfig::llama3_2_1b())
-        }
-        "llama3-2-3b" => {
-            info!(event = "model_config_selected", config = "llama3-2-3b", "Using LLaMA 3.2 3B config (implemented-unverified)");
-            Ok(ModelConfig::llama3_2_3b())
-        }
-        "mistral-7b-v03" => {
-            info!(event = "model_config_selected", config = "mistral-7b-v03", "Using Mistral 7B v0.3 config (implemented-unverified)");
-            Ok(ModelConfig::mistral_7b_v03())
-        }
-        "mistral-nemo-12b" => {
-            info!(event = "model_config_selected", config = "mistral-nemo-12b", "Using Mistral Nemo 12B config (implemented-unverified)");
-            Ok(ModelConfig::mistral_nemo_12b())
-        }
-        "ministral-8b" => {
-            info!(event = "model_config_selected", config = "ministral-8b", "Using Ministral 8B config (implemented-unverified)");
-            Ok(ModelConfig::ministral_8b())
-        }
-        "smollm2-135m" => {
-            info!(event = "model_config_selected", config = "smollm2-135m", "Using SmolLM2 135M config (implemented-unverified)");
-            Ok(ModelConfig::smollm2_135m())
-        }
-        "smollm2-360m" => {
-            info!(event = "model_config_selected", config = "smollm2-360m", "Using SmolLM2 360M config (implemented-unverified)");
-            Ok(ModelConfig::smollm2_360m())
-        }
-        "smollm2-1.7b" | "smollm2-1_7b" => {
-            info!(event = "model_config_selected", config = "smollm2-1.7b", "Using SmolLM2 1.7B config (implemented-unverified)");
-            Ok(ModelConfig::smollm2_1_7b())
-        }
-        "olmo2-1b" => {
-            info!(event = "model_config_selected", config = "olmo2-1b", "Using OLMo-2 1B config (implemented-unverified)");
-            Ok(ModelConfig::olmo2_1b())
-        }
-        "olmo2-7b" => {
-            info!(event = "model_config_selected", config = "olmo2-7b", "Using OLMo-2 7B config (implemented-unverified)");
-            Ok(ModelConfig::olmo2_7b())
-        }
-        other => anyhow::bail!("Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
-    }
+    ModelConfig::from_name(config_name).map_err(anyhow::Error::msg)
 }
+
 
 async fn cmd_distill(
     model_path: String,

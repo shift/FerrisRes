@@ -9,11 +9,13 @@
 pub mod cli;
 pub mod episode;
 pub mod ledger;
+pub mod overlay_sidecar;
 pub mod sparse_delta;
 
 pub use cli::EditCommand;
 pub use episode::{Candidate, CandidateKind, Cost, Controls, EditEpisode, EpisodeStatus, Oracle, StoredEpisode};
 pub use ledger::Ledger;
+pub use overlay_sidecar::SparseOverlaySidecar;
 pub use sparse_delta::{hash_f32, SparseDeltaOverlay, SparseEntry};
 
 pub async fn run(command: EditCommand) -> anyhow::Result<()> {

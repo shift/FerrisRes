@@ -2351,6 +2351,7 @@ mod tests {
                 layers: vec![layer],
             }),
             lora_sidecar: None,
+            sparse_overlay: None,
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,

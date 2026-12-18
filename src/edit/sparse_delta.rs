@@ -92,6 +92,11 @@ impl SparseDeltaOverlay {
         self.by_tensor.keys().cloned().collect()
     }
 
+    /// Whether the overlay carries entries under exactly this tensor name.
+    pub fn has_tensor(&self, tensor: &str) -> bool {
+        self.by_tensor.contains_key(tensor)
+    }
+
     /// Check every entry's precondition against a dequantization oracle.
     ///
     /// `oracle(tensor, row, col)` returns the base's dequantized value at that

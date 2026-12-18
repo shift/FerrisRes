@@ -35,6 +35,27 @@ fn resolve_ledger(explicit: Option<PathBuf>) -> Result<PathBuf> {
     Ok(PathBuf::from(".ferrisres/edit-ledger"))
 }
 
+/// Load a base model for precondition validation. Mirrors the CLI's model
+/// loading: GGUF via `load_gguf_model`, safetensors via mmap.
+fn load_base_model(path: &Path, format: &str, config_name: &str) -> Result<crate::model::model_mapper::MappedModel> {
+    use crate::model::model_mapper::{load_gguf_model, MappedModel};
+    match format {
+        "gguf" => {
+            let config = crate::model::model_mapper::ModelConfig::from_name(config_name)
+                .map_err(|e| anyhow::anyhow!("config {config_name:?}: {e}"))?;
+            load_gguf_model(path, config).map_err(|e| anyhow::anyhow!("GGUF load failed: {e}"))
+        }
+        "safetensors" => {
+            let config = crate::model::model_mapper::ModelConfig::from_name(config_name)
+                .map_err(|e| anyhow::anyhow!("config {config_name:?}: {e}"))?;
+            let mmaped = crate::model::safetensors::MmapedSafetensors::open(path)
+                .map_err(|e| anyhow::anyhow!("mmap failed: {e:?}"))?;
+            MappedModel::from_mmap(config, &mmaped).map_err(|e| anyhow::anyhow!("load failed: {e}"))
+        }
+        other => bail!("unknown model format {other:?}; use gguf or safetensors"),
+    }
+}
+
 fn load_episode(path: &Path) -> Result<EditEpisode> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read episode file {}", path.display()))?;
@@ -58,6 +79,11 @@ pub enum EditCommand {
         /// Ledger directory (default: $FERRISRES_EDIT_LEDGER or $HOME/.local/share/ferrisres/edit-ledger).
         #[arg(long)]
         ledger: Option<PathBuf>,
+        /// Delta payload file (sparse-delta overlay JSON). When given, its
+        /// bytes are stored in the ledger CAS under their SHA-256, which must
+        /// equal the episode's `delta_sha` (refused by name otherwise).
+        #[arg(long)]
+        delta: Option<PathBuf>,
     },
     /// Show a stored episode by id, or the most recently recorded one.
     Show {
@@ -75,14 +101,34 @@ pub enum EditCommand {
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
-    /// Apply an episode's overlay. (Phase P1: requires the sparse-delta substrate.)
+    /// Apply an episode's overlay: resolve the delta payload, verify it
+    /// against the episode's `delta_sha`, and validate every entry's
+    /// precondition against the base model. Refuses by name on any mismatch.
     Apply {
         #[arg(long)]
         id: String,
         #[arg(long)]
         ledger: Option<PathBuf>,
+        /// Base model file. Required: preconditions are validated against it.
+        #[arg(long)]
+        model_path: Option<PathBuf>,
+        /// Base model format: `gguf` (default) or `safetensors`.
+        #[arg(long, default_value = "gguf")]
+        model_format: String,
+        /// Model config name (e.g. `minicpm5-1b`) for GGUF loads.
+        #[arg(long, default_value = "minicpm5-1b")]
+        config: String,
+        /// Tolerance for `expected_old` precondition value checks.
+        #[arg(long, default_value_t = 1e-6)]
+        tolerance: f32,
+        /// Override the delta payload with a local file (still verified
+        /// against the episode's `delta_sha`).
+        #[arg(long)]
+        delta: Option<PathBuf>,
     },
-    /// Remove a previously applied correction (rollback). (Phase P1.)
+    /// Remove a previously applied correction (rollback). The overlay is
+    /// runtime-only: rollback is dropping the correction (detach/disable),
+    /// which is bit-identical to the base because the quant GEMV is untouched.
     Remove {
         #[arg(long)]
         id: String,
@@ -121,10 +167,25 @@ fn parse_status(s: &str) -> Result<EpisodeStatus> {
 
 pub async fn run(command: EditCommand) -> Result<()> {
     match command {
-        EditCommand::Record { episode, ledger } => {
+        EditCommand::Record { episode, ledger, delta } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
             let e = load_episode(&episode)?;
+            if let Some(delta_path) = &delta {
+                let bytes = std::fs::read(delta_path)
+                    .with_context(|| format!("read delta payload {}", delta_path.display()))?;
+                let sha = super::episode::sha256_hex(&bytes);
+                let want = e.candidate.delta_sha.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("episode declares no delta_sha but a delta payload was given")
+                })?;
+                if sha != want {
+                    bail!(
+                        "delta payload {} hashes to {sha}, but the episode's delta_sha is {want}; candidate refused",
+                        delta_path.display()
+                    );
+                }
+                l.put_object(&sha, &bytes)?;
+            }
             let id = l.record(&e)?;
             println!("recorded episode {id}");
             println!("ledger {}", dir.display());
@@ -153,7 +214,15 @@ pub async fn run(command: EditCommand) -> Result<()> {
                 bail!("episode {id} FAILED verification: stored bytes do not hash to the id");
             }
         }
-        EditCommand::Apply { id, ledger } => {
+        EditCommand::Apply {
+            id,
+            ledger,
+            model_path,
+            model_format,
+            config,
+            tolerance,
+            delta,
+        } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
             let stored = l.show(&id)?;
@@ -164,21 +233,82 @@ pub async fn run(command: EditCommand) -> Result<()> {
                     stored.episode.status.as_str()
                 );
             }
-            bail!(
-                "edit apply: the sparse-delta output-space substrate lands in phase P1; \
-                 episode {} is recorded and verified but not yet appliable",
-                id
-            );
+            // Resolve the delta payload: --delta file, else the ledger CAS.
+            let payload = match delta {
+                Some(p) => {
+                    let bytes = std::fs::read(&p)
+                        .with_context(|| format!("read delta payload {}", p.display()))?;
+                    let sha = super::episode::sha256_hex(&bytes);
+                    let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("episode {} declares no delta_sha", id)
+                    })?;
+                    if sha != want {
+                        bail!(
+                            "delta payload {} hashes to {sha}, but episode {}'s delta_sha is {want}; candidate refused",
+                            p.display(),
+                            id
+                        );
+                    }
+                    bytes
+                }
+                None => {
+                    let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("episode {} declares no delta_sha", id)
+                    })?;
+                    l.get_object(want).with_context(|| {
+                        format!("fetch delta payload {want} from ledger {}", dir.display())
+                    })?
+                }
+            };
+            let sidecar = super::SparseOverlaySidecar::from_json_str(&String::from_utf8_lossy(
+                &payload,
+            ))?;
+            // If the overlay file pins a base SHA, it must match the episode's.
+            if let Some(file_base) = sidecar.base_sha() {
+                if file_base != stored.episode.base_sha {
+                    bail!(
+                        "overlay file pins base_sha {file_base}, but episode {}'s base_sha is {}; candidate refused",
+                        id,
+                        stored.episode.base_sha
+                    );
+                }
+            }
+            // Validate preconditions against the base model. Required: an
+            // overlay that was never checked against its base is refused.
+            let model_path = model_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "edit apply requires --model-path: preconditions are validated against the base, and an unchecked overlay is refused"
+                )
+            })?;
+            let model = load_base_model(&model_path, &model_format, &config)?;
+            model
+                .check_sparse_preconditions(tolerance)
+                .map_err(|e| anyhow::anyhow!("precondition check failed for episode {id}: {e}"))?;
+            let receipt = serde_json::json!({
+                "episode_id": id,
+                "base_sha": stored.episode.base_sha,
+                "entries": sidecar.overlay().len(),
+                "tensors": sidecar.overlay().tensors(),
+                "preconditions": "validated",
+                "tolerance": tolerance,
+                "runtime": "ferrisres infer --sparse-overlay <overlay-file> ...",
+            });
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         EditCommand::Remove { id, ledger } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
-            let _ = l.show(&id)?;
-            bail!(
-                "edit remove: rollback lands in phase P1 with the substrate; \
-                 episode {} is recorded",
-                id
-            );
+            let stored = l.show(&id)?;
+            // Rollback of a runtime overlay is dropping the correction: the
+            // base is immutable and the ledger is append-only, so there is
+            // nothing to delete. This is the receipt, not a mutation.
+            let receipt = serde_json::json!({
+                "episode_id": id,
+                "status": stored.episode.status.as_str(),
+                "rollback": "runtime-only: detach or disable the overlay; the base is immutable and the quant GEMV is untouched, so removal is bit-identical to base",
+                "ledger": dir.display().to_string(),
+            });
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         EditCommand::Retrieve { signature, status, ledger } => {
             let dir = resolve_ledger(ledger)?;

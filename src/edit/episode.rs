@@ -168,6 +168,13 @@ pub struct StoredEpisode {
     pub episode: EditEpisode,
 }
 
+/// SHA-256 of `bytes`, lowercase hex. Used to content-address delta payloads.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex(&hasher.finalize())
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
