@@ -574,17 +574,17 @@ pub fn detect_architecture_from_names(names: &[&str]) -> ModelArchitecture {
         return ModelArchitecture::BlockAttnRes;
     }
 
+    // --- New: Grouped-Head Latent Attention (GHLAT) — each head group has its own latent bottleneck ---
+    if names.iter().any(|n| n.contains("group_q_latent")) || names.iter().any(|n| n.contains("group_k_latent")) || names.iter().any(|n| n.contains("group_v_latent"))
+    {
+        return ModelArchitecture::Ghlat;
+    }
+
     // --- New: Multi-Head Latent Attention (MLA) — latent projections ---
     //   q/k/v stored under "latent_*" tensors.
     if names.iter().any(|n| n.contains("q_latent")) || names.iter().any(|n| n.contains("k_latent")) || names.iter().any(|n| n.contains("v_latent"))
     {
         return ModelArchitecture::Mla;
-    }
-
-    // --- New: Grouped-Head Latent Attention (GHLAT) — each head group has its own latent bottleneck ---
-    if names.iter().any(|n| n.contains("group_q_latent")) || names.iter().any(|n| n.contains("group_k_latent")) || names.iter().any(|n| n.contains("group_v_latent"))
-    {
-        return ModelArchitecture::Ghlat;
     }
 
     let has_attn_q = names

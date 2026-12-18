@@ -21,6 +21,7 @@ use crate::compute::kernels::rope::RopeOp;
 use crate::error::Result;
 use crate::inference::kv_cache::LayerKVCache;
 use crate::model::linear::Linear;
+use crate::model::safetensors::LoadedWeights;
 
 /// Configuration for a standard transformer model.
 #[derive(Debug, Clone)]
@@ -157,15 +158,56 @@ pub struct StandardTransformerLayer {
 }
 
 impl StandardTransformerLayer {
-    fn project_latent(&self, q: &[f32], k: &[f32], v: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        // Placeholder: in a real implementation this would multiply by W_latent.
-        // For now just return the inputs unchanged.
-        (q.to_vec(), k.to_vec(), v.to_vec())
+    /// Project Q/K/V from hidden_dim → latent_dim through the MLA latent
+    /// projection layers (`q_latent`, `k_latent`, `v_latent`). Returns the
+    /// latent-space buffers `[seq_len, latent_dim]`. When `latent_dim == 0`
+    /// (MLA disabled) returns copies of the inputs unchanged.
+    fn project_latent(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+    ) -> Result<(GpuBuffer, GpuBuffer, GpuBuffer)> {
+        let seq_len = q.size() / (self.hidden_dim * std::mem::size_of::<f32>());
+        let latent_dim = self.latent_dim;
+        let f32_size = std::mem::size_of::<f32>();
+        let seq_len_u32 = seq_len as u32;
+        let q_lat_buf = GpuBuffer::new(&self.device, seq_len * latent_dim * f32_size, Some("std_prefill_q_latent"))?;
+        let k_lat_buf = GpuBuffer::new(&self.device, seq_len * latent_dim * f32_size, Some("std_prefill_k_latent"))?;
+        let v_lat_buf = GpuBuffer::new(&self.device, seq_len * latent_dim * f32_size, Some("std_prefill_v_latent"))?;
+
+        if let Some(ref q_lat) = self.q_latent {
+            q_lat.forward(encoder, q, &q_lat_buf, seq_len_u32)?;
+        }
+        if let Some(ref k_lat) = self.k_latent {
+            k_lat.forward(encoder, k, &k_lat_buf, seq_len_u32)?;
+        }
+        if let Some(ref v_lat) = self.v_latent {
+            v_lat.forward(encoder, v, &v_lat_buf, seq_len_u32)?;
+        }
+
+        Ok((q_lat_buf, k_lat_buf, v_lat_buf))
     }
 
-    fn deproject_latent(&self, attn_out: &[f32]) -> Vec<f32> {
-        // Placeholder: in a real implementation this would multiply by W_out_latent.
-        attn_out.to_vec()
+    /// De-project attention output from latent_dim → hidden_dim via the
+    /// `out_latent` projection layer. Returns the hidden-space buffer.
+    fn deproject_latent(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        attn_out: &GpuBuffer,
+    ) -> Result<GpuBuffer> {
+        let seq_len = attn_out.size() / (self.latent_dim * std::mem::size_of::<f32>());
+        let hidden_dim = self.hidden_dim;
+        let f32_size = std::mem::size_of::<f32>();
+        let seq_len_u32 = seq_len as u32;
+        let out_buf = GpuBuffer::new(&self.device, seq_len * hidden_dim * f32_size, Some("std_deproject_out"))?;
+
+        if let Some(ref out_lat) = self.out_latent {
+            out_lat.forward(encoder, attn_out, &out_buf, seq_len_u32)?;
+        }
+
+        Ok(out_buf)
     }
 
     pub fn new(
@@ -327,6 +369,16 @@ impl StandardTransformerLayer {
         let head_dim = self.head_dim as u32;
         let f32_size = std::mem::size_of::<f32>();
         let numel = seq_len * hidden_dim as u32;
+        // MLA: attention runs in latent space when `latent_dim` is set.
+        let use_mla = self.latent_dim > 0;
+        // Effective head dimension used by RoPE / attention kernels.
+        let attn_head_dim: u32 = if use_mla {
+            (self.latent_dim / self.num_heads) as u32
+        } else {
+            head_dim
+        };
+        // Total per-position dimension in the attention/KV space.
+        let attn_dim: usize = num_heads as usize * attn_head_dim as usize;
 
         // RMSNorm on input
         let normed = GpuBuffer::new(
@@ -344,7 +396,7 @@ impl StandardTransformerLayer {
             hidden_dim as u32,
         )?;
 
-        // Q/K/V projections
+        // Q/K/V projections (hidden_dim → hidden_dim)
         let q_buf = GpuBuffer::new(
             &self.device,
             numel as usize * f32_size,
@@ -364,34 +416,42 @@ impl StandardTransformerLayer {
         self.k_proj.forward(encoder, &normed, &k_buf, seq_len)?;
         self.v_proj.forward(encoder, &normed, &v_buf, seq_len)?;
 
-        // RoPE on Q and K (start_pos=0 for prefill)
+        // MLA latent projections: hidden_dim → latent_dim for Q/K/V.
+        let (q_attn, k_attn, v_attn) = if use_mla {
+            self.project_latent(encoder, &q_buf, &k_buf, &v_buf)?
+        } else {
+            (q_buf.clone(), k_buf.clone(), v_buf.clone())
+        };
+
+        // RoPE on Q and K (start_pos=0 for prefill).
+        // Operates in latent space when MLA is enabled.
         let rope_q = GpuBuffer::new(
             &self.device,
-            numel as usize * f32_size,
+            seq_len as usize * attn_dim * f32_size,
             Some("std_prefill_rope_q"),
         )?;
         let rope_k = GpuBuffer::new(
             &self.device,
-            numel as usize * f32_size,
+            seq_len as usize * attn_dim * f32_size,
             Some("std_prefill_rope_k"),
         )?;
         self.rope
-            .dispatch_with_offset(encoder, &q_buf, &rope_q, seq_len, num_heads, head_dim, 0)?;
+            .dispatch_with_offset(encoder, &q_attn, &rope_q, seq_len, num_heads, attn_head_dim, 0)?;
         self.rope
-            .dispatch_with_offset(encoder, &k_buf, &rope_k, seq_len, num_heads, head_dim, 0)?;
+            .dispatch_with_offset(encoder, &k_attn, &rope_k, seq_len, num_heads, attn_head_dim, 0)?;
 
-        // Update KV cache with all prefill K/V
-        let _ = kv_cache.update_batch(encoder, &rope_k, &v_buf, seq_len)?;
+        // Update KV cache with all prefill K/V.
+        // KV cache stores latent_dim vectors when MLA is enabled.
+        let _ = kv_cache.update_batch(encoder, &rope_k, &v_attn, seq_len)?;
 
-        // Full O(n²) self-attention via prefill kernel
-        // prefill_attn computes: output = softmax(Q × K^T / sqrt(d)) × V
-        // with causal masking (k_pos <= q_pos) built into the kernel.
+        // Full O(n²) self-attention via prefill kernel.
+        // Attention runs in latent space when MLA is enabled.
         let attn_out = GpuBuffer::new(
             &self.device,
-            seq_len as usize * hidden_dim * f32_size,
+            seq_len as usize * attn_dim * f32_size,
             Some("std_prefill_attn"),
         )?;
-        // Read K/V from the KV cache (which now contains all prefill positions)
+        // Read K/V from the KV cache (which now contains all prefill positions).
         self.prefill_attn.dispatch(
             encoder,
             &rope_q,
@@ -400,17 +460,24 @@ impl StandardTransformerLayer {
             &attn_out,
             seq_len,
             num_heads,
-            head_dim,
+            attn_head_dim,
         )?;
 
-        // Output projection
-        let proj_out = GpuBuffer::new(
-            &self.device,
-            seq_len as usize * hidden_dim * f32_size,
-            Some("std_prefill_proj"),
-        )?;
-        self.out_proj
-            .forward(encoder, &attn_out, &proj_out, seq_len)?;
+        // Output projection.
+        // MLA: de-project attn_out (latent_dim → hidden_dim) via out_latent.
+        // Non-MLA: standard out_proj (hidden_dim → hidden_dim).
+        let proj_out: GpuBuffer = if use_mla {
+            self.deproject_latent(encoder, &attn_out)?
+        } else {
+            let proj_out = GpuBuffer::new(
+                &self.device,
+                seq_len as usize * hidden_dim * f32_size,
+                Some("std_prefill_proj"),
+            )?;
+            self.out_proj
+                .forward(encoder, &attn_out, &proj_out, seq_len)?;
+            proj_out
+        };
 
         // Residual add
         let residual1 = GpuBuffer::new(
@@ -519,6 +586,16 @@ impl StandardTransformerLayer {
         let head_dim = self.head_dim as u32;
         let intermediate_dim = self.intermediate_dim as u32;
         let f32_size = std::mem::size_of::<f32>();
+        // MLA: attention runs in latent space when `latent_dim` is set.
+        let use_mla = self.latent_dim > 0;
+        // Effective head dimension used by RoPE / flash_decode kernels.
+        let attn_head_dim: u32 = if use_mla {
+            (self.latent_dim / self.num_heads) as u32
+        } else {
+            head_dim
+        };
+        // Total per-position dimension in the attention/KV space.
+        let attn_dim: usize = num_heads as usize * attn_head_dim as usize;
 
         // RMSNorm
         let normed = GpuBuffer::new(
@@ -548,29 +625,36 @@ impl StandardTransformerLayer {
         let v_buf = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_v"))?;
         self.v_proj.forward(encoder, &normed, &v_buf, 1u32)?;
 
+        // MLA latent projections: hidden_dim → latent_dim for Q/K/V.
+        let (q_attn, k_attn, v_attn) = if use_mla {
+            self.project_latent(encoder, &q_buf, &k_buf, &v_buf)?
+        } else {
+            (q_buf.clone(), k_buf.clone(), v_buf.clone())
+        };
+
         // RoPE on Q and K
         let pos = effective_pos.unwrap_or_else(|| kv_cache.current_len());
         let rope_q = GpuBuffer::new(
             &self.device,
-            hidden_dim * f32_size,
+            attn_dim * f32_size,
             Some("std_decode_rope_q"),
         )?;
         let rope_k = GpuBuffer::new(
             &self.device,
-            hidden_dim * f32_size,
+            attn_dim * f32_size,
             Some("std_decode_rope_k"),
         )?;
         self.rope
-            .dispatch_with_offset(encoder, &q_buf, &rope_q, 1u32, num_heads, head_dim, pos)?;
+            .dispatch_with_offset(encoder, &q_attn, &rope_q, 1u32, num_heads, attn_head_dim, pos)?;
         self.rope
-            .dispatch_with_offset(encoder, &k_buf, &rope_k, 1u32, num_heads, head_dim, pos)?;
+            .dispatch_with_offset(encoder, &k_attn, &rope_k, 1u32, num_heads, attn_head_dim, pos)?;
 
-        // Update KV cache (K+V)
-        let _new_len = kv_cache.update(encoder, &rope_k, &v_buf)?;
+        // Update KV cache (K+V). Cache stores latent_dim vectors when MLA is enabled.
+        let _new_len = kv_cache.update(encoder, &rope_k, &v_attn)?;
 
-        // Flash decode attention (single-query)
-        let attn_out =
-            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_attn"))?;
+        // Flash decode attention (single-query).
+        // Runs in latent space when MLA is enabled.
+        let attn_out = GpuBuffer::new(&self.device, attn_dim * f32_size, Some("std_decode_attn"))?;
         self.flash_decode.dispatch(
             encoder,
             &rope_q,
@@ -579,13 +663,19 @@ impl StandardTransformerLayer {
             &attn_out,
             kv_cache.current_len(),
             num_heads,
-            head_dim,
+            attn_head_dim,
         )?;
 
-        // Output projection + residual
-        let proj_out =
-            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_proj"))?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
+        // Output projection.
+        // MLA: de-project attn_out (latent_dim → hidden_dim) via out_latent.
+        // Non-MLA: standard out_proj (hidden_dim → hidden_dim).
+        let proj_out: GpuBuffer = if use_mla {
+            self.deproject_latent(encoder, &attn_out)?
+        } else {
+            let proj_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_proj"))?;
+            self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
+            proj_out
+        };
 
         let residual1 =
             GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_res1"))?;
@@ -687,6 +777,58 @@ impl StandardTransformerLayer {
     /// Access the FFN down layer.
     pub fn ff_down(&self) -> &Linear {
         &self.ff_down
+    }
+    /// Access the Q latent projection layer (for weight loading).
+    pub fn q_latent(&self) -> Option<&Linear> {
+        self.q_latent.as_ref()
+    }
+    /// Access the K latent projection layer.
+    pub fn k_latent(&self) -> Option<&Linear> {
+        self.k_latent.as_ref()
+    }
+    /// Access the V latent projection layer.
+    pub fn v_latent(&self) -> Option<&Linear> {
+        self.v_latent.as_ref()
+    }
+    /// Access the out latent projection layer.
+    /// Access the out latent projection layer.
+    pub fn out_latent(&self) -> Option<&Linear> {
+        self.out_latent.as_ref()
+    }
+    /// Get the latent dimension (0 when MLA is disabled).
+    pub fn latent_dim(&self) -> usize {
+        self.latent_dim
+    }
+    /// Load MLA latent projection weights from loaded safetensors weights.
+    /// Loads q_latent, k_latent, v_latent, and out_latent weights from the weights
+    /// and assigns them to the corresponding Linear modules.
+    pub fn load_latent_weights(&mut self, weights: &LoadedWeights, queue: &Queue) -> Result<()> {
+        // q_latent
+        if let Some(q_tensor) = weights.find_latent_tensor("q") {
+            if let Some(ref mut linear) = self.q_latent {
+                linear.set_weight(queue, &q_tensor.data);
+            }
+        }
+        // k_latent
+        if let Some(k_tensor) = weights.find_latent_tensor("k") {
+            if let Some(ref mut linear) = self.k_latent {
+                linear.set_weight(queue, &k_tensor.data);
+            }
+        }
+        // v_latent
+        if let Some(v_tensor) = weights.find_latent_tensor("v") {
+            if let Some(ref mut linear) = self.v_latent {
+                linear.set_weight(queue, &v_tensor.data);
+            }
+        }
+        // out_latent
+        if let Some(out_tensor) = weights.find_latent_tensor("out") {
+            if let Some(ref mut linear) = self.out_latent {
+                linear.set_weight(queue, &out_tensor.data);
+            }
+        }
+
+        Ok(())
     }
 }
 
