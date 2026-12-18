@@ -306,13 +306,15 @@ enum Commands {
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
     ///
-    /// Writes `<output>.safetensors` and `<output>.json` in the convention
-    /// `model::checkpoint::load_model` reads.
+    /// With `--format safetensors` (default) writes `<output>.safetensors` and
+    /// `<output>.json` in the convention `model::checkpoint::load_model` reads.
+    /// With `--format gguf` writes a single GGUF v3 file `<output>.gguf`.
     Export {
         /// FRTRAIN1 checkpoint written by `train`.
         #[arg(long)]
         checkpoint: String,
-        /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
+        /// Output prefix. Writes `<output>.safetensors` + `<output>.json`, or
+        /// `<output>.gguf` for `--format gguf`.
         #[arg(long)]
         output: String,
         /// Export even when the checkpoint's attention spec (RiRoPE) cannot be
@@ -321,6 +323,17 @@ enum Commands {
         /// not reproduce the trained attention distribution.
         #[arg(long)]
         allow_attention_mismatch: bool,
+        /// Output format: `safetensors` (default) or `gguf`.
+        #[arg(long, default_value = "safetensors")]
+        format: String,
+        /// Tensor storage: `f32` (default), `f16` or `q8_0`. GGUF only;
+        /// `q4_k_m` and ternary are not implemented and are refused by name.
+        #[arg(long, default_value = "f32")]
+        quant: String,
+        /// Optional `tokenizer.json` (or its artefact directory) to record
+        /// tokenizer name/version/sha256 metadata in a GGUF export.
+        #[arg(long)]
+        tokenizer: Option<String>,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -713,18 +726,53 @@ enum Commands {
         eval_results: Option<String>,
     },
 
-    /// Evaluate teacher/student perplexity.
-    /// Evaluate teacher/student perplexity.
+    /// Evaluate teacher/student perplexity or a held-out native checkpoint.
+    ///
+    /// Held-out mode: `--checkpoint <prefix> --tokenizer <tokenizer.json>
+    /// --data <file.txt|file.jsonl>`. It validates the tokenizer against the
+    /// checkpoint config, scores deterministic windows with the CPU forward (or
+    /// GPU when no opt-in MoE flag is active), and reports tokens scored,
+    /// mean NLL, perplexity, tokens/s and the active ablation flags.
+    ///
+    /// The legacy Gemma path (`--model-path ... --config e2b --text ...`)
+    /// remains available when no `--data`/`--tokenizer`/`--checkpoint` is given.
     Evaluate {
-        /// Path to Gemma 4 safetensors file.
+        /// Path to Gemma 4 safetensors file (legacy inline path).
         #[arg(long)]
-        model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b.
+        model_path: Option<String>,
+        /// Legacy Gemma config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b.
         #[arg(long, default_value = "e2b")]
         config: String,
-        /// Text to evaluate on.
+        /// Text to evaluate on (legacy inline Gemma path).
         #[arg(long)]
-        text: String,
+        text: Option<String>,
+        /// Native Block-Moe-Res checkpoint prefix or .safetensors path.
+        #[arg(long, alias = "model")]
+        checkpoint: Option<String>,
+        /// Path to tokenizer.json (or its artefact directory).
+        #[arg(long)]
+        tokenizer: Option<String>,
+        /// Held-out text, JSONL or packed token-shard file.
+        #[arg(long)]
+        data: Option<String>,
+        /// Data format: `auto`, `text`, `jsonl` or `tokens`.
+        #[arg(long, default_value = "auto")]
+        data_format: DataFormat,
+        /// Chat template for structured JSONL examples.
+        #[arg(long, default_value = "gemma")]
+        chat_template: ChatTemplate,
+        /// Input window length in tokens for held-out evaluation.
+        #[arg(long, default_value_t = 128)]
+        seq_len: usize,
+        /// Window stride; defaults to `seq_len - 1`.
+        #[arg(long)]
+        stride: Option<usize>,
+        /// Held-out device: `cpu` (default) or `gpu`.
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        /// Emit the evaluation record as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Write one Hugging Face Hub `.eval_results/*.yaml` entry.
@@ -1065,11 +1113,36 @@ enum TokenizerCommand {
         #[arg(long)]
         text: std::path::PathBuf,
     },
+    /// Fail-closed check that a tokenizer matches a model config/checkpoint.
+    ///
+    /// Checks vocab size, optional `tokenizer_sha256`, the fixed special-token
+    /// ids, and encode/decode round trips on deterministic sample text. Any
+    /// mismatch exits non-zero with a named error such as
+    /// `tokenizer_vocab_mismatch` or `tokenizer_special_id_mismatch`.
+    Validate {
+        /// Path to tokenizer.json or the tokenizer artefact directory.
+        #[arg(long, default_value = "tokenizer.json")]
+        tokenizer: std::path::PathBuf,
+        /// Native checkpoint prefix, .safetensors or .json config path.
+        #[arg(long)]
+        checkpoint: Option<std::path::PathBuf>,
+        /// Model config JSON path (alternative to --checkpoint).
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Extra UTF-8 sample file to include in the round-trip check.
+        #[arg(long)]
+        sample: Option<std::path::PathBuf>,
+        /// Emit the validation report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
 
     let cli = Cli::parse();
 
@@ -1198,7 +1271,20 @@ async fn main() -> anyhow::Result<()> {
             checkpoint,
             output,
             allow_attention_mismatch,
-        } => cmd_export(&checkpoint, &output, allow_attention_mismatch).await,
+            format,
+            quant,
+            tokenizer,
+        } => {
+            cmd_export(
+                &checkpoint,
+                &output,
+                allow_attention_mismatch,
+                &format,
+                &quant,
+                tokenizer.as_deref(),
+            )
+            .await
+        }
         Commands::Infer {
             model_path,
             config,
@@ -1426,7 +1512,32 @@ async fn main() -> anyhow::Result<()> {
             model_path,
             config,
             text,
-        } => cmd_evaluate(model_path, config, text).await,
+            checkpoint,
+            tokenizer,
+            data,
+            data_format,
+            chat_template,
+            seq_len,
+            stride,
+            device,
+            json,
+        } => {
+            cmd_evaluate(
+                model_path,
+                config,
+                text,
+                checkpoint,
+                tokenizer,
+                data,
+                data_format,
+                chat_template,
+                seq_len,
+                stride,
+                device,
+                json,
+            )
+            .await
+        }
         Commands::EvalResults {
             dataset_id,
             task_id,
@@ -1633,6 +1744,7 @@ async fn main() -> anyhow::Result<()> {
 
 fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
     use ferrisres::tokenizer::train::{train, TrainConfig};
+    use ferrisres::tokenizer::validate::validate_tokenizer;
     use ferrisres::tokenizer::{fertility, inspect};
 
     match command {
@@ -1673,6 +1785,49 @@ fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
             println!("tokens       {}", report.tokens);
             println!("bytes        {}", report.bytes);
             println!("tokens/byte  {:.6}", report.tokens_per_byte);
+            Ok(())
+        }
+        TokenizerCommand::Validate {
+            tokenizer,
+            checkpoint,
+            config,
+            sample,
+            json,
+        } => {
+            let model_path = match (checkpoint, config) {
+                (Some(c), Some(cfg)) => anyhow::bail!(
+                    "tokenizer_validate_ambiguous: pass only one of --checkpoint ({}) or --config ({})",
+                    c.display(),
+                    cfg.display()
+                ),
+                (Some(c), None) => c,
+                (None, Some(cfg)) => cfg,
+                (None, None) => anyhow::bail!(
+                    "tokenizer_validate_model_required: pass --checkpoint <prefix|.json|.safetensors> or --config <config.json>"
+                ),
+            };
+            let report = validate_tokenizer(&tokenizer, &model_path, sample.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("tokenizer           {}", report.tokenizer.display());
+                println!("tokenizer_sha256    {}", report.tokenizer_sha256);
+                println!("vocab_size          {}", report.vocab_size);
+                println!("model_source        {}", report.model_source);
+                println!("model_vocab_size    {}", report.model_vocab_size);
+                if let Some(rows) = report.checkpoint_vocab_size {
+                    println!("checkpoint_rows     {rows}");
+                }
+                if let Some(name) = &report.tokenizer_name {
+                    println!("tokenizer_name      {name}");
+                }
+                if let Some(version) = &report.tokenizer_version {
+                    println!("tokenizer_version   {version}");
+                }
+                println!("special_tokens      {}", report.special_tokens_checked);
+                println!("roundtrip_samples   {}", report.roundtrip_samples);
+                println!("status              ok");
+            }
             Ok(())
         }
     }
@@ -2264,16 +2419,56 @@ async fn cmd_export(
     checkpoint: &str,
     output: &str,
     allow_attention_mismatch: bool,
+    format: &str,
+    quant: &str,
+    tokenizer: Option<&str>,
 ) -> anyhow::Result<()> {
-    let report = ferrisres::training::export::export_checkpoint_with_options(
-        std::path::Path::new(checkpoint),
-        std::path::Path::new(output),
-        ferrisres::training::export::ExportOptions {
-            allow_attention_mismatch,
-        },
-    )?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    match format {
+        "safetensors" => {
+            if !quant.eq_ignore_ascii_case("f32") {
+                anyhow::bail!(
+                    "export: quant_not_supported_for_format: `--format safetensors` only writes f32 tensors, got --quant {}",
+                    quant
+                );
+            }
+            if tokenizer.is_some() {
+                anyhow::bail!(
+                    "export: tokenizer_metadata_unsupported_for_format: tokenizer metadata is only recorded in GGUF export"
+                );
+            }
+            let report = ferrisres::training::export::export_checkpoint_with_options(
+                std::path::Path::new(checkpoint),
+                std::path::Path::new(output),
+                ferrisres::training::export::ExportOptions {
+                    allow_attention_mismatch,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "gguf" => {
+            use ferrisres::training::export_gguf::{
+                export_checkpoint_gguf, read_tokenizer_metadata, GgufQuant,
+            };
+            let quant = GgufQuant::parse(quant)?;
+            let tokenizer_meta = match tokenizer {
+                Some(path) => Some(read_tokenizer_metadata(std::path::Path::new(path))?),
+                None => None,
+            };
+            let report = export_checkpoint_gguf(
+                std::path::Path::new(checkpoint),
+                std::path::Path::new(output),
+                quant,
+                tokenizer_meta.as_ref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "export: format_not_supported: format `{}` is not supported; use `safetensors` or `gguf`",
+            other
+        ),
+    }
 }
 
 /// A FerrisRes-native checkpoint sits next to a JSON config in the
@@ -3016,18 +3211,24 @@ async fn cmd_infer(
         };
 
         // FerrisRes-native artefact exported from a training checkpoint.
+        // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config; a
+        // native GGUF carries `general.architecture = "ferrisres"`.
+        let native_prefix = native_checkpoint_prefix(model_path);
+        let native_gguf = model_format == "gguf"
+            && ferrisres::training::export_gguf::is_native_gguf(model_path);
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
-        if mtp && native_checkpoint_prefix(model_path).is_none() {
+        if mtp && native_prefix.is_none() {
             anyhow::bail!(
                 "--mtp requires a FerrisRes native checkpoint exported from an MTP-trained \
                  FRTRAIN1 v6 run (a .safetensors with a sibling BlockMoeResConfig .json); \
                  this model path has no MTP head"
             );
         }
-        if let Some(prefix) = native_checkpoint_prefix(model_path) {
+        if native_prefix.is_some() || native_gguf {
             info!(
                 event = "native_checkpoint_inference_path",
                 path = %model_path.display(),
+                format = if native_gguf { "gguf" } else { "safetensors" },
                 "Loading FerrisRes-native checkpoint"
             );
             if engine_cfg.kv_cache != KvCacheKind::Dense {
@@ -3038,15 +3239,20 @@ async fn cmd_infer(
                      the dense-LLaMA teacher path only"
                 );
             }
-            let prefix = prefix.to_string_lossy();
-            let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
-                kv_sharing.into();
-            let model = ferrisres::model::checkpoint::load_model_with_kv_sharing(
-                &prefix,
-                expected_kv_sharing,
-                local_window,
-            )
-            .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
+            let model = if let Some(prefix) = &native_prefix {
+                let prefix = prefix.to_string_lossy();
+                let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
+                    kv_sharing.into();
+                ferrisres::model::checkpoint::load_model_with_kv_sharing(
+                    &prefix,
+                    expected_kv_sharing,
+                    local_window,
+                )
+                .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?
+            } else {
+                ferrisres::training::export_gguf::load_gguf_model(model_path)
+                    .map_err(|e| anyhow::anyhow!("native GGUF load failed: {}", e))?
+            };
             let checkpoint_visits = model.visits.max(1);
             let effective_visits = resolve_visits(visits, checkpoint_visits)?;
 
@@ -3054,11 +3260,20 @@ async fn cmd_infer(
             // decode path (forward_prefill/forward_decode). It is opened before
             // the decoder is chosen because it decides which path runs.
             let mut prefix_session = if prefix_cache.is_some() {
-                let artifacts = [
-                    std::path::PathBuf::from(format!("{}.json", prefix)),
-                    std::path::PathBuf::from(format!("{}.safetensors", prefix)),
-                ];
-                Some(open_prefix_cache(&[&artifacts[0], &artifacts[1]])?)
+                let artifacts: Vec<std::path::PathBuf> = match &native_prefix {
+                    Some(prefix) => {
+                        let prefix = prefix.to_string_lossy();
+                        vec![
+                            std::path::PathBuf::from(format!("{}.json", prefix)),
+                            std::path::PathBuf::from(format!("{}.safetensors", prefix)),
+                        ]
+                    }
+                    // A native GGUF is a single self-describing artefact.
+                    None => vec![model_path.to_path_buf()],
+                };
+                let refs: Vec<&std::path::Path> =
+                    artifacts.iter().map(|p| p.as_path()).collect();
+                Some(open_prefix_cache(&refs)?)
             } else {
                 None
             };
@@ -7760,7 +7975,102 @@ async fn cmd_eval_native(
     Ok(())
 }
 
-async fn cmd_evaluate(model_path: String, config_name: String, text: String) -> anyhow::Result<()> {
+async fn cmd_evaluate(
+    model_path: Option<String>,
+    config_name: String,
+    text: Option<String>,
+    checkpoint: Option<String>,
+    tokenizer: Option<String>,
+    data: Option<String>,
+    data_format: DataFormat,
+    chat_template: ChatTemplate,
+    seq_len: usize,
+    stride: Option<usize>,
+    device: String,
+    json: bool,
+) -> anyhow::Result<()> {
+    let heldout = checkpoint.is_some() || data.is_some() || tokenizer.is_some() || text.is_none();
+    if heldout {
+        let checkpoint = checkpoint.or(model_path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "eval_checkpoint_required: pass --checkpoint <prefix|.safetensors> (or --model-path)"
+            )
+        })?;
+        let tokenizer = tokenizer.ok_or_else(|| {
+            anyhow::anyhow!("eval_tokenizer_required: pass --tokenizer <tokenizer.json>")
+        })?;
+        let data = data.ok_or_else(|| {
+            anyhow::anyhow!("eval_data_required: pass --data <held-out text|jsonl|tokens file>")
+        })?;
+        let mut options = ferrisres::eval::EvalOptions::new(&checkpoint, &tokenizer, &data);
+        options.data_format = data_format;
+        options.chat_template = chat_template;
+        options.seq_len = seq_len;
+        options.stride = stride;
+        options.device = device;
+        let report = ferrisres::eval::evaluate_heldout(&options)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("checkpoint      {}", report.checkpoint);
+            println!("tokenizer       {}", report.tokenizer);
+            println!("tokenizer_sha   {}", report.tokenizer_sha256);
+            println!("vocab_size      {}", report.tokenizer_vocab_size);
+            println!("data            {}", report.data);
+            println!("data_format     {}", report.data_format);
+            println!("chat_template   {}", report.chat_template);
+            println!("device          {}", report.device);
+            println!("seq_len         {}", report.seq_len);
+            println!("stride          {}", report.stride);
+            println!("tokens_total    {}", report.tokens_total);
+            println!("tokens_scored   {}", report.tokens_scored);
+            println!("chunks          {}", report.chunks);
+            println!("mean_nll        {:.6}", report.mean_nll);
+            println!("perplexity      {:.6}", report.perplexity);
+            println!("elapsed_ms      {:.3}", report.elapsed_ms);
+            println!("tokens/sec      {:.2}", report.tokens_per_sec);
+            let f = &report.ablation_flags;
+            println!(
+                "ablation_flags  use_packed_moe_experts={} moe_skip_expert={} moe_skip_bias={} use_eda_router={} eda_router_hidden={} eda_router_state_dim={} router_states_scale={}",
+                f.use_packed_moe_experts,
+                f.moe_skip_expert,
+                f.moe_skip_bias,
+                f.use_eda_router,
+                f.eda_router_hidden,
+                f.eda_router_state_dim,
+                f.router_states_scale
+            );
+            println!(
+                "effective_flags packed_moe_experts={} moe_skip_expert={} eda_router={} visits={} kv_sharing={}",
+                f.effective_packed_moe_experts,
+                f.effective_moe_skip_expert,
+                f.effective_eda_router,
+                f.visits,
+                f.kv_sharing
+            );
+            if report.active_flags.is_empty() {
+                println!("active_flags    none");
+            } else {
+                println!("active_flags    {}", report.active_flags.join(","));
+            }
+        }
+        return Ok(());
+    }
+
+    // Legacy Gemma teacher/student perplexity on inline text.
+    cmd_evaluate_legacy_gemma(
+        model_path.expect("legacy path requires --model-path"),
+        config_name,
+        text.expect("legacy path requires --text"),
+    )
+    .await
+}
+
+async fn cmd_evaluate_legacy_gemma(
+    model_path: String,
+    config_name: String,
+    text: String,
+) -> anyhow::Result<()> {
     info!(
         event = "ferrisres_evaluation",
         "=== FerrisRes Evaluation ==="

@@ -91,6 +91,10 @@ impl EntropyPredictor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockAttnResConfig {
+    /// Vocabulary size of the tokenizer/head the model was built for.
+    /// Defaults to the 259-id built-in byte tokenizer for old configs.
+    #[serde(default = "default_vocab_size")]
+    pub vocab_size: usize,
     pub hidden_dim: usize,
     pub num_blocks: usize,
     pub block_size: usize,
@@ -136,6 +140,10 @@ fn default_router_states_scale() -> f32 {
     1.0
 }
 
+fn default_vocab_size() -> usize {
+    259
+}
+
 /// Configuration for the optional pre-attention Q/K causal conv mixer.
 ///
 /// The conv is applied after the Q/K projection and before the per-head norm
@@ -170,6 +178,7 @@ impl BlockAttnResConfig {
         let num_blocks = 8;
         let block_size = 8;
         Self {
+            vocab_size: default_vocab_size(),
             hidden_dim,
             num_blocks,
             block_size,

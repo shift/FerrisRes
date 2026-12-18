@@ -7,6 +7,7 @@ pub mod checkpointing;
 pub mod cpu_offload;
 pub mod dataset;
 pub mod export;
+pub mod export_gguf;
 pub mod f32_trainer;
 pub mod gpu_train_loop;
 pub mod gpu_trainer;
