@@ -151,6 +151,7 @@ fn make_model(vocab: usize) -> CpuBlockAttnResModel {
         vocab_size: vocab,
         num_layers: LAYERS,
         visits: 1,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         final_logit_softcapping: None,
@@ -167,6 +168,7 @@ fn make_model(vocab: usize) -> CpuBlockAttnResModel {
             attn_res_norm: norm_vec(HIDDEN, 180.0),
         },
         lora_manager: None,
+        mtp: None,
     }
 }
 

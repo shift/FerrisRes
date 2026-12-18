@@ -40,6 +40,7 @@ fn tiny_config() -> F32Config {
         visits: 1,
         experts: 1,
         tie_embeddings: false,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
     }
 }
 
@@ -74,6 +75,17 @@ fn train_with(dir: &Path, name: &str, cfg: F32Config, precision: ferrisres::trai
         ternary_group_size: 64,
         ternary_refresh_every: 10,
         ternary_quantise_device: true,
+        val_data: None,
+        val_every: 0,
+        rirope_block_size: None,
+        rirope_anchor_stride: None,
+        mtp_loss_weight: None,
+        rank: 0,
+        world_size: 1,
+        exchange_dir: None,
+        average_every: 100,
+        exchange_timeout: std::time::Duration::from_secs(300),
+        grad_clip: 0.0,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
