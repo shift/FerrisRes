@@ -82,7 +82,7 @@ fn model_with_layers(
         vocab_size: VOCAB,
         num_layers: n,
         visits: 1,
-        attention: Default::default(),
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         final_logit_softcapping: None,

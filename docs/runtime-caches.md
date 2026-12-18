@@ -54,8 +54,12 @@ remain open (`tasks/prefix-cache-wiring.md`).
 | **Single-flight** | two identical model calls at once | moderate on the API | hours | none |
 | **Weight pre-touch** | page faults on first token | TTFT/jitter | hours | RAM |
 
-Not a cache, but the same class of saving: **speculative decoding** (Nano draft)
-and **tool-block selection** (top-k instead of the full registry).
+Not a cache, but the same class of saving: **speculative decoding** and
+**tool-block selection** (top-k instead of the full registry). An opt-in
+fixed-pool `ngram-mod` drafter (16 MiB default pool, greedy-only, default off)
+is implemented on the CPU/GPU generators; design, flags, tests, and the
+explicit "no real-model tokens/s measurement yet" gap are in
+`docs/speculative-decoding.md`. The Nano neural draft remains unbuilt.
 
 ## Order
 

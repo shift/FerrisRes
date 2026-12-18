@@ -148,7 +148,7 @@ fn make_model(moe_layers: Vec<CpuMoELayer>) -> CpuBlockAttnResModel {
         vocab_size: VOCAB,
         num_layers: LAYERS,
         visits: 1,
-        attention: Default::default(),
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         final_logit_softcapping: None,

@@ -59,6 +59,7 @@ use crate::model::checkpoint::{BlockMoeResConfig, LayerConfig, RiRopeConfig, RiR
 use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 use crate::training::rirope::{ReindexKind, RopeReindexSpec};
+use crate::training::ternary::Precision;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
 const CHECKPOINT_VERSION: u32 = 6;
@@ -70,6 +71,9 @@ const CPU_RMS_EPS: f32 = 1e-6;
 #[derive(Debug, Clone)]
 pub struct TrainedCheckpoint {
     pub step: u64,
+    /// Precision recorded in the checkpoint header (v2+; v1 is `F32`). The
+    /// stored tensors are always the f32 master weights.
+    pub precision: Precision,
     pub config: F32Config,
     pub block_config: F32BlockConfig,
     /// Auxiliary MTP loss weight when the checkpoint carries `mtp.norm`/`mtp.proj`.
@@ -137,11 +141,17 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
     let step = read_u64(&mut r)?;
-    if version >= 2 {
-        // Precision code. The checkpoint stores the f32 master weights, so the
-        // export is well-defined regardless; the code is validated elsewhere.
-        let _precision = read_u32(&mut r)?;
-    }
+    let precision = if version >= 2 {
+        let code = read_u32(&mut r)?;
+        Precision::from_code(code).ok_or_else(|| {
+            export_error(
+                "checkpoint_precision",
+                format!("unknown precision code {}", code),
+            )
+        })?
+    } else {
+        Precision::F32
+    };
     if version >= 3 {
         // stored layers, visits, experts, tie_embeddings; the config repeats
         // them and is checked below by the layout.
@@ -302,6 +312,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
 
     Ok(TrainedCheckpoint {
         step,
+        precision,
         config,
         block_config,
         mtp_loss_weight,
@@ -310,61 +321,16 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
     })
 }
 
-/// Convert an `FRTRAIN1` checkpoint into `<output>.safetensors` + `<output>.json`.
+/// Map an `FRTRAIN1` checkpoint into the `load_model` tensor set and config.
 ///
-/// Every checkpoint tensor is either written under its `load_model` name or
-/// carried by the config (`layer_scalar`). An unmapped tensor is an error, not
-/// a warning.
-///
-/// A checkpoint trained with RiRoPE is refused by default: the CPU inference
-/// path applies full-causal absolute-position RoPE, so exporting it would
-/// silently evaluate a different attention distribution. Use
-/// [`export_checkpoint_with_options`] with
-/// [`ExportOptions::allow_attention_mismatch`] to write the weights and the
-/// spec anyway.
-pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result<ExportReport> {
-    export_checkpoint_with_options(checkpoint_path, output_prefix, ExportOptions::default())
-}
-
-/// [`export_checkpoint`] with an explicit policy for an attention mismatch.
-pub fn export_checkpoint_with_options(
-    checkpoint_path: &Path,
-    output_prefix: &Path,
-    options: ExportOptions,
-) -> Result<ExportReport> {
-    let checkpoint = read_checkpoint(checkpoint_path)?;
+/// Shared by the safetensors writer and the GGUF writer so both apply the same
+/// orientation rules, synthetic identity `attn_res_proj`, tied-head handling
+/// and validation.
+pub(crate) fn build_export_tensors(
+    checkpoint: &TrainedCheckpoint,
+) -> Result<(BlockMoeResConfig, Vec<TensorToWrite>)> {
+    validate_mapping(checkpoint)?;
     let cfg = &checkpoint.config;
-
-    if let Some(spec) = checkpoint.rirope {
-        if !options.allow_attention_mismatch {
-            return Err(export_error(
-                "rirope_attention_not_representable",
-                format!(
-                    "{} was trained with RiRoPE {:?} (block_size {}, anchor_stride {:?}), but \
-                     the CPU inference path applies full-causal RoPE over absolute positions; \
-                     exporting would silently sample a different attention distribution. Pass \
-                     --allow-attention-mismatch to export the weights and record the spec anyway",
-                    checkpoint_path.display(),
-                    spec.kind,
-                    spec.block_size,
-                    spec.anchor_stride
-                ),
-            ));
-        }
-        tracing::warn!(
-            event = "export_attention_mismatch_forced",
-            checkpoint = %checkpoint_path.display(),
-            rirope_kind = spec.kind.code(),
-            block_size = spec.block_size,
-            anchor_stride = ?spec.anchor_stride,
-            "exporting a RiRoPE-trained checkpoint although CPU inference applies full-causal \
-             absolute-position RoPE; the spec is recorded in the config but generation will not \
-             reproduce the trained attention distribution"
-        );
-    }
-
-    validate_mapping(&checkpoint)?;
-
     let mut by_name: HashMap<&str, &[f32]> = HashMap::with_capacity(checkpoint.tensors.len());
     for (name, values) in &checkpoint.tensors {
         if by_name.insert(name.as_str(), values.as_slice()).is_some() {
@@ -582,7 +548,62 @@ pub fn export_checkpoint_with_options(
         ));
     }
 
-    let config = build_config(&checkpoint)?;
+    let config = build_config(checkpoint)?;
+    Ok((config, tensors))
+}
+
+/// Convert an `FRTRAIN1` checkpoint into `<output>.safetensors` + `<output>.json`.
+///
+/// Every checkpoint tensor is either written under its `load_model` name or
+/// carried by the config (`layer_scalar`). An unmapped tensor is an error, not
+/// a warning.
+pub fn export_checkpoint(checkpoint_path: &Path, output_prefix: &Path) -> Result<ExportReport> {
+    export_checkpoint_with_options(checkpoint_path, output_prefix, ExportOptions::default())
+}
+
+/// [`export_checkpoint`] with an explicit policy for an attention mismatch.
+///
+/// A checkpoint trained with RiRoPE is refused by default: the CPU inference
+/// path applies full-causal absolute-position RoPE, so exporting it would
+/// silently evaluate a different attention distribution. Use
+/// [`ExportOptions::allow_attention_mismatch`] to write the weights and the
+/// spec anyway.
+pub fn export_checkpoint_with_options(
+    checkpoint_path: &Path,
+    output_prefix: &Path,
+    options: ExportOptions,
+) -> Result<ExportReport> {
+    let checkpoint = read_checkpoint(checkpoint_path)?;
+
+    if let Some(spec) = checkpoint.rirope {
+        if !options.allow_attention_mismatch {
+            return Err(export_error(
+                "rirope_attention_not_representable",
+                format!(
+                    "{} was trained with RiRoPE {:?} (block_size {}, anchor_stride {:?}), but \
+                     the CPU inference path applies full-causal RoPE over absolute positions; \
+                     exporting would silently sample a different attention distribution. Pass \
+                     --allow-attention-mismatch to export the weights and record the spec anyway",
+                    checkpoint_path.display(),
+                    spec.kind,
+                    spec.block_size,
+                    spec.anchor_stride
+                ),
+            ));
+        }
+        tracing::warn!(
+            event = "export_attention_mismatch_forced",
+            checkpoint = %checkpoint_path.display(),
+            rirope_kind = spec.kind.code(),
+            block_size = spec.block_size,
+            anchor_stride = ?spec.anchor_stride,
+            "exporting a RiRoPE-trained checkpoint although CPU inference applies full-causal \
+             absolute-position RoPE; the spec is recorded in the config but generation will not \
+             reproduce the trained attention distribution"
+        );
+    }
+
+    let (config, tensors) = build_export_tensors(&checkpoint)?;
 
     let safetensors_path = with_suffix(output_prefix, ".safetensors");
     let config_path = with_suffix(output_prefix, ".json");

@@ -32,7 +32,7 @@ One run, one id, one run record (`reproducibility.md`). The id is not a release.
 | 3 | launch | `ferrisres train --data … --output runs/<id>/ckpt --checkpoint-every …` |
 | 4 | monitor | loss, grad norm, tokens/s, RSS/VRAM; stop conditions below |
 | 5 | resume | `--resume runs/<id>/ckpt`; `resumed_from` must be the checkpoint step |
-| 6 | export | `ferrisres export --checkpoint …` → safetensors + config; `infer` loads it. GGUF/ternary pending; the CPU loader quantises to ternary, so the smoke proves plumbing, not f32 fidelity |
+| 6 | export | `ferrisres export --checkpoint …` → safetensors + config, or `--format gguf [--quant f32\|f16\|q8_0] [--tokenizer <artefact>]` → `<out>.gguf`; `infer --model-format gguf` loads native GGUF. `q4_k_m`, ternary, looped and MoE GGUF export are refused by name; the CPU loader quantises to ternary, so safetensors/GGUF smoke proves plumbing, not f32 fidelity. See `docs/tasks/gguf-export.md` |
 | 7 | eval | the eval runner over the held-out suites |
 | 8 | record | run record with hashes + final loss + checkpoint hashes |
 
@@ -79,7 +79,7 @@ teacher's chain of thought.
 ## What is not implemented yet
 
 - GPU training (`--device gpu`): the wgpu loop is in progress.
-- Export to safetensors/GGUF: pending.
+- Export to GGUF `q4_k_m`/ternary, looped and MoE checkpoints: pending (refused by name); f32/f16/q8_0 dense GGUF export works.
 - Multi-process/multi-GPU wiring: the coordination layer exists, the training
   call does not.
 - On Kaggle the current path is CPU; the smoke notebook installs the `.deb`.

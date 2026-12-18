@@ -62,6 +62,8 @@ the core count recorded. Without the breakdown, "prefill is slow" is an opinion.
 ## What not to do
 
 - **Speculative prefill.** No reliable analogue of draft decoding for a prompt.
+  (Speculative *decode* is a separate opt-in feature; see
+  `docs/speculative-decoding.md`.)
 - **Bigger batches on a single-user path.** It raises TTFT.
 - **Caching a partial prefill across different prefixes.** Key the cache by the
   exact token prefix; a mismatch is a wrong answer, not a slow one.

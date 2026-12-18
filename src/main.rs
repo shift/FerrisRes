@@ -43,6 +43,14 @@ impl From<KvSharingArg> for ferrisres::model::cpu_block_attn_res::KvSharing {
     }
 }
 
+/// CLI spelling of the speculative draft type. Default is off; only the
+/// fixed-pool ngram-mod drafter is implemented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SpecTypeArg {
+    #[value(name = "ngram-mod")]
+    NgramMod,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     Info,
@@ -298,13 +306,15 @@ enum Commands {
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
     ///
-    /// Writes `<output>.safetensors` and `<output>.json` in the convention
-    /// `model::checkpoint::load_model` reads.
+    /// With `--format safetensors` (default) writes `<output>.safetensors` and
+    /// `<output>.json` in the convention `model::checkpoint::load_model` reads.
+    /// With `--format gguf` writes a single GGUF v3 file `<output>.gguf`.
     Export {
         /// FRTRAIN1 checkpoint written by `train`.
         #[arg(long)]
         checkpoint: String,
-        /// Output prefix. Writes `<output>.safetensors` and `<output>.json`.
+        /// Output prefix. Writes `<output>.safetensors` + `<output>.json`, or
+        /// `<output>.gguf` for `--format gguf`.
         #[arg(long)]
         output: String,
         /// Export even when the checkpoint's attention spec (RiRoPE) cannot be
@@ -313,6 +323,17 @@ enum Commands {
         /// not reproduce the trained attention distribution.
         #[arg(long)]
         allow_attention_mismatch: bool,
+        /// Output format: `safetensors` (default) or `gguf`.
+        #[arg(long, default_value = "safetensors")]
+        format: String,
+        /// Tensor storage: `f32` (default), `f16` or `q8_0`. GGUF only;
+        /// `q4_k_m` and ternary are not implemented and are refused by name.
+        #[arg(long, default_value = "f32")]
+        quant: String,
+        /// Optional `tokenizer.json` (or its artefact directory) to record
+        /// tokenizer name/version/sha256 metadata in a GGUF export.
+        #[arg(long)]
+        tokenizer: Option<String>,
     },
 
     /// Run inference on a prompt using a Block AttnRes model.
@@ -322,7 +343,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -495,6 +516,25 @@ enum Commands {
         /// Worker threads for the CPU inference kernels. 0 = all available cores.
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        /// Speculative draft type (default off). Currently only `ngram-mod`.
+        /// Greedy-only: requires --temperature 0 and no sampling/penalty knobs.
+        #[arg(long, value_enum)]
+        spec_type: Option<SpecTypeArg>,
+        /// ngram-mod context length (tokens hashed together).
+        #[arg(long, default_value_t = 4)]
+        spec_ngram_mod_n_match: usize,
+        /// ngram-mod minimum draft length (shorter chains are discarded).
+        #[arg(long, default_value_t = 1)]
+        spec_ngram_mod_n_min: usize,
+        /// ngram-mod maximum draft length.
+        #[arg(long, default_value_t = 8)]
+        spec_ngram_mod_n_max: usize,
+        /// log2 of the fixed ngram-mod hash-pool size (22 = 16 MiB).
+        #[arg(long, default_value_t = 22)]
+        spec_ngram_mod_table_bits: u32,
+        /// Share one ngram-mod hash pool across requests (serve path).
+        #[arg(long)]
+        spec_ngram_mod_shared_pool: bool,
     },
 
     /// Real, reversible mid-session A/B trial of a LoRA adapter.
@@ -566,7 +606,7 @@ enum Commands {
         /// Path to Gemma 4 safetensors file.
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -686,8 +726,6 @@ enum Commands {
         eval_results: Option<String>,
     },
 
-    /// Evaluate teacher/student perplexity.
-    /// Evaluate teacher/student perplexity.
     /// Evaluate teacher/student perplexity or a held-out native checkpoint.
     ///
     /// Held-out mode: `--checkpoint <prefix> --tokenizer <tokenizer.json>
@@ -787,7 +825,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -893,8 +931,28 @@ enum Commands {
         /// 2B model on a 16 GB host.
         #[arg(long)]
         mmap_weights: bool,
+        /// Speculative draft type (default off). Currently only `ngram-mod`.
+        /// Serve requests run greedy (temperature 0) when speculative is on.
+        #[arg(long, value_enum)]
+        spec_type: Option<SpecTypeArg>,
+        /// ngram-mod context length (tokens hashed together).
+        #[arg(long, default_value_t = 4)]
+        spec_ngram_mod_n_match: usize,
+        /// ngram-mod minimum draft length (shorter chains are discarded).
+        #[arg(long, default_value_t = 1)]
+        spec_ngram_mod_n_min: usize,
+        /// ngram-mod maximum draft length.
+        #[arg(long, default_value_t = 8)]
+        spec_ngram_mod_n_max: usize,
+        /// log2 of the fixed ngram-mod hash-pool size (22 = 16 MiB).
+        #[arg(long, default_value_t = 22)]
+        spec_ngram_mod_table_bits: u32,
+        /// Share one ngram-mod hash pool across requests.
+        #[arg(long)]
+        spec_ngram_mod_shared_pool: bool,
     },
 
+    /// Build, verify, inspect, or sample a reproducible token corpus.
     /// Inspect, apply, or evaluate a `ferrisres.overlay.v1` weights overlay.
     Overlay {
         #[command(subcommand)]
@@ -908,7 +966,6 @@ enum Commands {
         command: ferrisres::edit::EditCommand,
     },
 
-    /// Build, verify, inspect, or sample a reproducible token corpus.
     Corpus {
         #[command(subcommand)]
         command: ferrisres::corpus::CorpusCommand,
@@ -1214,7 +1271,20 @@ async fn main() -> anyhow::Result<()> {
             checkpoint,
             output,
             allow_attention_mismatch,
-        } => cmd_export(&checkpoint, &output, allow_attention_mismatch).await,
+            format,
+            quant,
+            tokenizer,
+        } => {
+            cmd_export(
+                &checkpoint,
+                &output,
+                allow_attention_mismatch,
+                &format,
+                &quant,
+                tokenizer.as_deref(),
+            )
+            .await
+        }
         Commands::Infer {
             model_path,
             config,
@@ -1264,7 +1334,21 @@ async fn main() -> anyhow::Result<()> {
             kv_sharing,
             local_window,
             threads,
+            spec_type,
+            spec_ngram_mod_n_match,
+            spec_ngram_mod_n_min,
+            spec_ngram_mod_n_max,
+            spec_ngram_mod_table_bits,
+            spec_ngram_mod_shared_pool,
         } => {
+            let speculative = build_speculative_config(
+                spec_type,
+                spec_ngram_mod_n_match,
+                spec_ngram_mod_n_min,
+                spec_ngram_mod_n_max,
+                spec_ngram_mod_table_bits,
+                spec_ngram_mod_shared_pool,
+            )?;
             cmd_infer(
                 model_path,
                 config,
@@ -1316,6 +1400,7 @@ async fn main() -> anyhow::Result<()> {
                 local_window,
                 stop_sequences,
                 threads,
+                speculative,
             )
             .await
         }
@@ -1509,6 +1594,12 @@ async fn main() -> anyhow::Result<()> {
             overlay_eval_data,
             overlay_evidence,
             mmap_weights,
+            spec_type,
+            spec_ngram_mod_n_match,
+            spec_ngram_mod_n_min,
+            spec_ngram_mod_n_max,
+            spec_ngram_mod_table_bits,
+            spec_ngram_mod_shared_pool,
         } => {
             ferrisres::netguard::require_token_for_public_bind(
                 &format!("{}:{}", host, port),
@@ -1517,6 +1608,14 @@ async fn main() -> anyhow::Result<()> {
                 "the OpenAI server",
             )
             .map_err(anyhow::Error::msg)?;
+            let speculative = build_speculative_config(
+                spec_type,
+                spec_ngram_mod_n_match,
+                spec_ngram_mod_n_min,
+                spec_ngram_mod_n_max,
+                spec_ngram_mod_table_bits,
+                spec_ngram_mod_shared_pool,
+            )?;
             cmd_serve(
                 model_path,
                 config,
@@ -1545,6 +1644,7 @@ async fn main() -> anyhow::Result<()> {
                 overlay_eval_data,
                 overlay_evidence,
                 mmap_weights,
+                speculative,
             )
             .await
         }
@@ -2319,16 +2419,56 @@ async fn cmd_export(
     checkpoint: &str,
     output: &str,
     allow_attention_mismatch: bool,
+    format: &str,
+    quant: &str,
+    tokenizer: Option<&str>,
 ) -> anyhow::Result<()> {
-    let report = ferrisres::training::export::export_checkpoint_with_options(
-        std::path::Path::new(checkpoint),
-        std::path::Path::new(output),
-        ferrisres::training::export::ExportOptions {
-            allow_attention_mismatch,
-        },
-    )?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    match format {
+        "safetensors" => {
+            if !quant.eq_ignore_ascii_case("f32") {
+                anyhow::bail!(
+                    "export: quant_not_supported_for_format: `--format safetensors` only writes f32 tensors, got --quant {}",
+                    quant
+                );
+            }
+            if tokenizer.is_some() {
+                anyhow::bail!(
+                    "export: tokenizer_metadata_unsupported_for_format: tokenizer metadata is only recorded in GGUF export"
+                );
+            }
+            let report = ferrisres::training::export::export_checkpoint_with_options(
+                std::path::Path::new(checkpoint),
+                std::path::Path::new(output),
+                ferrisres::training::export::ExportOptions {
+                    allow_attention_mismatch,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        "gguf" => {
+            use ferrisres::training::export_gguf::{
+                export_checkpoint_gguf, read_tokenizer_metadata, GgufQuant,
+            };
+            let quant = GgufQuant::parse(quant)?;
+            let tokenizer_meta = match tokenizer {
+                Some(path) => Some(read_tokenizer_metadata(std::path::Path::new(path))?),
+                None => None,
+            };
+            let report = export_checkpoint_gguf(
+                std::path::Path::new(checkpoint),
+                std::path::Path::new(output),
+                quant,
+                tokenizer_meta.as_ref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "export: format_not_supported: format `{}` is not supported; use `safetensors` or `gguf`",
+            other
+        ),
+    }
 }
 
 /// A FerrisRes-native checkpoint sits next to a JSON config in the
@@ -2682,6 +2822,56 @@ fn tool_system_body(
     }
 }
 
+/// Build and validate speculative-decoding config from CLI flags.
+/// Default (no --spec-type) returns None, leaving every generation path unchanged.
+fn build_speculative_config(
+    spec_type: Option<SpecTypeArg>,
+    n_match: usize,
+    n_min: usize,
+    n_max: usize,
+    table_bits: u32,
+    shared_pool: bool,
+) -> anyhow::Result<Option<ferrisres::inference::speculative::SpeculativeConfig>> {
+    use ferrisres::inference::speculative::{
+        NgramModConfig, NgramModPool, SpeculativeConfig,
+    };
+    let Some(kind) = spec_type else {
+        if shared_pool {
+            anyhow::bail!(
+                "spec_invalid_params: --spec-ngram-mod-shared-pool requires --spec-type ngram-mod"
+            );
+        }
+        return Ok(None);
+    };
+    match kind {
+        SpecTypeArg::NgramMod => {
+            let ngram_mod = NgramModConfig {
+                table_bits,
+                n_match,
+                n_min,
+                n_max,
+                shared_pool,
+            };
+            ngram_mod
+                .validate()
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let pool = if shared_pool {
+                let pool = NgramModPool::new(table_bits)
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                Some(std::sync::Arc::new(std::sync::Mutex::new(pool)))
+            } else {
+                None
+            };
+            Ok(Some(SpeculativeConfig {
+                ngram_mod,
+                draft_length: n_max,
+                pool,
+                ..Default::default()
+            }))
+        }
+    }
+}
+
 async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
@@ -2724,11 +2914,18 @@ async fn cmd_infer(
     local_window: usize,
     stop_sequences: Vec<String>,
     threads: usize,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<()> {
     info!(
         event = "initializing_inference_pipeline",
         "Initializing inference pipeline"
     );
+    if speculative.is_some() && temperature != 0.0 {
+        anyhow::bail!(
+            "spec_sampling_unsupported: speculative decoding is greedy-only; pass --temperature 0 (got {})",
+            temperature
+        );
+    }
 
     let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
     if let (Some(agent), Some(principal)) = (agent.as_ref(), principal.as_ref()) {
@@ -3014,18 +3211,24 @@ async fn cmd_infer(
         };
 
         // FerrisRes-native artefact exported from a training checkpoint.
+        // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config; a
+        // native GGUF carries `general.architecture = "ferrisres"`.
+        let native_prefix = native_checkpoint_prefix(model_path);
+        let native_gguf = model_format == "gguf"
+            && ferrisres::training::export_gguf::is_native_gguf(model_path);
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
-        if mtp && native_checkpoint_prefix(model_path).is_none() {
+        if mtp && native_prefix.is_none() {
             anyhow::bail!(
                 "--mtp requires a FerrisRes native checkpoint exported from an MTP-trained \
                  FRTRAIN1 v6 run (a .safetensors with a sibling BlockMoeResConfig .json); \
                  this model path has no MTP head"
             );
         }
-        if let Some(prefix) = native_checkpoint_prefix(model_path) {
+        if native_prefix.is_some() || native_gguf {
             info!(
                 event = "native_checkpoint_inference_path",
                 path = %model_path.display(),
+                format = if native_gguf { "gguf" } else { "safetensors" },
                 "Loading FerrisRes-native checkpoint"
             );
             if engine_cfg.kv_cache != KvCacheKind::Dense {
@@ -3036,15 +3239,20 @@ async fn cmd_infer(
                      the dense-LLaMA teacher path only"
                 );
             }
-            let prefix = prefix.to_string_lossy();
-            let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
-                kv_sharing.into();
-            let model = ferrisres::model::checkpoint::load_model_with_kv_sharing(
-                &prefix,
-                expected_kv_sharing,
-                local_window,
-            )
-            .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?;
+            let model = if let Some(prefix) = &native_prefix {
+                let prefix = prefix.to_string_lossy();
+                let expected_kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing =
+                    kv_sharing.into();
+                ferrisres::model::checkpoint::load_model_with_kv_sharing(
+                    &prefix,
+                    expected_kv_sharing,
+                    local_window,
+                )
+                .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?
+            } else {
+                ferrisres::training::export_gguf::load_gguf_model(model_path)
+                    .map_err(|e| anyhow::anyhow!("native GGUF load failed: {}", e))?
+            };
             let checkpoint_visits = model.visits.max(1);
             let effective_visits = resolve_visits(visits, checkpoint_visits)?;
 
@@ -3052,11 +3260,20 @@ async fn cmd_infer(
             // decode path (forward_prefill/forward_decode). It is opened before
             // the decoder is chosen because it decides which path runs.
             let mut prefix_session = if prefix_cache.is_some() {
-                let artifacts = [
-                    std::path::PathBuf::from(format!("{}.json", prefix)),
-                    std::path::PathBuf::from(format!("{}.safetensors", prefix)),
-                ];
-                Some(open_prefix_cache(&[&artifacts[0], &artifacts[1]])?)
+                let artifacts: Vec<std::path::PathBuf> = match &native_prefix {
+                    Some(prefix) => {
+                        let prefix = prefix.to_string_lossy();
+                        vec![
+                            std::path::PathBuf::from(format!("{}.json", prefix)),
+                            std::path::PathBuf::from(format!("{}.safetensors", prefix)),
+                        ]
+                    }
+                    // A native GGUF is a single self-describing artefact.
+                    None => vec![model_path.to_path_buf()],
+                };
+                let refs: Vec<&std::path::Path> =
+                    artifacts.iter().map(|p| p.as_path()).collect();
+                Some(open_prefix_cache(&refs)?)
             } else {
                 None
             };
@@ -3094,17 +3311,28 @@ async fn cmd_infer(
                     layers = model.layers.len(),
                     "Decoding the shared-KV checkpoint on the CpuBlockAttnResModel path"
                 );
-                let gen_tokens = generate_student(
-                    &model,
-                    &tokens,
-                    max_tokens,
-                    temperature as f32,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &stop_token_sequences,
-                );
+                let gen_tokens = if speculative.is_some() {
+                    generate_speculative_full_forward(
+                        &tokens,
+                        max_tokens,
+                        None,
+                        model.vocab_size,
+                        speculative.as_ref(),
+                        |ids| model.forward(ids),
+                    )?
+                } else {
+                    generate_student(
+                        &model,
+                        &tokens,
+                        max_tokens,
+                        temperature as f32,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &stop_token_sequences,
+                    )
+                };
                 let output_text = decoder(&gen_tokens);
                 let display_output = if let Some(ref mut layer) = armor_layer {
                     match layer.sanitize_output(&output_text) {
@@ -3149,17 +3377,28 @@ async fn cmd_infer(
                     layers = model.layers.len(),
                     "Decoding the trained checkpoint with the prefix KV cache"
                 );
-                let gen_tokens = generate_student(
-                    &model,
-                    &tokens,
-                    max_tokens,
-                    temperature as f32,
-                    None,
-                    None,
-                    None,
-                    Some(session),
-                    &stop_token_sequences,
-                );
+                let gen_tokens = if speculative.is_some() {
+                    generate_speculative_full_forward(
+                        &tokens,
+                        max_tokens,
+                        None,
+                        model.vocab_size,
+                        speculative.as_ref(),
+                        |ids| model.forward(ids),
+                    )?
+                } else {
+                    generate_student(
+                        &model,
+                        &tokens,
+                        max_tokens,
+                        temperature as f32,
+                        None,
+                        None,
+                        None,
+                        Some(session),
+                        &stop_token_sequences,
+                    )
+                };
                 let output_text = decoder(&gen_tokens);
                 let display_output = if let Some(ref mut layer) = armor_layer {
                     match layer.sanitize_output(&output_text) {
@@ -3196,6 +3435,7 @@ async fn cmd_infer(
                 &stop_token_sequences,
                 mtp,
                 mtp_draft_tokens,
+                speculative.clone(),
             )?;
             let output_text = decoder(&gen_tokens);
             let display_output = if let Some(ref mut layer) = armor_layer {
@@ -3464,6 +3704,7 @@ async fn cmd_infer(
                     &stop_token_sequences,
                     mtp,
                     mtp_draft_tokens,
+                    speculative.clone(),
                 )?
             } else {
                 if visits.is_some() {
@@ -3472,17 +3713,28 @@ async fn cmd_infer(
                         "--visits applies to a loaded checkpoint's trained visits; this path has none"
                     );
                 }
-                generate_student(
-                    &student_model,
-                    &tokens,
-                    max_tokens,
-                    temperature as f32,
-                    None,
-                    gpu_accel.as_ref(),
-                    gpu_dispatch.as_ref(),
-                    prefix_session.as_mut(),
-                    &stop_token_sequences,
-                )
+                if speculative.is_some() {
+                    generate_speculative_full_forward(
+                        &tokens,
+                        max_tokens,
+                        None,
+                        student_model.vocab_size,
+                        speculative.as_ref(),
+                        |ids| student_model.forward(ids),
+                    )?
+                } else {
+                    generate_student(
+                        &student_model,
+                        &tokens,
+                        max_tokens,
+                        temperature as f32,
+                        None,
+                        gpu_accel.as_ref(),
+                        gpu_dispatch.as_ref(),
+                        prefix_session.as_mut(),
+                        &stop_token_sequences,
+                    )
+                }
             };
 
             let output_text = decoder(&gen_tokens);
@@ -3614,13 +3866,6 @@ async fn cmd_infer(
         // Diagnostic: show prompt token IDs
         info!(event = "prompt_tokens", ids = ?tokens, "Prompt token IDs (first 20)");
 
-        if prefix_cache.is_some() {
-            warn!(
-                event = "prefix_cache_unsupported",
-                "Prefix cache is not used on this path: the teacher model runs a full forward per step. Use a native checkpoint or --student to get the KV-cached path."
-            );
-        }
-
         // Autoregressive generation on CPU
         let gen_tokens = generate_cpu(
             &teacher,
@@ -3637,6 +3882,7 @@ async fn cmd_infer(
             canonical_tool_defs.as_deref(),
             &*encode_text,
             engine_cfg.kv_cache,
+            speculative.as_ref(),
         )?;
 
         // Decode generated tokens using the same tokenizer that encoded the prompt
@@ -3932,6 +4178,7 @@ async fn cmd_infer(
             )
         }),
         cognitive_pipeline,
+        speculative: speculative.clone(),
         ..Default::default()
     };
 
@@ -3953,6 +4200,7 @@ async fn cmd_infer(
                     stop_sequences: gen_config.stop_sequences.clone(),
                     stop_token_sequences: gen_config.stop_token_sequences.clone(),
                     max_tokens,
+                    speculative: speculative.clone(),
                     ..Default::default()
                 },
             ) {
@@ -4234,6 +4482,8 @@ async fn cmd_distill(
 
         "qwen3-30b-a3b" => { info!(event = "model_config_selected", config = "qwen3-30b-a3b", "Using Qwen3 30B A3B MoE config"); ModelConfig::qwen3_30b_a3b() }
 
+        "qwen4-35b-a3b" => { info!(event = "model_config_selected", config = "qwen4-35b-a3b", "Using Qwen 4.0 35B A3B config"); ModelConfig::qwen4_35b_a3b() }
+
         "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); ModelConfig::minicpm5_1b() }
 
         "minicpm5-2b" => { info!(event = "model_config_selected", config = "minicpm5-2b", "Using MiniCPM5 2B config"); ModelConfig::minicpm5_2b() }
@@ -4259,7 +4509,7 @@ async fn cmd_distill(
 
         "olmo2-7b" => { info!(event = "model_config_selected", config = "olmo2-7b", "Using OLMo-2 7B config (implemented-unverified)"); ModelConfig::olmo2_7b() }
 
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
+        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
     };
 
     info!(
@@ -5421,6 +5671,7 @@ async fn cmd_serve(
     overlay_eval_data: Option<String>,
     overlay_evidence: Option<String>,
     mmap_weights: bool,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<()> {
     let engine_cfg = resolve_engine(engine, kv_cache)?;
     let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
@@ -5855,6 +6106,7 @@ async fn cmd_serve(
         kv_cache_kind: engine_cfg.kv_cache,
         overlay_eval: overlay_eval_status.clone(),
         overlay_capabilities: overlay_capabilities.clone(),
+        speculative,
     });
 
     let server_config = ferrisres::server::ApiServerConfig {
@@ -5913,6 +6165,8 @@ struct FerrisResApiHandler {
     overlay_eval: Option<String>,
     /// Overlay facts reported by `/v1/capabilities`.
     overlay_capabilities: serde_json::Value,
+    /// Optional n-gram speculative decoding config shared by request handlers.
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 }
 
 impl FerrisResApiHandler {
@@ -5984,6 +6238,7 @@ impl FerrisResApiHandler {
             None,
             &encode_text,
             self.kv_cache_kind,
+            self.speculative.as_ref(),
             &mut on_token,
         )
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -6487,6 +6742,7 @@ fn generate_cpu(
     tool_defs: Option<&[serde_json::Value]>,
     encode_text: &dyn Fn(&str) -> Vec<u32>,
     kv_cache_kind: KvCacheKind,
+    speculative: Option<&ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<Vec<u32>> {
     generate_cpu_streaming(
         model,
@@ -6500,6 +6756,7 @@ fn generate_cpu(
         tool_defs,
         encode_text,
         kv_cache_kind,
+        speculative,
         &mut |_| {},
     )
 }
@@ -6556,8 +6813,26 @@ fn generate_cpu_streaming(
     tool_defs: Option<&[serde_json::Value]>,
     encode_text: &dyn Fn(&str) -> Vec<u32>,
     kv_cache_kind: KvCacheKind,
+    speculative: Option<&ferrisres::inference::speculative::SpeculativeConfig>,
     on_token: &mut dyn FnMut(&[u32]),
 ) -> anyhow::Result<Vec<u32>> {
+    if let Some(spec) = speculative {
+        if logit.temperature >= 1e-6 {
+            anyhow::bail!(
+                "spec_sampling_unsupported: speculative decoding is greedy-only; temperature must be 0 (got {})",
+                logit.temperature
+            );
+        }
+        let vs = model.model().config.vocab_size;
+        return generate_speculative_full_forward(
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            vs,
+            Some(spec),
+            |ids| model.forward(ids),
+        );
+    }
     let mut processor = ferrisres::inference::LogitProcessor::new(logit.clone());
     processor.record_prompt(prompt_tokens);
     let mut all_tokens: Vec<u32> = prompt_tokens.to_vec();
@@ -6878,6 +7153,7 @@ fn generate_cpu_generator(
     stop_token_sequences: &[Vec<u32>],
     mtp: bool,
     mtp_draft_tokens: usize,
+    speculative: Option<ferrisres::inference::speculative::SpeculativeConfig>,
 ) -> anyhow::Result<Vec<u32>> {
     use ferrisres::inference::{CpuGenerateConfig, CpuTokenGenerator};
 
@@ -6903,6 +7179,7 @@ fn generate_cpu_generator(
         },
         stop_token_sequences: Some(stop_token_sequences.to_vec()),
         mtp_draft_tokens: if mtp { mtp_draft_tokens.max(1) } else { 0 },
+        speculative,
         ..Default::default()
     };
     info!(
@@ -6936,6 +7213,86 @@ fn generate_cpu_generator(
         "CpuTokenGenerator decode complete"
     );
     Ok(tokens)
+}
+
+/// Greedy speculative generation over a full-sequence forward function.
+///
+/// Verification runs the target forward once over `all_tokens + draft`, so the
+/// draft block is checked in a single full-sequence pass (the prefix is
+/// recomputed on each round; there is no KV cache on this path). Rejected
+/// draft suffixes are simply never appended to `all_tokens`.
+fn generate_speculative_full_forward<F>(
+    prompt_tokens: &[u32],
+    max_new_tokens: usize,
+    eos_token_id: Option<u32>,
+    vocab_size: usize,
+    speculative: Option<&ferrisres::inference::speculative::SpeculativeConfig>,
+    forward: F,
+) -> anyhow::Result<Vec<u32>>
+where
+    F: Fn(&[u32]) -> Vec<f32>,
+{
+    use ferrisres::inference::logit_processors::argmax_token;
+    use ferrisres::inference::speculative::{
+        validate_greedy_compat, verify_greedy_drafts, SpeculativeDecoder,
+    };
+    if prompt_tokens.is_empty() || max_new_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let spec_cfg = speculative.ok_or_else(|| {
+        anyhow::anyhow!("spec_invalid_params: generate_speculative_full_forward needs a config")
+    })?;
+    validate_greedy_compat(&ferrisres::inference::LogitProcessorConfig::greedy())
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let mut decoder = SpeculativeDecoder::new(spec_cfg.clone())
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    decoder.reset_for_prompt(prompt_tokens);
+    let mut all_tokens = prompt_tokens.to_vec();
+    let mut output = Vec::new();
+    while output.len() < max_new_tokens {
+        let draft = decoder.propose_draft();
+        if draft.is_empty() {
+            let logits = forward(&all_tokens);
+            let start = (all_tokens.len() - 1) * vocab_size;
+            let base = &logits[start..start + vocab_size];
+            let token = argmax_token(base) as u32;
+            output.push(token);
+            all_tokens.push(token);
+            decoder.record_output_tokens(&[token]);
+            if eos_token_id == Some(token) || output.len() >= max_new_tokens {
+                break;
+            }
+            continue;
+        }
+        let mut verify_tokens = all_tokens.clone();
+        verify_tokens.extend_from_slice(&draft);
+        let logits = forward(&verify_tokens);
+        let prefix = all_tokens.len();
+        let base_start = (prefix - 1) * vocab_size;
+        let base_logits = logits[base_start..base_start + vocab_size].to_vec();
+        let mut logits_after = Vec::with_capacity(draft.len());
+        for i in 0..draft.len() {
+            let start = (prefix + i) * vocab_size;
+            logits_after.push(logits[start..start + vocab_size].to_vec());
+        }
+        let result = verify_greedy_drafts(&base_logits, &draft, &logits_after);
+        decoder.record_verify(&result);
+        let mut stopped = false;
+        for &token in &result.tokens {
+            output.push(token);
+            all_tokens.push(token);
+            if eos_token_id == Some(token) || output.len() >= max_new_tokens {
+                stopped = true;
+                break;
+            }
+        }
+        decoder.record_output_tokens(&result.tokens);
+        if stopped {
+            break;
+        }
+    }
+    decoder.publish_stats();
+    Ok(output)
 }
 
 /// Simple random float in [lo, hi).

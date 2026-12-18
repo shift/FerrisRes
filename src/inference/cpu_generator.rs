@@ -4,7 +4,11 @@
 //! using a CPU KV cache with optional TurboQuant + recurrent block summaries.
 
 use crate::error::{FerrisResError, Result};
-use crate::inference::logit_processors::{LogitProcessor, LogitProcessorConfig};
+use crate::inference::logit_processors::{argmax_token, LogitProcessor, LogitProcessorConfig};
+use crate::inference::speculative::{
+    validate_greedy_compat, verify_greedy_drafts, SpeculativeConfig, SpeculativeDecoder,
+    SpeculativeStats,
+};
 use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means, running_means,
     CpuBlockAttnResModel,
@@ -234,6 +238,9 @@ pub struct CpuGenerateConfig {
     /// byte-identical to the historical decode loop. When non-zero the model
     /// must carry a trained MTP head; otherwise `generate` refuses.
     pub mtp_draft_tokens: usize,
+    /// Optional greedy speculative decoding configuration. `None` (default)
+    /// leaves the normal decode loop untouched.
+    pub speculative: Option<SpeculativeConfig>,
 }
 
 impl Default for CpuGenerateConfig {
@@ -254,6 +261,7 @@ impl Default for CpuGenerateConfig {
             max_kv_len: 4096,
             visits: 1,
             mtp_draft_tokens: 0,
+            speculative: None,
         }
     }
 }
@@ -331,6 +339,8 @@ pub struct CpuTokenGenerator {
     shared_kv: HashMap<usize, (Vec<f32>, Vec<f32>)>,
     /// Metrics from the most recent MTP speculative `generate` call.
     mtp_stats: Option<MtpStats>,
+    /// Stats from the most recent speculative generation, if enabled.
+    last_speculative_stats: Option<SpeculativeStats>,
 }
 
 /// Metrics for one MTP speculative decode run.
@@ -402,6 +412,7 @@ impl CpuTokenGenerator {
             visits,
             shared_kv: HashMap::new(),
             mtp_stats: None,
+            last_speculative_stats: None,
         }
     }
 
@@ -425,6 +436,12 @@ impl CpuTokenGenerator {
         self.visits
     }
 
+    /// Stats from the most recent speculative generation (None when the last
+    /// call had speculative decoding disabled).
+    pub fn last_speculative_stats(&self) -> Option<&SpeculativeStats> {
+        self.last_speculative_stats.as_ref()
+    }
+
     /// Reset the decode state and size the KV cache for `visits`.
     fn reset_state(&mut self, visits: usize) {
         let total = self.model.num_layers * visits.max(1);
@@ -445,6 +462,10 @@ impl CpuTokenGenerator {
         if let Some(err) = self.model.attention_refusal("CpuTokenGenerator::generate") {
             return Err(err);
         }
+        if config.speculative.is_some() {
+            return self.generate_speculative(prompt_tokens, config);
+        }
+        self.last_speculative_stats = None;
         if prompt_tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -521,6 +542,134 @@ impl CpuTokenGenerator {
             next_token = token;
         }
 
+        Ok(output_tokens)
+    }
+
+    /// Capture the small CPU decode state needed to discard a rejected draft
+    /// suffix while retaining an accepted prefix.
+    fn capture_rollback_state(&self) -> CpuRollbackState {
+        CpuRollbackState {
+            block_reps: self.block_reps.clone(),
+            partial_count: self.partial_count,
+            shared_kv_lens: self
+                .shared_kv
+                .iter()
+                .map(|(&k, (ks, vs))| (k, (ks.len(), vs.len())))
+                .collect(),
+        }
+    }
+
+    fn restore_rollback_state(&mut self, state: &CpuRollbackState) {
+        self.block_reps = state.block_reps.clone();
+        self.partial_count = state.partial_count;
+        let mut remove = Vec::new();
+        for (&k, (ks, vs)) in self.shared_kv.iter_mut() {
+            if let Some(&(kl, vl)) = state.shared_kv_lens.get(&k) {
+                ks.truncate(kl);
+                vs.truncate(vl);
+            } else {
+                remove.push(k);
+            }
+        }
+        for k in remove {
+            self.shared_kv.remove(&k);
+        }
+    }
+
+    /// Verify a greedy draft block against the target, then roll the KV cache
+    /// and causal block/shared-KV state back to the accepted prefix. Rejected
+    /// draft tokens never remain visible to subsequent decode steps.
+    ///
+    /// The draft tokens are fed through the existing single-token decode
+    /// (`decode_impl`) in one call; there is no incremental batched-attention
+    /// kernel on the CPU path yet, so this is the minimal correct verification
+    /// loop, not a measured wall-clock speedup.
+    fn verify_draft_greedy(
+        &mut self,
+        draft: &[u32],
+        base_logits: &[f32],
+        visits: usize,
+    ) -> Result<(crate::inference::speculative::GreedyVerifyResult, usize)> {
+        let initial_len = self.kv_cache.layer_ref(0).len();
+        let mut states = Vec::with_capacity(draft.len() + 1);
+        states.push(self.capture_rollback_state());
+        let mut logits_after = Vec::with_capacity(draft.len());
+        for &token in draft {
+            let logits = self.decode_impl(token, visits)?;
+            logits_after.push(logits);
+            states.push(self.capture_rollback_state());
+        }
+        let result = verify_greedy_drafts(base_logits, draft, &logits_after);
+        let accepted = result.accepted_drafts;
+        self.restore_rollback_state(&states[accepted]);
+        self.kv_cache.truncate_all(initial_len + accepted);
+        Ok((result, accepted))
+    }
+
+    /// Greedy speculative generation path (default-off; reached only when
+    /// `config.speculative` is `Some`). Refuses sampling/penalty logit
+    /// processors by name instead of silently diverging.
+    fn generate_speculative(
+        &mut self,
+        prompt_tokens: &[u32],
+        config: &CpuGenerateConfig,
+    ) -> Result<Vec<u32>> {
+        if prompt_tokens.is_empty() {
+            self.last_speculative_stats = Some(SpeculativeStats::default());
+            return Ok(Vec::new());
+        }
+        let visits = validate_visits(config.visits)?;
+        validate_greedy_compat(&config.to_logit_config())?;
+        let spec_config = config
+            .speculative
+            .as_ref()
+            .expect("generate_speculative called without config");
+        let mut decoder = SpeculativeDecoder::new(spec_config.clone())?;
+
+        self.reset_state(visits);
+        decoder.reset_for_prompt(prompt_tokens);
+        let all_logits = self.prefill_impl(prompt_tokens, visits)?;
+        let vs = self.model.vocab_size;
+        let mut base_logits = all_logits[(prompt_tokens.len() - 1) * vs..].to_vec();
+        let mut output_tokens = Vec::new();
+
+        while output_tokens.len() < config.max_tokens {
+            let draft = decoder.propose_draft();
+            if draft.is_empty() {
+                let token = argmax_token(&base_logits) as u32;
+                let stopped = push_generated_token(&mut output_tokens, token, config);
+                if stopped {
+                    break;
+                }
+                base_logits = self.decode_impl(token, visits)?;
+                decoder.record_output_tokens(&[token]);
+                continue;
+            }
+
+            let (result, _accepted) = self.verify_draft_greedy(&draft, &base_logits, visits)?;
+            decoder.record_verify(&result);
+
+            let mut stopped = false;
+            for &token in &result.tokens {
+                if push_generated_token(&mut output_tokens, token, config) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+            // `result.tokens` ends with the target's newly chosen token
+            // (correction or bonus). Feed it to restore the invariant that the
+            // KV cache contains the full committed context.
+            let last_token = *result.tokens.last().expect("draft produced a token");
+            base_logits = self.decode_impl(last_token, visits)?;
+            decoder.record_output_tokens(&result.tokens);
+        }
+
+        let stats = decoder.stats();
+        decoder.publish_stats();
+        self.last_speculative_stats = Some(stats);
         Ok(output_tokens)
     }
 
@@ -1646,6 +1795,25 @@ impl CpuTokenGenerator {
     }
 }
 
+/// Small CPU state snapshotted per draft token for rollback.
+struct CpuRollbackState {
+    block_reps: Vec<Vec<Vec<f32>>>,
+    partial_count: usize,
+    shared_kv_lens: HashMap<usize, (usize, usize)>,
+}
+
+/// Push one generated token and report whether generation must stop (EOS or
+/// token budget reached). Matches the non-speculative loop, which includes the
+/// EOS token in the returned sequence and stops after it.
+fn push_generated_token(
+    output: &mut Vec<u32>,
+    token: u32,
+    config: &CpuGenerateConfig,
+) -> bool {
+    output.push(token);
+    config.eos_token == Some(token) || output.len() >= config.max_tokens
+}
+
 /// Reject a zero visit count instead of silently applying the stack once.
 fn validate_visits(visits: usize) -> Result<usize> {
     if visits == 0 {
@@ -2548,4 +2716,339 @@ mod tests {
         let stats = gen.mtp_stats().unwrap();
         assert!(stats.rounds <= 5, "rounds must be bounded: {stats:?}");
     }
+    // -----------------------------------------------------------------
+    // Speculative decoding (ngram-mod) tests
+    // -----------------------------------------------------------------
+
+    use crate::inference::speculative::NgramModConfig;
+
+    fn spec_cfg(n_match: usize, n_min: usize, n_max: usize) -> SpeculativeConfig {
+        let ngram_mod = NgramModConfig {
+            table_bits: 10,
+            n_match,
+            n_min,
+            n_max,
+            shared_pool: false,
+        };
+        SpeculativeConfig {
+            draft_length: n_max,
+            ngram_mod,
+            ..Default::default()
+        }
+    }
+
+    /// Copy-last-token toy model: all projections are zero, embeddings and the
+    /// LM head are one-hot identities. Greedy decoding emits the last token
+    /// forever, which lets tests force hit/miss/partial-accept scenarios with
+    /// deterministic prompts.
+    fn copy_model(vocab: usize) -> CpuBlockAttnResModel {
+        use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, KvSharing};
+        use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
+
+        let hd = vocab;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let head_dim = hd / nh;
+        let q_dim = nh * head_dim;
+        let kv_dim = nkv * head_dim;
+        let inter = 4usize;
+        let ones = |n: usize| vec![1.0f32; n];
+        let layer = CpuBlockAttnResLayer {
+            layer_number: 0,
+            hidden_dim: hd,
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim,
+            intermediate_dim: inter,
+            attn_norm: CpuRmsNorm::from_weight(ones(hd), 1e-6),
+            q_proj: CpuLinear::new(hd, q_dim, false),
+            k_proj: CpuLinear::new(hd, kv_dim, false),
+            v_proj: CpuLinear::new(hd, kv_dim, false),
+            out_proj: CpuLinear::new(q_dim, hd, false),
+            q_norm: CpuRmsNorm::from_weight(ones(head_dim), 1e-6),
+            k_norm: CpuRmsNorm::from_weight(ones(head_dim), 1e-6),
+            v_norm: CpuRmsNorm::from_weight(ones(head_dim), 1e-6),
+            post_attn_norm: CpuRmsNorm::from_weight(ones(hd), 1e-6),
+            pre_ffn_norm: CpuRmsNorm::from_weight(ones(hd), 1e-6),
+            ffn_gate: Some(CpuLinear::new(hd, inter, false)),
+            ffn_up: Some(CpuLinear::new(hd, inter, false)),
+            ffn_down: Some(CpuLinear::new(inter, hd, false)),
+            moe: None,
+            post_ffn_norm: CpuRmsNorm::from_weight(ones(hd), 1e-6),
+            layer_scalar: 1.0,
+            ple_input_gate: None,
+            ple_projection: None,
+            ple_post_norm: None,
+            rope_theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            use_gelu: false,
+            kv_shared: false,
+        };
+        let mut embed = vec![0.0f32; vocab * hd];
+        for t in 0..vocab {
+            embed[t * hd + t] = 1.0;
+        }
+        let mut lm_head = vec![0.0f32; hd * vocab];
+        for v in 0..vocab {
+            lm_head[v * vocab + v] = 1.0;
+        }
+        CpuBlockAttnResModel {
+            layers: vec![layer],
+            embed_tokens: embed,
+            lm_head,
+            final_norm: ones(hd),
+            hidden_dim: hd,
+            vocab_size: vocab,
+            num_layers: 1,
+            visits: 1,
+            kv_sharing: KvSharing::PerVisit,
+            local_window: 0,
+            final_logit_softcapping: None,
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+            hidden_size_per_layer_input: 0,
+            num_kv_shared_layers: 0,
+            block_config: BlockConfig {
+                num_blocks: 0,
+                layers_per_block: 1,
+                boundary_layers: vec![],
+                attn_res_proj: vec![0.0; hd * hd],
+                attn_res_norm: ones(hd),
+            },
+            lora_manager: None,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+            mtp: None,
+        }
+    }
+
+    #[test]
+    fn test_cpu_speculative_default_off() {
+        let cfg = CpuGenerateConfig::default();
+        assert!(cfg.speculative.is_none());
+        // With speculative off, the normal path runs and records no stats.
+        let model = copy_model(8);
+        let mut gen = CpuTokenGenerator::new(model, 64);
+        let out = gen
+            .generate(&[3, 3, 3, 3], &decode_config(1, 5))
+            .expect("generate");
+        assert_eq!(out, vec![3; 5]);
+        assert!(gen.last_speculative_stats().is_none());
+    }
+
+    #[test]
+    fn test_cpu_speculative_greedy_matches_non_speculative_tiny_model() {
+        let visits = 2;
+        let prompt = [1u32, 5, 2, 7, 0];
+        let max_tokens = 16;
+        let base_cfg = decode_config(visits, max_tokens);
+        let mut base_gen = CpuTokenGenerator::new(tiny_model(0xC0FF_EE11, visits, true), 128);
+        let baseline = base_gen.generate(&prompt, &base_cfg).expect("baseline");
+
+        for n_max in [1usize, 2, 3, 5] {
+            let cfg = CpuGenerateConfig {
+                speculative: Some(spec_cfg(3, 1, n_max)),
+                ..decode_config(visits, max_tokens)
+            };
+            let mut gen = CpuTokenGenerator::new(tiny_model(0xC0FF_EE11, visits, true), 128);
+            let got = gen.generate(&prompt, &cfg).expect("speculative");
+            assert_eq!(
+                got, baseline,
+                "speculative greedy output differs from baseline for n_max={n_max}"
+            );
+            let stats = gen.last_speculative_stats().expect("stats recorded");
+            assert!(stats.calls > 0);
+        }
+    }
+
+    #[test]
+    fn test_cpu_speculative_forced_all_hit() {
+        let prompt = [3u32, 3, 3, 3];
+        let max_tokens = 10;
+        let mut base_gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let baseline = base_gen
+            .generate(&prompt, &decode_config(1, max_tokens))
+            .unwrap();
+        assert_eq!(baseline, vec![3; max_tokens]);
+
+        let cfg = CpuGenerateConfig {
+            speculative: Some(spec_cfg(2, 1, 3)),
+            ..decode_config(1, max_tokens)
+        };
+        let mut gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let got = gen.generate(&prompt, &cfg).unwrap();
+        assert_eq!(got, baseline);
+        let stats = gen.last_speculative_stats().unwrap();
+        assert!(stats.drafts_generated > 0);
+        assert!(stats.drafts_accepted > 0);
+        assert!(stats.draft_tokens_accepted > 0);
+        assert!((stats.acceptance_rate() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_cpu_speculative_forced_all_miss() {
+        // n_match=1: prompt [3,4,3] stores 3->4, 4->3; target copy-last
+        // predicts 3, so the first draft token 4 is a forced rejection.
+        let prompt = [3u32, 4, 3];
+        // One emitted token: the first (and only) round is a forced miss. A
+        // second round would see the committed correction update the drafter.
+        let max_tokens = 1;
+        let mut base_gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let baseline = base_gen
+            .generate(&prompt, &decode_config(1, max_tokens))
+            .unwrap();
+        assert_eq!(baseline, vec![3; max_tokens]);
+
+        let cfg = CpuGenerateConfig {
+            speculative: Some(spec_cfg(1, 1, 2)),
+            ..decode_config(1, max_tokens)
+        };
+        let mut gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let got = gen.generate(&prompt, &cfg).unwrap();
+        assert_eq!(got, baseline);
+        let stats = gen.last_speculative_stats().unwrap();
+        assert!(stats.draft_tokens_proposed > 0);
+        assert_eq!(stats.draft_tokens_accepted, 0);
+        assert_eq!(stats.acceptance_rate(), 0.0);
+    }
+
+    #[test]
+    fn test_cpu_speculative_forced_partial_accept() {
+        // n_match=2 prompt [1,2,2,3,1,2]: table maps (1,2)->2 and (2,2)->3.
+        // Chain drafts [2,3,...]; target copy-last predicts 2, so the first
+        // draft is accepted and the second is rejected.
+        let prompt = [1u32, 2, 2, 3, 1, 2];
+        let max_tokens = 8;
+        let mut base_gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let baseline = base_gen
+            .generate(&prompt, &decode_config(1, max_tokens))
+            .unwrap();
+        assert_eq!(baseline, vec![2; max_tokens]);
+
+        let cfg = CpuGenerateConfig {
+            speculative: Some(spec_cfg(2, 1, 3)),
+            ..decode_config(1, max_tokens)
+        };
+        let mut gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let got = gen.generate(&prompt, &cfg).unwrap();
+        assert_eq!(got, baseline);
+        let stats = gen.last_speculative_stats().unwrap();
+        assert!(stats.draft_tokens_accepted > 0);
+        assert!(stats.draft_tokens_accepted < stats.draft_tokens_proposed);
+        assert!(stats.acceptance_rate() < 1.0);
+    }
+
+    #[test]
+    fn test_cpu_speculative_rollback_matches_fresh_prefix_decode() {
+        let visits = 2;
+        let prompt = [1u32, 5, 2, 7, 0];
+        let cfg = decode_config(visits, 8);
+
+        // Probe the target's greedy transitions to construct a partial-hit draft.
+        let mut probe = CpuTokenGenerator::new(tiny_model(0xC0FF_EE12, visits, true), 128);
+        let base = probe.prefill_logits(&prompt, &cfg).unwrap();
+        let t0 = argmax_token(&base) as u32;
+        let after0 = probe.decode_logits(t0, &cfg).unwrap();
+        let t1 = argmax_token(&after0) as u32;
+        let wrong = ((t1 as usize + 1) % 24) as u32;
+        let draft = vec![t0, wrong];
+
+        let mut gen = CpuTokenGenerator::new(tiny_model(0xC0FF_EE12, visits, true), 128);
+        let base = gen.prefill_logits(&prompt, &cfg).unwrap();
+        let (result, accepted) = gen.verify_draft_greedy(&draft, &base, visits).unwrap();
+        assert_eq!(accepted, 1, "expected exactly one accepted draft");
+        assert!(!result.fully_accepted);
+        assert_eq!(result.tokens, vec![t0, t1]);
+        assert_eq!(gen.kv_cache.layer_ref(0).len(), prompt.len() + 1);
+
+        // Fresh decode of prompt + accepted prefix must match KV state/logits.
+        let mut accepted_prefix = prompt.to_vec();
+        accepted_prefix.push(t0);
+        let mut fresh = CpuTokenGenerator::new(tiny_model(0xC0FF_EE12, visits, true), 128);
+        let fresh_base = fresh.prefill_logits(&accepted_prefix, &cfg).unwrap();
+        assert_eq!(fresh.kv_cache.layer_ref(0).len(), prompt.len() + 1);
+        for layer in 0..gen.kv_cache.num_layers() {
+            let a = gen.kv_cache.layer_ref(layer);
+            let b = fresh.kv_cache.layer_ref(layer);
+            assert_eq!(a.len(), b.len());
+            let dk = max_abs_diff(a.keys(), b.keys());
+            let dv = max_abs_diff(a.values(), b.values());
+            assert!(dk <= 1e-5, "KV keys differ after rollback: {dk}");
+            assert!(dv <= 1e-5, "KV values differ after rollback: {dv}");
+        }
+        // Causal block state must also match the fresh accepted prefix.
+        assert_eq!(gen.block_reps.len(), fresh.block_reps.len());
+        for (v, (ga, fb)) in gen.block_reps.iter().zip(fresh.block_reps.iter()).enumerate() {
+            for (e, (a, b)) in ga.iter().zip(fb.iter()).enumerate() {
+                let d = max_abs_diff(a, b);
+                assert!(
+                    d <= 1e-4,
+                    "block_reps visit {v} entry {e} differs after rollback: {d}"
+                );
+            }
+        }
+        let next_a = gen.decode_logits(9, &cfg).unwrap();
+        let next_b = fresh.decode_logits(9, &cfg).unwrap();
+        let d = max_abs_diff(&next_a, &next_b);
+        assert!(d <= 1e-4, "post-rollback decode differs: {d}");
+        let _ = fresh_base;
+    }
+
+    #[test]
+    fn test_cpu_speculative_refuses_sampling_and_logit_processors() {
+        let mut cfg = CpuGenerateConfig {
+            temperature: 0.7,
+            speculative: Some(spec_cfg(2, 1, 3)),
+            ..decode_config(1, 4)
+        };
+        let mut gen = CpuTokenGenerator::new(copy_model(8), 64);
+        let err = gen
+            .generate(&[3, 3, 3, 3], &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("spec_sampling_unsupported"), "{err}");
+
+        cfg.temperature = 0.0;
+        cfg.repetition_penalty = 1.2;
+        let err = gen
+            .generate(&[3, 3, 3, 3], &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("spec_logit_processor_unsupported"), "{err}");
+    }
+
+    #[test]
+    fn test_cpu_speculative_tiny_model_measurement_report() {
+        let visits = 1;
+        let prompt = [1u32, 2, 3, 4, 1, 2, 3, 4];
+        let max_tokens = 24;
+        let base_cfg = decode_config(visits, max_tokens);
+
+        let mut base_gen = CpuTokenGenerator::new(copy_model(8), 128);
+        let t0 = std::time::Instant::now();
+        let baseline = base_gen.generate(&prompt, &base_cfg).unwrap();
+        let base_secs = t0.elapsed().as_secs_f64().max(1e-9);
+
+        let spec = spec_cfg(3, 1, 4);
+        let spec_cfg_used = CpuGenerateConfig {
+            speculative: Some(spec),
+            ..decode_config(visits, max_tokens)
+        };
+        let mut spec_gen = CpuTokenGenerator::new(copy_model(8), 128);
+        let t1 = std::time::Instant::now();
+        let got = spec_gen.generate(&prompt, &spec_cfg_used).unwrap();
+        let spec_secs = t1.elapsed().as_secs_f64().max(1e-9);
+        assert_eq!(got, baseline);
+        let stats = spec_gen.last_speculative_stats().unwrap();
+        println!(
+            "synthetic speculative benchmark: non-spec={:.1} tok/s spec={:.1} tok/s proposed={} accepted={} rate={:.3} (speedup unmeasured on real models)",
+            baseline.len() as f64 / base_secs,
+            got.len() as f64 / spec_secs,
+            stats.draft_tokens_proposed,
+            stats.draft_tokens_accepted,
+            stats.acceptance_rate()
+        );
+        assert!(base_secs.is_finite() && spec_secs.is_finite());
+    }
+
 }

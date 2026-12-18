@@ -150,8 +150,10 @@ CARGO_TARGET_DIR=/home/shift/code/ferris-target-eval \
   perplexity/quantisation-gap numbers have been produced yet.
 - The committed 32k tokenizer is built from a ~24 MB sample, not the weighted
   corpus mix in `docs/tokenizer.md`; fertility against the teacher is unmeasured.
-- `export` does not yet populate tokenizer metadata from a CLI argument;
-  configs must carry it (or validation checks vocab/special/round-trip only).
+- `export --format gguf --tokenizer <tokenizer.json|dir>` records tokenizer
+  name/version/sha256 metadata in the GGUF (and refuses a vocab mismatch); the
+  safetensors config path still leaves tokenizer fields `None` (a config must
+  carry them, or validation checks vocab/special/round-trip only).
 - The GPU forward has no packed/skip/EDA ablation path; the harness refuses
   rather than silently scoring a different architecture.
 - The broader eval-runner suites (`--suite ...` records, conformance, long
