@@ -57,6 +57,35 @@ impl Linear {
         })
     }
 
+    /// Create a Linear that shares `other`'s weight allocation (Grouped-Tied
+    /// Attention). Both views refer to the same GPU buffer, so uploading
+    /// weights through either one updates the shared weights.
+    pub fn from_shared_weight(
+        other: &Linear,
+        device: Arc<Device>,
+        queue: Arc<Queue>,
+        use_bias: bool,
+    ) -> Result<Self> {
+        let bias = if use_bias {
+            Some(GpuBuffer::zeros(
+                &device,
+                &queue,
+                other.out_features * std::mem::size_of::<f32>(),
+                Some("Linear Shared Bias"),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            weight: other.weight.clone(),
+            bias,
+            in_features: other.in_features,
+            out_features: other.out_features,
+            matmul_op: MatMulOp::new(&device, &queue),
+            elementwise_op: ElementWiseOp::new(&device, &queue),
+        })
+    }
+
     pub fn forward(
         &self,
         encoder: &mut wgpu::CommandEncoder,
