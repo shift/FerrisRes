@@ -47,6 +47,8 @@ pub struct LayerActivations {
     pub post_attn_raw: Vec<f32>,
     /// Pre-FFN RMSNorm output: [seq, hidden_dim]
     pub pre_ffn_normed: Vec<f32>,
+    /// Raw FFN/MoE output before `post_ffn_norm`: [seq, hidden_dim]
+    pub ffn_out_raw: Vec<f32>,
     /// Per-expert activations: gate, up, combined for each selected expert.
     /// Stored as: [seq][top_k] → ExpertActivation
     pub expert_activations: Vec<Vec<ExpertActivation>>,
@@ -56,6 +58,8 @@ pub struct LayerActivations {
 #[derive(Clone, Debug)]
 pub struct ExpertActivation {
     pub expert_idx: usize,
+    /// Gate projection output before activation: [intermediate_dim]
+    pub gate_pre: Vec<f32>,
     /// Gate projection output (after activation): [intermediate_dim]
     pub gated: Vec<f32>,
     /// Up projection output: [intermediate_dim]
