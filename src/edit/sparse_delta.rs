@@ -31,7 +31,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// One sparse element-wise delta, keyed semantically.
+///
+/// `deny_unknown_fields`: an overlay entry may carry ONLY semantic keys
+/// (`tensor`, `row`, `col`, `delta`, and the optional preconditions). A
+/// payload smuggling a memory/file/GPU-buffer offset (e.g. an `offset` or
+/// `buffer` field) is refused by name at parse time — guard integrity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SparseEntry {
     /// Base tensor name, e.g. `blk.0.attn_q_proj`. Semantic key part 1.
     pub tensor: String,

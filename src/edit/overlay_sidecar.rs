@@ -18,18 +18,17 @@ use serde::Deserialize;
 
 use super::sparse_delta::{SparseDeltaOverlay, SparseEntry};
 
-/// Accepted on-disk shapes for an overlay file: a bare array of entries, or
-/// an object carrying metadata plus the entries.
+/// The wrapped on-disk shape: metadata plus entries. `deny_unknown_fields`:
+/// an overlay file may carry ONLY `base_sha` and `entries`. A payload
+/// smuggling offset/buffer fields alongside them is refused by name at parse
+/// time — guard integrity (semantic keys only).
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum OverlayFile {
-    Bare(Vec<SparseEntry>),
-    Wrapped {
-        #[serde(default)]
-        base_sha: Option<String>,
-        #[serde(default)]
-        entries: Vec<SparseEntry>,
-    },
+#[serde(deny_unknown_fields)]
+struct WrappedOverlay {
+    #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
+    entries: Vec<SparseEntry>,
 }
 
 /// A sparse-delta overlay attached to a model at runtime.
@@ -71,12 +70,33 @@ impl SparseOverlaySidecar {
 
     /// Parse an overlay from JSON text. Accepts a bare `[...]` array of
     /// entries or `{"base_sha": ..., "entries": [...]}`.
+    ///
+    /// Dispatches on the JSON shape rather than using a serde untagged enum,
+    /// so a concrete refusal (e.g. `unknown field \`offset\``) surfaces by
+    /// name instead of being collapsed into "did not match any variant".
     pub fn from_json_str(text: &str) -> Result<Self> {
-        let file: OverlayFile =
-            serde_json::from_str(text).context("parse sparse-delta overlay JSON")?;
-        let (entries, base_sha) = match file {
-            OverlayFile::Bare(entries) => (entries, None),
-            OverlayFile::Wrapped { base_sha, entries } => (entries, base_sha),
+        let value: serde_json::Value = serde_json::from_str(text)
+            .with_context(|| format!("parse sparse-delta overlay JSON: {text}"))?;
+        let (entries, base_sha) = match value {
+            serde_json::Value::Array(items) => {
+                let entries: Vec<SparseEntry> = serde_json::from_value(
+                    serde_json::Value::Array(items),
+                )
+                .context("parse sparse-delta overlay entries")?;
+                (entries, None)
+            }
+            serde_json::Value::Object(map) => {
+                let wrapped: WrappedOverlay = serde_json::from_value(
+                    serde_json::Value::Object(map),
+                )
+                .context("parse sparse-delta overlay file")?;
+                (wrapped.entries, wrapped.base_sha)
+            }
+            other => {
+                anyhow::bail!(
+                    "parse sparse-delta overlay JSON: expected an array of entries or an object, got {other}"
+                )
+            }
         };
         Ok(Self {
             overlay: Arc::new(SparseDeltaOverlay::new(entries)),

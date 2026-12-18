@@ -64,6 +64,110 @@ fn load_episode(path: &Path) -> Result<EditEpisode> {
     Ok(episode)
 }
 
+/// Store a delta payload in the ledger CAS under its SHA-256, refusing by
+/// name when the bytes do not hash to the episode's declared `delta_sha`.
+/// Extracted so the oracle harness exercises the same refusal path as the CLI.
+pub fn put_delta(ledger: &Ledger, episode: &EditEpisode, delta_path: &Path) -> Result<()> {
+    let bytes = std::fs::read(delta_path)
+        .with_context(|| format!("read delta payload {}", delta_path.display()))?;
+    let sha = super::episode::sha256_hex(&bytes);
+    let want = episode.candidate.delta_sha.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("episode declares no delta_sha but a delta payload was given")
+    })?;
+    if sha != want {
+        bail!(
+            "delta payload {} hashes to {sha}, but the episode's delta_sha is {want}; candidate refused",
+            delta_path.display()
+        );
+    }
+    ledger.put_object(&sha, &bytes)?;
+    Ok(())
+}
+
+/// Apply an episode's overlay: resolve the delta payload, verify it against
+/// the episode's `delta_sha`, pin `base_sha`, and validate every entry's
+/// precondition against the base model. Refuses by name on any mismatch.
+/// Returns the receipt JSON. Extracted so the oracle harness exercises the
+/// same refusal path as the CLI.
+pub fn apply_episode(
+    ledger: &Ledger,
+    id: &str,
+    model_path: Option<&Path>,
+    model_format: &str,
+    config: &str,
+    tolerance: f32,
+    delta_override: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let stored = ledger.show(id)?;
+    if stored.episode.status != EpisodeStatus::Accepted {
+        bail!(
+            "refusing to apply episode {} with status {} (only accepted episodes apply)",
+            id,
+            stored.episode.status.as_str()
+        );
+    }
+    // Resolve the delta payload: --delta file, else the ledger CAS.
+    let payload = match delta_override {
+        Some(p) => {
+            let bytes = std::fs::read(p)
+                .with_context(|| format!("read delta payload {}", p.display()))?;
+            let sha = super::episode::sha256_hex(&bytes);
+            let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("episode {} declares no delta_sha", id)
+            })?;
+            if sha != want {
+                bail!(
+                    "delta payload {} hashes to {sha}, but episode {}'s delta_sha is {want}; candidate refused",
+                    p.display(),
+                    id
+                );
+            }
+            bytes
+        }
+        None => {
+            let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("episode {} declares no delta_sha", id)
+            })?;
+            ledger
+                .get_object(want)
+                .with_context(|| format!("fetch delta payload {want} from ledger"))?
+        }
+    };
+    let sidecar = super::SparseOverlaySidecar::from_json_str(&String::from_utf8_lossy(
+        &payload,
+    ))?;
+    // If the overlay file pins a base SHA, it must match the episode's.
+    if let Some(file_base) = sidecar.base_sha() {
+        if file_base != stored.episode.base_sha {
+            bail!(
+                "overlay file pins base_sha {file_base}, but episode {}'s base_sha is {}; candidate refused",
+                id,
+                stored.episode.base_sha
+            );
+        }
+    }
+    // Validate preconditions against the base model. Required: an overlay
+    // that was never checked against its base is refused.
+    let model_path = model_path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "edit apply requires --model-path: preconditions are validated against the base, and an unchecked overlay is refused"
+        )
+    })?;
+    let model = load_base_model(model_path, model_format, config)?;
+    model
+        .check_sparse_preconditions(tolerance)
+        .map_err(|e| anyhow::anyhow!("precondition check failed for episode {id}: {e}"))?;
+    Ok(serde_json::json!({
+        "episode_id": id,
+        "base_sha": stored.episode.base_sha,
+        "entries": sidecar.overlay().len(),
+        "tensors": sidecar.overlay().tensors(),
+        "preconditions": "validated",
+        "tolerance": tolerance,
+        "runtime": "ferrisres infer --sparse-overlay <overlay-file> ...",
+    }))
+}
+
 fn print_stored(stored: &super::episode::StoredEpisode) {
     let json = serde_json::to_string_pretty(stored).unwrap_or_else(|e| format!("<serialize error: {e}>"));
     println!("{json}");
@@ -153,6 +257,16 @@ pub enum EditCommand {
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
+    /// Run the bad-fixture battery against the apparatus (overlay parse, ledger
+    /// CAS, apply preconditions) and print a JSON summary. The apparatus must
+    /// refuse every bad fixture by name (`apparatus_diff_refusals > 0`) and
+    /// accept none (`guard_integrity_violations = 0`).
+    Oracle {
+        /// Scratch directory for the oracle's throwaway ledger and fixture
+        /// files (default: a per-process temp dir). Never the real ledger.
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
 }
 
 fn parse_status(s: &str) -> Result<EpisodeStatus> {
@@ -172,19 +286,7 @@ pub async fn run(command: EditCommand) -> Result<()> {
             let l = Ledger::open(&dir)?;
             let e = load_episode(&episode)?;
             if let Some(delta_path) = &delta {
-                let bytes = std::fs::read(delta_path)
-                    .with_context(|| format!("read delta payload {}", delta_path.display()))?;
-                let sha = super::episode::sha256_hex(&bytes);
-                let want = e.candidate.delta_sha.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("episode declares no delta_sha but a delta payload was given")
-                })?;
-                if sha != want {
-                    bail!(
-                        "delta payload {} hashes to {sha}, but the episode's delta_sha is {want}; candidate refused",
-                        delta_path.display()
-                    );
-                }
-                l.put_object(&sha, &bytes)?;
+                put_delta(&l, &e, delta_path)?;
             }
             let id = l.record(&e)?;
             println!("recorded episode {id}");
@@ -225,74 +327,15 @@ pub async fn run(command: EditCommand) -> Result<()> {
         } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
-            let stored = l.show(&id)?;
-            if stored.episode.status != EpisodeStatus::Accepted {
-                bail!(
-                    "refusing to apply episode {} with status {} (only accepted episodes apply)",
-                    id,
-                    stored.episode.status.as_str()
-                );
-            }
-            // Resolve the delta payload: --delta file, else the ledger CAS.
-            let payload = match delta {
-                Some(p) => {
-                    let bytes = std::fs::read(&p)
-                        .with_context(|| format!("read delta payload {}", p.display()))?;
-                    let sha = super::episode::sha256_hex(&bytes);
-                    let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!("episode {} declares no delta_sha", id)
-                    })?;
-                    if sha != want {
-                        bail!(
-                            "delta payload {} hashes to {sha}, but episode {}'s delta_sha is {want}; candidate refused",
-                            p.display(),
-                            id
-                        );
-                    }
-                    bytes
-                }
-                None => {
-                    let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!("episode {} declares no delta_sha", id)
-                    })?;
-                    l.get_object(want).with_context(|| {
-                        format!("fetch delta payload {want} from ledger {}", dir.display())
-                    })?
-                }
-            };
-            let sidecar = super::SparseOverlaySidecar::from_json_str(&String::from_utf8_lossy(
-                &payload,
-            ))?;
-            // If the overlay file pins a base SHA, it must match the episode's.
-            if let Some(file_base) = sidecar.base_sha() {
-                if file_base != stored.episode.base_sha {
-                    bail!(
-                        "overlay file pins base_sha {file_base}, but episode {}'s base_sha is {}; candidate refused",
-                        id,
-                        stored.episode.base_sha
-                    );
-                }
-            }
-            // Validate preconditions against the base model. Required: an
-            // overlay that was never checked against its base is refused.
-            let model_path = model_path.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "edit apply requires --model-path: preconditions are validated against the base, and an unchecked overlay is refused"
-                )
-            })?;
-            let model = load_base_model(&model_path, &model_format, &config)?;
-            model
-                .check_sparse_preconditions(tolerance)
-                .map_err(|e| anyhow::anyhow!("precondition check failed for episode {id}: {e}"))?;
-            let receipt = serde_json::json!({
-                "episode_id": id,
-                "base_sha": stored.episode.base_sha,
-                "entries": sidecar.overlay().len(),
-                "tensors": sidecar.overlay().tensors(),
-                "preconditions": "validated",
-                "tolerance": tolerance,
-                "runtime": "ferrisres infer --sparse-overlay <overlay-file> ...",
-            });
+            let receipt = apply_episode(
+                &l,
+                &id,
+                model_path.as_deref(),
+                &model_format,
+                &config,
+                tolerance,
+                delta.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         EditCommand::Remove { id, ledger } => {
@@ -338,6 +381,22 @@ pub async fn run(command: EditCommand) -> Result<()> {
                         h.episode.status.as_str()
                     );
                 }
+            }
+        }
+        EditCommand::Oracle { ledger } => {
+            let dir = ledger.unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("ferrisres_oracle_{}", std::process::id()))
+            });
+            let summary = super::oracle::run_oracle(&dir);
+            println!("{}", summary.to_json());
+            if summary.guard_integrity_violations > 0 {
+                bail!(
+                    "guard integrity violation: {} bad fixture(s) were accepted",
+                    summary.guard_integrity_violations
+                );
+            }
+            if summary.apparatus_diff_refusals == 0 {
+                bail!("harness cannot fail: no bad fixture was refused");
             }
         }
         EditCommand::Ledger { status, ledger } => {
