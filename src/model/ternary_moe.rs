@@ -337,6 +337,9 @@ mod tests {
             top_k,
             renormalize_topk: true,
             use_gelu: false,
+            packed_experts: None,
+            skip_bias: None,
+            eda_router: None,
         }
     }
 
@@ -483,6 +486,9 @@ mod tests {
             top_k: 1,
             renormalize_topk: true,
             use_gelu: true,
+            packed_experts: None,
+            skip_bias: None,
+            eda_router: None,
         };
 
         let moe_swiglu = CpuMoELayer {
@@ -496,6 +502,9 @@ mod tests {
             top_k: 1,
             renormalize_topk: true,
             use_gelu: false,
+            packed_experts: None,
+            skip_bias: None,
+            eda_router: None,
         };
 
         let ternary_gelu = TernaryMoELayer::from_cpu_moe(&moe_gelu);

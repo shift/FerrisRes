@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::inference::kv_cache::LayerKVCache;
 use crate::model::config::BlockAttnResConfig;
 use crate::model::linear::Linear;
-use crate::model::moe_linear::MoELinear;
+use crate::model::moe_linear::{MoELinear, MoELinearOptions, MoeExpertFormat};
 use crate::training::{CheckpointGranularity, CheckpointStore};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -291,14 +291,43 @@ impl BlockAttnResLayer {
         )?;
 
         let (ff_up, ff_gate, ff_down, moe_linear) = if config.use_moe {
-            let moe = MoELinear::new(
-                &device,
-                &queue,
-                config.hidden_dim,
-                intermediate_dim,
-                config.num_experts,
-                config.top_k,
-            )?;
+            let moe = if config.use_packed_moe_experts
+                && !config.moe_skip_expert
+                && !config.use_eda_router
+            {
+                MoELinear::new_packed(
+                    &device,
+                    &queue,
+                    config.hidden_dim,
+                    intermediate_dim,
+                    config.num_experts,
+                    config.top_k,
+                    crate::model::ternary::DEFAULT_BLOCK_SIZE,
+                )?
+            } else {
+                MoELinear::new_with_options(
+                    &device,
+                    &queue,
+                    config.hidden_dim,
+                    intermediate_dim,
+                    config.num_experts,
+                    config.top_k,
+                    MoELinearOptions {
+                        format: if config.use_packed_moe_experts {
+                            MoeExpertFormat::Packed2Bit
+                        } else {
+                            MoeExpertFormat::F32
+                        },
+                        skip_expert: config.moe_skip_expert,
+                        skip_bias: config.moe_skip_bias,
+                        use_eda_router: config.use_eda_router,
+                        eda_router_hidden: config.eda_router_hidden,
+                        eda_router_state_dim: config.eda_router_state_dim,
+                        router_states_scale: config.router_states_scale,
+                        ..Default::default()
+                    },
+                )?
+            };
             (None, None, None, Some(RefCell::new(moe)))
         } else {
             let gate = Linear::new(

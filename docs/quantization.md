@@ -16,6 +16,10 @@ Training keeps f32/bf16 shadow weights and quantises at export; the packed
 decode kernel already reads 2 bits per expert weight, so "1.x bit" describes
 the number of levels, not the storage.
 
+The GPU `MoELinear` path is still f32 by default. Packed 2-bit expert storage,
+an optional zero-output skip route and an optional EDA router are opt-in via
+`BlockAttnResConfig`; see [`moe-kernels.md`](moe-kernels.md).
+
 For Base (598M, 151k vocab): experts ~104 MB, head ~78 MB, attention ~13 MB,
 ≈195 MB total.
 
