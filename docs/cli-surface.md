@@ -65,7 +65,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `--prompt`, `--max-tokens`, `--temperature`, `--template` | release | |
 | `--stop-sequences` | release | comma-separated or repeated; defaults to `<done>` (`infer` and `serve`) |
 | `--yarn-scale`, `--armor`, `--cognitive` | release | |
-| `--persist-kv`, `--kv-path` | release | prefix cache |
+| `--persist-kv`, `--kv-path` | release | Hull-KV persistence (skeleton path) |
+| `--prefix-cache <dir>`, `--cache-budget-bytes <n>` | `feat/prefix-cache-wiring` | opt-in prefix KV cache (default off; budget default 64 MiB); native-checkpoint and student paths, keyed by model/config + tokenizer + principal |
 
 ## Planned, not present
 

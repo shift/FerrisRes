@@ -22,7 +22,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::inference::prefix_kv_cache::{
-    empty_cache_for, prefill_with_prefix, PrefixKvCache, PrefixKvConfig, PrefixKvStats,
+    empty_cache_for, prefill_with_prefix, PrefixKvCache, PrefixKvConfig, PrefixKvError,
+    PrefixKvStats,
 };
 use crate::inference::student_kv_cache::ModelKVCache;
 use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
@@ -73,6 +74,23 @@ impl PrefixSession {
     /// Counters after every lookup so far.
     pub fn stats(&self) -> &PrefixKvStats {
         self.store.stats()
+    }
+
+    /// Look up the longest cached prefix strictly shorter than `token_ids`.
+    pub fn lookup(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Option<crate::inference::prefix_kv_cache::CacheHit> {
+        self.store.lookup(token_ids, self.scope.as_deref())
+    }
+
+    /// Insert a cache that covers exactly `token_ids`.
+    pub fn insert(
+        &mut self,
+        token_ids: &[u32],
+        cache: &ModelKVCache,
+    ) -> Result<(), PrefixKvError> {
+        self.store.insert(token_ids, cache, self.scope.as_deref())
     }
 
     /// Prefill `token_ids`, reusing the longest cached prefix when there is one.
