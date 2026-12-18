@@ -91,6 +91,10 @@ impl EntropyPredictor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockAttnResConfig {
+    /// Vocabulary size of the tokenizer/head the model was built for.
+    /// Defaults to the 259-id built-in byte tokenizer for old configs.
+    #[serde(default = "default_vocab_size")]
+    pub vocab_size: usize,
     pub hidden_dim: usize,
     pub num_blocks: usize,
     pub block_size: usize,
@@ -104,6 +108,69 @@ pub struct BlockAttnResConfig {
     /// Enable value residual learning: fuse `V @ W_resid` into the attention
     /// tail instead of a separate pass.
     pub value_residual: bool,
+    /// Opt-in: store MoE experts as packed 2-bit ternary. Default false (f32).
+    #[serde(default)]
+    pub use_packed_moe_experts: bool,
+    /// Opt-in: append a zero-output skip route so top-1 can choose "no expert".
+    #[serde(default)]
+    pub moe_skip_expert: bool,
+    /// Constant bias on the skip route logit (before any learned bias).
+    #[serde(default)]
+    pub moe_skip_bias: f32,
+    /// Opt-in: use the three-layer EDA router MLP. Default false.
+    #[serde(default)]
+    pub use_eda_router: bool,
+    /// EDA router hidden width. Ignored when `use_eda_router` is false.
+    #[serde(default)]
+    pub eda_router_hidden: usize,
+    /// EDA router carried-state width. Ignored when `use_eda_router` is false.
+    #[serde(default)]
+    pub eda_router_state_dim: usize,
+    /// Scale applied to the carried router state between layers.
+    #[serde(default = "default_router_states_scale")]
+    pub router_states_scale: f32,
+    /// Optional causal depthwise/grouped conv mixer on the Q/K projections
+    /// (the useful part of a compressed convolutional attention). Default
+    /// `None` keeps the model exactly as before. See `docs/cca-mixer.md`.
+    #[serde(default)]
+    pub qk_conv_mixer: Option<Conv1dMixerConfig>,
+}
+
+fn default_router_states_scale() -> f32 {
+    1.0
+}
+
+fn default_vocab_size() -> usize {
+    259
+}
+
+/// Configuration for the optional pre-attention Q/K causal conv mixer.
+///
+/// The conv is applied after the Q/K projection and before the per-head norm
+/// (prefill/decode) or RoPE (legacy decode). Weights are *not* part of the
+/// checkpoint format yet; a layer starts with identity weights, so enabling the
+/// flag without loading trained weights is a no-op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conv1dMixerConfig {
+    /// Number of channel groups. `groups == channels` is depthwise.
+    pub groups: usize,
+    /// Kernel size. Only 2 is exercised by the tests; `>= 1` is accepted.
+    pub kernel_size: usize,
+    /// Apply the mixer to Q.
+    pub apply_q: bool,
+    /// Apply the mixer to K.
+    pub apply_k: bool,
+}
+
+impl Default for Conv1dMixerConfig {
+    fn default() -> Self {
+        Self {
+            groups: 1,
+            kernel_size: 2,
+            apply_q: true,
+            apply_k: true,
+        }
+    }
 }
 
 impl BlockAttnResConfig {
@@ -111,6 +178,7 @@ impl BlockAttnResConfig {
         let num_blocks = 8;
         let block_size = 8;
         Self {
+            vocab_size: default_vocab_size(),
             hidden_dim,
             num_blocks,
             block_size,
@@ -122,6 +190,14 @@ impl BlockAttnResConfig {
             top_k: 2,
             use_moe: false,
             value_residual: false,
+            use_packed_moe_experts: false,
+            moe_skip_expert: false,
+            moe_skip_bias: 0.0,
+            use_eda_router: false,
+            eda_router_hidden: 0,
+            eda_router_state_dim: 0,
+            router_states_scale: 1.0,
+            qk_conv_mixer: None,
         }
     }
 

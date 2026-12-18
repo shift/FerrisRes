@@ -12,8 +12,16 @@ The token sequence is divided into fixed-size blocks (default: 8 tokens). Within
 
 Block summaries (mean-pooled representations of each block) attend across all blocks. Since there are only `n / block_size` blocks, this is O(n / block_size) — linear in the total sequence length.
 
-### Distillation
+### Optional causal conv Q/K mixer
 
+An experimental, default-off hook adds a causal depthwise/grouped conv1d to Q
+and/or K after projection and before the per-head norm/RoPE, with a small
+per-layer decode state. It is the reusable part of compressed convolutional
+attention; whether it improves Block AttnRes is unproven. The kernel, state
+contract, flag, and ablation protocol are in [`cca-mixer.md`](cca-mixer.md)
+(FR-037).
+
+### Distillation
 Standard transformer models (Gemma 4) are converted to Block AttnRes through structural linearization:
 
 ```

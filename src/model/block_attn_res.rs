@@ -1,3 +1,4 @@
+use crate::compute::kernels::causal_conv1d::CausalConv1d;
 use crate::compute::kernels::causal_mask::CausalMaskOp;
 use crate::compute::kernels::elementwise::ElementWiseOp;
 use crate::compute::kernels::flash_decode::FlashDecodeOp;
@@ -12,7 +13,7 @@ use crate::error::Result;
 use crate::inference::kv_cache::LayerKVCache;
 use crate::model::config::BlockAttnResConfig;
 use crate::model::linear::Linear;
-use crate::model::moe_linear::MoELinear;
+use crate::model::moe_linear::{MoELinear, MoELinearOptions, MoeExpertFormat};
 use crate::training::{CheckpointGranularity, CheckpointStore};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -177,6 +178,11 @@ pub struct BlockAttnResLayer {
     // KV sharing (Gemma 4 feature 7)
     kv_shared: bool,
 
+    /// Optional causal conv mixer on Q (after projection, before norm/RoPE).
+    q_conv: Option<CausalConv1d>,
+    /// Optional causal conv mixer on K (after projection, before norm/RoPE).
+    k_conv: Option<CausalConv1d>,
+
     #[allow(dead_code)]
     pseudo_query: GpuBuffer,
     #[allow(dead_code)]
@@ -242,6 +248,40 @@ impl BlockAttnResLayer {
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
 
+        let (q_conv, k_conv) = match &config.qk_conv_mixer {
+            Some(mixer) => {
+                if mixer.kernel_size == 0 {
+                    return Err(crate::error::FerrisResError::Shape(
+                        "qk_conv_mixer: kernel_size must be >= 1".into(),
+                    ));
+                }
+                let q = if mixer.apply_q {
+                    Some(CausalConv1d::new(
+                        Arc::clone(&device),
+                        Arc::clone(&queue),
+                        q_dim,
+                        mixer.groups,
+                        mixer.kernel_size,
+                    )?)
+                } else {
+                    None
+                };
+                let k = if mixer.apply_k {
+                    Some(CausalConv1d::new(
+                        Arc::clone(&device),
+                        Arc::clone(&queue),
+                        kv_dim,
+                        mixer.groups,
+                        mixer.kernel_size,
+                    )?)
+                } else {
+                    None
+                };
+                (q, k)
+            }
+            None => (None, None),
+        };
+
         tracing::info!(
             "Creating BlockAttnResLayer {}: hidden={} q_dim={} kv_dim={} intermediate={} heads={} kv_heads={} head_dim={} theta={} rotary={} gelu={} kv_shared={}",
             layer_number, config.hidden_dim, q_dim, kv_dim, intermediate_dim,
@@ -291,14 +331,43 @@ impl BlockAttnResLayer {
         )?;
 
         let (ff_up, ff_gate, ff_down, moe_linear) = if config.use_moe {
-            let moe = MoELinear::new(
-                &device,
-                &queue,
-                config.hidden_dim,
-                intermediate_dim,
-                config.num_experts,
-                config.top_k,
-            )?;
+            let moe = if config.use_packed_moe_experts
+                && !config.moe_skip_expert
+                && !config.use_eda_router
+            {
+                MoELinear::new_packed(
+                    &device,
+                    &queue,
+                    config.hidden_dim,
+                    intermediate_dim,
+                    config.num_experts,
+                    config.top_k,
+                    crate::model::ternary::DEFAULT_BLOCK_SIZE,
+                )?
+            } else {
+                MoELinear::new_with_options(
+                    &device,
+                    &queue,
+                    config.hidden_dim,
+                    intermediate_dim,
+                    config.num_experts,
+                    config.top_k,
+                    MoELinearOptions {
+                        format: if config.use_packed_moe_experts {
+                            MoeExpertFormat::Packed2Bit
+                        } else {
+                            MoeExpertFormat::F32
+                        },
+                        skip_expert: config.moe_skip_expert,
+                        skip_bias: config.moe_skip_bias,
+                        use_eda_router: config.use_eda_router,
+                        eda_router_hidden: config.eda_router_hidden,
+                        eda_router_state_dim: config.eda_router_state_dim,
+                        router_states_scale: config.router_states_scale,
+                        ..Default::default()
+                    },
+                )?
+            };
             (None, None, None, Some(RefCell::new(moe)))
         } else {
             let gate = Linear::new(
@@ -413,6 +482,9 @@ impl BlockAttnResLayer {
             // KV sharing
             kv_shared,
 
+            q_conv,
+            k_conv,
+
             pseudo_query,
             attn_res_proj,
             attn_res_norm,
@@ -454,6 +526,56 @@ impl BlockAttnResLayer {
     /// Whether this layer uses shared KV.
     pub fn is_kv_shared(&self) -> bool {
         self.kv_shared
+    }
+
+    /// The optional Q causal conv mixer (present only when configured).
+    pub fn q_conv_mixer(&self) -> Option<&CausalConv1d> {
+        self.q_conv.as_ref()
+    }
+
+    /// The optional K causal conv mixer (present only when configured).
+    pub fn k_conv_mixer(&self) -> Option<&CausalConv1d> {
+        self.k_conv.as_ref()
+    }
+
+    /// Zero both mixer histories. Call between sequences (the KV cache is
+    /// reset for the same reason).
+    pub fn reset_conv_state(&self) {
+        if let Some(c) = &self.q_conv {
+            c.reset_state();
+        }
+        if let Some(c) = &self.k_conv {
+            c.reset_state();
+        }
+    }
+
+    /// Prefill-time conv application: `Some(new buffer)` only when enabled.
+    fn conv_prefill_opt(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        conv: &Option<CausalConv1d>,
+        input: &GpuBuffer,
+        seq_len: u32,
+        label: &str,
+    ) -> Result<Option<GpuBuffer>> {
+        match conv {
+            Some(c) => Ok(Some(c.prefill_into(encoder, input, seq_len, label)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Decode-time conv application: `Some(new buffer)` only when enabled.
+    fn conv_decode_opt(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        conv: &Option<CausalConv1d>,
+        input: &GpuBuffer,
+        label: &str,
+    ) -> Result<Option<GpuBuffer>> {
+        match conv {
+            Some(c) => Ok(Some(c.decode_into(encoder, input, label)?)),
+            None => Ok(None),
+        }
     }
 
     // --- Weight accessors for upload (used by upload.rs) ---
@@ -908,12 +1030,18 @@ impl BlockAttnResLayer {
 
         let pos = effective_pos.unwrap_or_else(|| kv_cache.current_len());
 
+        // Optional causal Q/K conv mixer, before RoPE.
+        let q_conv_buf = self.conv_decode_opt(encoder, &self.q_conv, &q_buf, "decode_q_conv")?;
+        let k_conv_buf = self.conv_decode_opt(encoder, &self.k_conv, &k_buf, "decode_k_conv")?;
+        let q_for_rope = q_conv_buf.as_ref().unwrap_or(&q_buf);
+        let k_for_rope = k_conv_buf.as_ref().unwrap_or(&k_buf);
+
         let rope_q = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_rope_q"))?;
         let rope_k = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_rope_k"))?;
         self.rope
-            .dispatch_with_offset(encoder, &q_buf, &rope_q, 1u32, num_heads, head_dim, pos)?;
+            .dispatch_with_offset(encoder, q_for_rope, &rope_q, 1u32, num_heads, head_dim, pos)?;
         self.rope
-            .dispatch_with_offset(encoder, &k_buf, &rope_k, 1u32, num_heads, head_dim, pos)?;
+            .dispatch_with_offset(encoder, k_for_rope, &rope_k, 1u32, num_heads, head_dim, pos)?;
 
         let new_len = kv_cache.update(encoder, &rope_k, &v_buf)?;
 
@@ -1063,6 +1191,11 @@ impl BlockAttnResLayer {
         let q_buf = GpuBuffer::new(&self.device, q_dim * f32_size, Some("decode_direct_q"))?;
         self.q_proj.forward(encoder, &normed, &q_buf, 1u32)?;
 
+        // Optional causal Q conv mixer, before the per-head norm.
+        let q_conv_buf =
+            self.conv_decode_opt(encoder, &self.q_conv, &q_buf, "decode_direct_q_conv")?;
+        let q_for_norm = q_conv_buf.as_ref().unwrap_or(&q_buf);
+
         // Per-head Q RMSNorm
         let q_normed = GpuBuffer::new(
             &self.device,
@@ -1073,7 +1206,7 @@ impl BlockAttnResLayer {
             &self.device,
             &self.queue,
             encoder,
-            &q_buf,
+            q_for_norm,
             &q_normed,
             1u32,
             q_dim as u32,
@@ -1082,6 +1215,11 @@ impl BlockAttnResLayer {
         // K projection → temp buffer → K RMSNorm → cache slot
         let k_buf = GpuBuffer::new(&self.device, kv_dim * f32_size, Some("decode_direct_k"))?;
         self.k_proj.forward(encoder, &normed, &k_buf, 1u32)?;
+
+        // Optional causal K conv mixer, before the per-head norm.
+        let k_conv_buf =
+            self.conv_decode_opt(encoder, &self.k_conv, &k_buf, "decode_direct_k_conv")?;
+        let k_for_norm = k_conv_buf.as_ref().unwrap_or(&k_buf);
 
         // Per-head K RMSNorm
         let k_normed = GpuBuffer::new(
@@ -1093,7 +1231,7 @@ impl BlockAttnResLayer {
             &self.device,
             &self.queue,
             encoder,
-            &k_buf,
+            k_for_norm,
             &k_normed,
             1u32,
             kv_dim as u32,
@@ -1435,6 +1573,14 @@ impl BlockAttnResLayer {
         self.k_proj.forward(encoder, &normed, &k_buf, seq_len)?;
         self.v_proj.forward(encoder, &normed, &v_buf, seq_len)?;
 
+        // Optional causal Q/K conv mixer, before the per-head norms.
+        let q_conv_buf =
+            self.conv_prefill_opt(encoder, &self.q_conv, &q_buf, seq_len, "prefill_q_conv")?;
+        let k_conv_buf =
+            self.conv_prefill_opt(encoder, &self.k_conv, &k_buf, seq_len, "prefill_k_conv")?;
+        let q_for_norm = q_conv_buf.as_ref().unwrap_or(&q_buf);
+        let k_for_norm = k_conv_buf.as_ref().unwrap_or(&k_buf);
+
         // Per-head Q/K/V RMSNorm
         let q_normed = GpuBuffer::new(
             &self.device,
@@ -1455,7 +1601,7 @@ impl BlockAttnResLayer {
             &self.device,
             &self.queue,
             encoder,
-            &q_buf,
+            q_for_norm,
             &q_normed,
             seq_len,
             q_dim as u32,
@@ -1464,7 +1610,7 @@ impl BlockAttnResLayer {
             &self.device,
             &self.queue,
             encoder,
-            &k_buf,
+            k_for_norm,
             &k_normed,
             seq_len,
             kv_dim as u32,

@@ -1,11 +1,13 @@
 pub mod async_offload;
 pub mod backward;
 pub mod bit_moe;
+pub mod block_backward;
 pub mod checkpoint;
 pub mod checkpointing;
 pub mod cpu_offload;
 pub mod dataset;
 pub mod export;
+pub mod export_gguf;
 pub mod f32_trainer;
 pub mod gpu_train_loop;
 pub mod gpu_trainer;

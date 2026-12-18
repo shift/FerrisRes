@@ -71,13 +71,14 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 
 | command | owner |
 |---|---|
-| `ferrisres export --checkpoint … --output …` | in 0.2.4 (`int/kaggle-deb` `efdde0b`) | writes `.safetensors` + `.json`; `infer --model-format safetensors` loads it |
+| `ferrisres export --checkpoint … --output … [--format safetensors\|gguf] [--quant f32\|f16\|q8_0] [--tokenizer <path>]` | in 0.2.4 (`int/kaggle-deb` `efdde0b`) + `feat/gguf-export` | safetensors writes `.safetensors` + `.json`; gguf writes `<output>.gguf` with config/tokenizer metadata; `infer --model-format safetensors\|gguf` loads the native artefact; `q4_k_m`, ternary, looped and MoE GGUF export are named refusals |
 | `ferrisres infer --activation-report <path>` | `weights-usage.md` |
 | `ferrisres edit verify/apply --base … --manifest … --out …` | `weights-usage.md` |
 | `ferrisres corpus build/verify/stats/sample` | `corpus-builder.md` |
 | `ferrisres eval --suite …` | `eval-runner.md` |
 | `ferrisres eval-results --dataset-id … --task-id … --value …` | `eval-results.md` |
-| `ferrisres tokenizer train/inspect/fertility` | `tokenizer.md` |
+| `ferrisres evaluate --checkpoint … --tokenizer … --data …` | eval foundation | held-out native loss/perplexity; validates tokenizer, reports ablation flags |
+| `ferrisres tokenizer train/inspect/fertility/validate` | tokenizer | deterministic BPE trainer + fail-closed validation |
 | `ferrisres identity` | `model-identity.md` |
 | `ferrisres embed --head …` | `embedding-head.md` |
 

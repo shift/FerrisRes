@@ -128,6 +128,28 @@ impl BlockAttnResModel {
             Some(numel_bytes as u64),
         );
 
+        // EDA router state is carried from one layer to the next within a
+        // forward pass: all MoE layers share one zeroed state buffer.
+        let shared_eda_state = if self.config.use_eda_router && self.config.eda_router_state_dim > 0
+        {
+            let bytes =
+                batch_size as usize * self.config.eda_router_state_dim * std::mem::size_of::<f32>();
+            let buf = GpuBuffer::zeros(
+                &self.device,
+                &self.queue,
+                bytes.max(4),
+                Some("Block Model Shared EDA State"),
+            )?;
+            for layer in &self.layers {
+                if let Some(moe) = layer.moe_accessor() {
+                    moe.borrow_mut().set_eda_state_buffer(Some(buf.clone()));
+                }
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
         let mut first_layer = true;
 
         for block_n in 0..num_blocks {
@@ -207,6 +229,14 @@ impl BlockAttnResModel {
             .dispatch_copy(&mut encoder, &scratch, output, numel as u32)?;
 
         self.queue.submit(std::iter::once(encoder.finish()));
+
+        if shared_eda_state.is_some() {
+            for layer in &self.layers {
+                if let Some(moe) = layer.moe_accessor() {
+                    moe.borrow_mut().set_eda_state_buffer(None);
+                }
+            }
+        }
 
         tracing::info!(
             event = "blockattnresmodel_forward_complete",

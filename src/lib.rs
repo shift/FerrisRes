@@ -5,6 +5,7 @@ pub mod corpus;
 pub mod device;
 pub mod edit;
 pub mod error;
+pub mod eval;
 pub mod eval_results;
 pub mod inference;
 pub mod model;
