@@ -905,6 +905,19 @@ enum Commands {
     },
 
     /// Build, verify, inspect, or sample a reproducible token corpus.
+    /// Inspect, apply, or evaluate a `ferrisres.overlay.v1` weights overlay.
+    Overlay {
+        #[command(subcommand)]
+        command: ferrisres::overlay::OverlayCommand,
+    },
+
+    /// Record, inspect, verify, apply, remove, or retrieve edit episodes in
+    /// the content-addressed, append-only diffset ledger.
+    Edit {
+        #[command(subcommand)]
+        command: ferrisres::edit::EditCommand,
+    },
+
     Corpus {
         #[command(subcommand)]
         command: ferrisres::corpus::CorpusCommand,
