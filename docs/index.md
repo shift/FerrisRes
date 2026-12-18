@@ -72,6 +72,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `corpus-distribution.md` | parameters against data subjects; tokens per parameter |
 | `corpus-manifest.md` | token targets per source family |
 | `data-plan.md` | data mix, teacher, distillation plan |
+| `synthetic-generator.md` | hosted OpenAI-compatible SFT/tool-trace text generator and validator |
 | `data-retention.md` | data classes, deletion, hosted-provider rules |
 | `data-source-navigation.md` | where each data type lives, identifiers, licences, access |
 | `dataset-formats.md` | sample shapes and chat templates |

@@ -1,7 +1,9 @@
 # Eval runner
 
-Status: **specification, 2026-11-26.** The suites and thresholds exist
-(`eval-plan.md`); there is no command, no record format and no CI hook.
+Status: **partially implemented, 2026-12-14.** The record format and
+`ferrisres eval` command exist; the `tokenizer` suite is implemented end to
+end. The other suites, `--suite all`, the CI hook and the baseline file remain
+open (`eval-plan.md`).
 
 ## Command
 
@@ -16,6 +18,33 @@ ferrisres eval \
 `--suite all` runs every suite whose prerequisites are present. A suite whose
 data is missing is **skipped and named**, never silently counted as a pass.
 
+Implemented today: `--suite tokenizer`. For the tokenizer suite `--model` may
+point at a tokenizer artefact directory or `tokenizer.json`, and `--tokenizer`
+overrides the derived path; no trained model is needed. Defaults are
+`--repeats 1` and `--seed 0`. Optional `--fixtures <json>` supplies an explicit
+fixture suite (used by tests); `--device` defaults to `cpu`. `--suite all` and
+unimplemented suite names are refused by name (`eval_suite_unknown`) until the
+other suites and a skipped-suite record representation exist. An empty suite
+name or a fixture suite with zero cases is refused as `eval_suite_empty`.
+
+The command writes the record below to `--out`, prints
+`suite=... cases=... passed=... failed=...` plus any failure lines, and exits
+non-zero (`eval_suite_failed`) when `failed > 0`.
+
+### Tokenizer fixture suite (test/custom input)
+
+```json
+{"cases": [
+  {"case": "rt-1", "kind": "round_trip", "text": "..."},
+  {"case": "fert-1", "kind": "fertility", "text": "...", "max_tokens_per_byte": 1.0}
+]}
+```
+
+Round-trip cases call the existing tokenizer validator's encode/decode check
+(`tokenizer_roundtrip_mismatch`, `tokenizer_unknown_token`, ...); fertility
+cases call the existing fertility measurement and fail when tokens/byte exceeds
+`max_tokens_per_byte`. A failed case stays in `failures` with its reason.
+
 ## Suites
 
 | suite | source | release-blocking |
@@ -24,7 +53,7 @@ data is missing is **skipped and named**, never silently counted as a pass.
 | `harness` | tool-result injection, evidence, workflow grammar | yes |
 | `long-horizon` | compaction, handoff, recovery | yes |
 | `modes` | instant/balanced/deliberate | yes |
-| `tokenizer` | round-trip, fertility | yes |
+| `tokenizer` | round-trip, fertility | yes — implemented (suite_version 1) |
 | `kd` | coverage, alignment | only for a KD release |
 | `safety` | Armor golden, jailbreak, benign-hard | yes |
 | `unseen` | souls, tools, post-snapshot models | yes |
@@ -87,3 +116,23 @@ alongside a count but never instead of it.
 - Rank models on a leaderboard.
 - Replace human review of a soul or a safety case.
 - Certify a model; it reports evidence for a human decision.
+
+## Implementation status (2026-12-14)
+
+- `src/eval/runner.rs` defines `EvalRecord` with exactly the fields above
+  (`serde` serialize/deserialize), suite dispatch, named errors
+  `eval_suite_unknown` and `eval_suite_empty`, and the tokenizer suite.
+- The record's `model` identity for the tokenizer suite is derived from the
+  `--model` path/config (`artifacts/frs-tokenizer-32k/0.1.0` gives id
+  `frs-tokenizer-32k`, version `0.1.0`); `weights_sha256` is the SHA-256 of a
+  sibling/selected `.safetensors` file when present and empty when no weights
+  exist.
+- `code_commit` is read from the git worktree/common dir; `tokenizer_sha256` is
+  the hash of the loaded `tokenizer.json`; timestamps are UTC RFC 3339.
+- `repeats` runs every case that many times; a case passes only if all repeats
+  pass, and counts are unique fixture cases (tokenizer cases are deterministic).
+- Tests: `cargo test --test eval_runner` — 3 passed, 0 failed; existing
+  `eval_foundation` 5 passed and `tokenizer_32k` 7 passed. The committed 32k
+  artefact run reports cases=6 passed=6 failed=0.
+- Remaining: the other seven suites, `--suite all` with named skip handling,
+  CI hook, baseline/tolerance regression check, model-backed suites/judge.

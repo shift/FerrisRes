@@ -23,7 +23,7 @@ generator id and a verifier id. The output is a JSONL row:
 ```json
 {
   "source": "selfgen:tool-trajectory",
-  "generator": "cbase/qwen3-coder:30b@2026-11-26",
+  "generator": "hosted:qwen3-coder@2026-11-26",
   "verifier": "run_tests:foo::test_bar",
   "revision": "<engine commit>",
   "licence": "ours",
