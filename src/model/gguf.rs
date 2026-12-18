@@ -1847,6 +1847,134 @@ impl GgufFile {
             _ => crate::model::safetensors::ModelArchitecture::Standard,
         }
     }
+
+    /// Map Qwen4 GGUF tensor names to canonical HuggingFace-style names.
+    ///
+    /// Qwen4 uses a fused `attn_qkv_gate` projection and MoE expert weights
+    /// (`ffn_*_exps` / `ffn_*_shexp`).  This map covers the non-fused parts
+    /// (embedding, output, norms) and records the fused/MoE names for the
+    /// loader to handle specially.  The fused QKV split and MoE expert
+    /// routing require tensor-data processing in the loader, not a pure
+    /// string map.
+    pub fn qwen4_name_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+
+        // Embedding and output
+        map.insert("token_embd.weight".into(), "embedding.weight".into());
+        map.insert(
+            "per_layer_token_embd.weight".into(),
+            "model.language_model.embed_tokens_per_layer.weight".into(),
+        );
+        map.insert("output.weight".into(), "lm_head.weight".into());
+        map.insert("output_hc_norm.weight".into(), "final_norm.weight".into());
+        map.insert(
+            "output_hc_down.weight".into(),
+            "lm_head.hc_down.weight".into(),
+        );
+        map.insert("output_hc_up.weight".into(), "lm_head.hc_up.weight".into());
+
+        // Per-layer weights (blk.N.*)
+        let n_layers = self.infer_num_layers();
+        for i in 0..n_layers {
+            let prefix = format!("blk.{}.", i);
+
+            // Fused QKV+gate (loader must split into q/k/v/gate)
+            map.insert(
+                format!("{}attn_qkv_gate.weight", prefix),
+                format!("model.layers.{}.qkv_gate.weight", i),
+            );
+
+            // Router / input gate
+            map.insert(
+                format!("{}ffn_gate_inp.weight", prefix),
+                format!("model.layers.{}.ffn_gate_inp.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_gate_inp_shexp.weight", prefix),
+                format!("model.layers.{}.ffn_gate_inp_shexp.weight", i),
+            );
+
+            // Shared expert (shexp)
+            map.insert(
+                format!("{}ffn_gate_shexp.weight", prefix),
+                format!("model.layers.{}.ffn_gate_shexp.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_up_shexp.weight", prefix),
+                format!("model.layers.{}.ffn_up_shexp.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_down_shexp.weight", prefix),
+                format!("model.layers.{}.ffn_down_shexp.weight", i),
+            );
+
+            // Routed experts (exps) - loader must map expert dimension
+            map.insert(
+                format!("{}ffn_gate_exps.weight", prefix),
+                format!("model.layers.{}.ffn_gate_exps.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_up_exps.weight", prefix),
+                format!("model.layers.{}.ffn_up_exps.weight", i),
+            );
+            map.insert(
+                format!("{}ffn_down_exps.weight", prefix),
+                format!("model.layers.{}.ffn_down_exps.weight", i),
+            );
+
+            // Hyper-connection norms
+            map.insert(
+                format!("{}hc_attn_norm.weight", prefix),
+                format!("model.layers.{}.hc_attn_norm.weight", i),
+            );
+            map.insert(
+                format!("{}hc_ffn_norm.weight", prefix),
+                format!("model.layers.{}.hc_ffn_norm.weight", i),
+            );
+
+            // SSM state space model
+            map.insert(
+                format!("{}ssm_a", prefix),
+                format!("model.layers.{}.ssm_a", i),
+            );
+            map.insert(
+                format!("{}ssm_beta_alpha.weight", prefix),
+                format!("model.layers.{}.ssm_beta_alpha.weight", i),
+            );
+            map.insert(
+                format!("{}ssm_conv1d.weight", prefix),
+                format!("model.layers.{}.ssm_conv1d.weight", i),
+            );
+            map.insert(
+                format!("{}ssm_dt.bias", prefix),
+                format!("model.layers.{}.ssm_dt.bias", i),
+            );
+            map.insert(
+                format!("{}ssm_norm.weight", prefix),
+                format!("model.layers.{}.ssm_norm.weight", i),
+            );
+            map.insert(
+                format!("{}ssm_out.weight", prefix),
+                format!("model.layers.{}.ssm_out.weight", i),
+            );
+
+            // PLE per-layer embeddings
+            map.insert(
+                format!("{}ple_conv1d.weight", prefix),
+                format!("model.layers.{}.ple_conv1d.weight", i),
+            );
+            map.insert(
+                format!("{}ple_key.weight", prefix),
+                format!("model.layers.{}.ple_key.weight", i),
+            );
+            map.insert(
+                format!("{}ple_value.weight", prefix),
+                format!("model.layers.{}.ple_value.weight", i),
+            );
+        }
+
+        map
+    }
 }
 
 // ---------------------------------------------------------------------------
