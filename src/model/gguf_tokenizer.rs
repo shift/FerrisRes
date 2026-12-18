@@ -73,6 +73,23 @@ pub const QWEN4_PRE_TOKENIZER_REGEX_RUST: &str = concat!(
     r"|\s+",
 );
 
+/// The GPT-2-style pre-tokenizer regex used by
+/// `tokenizer.ggml.pre = "llama-bpe"` (llama.cpp's
+/// `LLAMA_VOCAB_PRE_TYPE_LLAMA_BPE`, the classic GPT-2 expression).
+///
+/// The case-insensitive contraction group is expanded explicitly because
+/// Rust's `regex` crate does not support the `(?i)` inline flag here; the
+/// `\s+(?!\S)` lookahead is handled in `pre_tokenize` as for the other
+/// pre-tokenizers.
+pub const LLAMA_BPE_PRE_TOKENIZER_REGEX_RUST: &str = concat!(
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])",
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}]+",
+    r"|\p{N}{1,3}",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*",
+    r"|\s*[\r\n]+",
+    r"|\s+",
+);
+
 /// GGUF token types (`llama_token_type`).
 pub const TOKEN_TYPE_NORMAL: u32 = 1;
 pub const TOKEN_TYPE_UNKNOWN: u32 = 2;
@@ -150,9 +167,14 @@ impl GgufTokenizer {
         let pre = metadata_string(gguf, "tokenizer.ggml.pre")
             .unwrap_or("default")
             .to_string();
-        if pre != "qwen4" && pre != "qwen35" && pre != "minicpm5" && pre != "default" {
+        if pre != "qwen4"
+            && pre != "qwen35"
+            && pre != "minicpm5"
+            && pre != "llama-bpe"
+            && pre != "default"
+        {
             bail!(
-                "unsupported GGUF pre-tokenizer '{}' (implemented: qwen4, qwen35, minicpm5, default)",
+                "unsupported GGUF pre-tokenizer '{}' (implemented: qwen4, qwen35, minicpm5, llama-bpe, default)",
                 pre
             );
         }
@@ -236,6 +258,9 @@ impl GgufTokenizer {
         let pre_regex = if pre == "minicpm5" {
             Regex::new(MINICPM5_PRE_TOKENIZER_REGEX_RUST)
                 .expect("the built-in MiniCPM5 pre-tokenizer regex is valid")
+        } else if pre == "llama-bpe" {
+            Regex::new(LLAMA_BPE_PRE_TOKENIZER_REGEX_RUST)
+                .expect("the built-in llama-bpe pre-tokenizer regex is valid")
         } else {
             Regex::new(QWEN4_PRE_TOKENIZER_REGEX_RUST)
                 .expect("the built-in Qwen4 pre-tokenizer regex is valid")
@@ -872,6 +897,40 @@ mod tests {
         assert_eq!(tok.pre_tokenize("a\n  b"), vec!["a", "\n", " ", " b"]);
         // Unicode combining marks stay with the word.
         assert_eq!(tok.pre_tokenize("e\u{301}"), vec!["e\u{301}"]);
+    }
+
+    #[test]
+    fn pretokenizer_llama_bpe_edges() {
+        let mut metadata = tiny_metadata();
+        metadata.insert(
+            "tokenizer.ggml.pre".into(),
+            GgufValue::String("llama-bpe".into()),
+        );
+        let tok = GgufTokenizer::from_gguf(&gguf(metadata)).unwrap();
+        assert_eq!(tok.pre, "llama-bpe");
+        // The classic GPT-2 split: word-initial capitals carry no prefix,
+        // later words carry the space as an optional prefix.
+        assert_eq!(
+            tok.pre_tokenize("The capital of France is"),
+            vec!["The", " capital", " of", " France", " is"]
+        );
+        // Contractions stay together, case-insensitively.
+        assert_eq!(tok.pre_tokenize("we'Re"), vec!["we", "'Re"]);
+        // A whitespace run before a non-space: all but the last is a
+        // whitespace piece; the last prefixes the next word.
+        assert_eq!(tok.pre_tokenize("a   b"), vec!["a", "  ", " b"]);
+        assert_eq!(tok.pre_tokenize("  leading"), vec![" ", " leading"]);
+        // Digit runs split into groups of at most three (llama-bpe uses
+        // \p{N}{1,3}, unlike qwen4's single-digit split).
+        assert_eq!(tok.pre_tokenize("12345"), vec!["123", "45"]);
+        // Punctuation absorbs trailing CR/LF.
+        assert_eq!(tok.pre_tokenize("!\r\n"), vec!["!\r\n"]);
+        // Newline whitespace is its own piece; the space before `b`
+        // prefixes it.
+        assert_eq!(tok.pre_tokenize("a\n  b"), vec!["a", "\n", " ", " b"]);
+        // llama-bpe does not bypass merges: an exact vocabulary token still
+        // goes through the BPE merge loop (no ignore_merges).
+        assert!(!tok.ignore_merges);
     }
 
     #[test]

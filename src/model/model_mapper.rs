@@ -620,6 +620,55 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// Resolve a named config — the CLI's `--config` vocabulary. Shared by
+    /// the binary and the `edit` CLI so both resolve names identically.
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "e2b" => Ok(ModelConfig::gemma4_e2b()),
+            "e4b" => Ok(ModelConfig::gemma4_e4b()),
+            "12b" => Ok(ModelConfig::gemma4_12b()),
+            "27b" => Ok(ModelConfig::gemma4_27b()),
+            "27b-mm" => Ok(ModelConfig::gemma4_27b_mm()),
+            "26b-a4b" => Ok(ModelConfig::gemma4_26b_a4b()),
+            "31b" => Ok(ModelConfig::gemma4_31b()),
+            "llama3-8b" => Ok(ModelConfig::llama3_8b()),
+            "llama3-70b" => Ok(ModelConfig::llama3_70b()),
+            "mistral-7b" => Ok(ModelConfig::mistral_7b()),
+            "mixtral-8x7b" => Ok(ModelConfig::mixtral_8x7b()),
+            "phi3-mini" => Ok(ModelConfig::phi3_mini()),
+            "qwen2-7b" => Ok(ModelConfig::qwen2_7b()),
+            "qwen2-5-0.5b" | "qwen2-5-0_5b" => Ok(ModelConfig::qwen2_5_0_5b()),
+            "qwen2-5-1.5b" | "qwen2-5-1_5b" => Ok(ModelConfig::qwen2_5_1_5b()),
+            "qwen2-5-3b" => Ok(ModelConfig::qwen2_5_3b()),
+            "qwen2-5-7b" => Ok(ModelConfig::qwen2_5_7b()),
+            "qwen2-5-14b" => Ok(ModelConfig::qwen2_5_14b()),
+            "qwen2-5-32b" => Ok(ModelConfig::qwen2_5_32b()),
+            "qwen3-30b-a3b" => Ok(ModelConfig::qwen3_30b_a3b()),
+            "minicpm5-1b" => Ok(ModelConfig::minicpm5_1b()),
+            "minicpm5-2b" => Ok(ModelConfig::minicpm5_2b()),
+            "minicpm5-15b-a2.5b" | "minicpm5-15b-a2_5b" => Ok(ModelConfig::minicpm5_15b_a2_5b()),
+            "llama3-2-1b" => Ok(ModelConfig::llama3_2_1b()),
+            "llama3-2-3b" => Ok(ModelConfig::llama3_2_3b()),
+            "mistral-7b-v03" => Ok(ModelConfig::mistral_7b_v03()),
+            "mistral-nemo-12b" => Ok(ModelConfig::mistral_nemo_12b()),
+            "ministral-8b" => Ok(ModelConfig::ministral_8b()),
+            "smollm2-135m" => Ok(ModelConfig::smollm2_135m()),
+            "smollm2-360m" => Ok(ModelConfig::smollm2_360m()),
+            "smollm2-1.7b" | "smollm2-1_7b" => Ok(ModelConfig::smollm2_1_7b()),
+            "olmo2-1b" => Ok(ModelConfig::olmo2_1b()),
+            "olmo2-7b" => Ok(ModelConfig::olmo2_7b()),
+            other => Err(format!(
+                "Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, \
+                 llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, \
+                 qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, \
+                 qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, \
+                 llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, \
+                 smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b",
+                other
+            )),
+        }
+    }
+
     /// Load config from a Gemma 4 config.json file.
     /// This is the preferred way to create a config — it reads all per-layer
     /// parameters instead of relying on hardcoded presets.
@@ -2478,6 +2527,10 @@ pub struct MappedModel {
     pub quant_weights: Option<QuantWeights>,
     /// Optional reversible LoRA adapter for the LLaMA/quantised decode path.
     pub lora_sidecar: Option<std::sync::Arc<LoraSidecar>>,
+    /// Optional sparse-delta overlay for the LLaMA/quantised decode path: an
+    /// output-space correction over the unchanged fused quant GEMV. Runtime
+    /// only — the base weights are never mutated, de-quantised or merged.
+    pub sparse_overlay: Option<std::sync::Arc<crate::edit::SparseOverlaySidecar>>,
     /// PLE model-level projection: [hidden_dim × (num_layers × ple_dim)].
     /// Projects hidden state to per-layer PLE space for Per-Layer Embeddings.
     pub ple_model_projection: Option<Vec<f32>>,
@@ -2555,6 +2608,188 @@ impl MappedModel {
         for (o, d) in output.iter_mut().zip(delta.iter()) {
             *o += *d;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Sparse-delta overlay (diffset): runtime output-space correction.
+    // ------------------------------------------------------------------
+
+    /// Attach a sparse-delta overlay to the LLaMA/quantised decode path.
+    /// Base weights are not modified; rollback is dropping the correction.
+    pub fn attach_sparse_overlay(&mut self, sidecar: crate::edit::SparseOverlaySidecar) {
+        self.sparse_overlay = Some(std::sync::Arc::new(sidecar));
+    }
+
+    /// Load and attach a sparse-delta overlay JSON file.
+    pub fn load_sparse_overlay(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let sidecar = crate::edit::SparseOverlaySidecar::from_path(path)
+            .map_err(|e| format!("{e:#}"))?;
+        self.attach_sparse_overlay(sidecar);
+        Ok(())
+    }
+
+    /// Enable or disable the attached sparse overlay at runtime.
+    pub fn set_sparse_enabled(&self, enabled: bool) -> bool {
+        match self.sparse_overlay.as_ref() {
+            Some(s) => {
+                s.set_enabled(enabled);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a sparse overlay is attached.
+    pub fn has_sparse_overlay(&self) -> bool {
+        self.sparse_overlay.is_some()
+    }
+
+    /// Whether the attached sparse overlay is currently enabled.
+    pub fn sparse_enabled(&self) -> bool {
+        self.sparse_overlay
+            .as_ref()
+            .map(|s| s.is_enabled())
+            .unwrap_or(false)
+    }
+
+    /// Resolve a semantic tensor name to the base's quantised tensor.
+    ///
+    /// Accepted spellings: `lm_head`, `embed_tokens` (alias `token_embd`),
+    /// and `blk.<i>.<proj>` where `<proj>` is one of the projection aliases
+    /// (`q_proj`, `attn_q_proj`, `attn_q.weight`, `attn_q`, and likewise for
+    /// k/v/o/gate/up/down). Names are semantic keys only — never offsets.
+    pub fn resolve_quant_tensor(&self, tensor: &str) -> Option<&QuantTensor> {
+        let qw = self.quant_weights.as_ref()?;
+        if tensor == "lm_head" {
+            return Some(&qw.lm_head);
+        }
+        if tensor == "embed_tokens" || tensor == "token_embd" {
+            return Some(&qw.embed_tokens);
+        }
+        let mut parts = tensor.splitn(3, '.');
+        let head = parts.next()?;
+        let idx = parts.next()?;
+        let proj = parts.next()?;
+        if head != "blk" {
+            return None;
+        }
+        let layer_idx: usize = idx.parse().ok()?;
+        let layer = qw.layers.get(layer_idx)?;
+        match proj {
+            "q_proj" | "attn_q_proj" | "attn_q.weight" | "attn_q" => Some(&layer.q_proj),
+            "k_proj" | "attn_k_proj" | "attn_k.weight" | "attn_k" => Some(&layer.k_proj),
+            "v_proj" | "attn_v_proj" | "attn_v.weight" | "attn_v" => Some(&layer.v_proj),
+            "o_proj" | "attn_o_proj" | "attn_o.weight" | "attn_o" => Some(&layer.o_proj),
+            "gate_proj" | "ffn_gate_proj" | "ffn_gate.weight" | "ffn_gate" => {
+                Some(&layer.gate_proj)
+            }
+            "up_proj" | "ffn_up_proj" | "ffn_up.weight" | "ffn_up" => Some(&layer.up_proj),
+            "down_proj" | "ffn_down_proj" | "ffn_down.weight" | "ffn_down" => {
+                Some(&layer.down_proj)
+            }
+            _ => None,
+        }
+    }
+
+    /// Dequantisation oracle for overlay preconditions: the base's
+    /// dequantised value at a semantic coordinate, or `None` when the tensor
+    /// is absent or the coordinate is out of bounds.
+    pub fn sparse_dequant_oracle(&self, tensor: &str, row: usize, col: usize) -> Option<f32> {
+        let t = self.resolve_quant_tensor(tensor)?;
+        if row >= t.rows || col >= t.cols {
+            return None;
+        }
+        let mut buf = vec![0.0f32; t.cols];
+        t.row_f32_into(row, &mut buf);
+        Some(buf[col])
+    }
+
+    /// Validate every attached overlay entry's precondition against the
+    /// base. Refuses (by name) on any mismatch or absent tensor.
+    pub fn check_sparse_preconditions(&self, tolerance: f32) -> Result<(), String> {
+        let Some(sidecar) = self.sparse_overlay.as_ref() else {
+            return Ok(());
+        };
+        sidecar
+            .overlay()
+            .check_preconditions(&|t, r, c| self.sparse_dequant_oracle(t, r, c), tolerance)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Add the sparse-delta correction after a projection, in place.
+    ///
+    /// Mirrors [`Self::add_lora_delta`]: the fused quant GEMV that produced
+    /// `output` is untouched; this only adds `delta * x[col]` per entry.
+    /// Disabled or absent overlay → no-op.
+    fn add_sparse_delta(
+        &self,
+        layer_idx: usize,
+        module_name: &str,
+        input: &[f32],
+        n_new: usize,
+        output: &mut [f32],
+    ) {
+        let Some(sidecar) = self.sparse_overlay.as_ref() else {
+            return;
+        };
+        if !sidecar.is_enabled() {
+            return;
+        }
+        let overlay = sidecar.overlay();
+        // Try the canonical semantic key first, then the accepted aliases,
+        // so entry files may use either spelling.
+        let stem = module_name.strip_suffix("_proj").unwrap_or(module_name);
+        let candidates: Vec<String> = if module_name == "lm_head" || module_name == "embed_tokens"
+        {
+            vec![
+                module_name.to_string(),
+                if module_name == "embed_tokens" {
+                    "token_embd".to_string()
+                } else {
+                    "output".to_string()
+                },
+            ]
+        } else {
+            vec![
+                format!("blk.{layer_idx}.{module_name}"),
+                format!("blk.{layer_idx}.attn_{stem}_proj"),
+                format!("blk.{layer_idx}.attn_{stem}.weight"),
+                format!("blk.{layer_idx}.attn_{stem}"),
+                format!("blk.{layer_idx}.ffn_{stem}"),
+                format!("blk.{layer_idx}.ffn_{stem}_proj"),
+                format!("blk.{layer_idx}.ffn_{stem}.weight"),
+            ]
+        };
+        let name = candidates
+            .iter()
+            .find(|c| overlay.has_tensor(c))
+            .unwrap_or(&candidates[0]);
+        let Some(t) = self.resolve_quant_tensor(name) else {
+            tracing::warn!(
+                event = "sparse_delta_tensor_absent",
+                layer = layer_idx,
+                module = module_name,
+                tensor = %name,
+                "Skipping sparse-delta correction: tensor absent from the base"
+            );
+            return;
+        };
+        let in_features = t.cols;
+        let out_features = t.rows;
+        if input.len() < n_new * in_features || output.len() < n_new * out_features {
+            tracing::warn!(
+                event = "sparse_delta_shape_mismatch",
+                layer = layer_idx,
+                module = module_name,
+                need_in = n_new * in_features,
+                need_out = n_new * out_features,
+                got_in = input.len(),
+                got_out = output.len(),
+                "Skipping sparse-delta correction with incompatible shapes"
+            );
+            return;
+        }
+        overlay.apply(name, input, output, in_features, out_features);
     }
 
     /// Load from a mmap'd safetensors file. Only one tensor is in RAM at a time,
@@ -2672,6 +2907,7 @@ impl MappedModel {
             embed_tokens_per_layer: None,
             quant_weights: None,
             lora_sidecar: None,
+            sparse_overlay: None,
         })
     }
 
@@ -2742,6 +2978,7 @@ impl MappedModel {
             embed_tokens_per_layer: None,
             quant_weights: None,
             lora_sidecar: None,
+            sparse_overlay: None,
         })
     }
 
@@ -2935,6 +3172,7 @@ impl MappedModel {
             embed_tokens_per_layer: None,
             quant_weights: None,
             lora_sidecar: None,
+            sparse_overlay: None,
         })
     }
 
@@ -3196,6 +3434,7 @@ impl MappedModel {
             embed_tokens_per_layer,
             quant_weights: None,
             lora_sidecar: None,
+            sparse_overlay: None,
         })
     }
 }
@@ -3911,10 +4150,13 @@ impl ModelTeacher {
             // quantised) projection. Disabled sidecar → no-op.
             self.model
                 .add_lora_delta(layer_idx, "q_proj", &normed, n_new, &mut q);
+            self.model.add_sparse_delta(layer_idx, "q_proj", &normed, n_new, &mut q);
             self.model
                 .add_lora_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
+            self.model.add_sparse_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
             self.model
                 .add_lora_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
+            self.model.add_sparse_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
 
             // Qwen2/2.5 add a projection bias after the (possibly quantised)
             // matmul. Biases are absent on LLaMA/Gemma, so this is a no-op
@@ -4034,6 +4276,8 @@ impl ModelTeacher {
             };
             self.model
                 .add_lora_delta(layer_idx, "o_proj", &attn_out, n_new, &mut attn);
+            self.model
+                .add_sparse_delta(layer_idx, "o_proj", &attn_out, n_new, &mut attn);
             hidden = residual
                 .iter()
                 .zip(attn.iter())
@@ -4087,8 +4331,22 @@ impl ModelTeacher {
                             n_new,
                             &mut gate_raw,
                         );
+                        self.model.add_sparse_delta(
+                            layer_idx,
+                            "gate_proj",
+                            &normed2,
+                            n_new,
+                            &mut gate_raw,
+                        );
                         self.model
                             .add_lora_delta(layer_idx, "up_proj", &normed2, n_new, &mut up);
+                        self.model.add_sparse_delta(
+                            layer_idx,
+                            "up_proj",
+                            &normed2,
+                            n_new,
+                            &mut up,
+                        );
                         let mut combined = vec![0.0f32; n_new * layer_inter_dim];
                         match config.ffn_activation {
                             FfnActivation::GeluTanh => {
@@ -4117,6 +4375,13 @@ impl ModelTeacher {
                             }
                         };
                         self.model.add_lora_delta(
+                            layer_idx,
+                            "down_proj",
+                            &combined,
+                            n_new,
+                            &mut down,
+                        );
+                        self.model.add_sparse_delta(
                             layer_idx,
                             "down_proj",
                             &combined,
@@ -4172,6 +4437,8 @@ impl ModelTeacher {
             // the same convention when a head adapter is present.
             self.model
                 .add_lora_delta(0, "lm_head", &normed, n_new, &mut out);
+            self.model
+                .add_sparse_delta(0, "lm_head", &normed, n_new, &mut out);
             out
         } else {
             let last = &hidden[(n_new - 1) * hd..n_new * hd];
@@ -4186,6 +4453,8 @@ impl ModelTeacher {
             };
             self.model
                 .add_lora_delta(0, "lm_head", &normed, 1, &mut out);
+            self.model
+                .add_sparse_delta(0, "lm_head", &normed, 1, &mut out);
             out
         };
         sanitize_logits(&mut logits, "llama_path");
@@ -8600,6 +8869,7 @@ fn load_gguf_model_quant(
             layers: quant_layers,
         }),
         lora_sidecar: None,
+        sparse_overlay: None,
         ple_model_projection: None,
         ple_projection_norm: None,
         embed_tokens_per_layer: None,
@@ -9113,6 +9383,7 @@ impl MappedModel {
             embed_tokens_per_layer,
             quant_weights: None,
             lora_sidecar: None,
+            sparse_overlay: None,
         })
     }
 }
@@ -9218,6 +9489,7 @@ pub(crate) mod test_support {
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
             lora_sidecar: None,
+            sparse_overlay: None,
         };
         ModelTeacher::new(model)
     }
@@ -11048,6 +11320,202 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Quantise an f32 `MappedModel`'s projections into F16-storage
+    /// `QuantTensor`s, mirroring the decode path's consumption. Used by the
+    /// sparse-overlay wiring test.
+    fn quantize_f32_model(model_f32: &MappedModel) -> MappedModel {
+        use crate::model::gguf::GgmlType;
+        use crate::model::quant_gemv::QuantTensor;
+
+        fn f16_mat(w: &[f32], rows: usize, cols: usize) -> QuantTensor {
+            let mut bytes = vec![0u8; rows * cols * 2];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = half::f16::from_f32(w[c * rows + r]);
+                    let off = (r * cols + c) * 2;
+                    bytes[off..off + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+            QuantTensor::from_owned(bytes, GgmlType::F16, rows, cols).unwrap()
+        }
+
+        let hd = model_f32.config.hidden_dim;
+        let vs = model_f32.config.vocab_size;
+        let mut qlayers = Vec::new();
+        for layer in &model_f32.layers {
+            let attn = &layer.attn;
+            let (gate, up, down) = match &layer.ffn {
+                FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
+                    (gate_proj, up_proj, down_proj)
+                }
+                _ => panic!("expected dense ffn"),
+            };
+            qlayers.push(QuantLayerWeights {
+                q_proj: f16_mat(&attn.q_proj, attn.q_dim, hd),
+                k_proj: f16_mat(&attn.k_proj, attn.kv_dim, hd),
+                v_proj: f16_mat(&attn.v_proj, attn.kv_dim, hd),
+                o_proj: f16_mat(&attn.o_proj, hd, attn.q_dim),
+                gate_proj: f16_mat(gate, layer.intermediate_dim, hd),
+                up_proj: f16_mat(up, layer.intermediate_dim, hd),
+                down_proj: f16_mat(down, hd, layer.intermediate_dim),
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                attn_gate: None,
+                moe: None,
+            });
+        }
+        let mut model_q = model_f32.clone();
+        model_q.quant_weights = Some(QuantWeights {
+            embed_tokens: QuantTensor::from_owned(
+                {
+                    let mut bytes = vec![0u8; vs * hd * 2];
+                    for (i, &x) in model_f32.embed_tokens.iter().enumerate() {
+                        let v = half::f16::from_f32(x);
+                        bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+                    }
+                    bytes
+                },
+                GgmlType::F16,
+                vs,
+                hd,
+            )
+            .unwrap(),
+            lm_head: f16_mat(&model_f32.lm_head, vs, hd),
+            layers: qlayers,
+        });
+        model_q
+    }
+
+    /// Sparse-delta overlay on the quantised LLaMA path: an empty overlay is
+    /// bit-identical, a non-zero correction matches a patched-F32 reference,
+    /// disabling restores the base bit-for-bit, and preconditions refuse by
+    /// name on mismatch.
+    #[test]
+    fn test_sparse_overlay_identity_and_correction() {
+        use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
+        use crate::model::gguf::GgmlType;
+        use crate::model::quant_gemv::QuantTensor;
+
+        let dir = std::env::temp_dir().join("ferrisres_sparse_overlay_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_llama_sparse.safetensors");
+        let config = tiny_llama_config();
+        let tensors = build_tiny_model_tensors(&config);
+        let flat: Vec<(&str, &[usize], &[f32])> = tensors
+            .iter()
+            .map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice()))
+            .collect();
+        write_synthetic_safetensors(&path, &flat).unwrap();
+        let model_f32 = load_model(&path, config.clone()).unwrap();
+        let mut model_q = quantize_f32_model(&model_f32);
+
+        let tokens = [1u32, 2, 3, 4];
+        let base = ModelTeacher::new(model_q.clone()).forward(&tokens);
+
+        // (a) Empty overlay: bit-identical to the base.
+        model_q.attach_sparse_overlay(SparseOverlaySidecar::new(
+            SparseDeltaOverlay::empty(),
+        ));
+        assert!(model_q.has_sparse_overlay());
+        let empty_logits = ModelTeacher::new(model_q.clone()).forward(&tokens);
+        assert_eq!(base, empty_logits, "empty overlay must be bit-identical");
+
+        // (b) Non-zero correction changes the forward and matches a
+        //     patched-F32 reference (exact up to matmul summation order).
+        //     Delta is large enough to clear the tiny model's attention
+        //     damping so the effect is unambiguous.
+        let delta = 1.0f32;
+        let overlay = SparseDeltaOverlay::new(vec![SparseEntry {
+            tensor: "blk.0.q_proj".into(),
+            row: 0,
+            col: 0,
+            delta,
+            expected_old: None,
+            expected_old_hash: None,
+        }]);
+        model_q.attach_sparse_overlay(SparseOverlaySidecar::new(overlay));
+        let corrected = ModelTeacher::new(model_q.clone()).forward(&tokens);
+        let max_change = base
+            .iter()
+            .zip(corrected.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_change > 1e-6, "non-zero correction had no effect");
+
+        // Reference: same model, but layer 0's q_proj (0,0) patched in F32.
+        let mut ref_model = quantize_f32_model(&model_f32);
+        {
+            let attn = &model_f32.layers[0].attn;
+            let mut patched = attn.q_proj.clone();
+            // f32 projections are [in × out]; element (row=0, col=0) is w[0].
+            patched[0] += delta;
+            // Transpose to the tensor's [out × in] row-major layout, the same
+            // mapping `f16_mat` uses.
+            let mut bytes = vec![0u8; patched.len() * 4];
+            for r in 0..attn.q_dim {
+                for c in 0..config.hidden_dim {
+                    let v = patched[c * attn.q_dim + r];
+                    let off = (r * config.hidden_dim + c) * 4;
+                    bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let qw = ref_model.quant_weights.as_mut().unwrap();
+            qw.layers[0].q_proj =
+                QuantTensor::from_owned(bytes, GgmlType::F32, attn.q_dim, config.hidden_dim)
+                    .unwrap();
+        }
+        let reference = ModelTeacher::new(ref_model).forward(&tokens);
+        let max_parity = corrected
+            .iter()
+            .zip(reference.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_parity < 1e-4,
+            "correction diverged from the patched-F32 reference: {max_parity}"
+        );
+
+        // (c) Disable: the base forward must be bit-identical (rollback).
+        assert!(model_q.set_sparse_enabled(false));
+        let after = ModelTeacher::new(model_q.clone()).forward(&tokens);
+        assert_eq!(base, after, "base logits changed after disabling overlay");
+
+        // Preconditions: mismatch refuses by name; the true value accepts.
+        let bad = SparseDeltaOverlay::new(vec![SparseEntry {
+            tensor: "blk.0.q_proj".into(),
+            row: 0,
+            col: 0,
+            delta: 0.1,
+            expected_old: Some(99.0),
+            expected_old_hash: None,
+        }]);
+        model_q.attach_sparse_overlay(SparseOverlaySidecar::new(bad));
+        let err = model_q
+            .check_sparse_preconditions(1e-6)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("precondition mismatch"),
+            "refusal names the failure: {err}"
+        );
+        let actual = model_q
+            .sparse_dequant_oracle("blk.0.q_proj", 0, 0)
+            .expect("tensor present");
+        let good = SparseDeltaOverlay::new(vec![SparseEntry {
+            tensor: "blk.0.q_proj".into(),
+            row: 0,
+            col: 0,
+            delta: 0.1,
+            expected_old: Some(actual),
+            expected_old_hash: None,
+        }]);
+        model_q.attach_sparse_overlay(SparseOverlaySidecar::new(good));
+        model_q.check_sparse_preconditions(1e-6).unwrap();
+
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Real-model smoke test. Ignored by default; point the env vars at the
     /// MiniCPM5 GGUF + tokenizer to run it:
     /// `FERRISRES_MINICPM_GGUF=/tmp/minicpm5_full.gguf \
@@ -11093,6 +11561,143 @@ mod tests {
             text.to_lowercase().contains("paris"),
             "expected Paris, got {:?}",
             text
+        );
+    }
+
+    /// P1 identity gates on gw (MiniCPM5-1B Q4_K_M): (a) empty overlay is
+    /// bit-identical, (b) apply→remove is bit-identical, (c) A→B→A returns to
+    /// A, (d) correction parity vs a patched-F32-weight reference within the
+    /// pre-registered `max|Δlogit| ≤ 1e-3` bound. Run on gw only:
+    /// `FERRISRES_MINICPM_GGUF=~/models/MiniCPM5-1B-Q4_K_M.gguf \
+    ///  [FERRISRES_PROMPT_CORPUS=docs/research/diffset-prompt-corpus.txt] \
+    ///  cargo test --release --ignored sparse_overlay_gw -- --nocapture`
+    ///
+    /// Without `FERRISRES_PROMPT_CORPUS` the gates run on the single P0
+    /// baseline prompt; with it, on every non-empty line of the corpus file
+    /// (tokenized with the GGUF's own tokenizer, BOS stripped).
+    #[test]
+    #[ignore]
+    fn sparse_overlay_gw_identity_gates() {
+        use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
+        use crate::model::gguf::GgmlType;
+        use crate::model::gguf_tokenizer::GgufTokenizer;
+        use crate::model::quant_gemv::QuantTensor;
+
+        let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
+            eprintln!("set FERRISRES_MINICPM_GGUF to run the gw identity gates");
+            return;
+        };
+        let mut model =
+            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+
+        // Prompts: the frozen corpus if given, else the P0 baseline prompt
+        // (verified identical to llama-tokenize on gw).
+        let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
+            Ok(path) => {
+                let tok = GgufTokenizer::from_path(std::path::Path::new(&gguf)).unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        let mut ids = tok.encode(line);
+                        // Match the GGUF metadata (add_bos_token=false).
+                        if ids.first() == Some(&0) {
+                            ids.remove(0);
+                        }
+                        ids
+                    })
+                    .collect()
+            }
+            Err(_) => vec![vec![608, 4894, 304, 6918, 357]],
+        };
+        eprintln!("running identity gates on {} prompt(s)", prompts.len());
+
+        let entry = |tensor: &str, row: usize, col: usize, delta: f32| SparseEntry {
+            tensor: tensor.into(),
+            row,
+            col,
+            delta,
+            expected_old: None,
+            expected_old_hash: None,
+        };
+        // Two distinct semantic targets, both present in the base.
+        let overlay_a = SparseDeltaOverlay::new(vec![entry("blk.0.q_proj", 0, 0, 0.25)]);
+        let overlay_b = SparseDeltaOverlay::new(vec![entry("blk.1.k_proj", 0, 0, -0.25)]);
+
+        // (d) reference model, built once: the same tensor carried as F32
+        // with (dequant(base) + delta) at (0,0).
+        let mut ref_model = model.clone();
+        {
+            let qw = ref_model.quant_weights.as_mut().unwrap();
+            let t = &qw.layers[0].q_proj;
+            let mut patched = t.dequantize();
+            patched[0] += 0.25; // (row 0, col 0)
+            let mut bytes = vec![0u8; patched.len() * 4];
+            for (i, &v) in patched.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            qw.layers[0].q_proj =
+                QuantTensor::from_owned(bytes, GgmlType::F32, t.rows, t.cols).unwrap();
+        }
+        let mut max_parity = 0.0f32;
+
+        for (i, tokens) in prompts.iter().enumerate() {
+            // Start each prompt from the pristine base: the previous
+            // iteration's gate (d) leaves overlay A attached.
+            model.sparse_overlay = None;
+            let base = ModelTeacher::new(model.clone()).forward(tokens);
+
+            // (a) Empty overlay: bit-identical to the base.
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(
+                SparseDeltaOverlay::empty(),
+            ));
+            let empty = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_eq!(
+                base, empty,
+                "gate (a) prompt {i}: empty overlay must be bit-identical"
+            );
+
+            // Overlay A must change the forward (sanity, not an identity).
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let logits_a = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_ne!(base, logits_a, "overlay A must change the forward (prompt {i})");
+
+            // (c) A → B → A returns to A's logits bit-for-bit.
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_b.clone()));
+            let _logits_b = ModelTeacher::new(model.clone()).forward(tokens);
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let logits_a2 = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_eq!(
+                logits_a, logits_a2,
+                "gate (c) prompt {i}: A→B→A must return to A"
+            );
+
+            // (b) apply → remove: dropping the correction is bit-identical.
+            model.sparse_overlay = None;
+            let removed = ModelTeacher::new(model.clone()).forward(tokens);
+            assert_eq!(
+                base, removed,
+                "gate (b) prompt {i}: apply→remove must be bit-identical"
+            );
+
+            // (d) Parity vs the patched-F32-weight reference.
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let corrected = ModelTeacher::new(model.clone()).forward(tokens);
+            let reference = ModelTeacher::new(ref_model.clone()).forward(tokens);
+            let max_delta = corrected
+                .iter()
+                .zip(reference.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            max_parity = max_parity.max(max_delta);
+            assert!(
+                max_delta <= 1e-3,
+                "gate (d) prompt {i}: parity bound exceeded: {max_delta}"
+            );
+        }
+        println!(
+            "all gw identity gates (a)-(d) passed on {} prompt(s); worst parity max|Δlogit| = {max_parity}",
+            prompts.len()
         );
     }
 
