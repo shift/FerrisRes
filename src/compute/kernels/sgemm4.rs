@@ -21,6 +21,7 @@ use wgpu::{
     ShaderStages,
 };
 
+use crate::compute::kernels::sgemm_tuned::SgemmTunedOp;
 use crate::compute::GpuBuffer;
 use crate::error::Result;
 
@@ -475,6 +476,12 @@ pub struct Sgemm4Op {
     device: Arc<Device>,
     queue: Arc<Queue>,
     params_pool: crate::compute::params_pool::ParamsPool,
+    /// Generated 128×128-class kernels, present when the adapter has the
+    /// workgroup storage they need. `None` keeps the 64×64 kernel above as the
+    /// only path, which is what a small adapter (or the A/B switch
+    /// `FERRISRES_SGEMM_TUNED=0`) gets.
+    tuned_nn: Option<SgemmTunedOp>,
+    tuned_tn: Option<SgemmTunedOp>,
 }
 
 impl Sgemm4Op {
@@ -531,6 +538,35 @@ impl Sgemm4Op {
             })
         };
         crate::compute::profile::init(device);
+        // The tuned kernels are selected by shape and by capability. A shape
+        // whose reduction or output width is not a multiple of four can have a
+        // vec4 read cross a row boundary, so those keep the 64×64 kernel; so
+        // does an adapter whose workgroup storage is smaller than the tile.
+        let storage_limit = u64::from(device.limits().max_compute_workgroup_storage_size);
+        let enabled = std::env::var("FERRISRES_SGEMM_TUNED").map_or(true, |v| v != "0");
+        let (nn_config, tn_config) = crate::compute::kernels::sgemm_tuned::selected_configs();
+        let tuned_nn = if enabled && nn_config.workgroup_bytes() <= storage_limit {
+            Some(SgemmTunedOp::new(device, queue, nn_config)?)
+        } else {
+            None
+        };
+        let tuned_tn = if enabled && tn_config.workgroup_bytes() <= storage_limit {
+            Some(SgemmTunedOp::new(device, queue, tn_config)?)
+        } else {
+            None
+        };
+        eprintln!(
+            "sgemm selection: nn={} tn={} (tuned {})",
+            tuned_nn
+                .as_ref()
+                .map(|op| op.config().label())
+                .unwrap_or_else(|| "off".to_string()),
+            tuned_tn
+                .as_ref()
+                .map(|op| op.config().label())
+                .unwrap_or_else(|| "off".to_string()),
+            if enabled { "enabled" } else { "disabled" },
+        );
         Ok(Self {
             nn_pipeline: make("SGEMM4 NN Pipeline", &nn_shader),
             tn_pipeline: make("SGEMM4 TN Pipeline", &tn_shader),
@@ -538,7 +574,15 @@ impl Sgemm4Op {
             device: Arc::clone(device),
             queue: Arc::clone(queue),
             params_pool: crate::compute::params_pool::ParamsPool::new(device, queue, 16, 4096)?,
+            tuned_nn,
+            tuned_tn,
         })
+    }
+
+    /// True when the generated kernel's `vec4` reads cannot cross a row
+    /// boundary. Every training shape satisfies it; a parity fixture need not.
+    fn tuned_eligible(k: u32, n: u32) -> bool {
+        k % 4 == 0 && n % 4 == 0
     }
 
     pub fn dispatch_nn(
@@ -551,6 +595,9 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
+        if let (Some(tuned), true) = (&self.tuned_nn, Self::tuned_eligible(k, n)) {
+            return tuned.dispatch_nn(enc, a, b, c, m, k, n);
+        }
         self.dispatch(
             &self.nn_pipeline,
             enc,
@@ -578,6 +625,9 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
+        if let (Some(tuned), true) = (&self.tuned_nn, Self::tuned_eligible(k, n)) {
+            return tuned.dispatch_nt(enc, a, b, c, m, k, n);
+        }
         self.dispatch(
             &self.nn_pipeline,
             enc,
@@ -607,6 +657,9 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
+        if let (Some(tuned), true) = (&self.tuned_nn, Self::tuned_eligible(k, n)) {
+            return tuned.dispatch_nt_overwrite(enc, a, b, c, m, k, n);
+        }
         self.dispatch(
             &self.nn_pipeline,
             enc,
@@ -634,6 +687,9 @@ impl Sgemm4Op {
         k: u32,
         n: u32,
     ) -> Result<()> {
+        if let (Some(tuned), true) = (&self.tuned_tn, Self::tuned_eligible(k, n)) {
+            return tuned.dispatch_tn(enc, a, b, c, m, k, n);
+        }
         self.dispatch(
             &self.tn_pipeline,
             enc,

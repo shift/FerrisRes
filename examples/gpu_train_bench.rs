@@ -91,7 +91,11 @@ fn main() {
         .map(|v| v != "0")
         .unwrap_or(true);
 
-    let cfg = real_config();
+    let mut cfg = real_config();
+    // `max_seq` is a validation bound, not an allocation: raising it to the
+    // requested sequence is what lets the documented shape run at 4096 instead
+    // of panicking on the 1024 default.
+    cfg.max_seq = cfg.max_seq.max(seq);
     let compute = pollster::block_on(WgpuCompute::new()).expect("GPU device");
     let info = compute.adapter_info();
     let features = compute.device().features();
@@ -148,6 +152,13 @@ fn main() {
             replaced,
             packed as f64 / replaced.max(1) as f64
         );
+    }
+
+    // The CLI trainer checkpoints visits automatically at long sequences; the
+    // bench builds the model directly, so it has to ask for the same bound or
+    // both visits' activations and the 512 MiB logits buffer cannot coexist.
+    if seq >= 2048 && cfg.visits > 1 {
+        model.set_visit_checkpointing(true);
     }
 
     let input = tokens(seq, 12_345);

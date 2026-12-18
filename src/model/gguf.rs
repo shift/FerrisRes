@@ -154,6 +154,7 @@ impl GgmlType {
             26 => Self::I32,
             27 => Self::I64,
             28 => Self::F64,
+            29 => Self::IQ1m,
             30 => Self::Bf16,
             _ => Self::Unknown,
         }
@@ -288,6 +289,9 @@ impl GgmlType {
                 | Self::IQ3xxxs
                 | Self::IQ3s
                 | Self::IQ4xs
+                | Self::IQ1s
+                | Self::IQ4nl
+                | Self::IQ1m
         )
     }
 }
@@ -1860,6 +1864,8 @@ mod tests {
         assert_eq!(GgmlType::from_u32(2), GgmlType::Q4_0);
         assert_eq!(GgmlType::from_u32(8), GgmlType::Q8_0);
         assert_eq!(GgmlType::from_u32(12), GgmlType::Q4K);
+        assert_eq!(GgmlType::from_u32(18), GgmlType::IQ3xxxs);
+        assert_eq!(GgmlType::from_u32(29), GgmlType::IQ1m);
         assert_eq!(GgmlType::from_u32(255), GgmlType::Unknown);
     }
 
@@ -1868,8 +1874,17 @@ mod tests {
         assert!(GgmlType::Q4_0.is_quantized());
         assert!(GgmlType::Q8_0.is_quantized());
         assert!(GgmlType::Q4K.is_quantized());
+        assert!(GgmlType::IQ3xxxs.is_quantized());
         assert!(!GgmlType::F32.is_quantized());
         assert!(!GgmlType::F16.is_quantized());
+    }
+
+    #[test]
+    fn test_iq3_xxs_block_layout() {
+        assert_eq!(GgmlType::IQ3xxxs.block_size(), 256);
+        assert_eq!(GgmlType::IQ3xxxs.bytes_per_block(), 98);
+        assert!(GgmlType::IQ3xxxs.supports_dequant());
+        assert!(GgmlType::IQ3xxxs.is_quantized());
     }
 
     #[test]
@@ -2597,6 +2612,223 @@ mod tests {
         assert!((out[32] - 3810.0).abs() < 1e-4, "out[32]={}", out[32]);
         // ib2: high bits 3 -> ls=48 -> dl=16, index 0.
         assert!((out[64] - (-2032.0)).abs() < 1e-4, "out[64]={}", out[64]);
+    }
+
+    // -----------------------------------------------------------------
+    // IQ3_XXS
+    // -----------------------------------------------------------------
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        assert!(s.len() % 2 == 0, "odd hex length");
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    /// Hand-built golden block (see `scripts/iq3_ref.py::golden_block`):
+    /// d = 0.75, qs[i] = (13*i + 5) & 0xff, aux32[i] = (i << 28) |
+    /// ((0x01234567 * (i+1)) & 0x0fffffff). Exercises every scale nibble and
+    /// all four sign groups of every aux word.
+    const GOLDEN_HEX: &str = concat!(
+        "003a05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e",
+        "8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e",
+        "2b3867452301ce8a461235d069239c158d34035bb0456aa0d356d1e5f667382b",
+        "1a79",
+    );
+
+    /// Expected output of `scripts/iq3_ref.py --golden` (independent Python
+    /// reference), rounded only for source readability.
+    #[rustfmt::skip]
+    const GOLDEN_VALUES: [f32; 256] = [
+        -11.625, -2.25, -0.75, 0.75, 0.75, -5.25, -2.25, -0.75,
+        11.625, -5.25, 3.75, -0.75, 11.625, 8.25, 6.75, 0.75,
+        -2.25, 9.75, -11.625, -0.75, 3.75, 0.75, 2.25, -2.25,
+        -0.75, 3.75, 5.25, -2.25, 0.75, 6.75, 11.625, 2.25,
+        2.25, -6.75, -6.75, -11.25, 34.875, 15.75, -11.25, 11.25,
+        -20.25, 34.875, -24.75, 11.25, -2.25, 2.25, 6.75, -15.75,
+        15.75, -15.75, 15.75, -15.75, -20.25, 2.25, 2.25, -20.25,
+        24.75, -20.25, 15.75, 20.25, -2.25, 34.875, 2.25, 24.75,
+        -18.75, 58.125, -33.75, 41.25, -33.75, -48.75, 18.75, 48.75,
+        18.75, 26.25, 3.75, 58.125, 3.75, -3.75, 41.25, -58.125,
+        -18.75, -33.75, -3.75, 3.75, 3.75, -58.125, 11.25, 3.75,
+        -11.25, -3.75, 26.25, -3.75, -58.125, 3.75, 41.25, 3.75,
+        26.25, 15.75, -5.25, -15.75, -15.75, 5.25, 26.25, -15.75,
+        -15.75, -5.25, 47.25, -15.75, 36.75, -15.75, 5.25, 26.25,
+        36.75, 68.25, -15.75, 26.25, -5.25, -15.75, 36.75, -26.25,
+        57.75, 47.25, -81.375, 26.25, 47.25, -47.25, 15.75, 36.75,
+        -6.75, -6.75, 74.25, 47.25, 47.25, 74.25, 6.75, 60.75,
+        74.25, -33.75, -74.25, 60.75, -74.25, -74.25, 20.25, 74.25,
+        -60.75, 33.75, 104.625, 74.25, 74.25, 6.75, -74.25, 87.75,
+        -33.75, 20.25, -33.75, -104.625, 6.75, -6.75, 6.75, 6.75,
+        57.75, -8.25, 24.75, -8.25, 24.75, -24.75, -41.25, 8.25,
+        90.75, 41.25, 57.75, 8.25, 74.25, 107.25, -107.25, -8.25,
+        41.25, -57.75, -8.25, -24.75, 24.75, 41.25, -41.25, 24.75,
+        74.25, -41.25, -90.75, 24.75, -24.75, -57.75, 8.25, 41.25,
+        -48.75, 9.75, 48.75, 48.75, -107.25, 68.25, -87.75, -48.75,
+        -29.25, -48.75, 9.75, -68.25, 9.75, 29.25, -48.75, 68.25,
+        -87.75, -29.25, 126.75, -68.25, -151.125, 68.25, -48.75, -87.75,
+        -9.75, -29.25, -151.125, -87.75, -48.75, -9.75, 68.25, 107.25,
+        146.25, 101.25, 11.25, -146.25, -33.75, -56.25, 174.375, -146.25,
+        123.75, -33.75, -78.75, 174.375, -78.75, 33.75, -11.25, 11.25,
+        123.75, 56.25, 33.75, -11.25, 78.75, -78.75, -56.25, -11.25,
+        101.25, 101.25, 101.25, -11.25, 78.75, 101.25, -174.375, 11.25,
+    ];
+
+    #[test]
+    fn iq3_xxs_tables_have_expected_shape() {
+        assert_eq!(IQ3XXS_GRID.len(), 256);
+        assert_eq!(KSIGNS_IQ2XS.len(), 128);
+        assert_eq!(KMASK_IQ2XS, [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(IQ3XXS_GRID[0], 0x0404_0404);
+        assert_eq!(IQ3XXS_GRID[255], 0x3e34_1c04);
+        assert_eq!(KSIGNS_IQ2XS[0], 0);
+        assert_eq!(KSIGNS_IQ2XS[127], 255);
+    }
+
+    #[test]
+    fn iq3_xxs_golden_vector_matches_python_reference() {
+        let raw = decode_hex(GOLDEN_HEX);
+        assert_eq!(raw.len(), 98);
+        let got = dequantize(&raw, GgmlType::IQ3xxxs, 256).expect("golden IQ3_XXS dequantises");
+        assert_eq!(got.len(), 256);
+        for (i, (&g, &w)) in got.iter().zip(GOLDEN_VALUES.iter()).enumerate() {
+            let tol = 1e-4 * w.abs().max(1.0);
+            assert!((g - w).abs() <= tol, "index {}: got {}, want {}", i, g, w);
+        }
+
+        // All four 7-bit sign groups of every aux word must be covered.
+        for ib32 in 0..8 {
+            let aux = u32::from_le_bytes([
+                raw[66 + 4 * ib32],
+                raw[67 + 4 * ib32],
+                raw[68 + 4 * ib32],
+                raw[69 + 4 * ib32],
+            ]);
+            assert_eq!(aux >> 28, ib32 as u32);
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                assert_ne!(signs, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn iq3_xxs_rejects_partial_block() {
+        let raw = vec![0u8; 98];
+        let err = dequantize(&raw, GgmlType::IQ3xxxs, 255).expect_err("partial block must error");
+        assert!(format!("{}", err).contains("multiple of 256"), "{}", err);
+    }
+
+    fn json_str_field(json: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{}\": \"", key);
+        let start = json.find(&pat)? + pat.len();
+        let rest = &json[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    fn json_u64_field(json: &str, key: &str) -> Option<u64> {
+        let pat = format!("\"{}\": ", key);
+        let start = json.find(&pat)? + pat.len();
+        let rest = &json[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+
+    fn script_path() -> Option<PathBuf> {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/iq3_ref.py");
+        p.exists().then_some(p)
+    }
+
+    /// Compare a genuine IQ3_XXS block from the installed Qwen4 shard with the
+    /// independent Python reference. Skips loudly when the model (or a
+    /// readable IQ3_XXS block within the first shard) is unavailable.
+    #[test]
+    fn iq3_xxs_real_block_matches_python_reference() {
+        let py = match script_path() {
+            Some(p) => p,
+            None => {
+                eprintln!("skipping: scripts/iq3_ref.py not found");
+                return;
+            }
+        };
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(p) = std::env::var("FERRISRES_IQ3XXS_GGUF") {
+            candidates.push(PathBuf::from(p));
+        }
+        candidates.push(PathBuf::from("/tmp/qwen4_head.gguf"));
+        candidates.push(PathBuf::from(
+            "/home/shift/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        ));
+
+        for path in candidates.iter().filter(|p| p.exists()) {
+            let out = match std::process::Command::new("python3")
+                .arg(&py)
+                .arg("--gguf-block")
+                .arg(path)
+                .output()
+            {
+                Ok(o) if o.status.success() => o,
+                _ => continue,
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let hex = match json_str_field(&stdout, "hex") {
+                Some(h) => h,
+                None => continue,
+            };
+            let offset = match json_u64_field(&stdout, "offset") {
+                Some(o) => o,
+                None => continue,
+            };
+            let raw = decode_hex(&hex);
+            assert_eq!(raw.len(), 98, "real IQ3_XXS block must be 98 bytes");
+
+            // Independently confirm the bytes really live at that file offset.
+            let mut f = File::open(path).expect("open model");
+            f.seek(SeekFrom::Start(offset)).expect("seek block");
+            let mut on_disk = [0u8; 98];
+            if f.read_exact(&mut on_disk).is_err() {
+                continue;
+            }
+            assert_eq!(on_disk.to_vec(), raw, "block bytes differ on disk");
+
+            let got = dequantize(&raw, GgmlType::IQ3xxxs, 256).expect("real block dequantises");
+
+            let ref_out = std::process::Command::new("python3")
+                .arg(&py)
+                .arg("--block")
+                .arg(&hex)
+                .output()
+                .expect("run python reference");
+            assert!(ref_out.status.success(), "python reference failed");
+            let ref_json = String::from_utf8_lossy(&ref_out.stdout);
+            let want: Vec<f32> = ref_json
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|s| s.trim().parse::<f32>().expect("float"))
+                .collect();
+            assert_eq!(want.len(), 256);
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                let tol = 1e-4 * w.abs().max(1.0);
+                assert!((g - w).abs() <= tol, "index {}: got {}, want {}", i, g, w);
+            }
+            eprintln!(
+                "iq3_xxs real-block test: matched python reference for {} ({})",
+                path.display(),
+                json_str_field(&stdout, "name").unwrap_or_default()
+            );
+            return;
+        }
+
+        eprintln!(
+            "skipping iq3_xxs real-block test: no readable IQ3_XXS block in /tmp/qwen4_head.gguf \
+             or the Qwen4 shard (tensor offsets may point past the available shard)"
+        );
     }
 
     // Helper: convert f32 to f16 bits (simplified)
