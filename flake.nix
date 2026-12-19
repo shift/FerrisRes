@@ -40,6 +40,13 @@
           cmake
           fontconfig
           lsof
+
+          # Build speedups: sccache shares compilation artefacts across
+          # checkouts, mold links much faster than the default linker, and
+          # nextest schedules the test suite per process.
+          sccache
+          mold
+          cargo-nextest
         ];
 
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
