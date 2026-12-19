@@ -1,0 +1,13 @@
+{
+  "id": "sectionme/ferrisres-kernel-profile",
+  "title": "FerrisRes kernel profile",
+  "code_file": "profile_kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "sectionme/ferrisres-pile-60k"
+  ]
+}
