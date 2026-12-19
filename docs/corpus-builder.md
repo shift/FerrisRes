@@ -1,10 +1,11 @@
 # Corpus builder
 
-Status: **v1 implemented at `b3a9a89`** (local files, determinism, licence gate,
-secret scan, exact dedupe, u16 shards, split, manifest, verify/stats/sample; 6
-tests). The fetchers, near-dedupe and the 32k tokenizer remain. Specification: `dataset-formats.md` defines what a sample
-looks like; this defines how licensed sources become reproducible tokenized
-shards. No builder exists yet; every row in `source-index.md` is still `planned`.
+Status: **v1 implemented** (local/git/hf sources, determinism, licence gate,
+secret scan, exact and MinHash near-dedupe, byte and 32k BPE tokenizers, u16
+shards, split, manifest, verify/stats/sample). Specification:
+`dataset-formats.md` defines what a sample looks like; this defines how
+licensed sources become reproducible tokenized shards. The per-source records
+are in `source-index.md`.
 
 ## Shape
 
@@ -97,22 +98,65 @@ manifest; it is the gate a Kaggle dataset runs before training.
 
 ## Plan file
 
-```yaml
-name: frs-pretrain
-version: 0.1.0
-tokenizer: frs-tokenizer-32k/0.1.0
-seq_len: 8192
-seed: 42
-sources:
-  - id: code-rust-lang
-    weight: 1.0
-    filters: {min_bytes: 200, max_bytes: 2000000}
-  - id: en-fineweb-edu
-    weight: 1.0
-    sample_tokens: 400000000
-split:
-  heldout: {by: source_hash, fraction: 0.02}
+The plan is JSON:
+
+```json
+{
+  "name": "frs-pretrain",
+  "version": "0.1.0",
+  "seq_len": 8192,
+  "seed": 42,
+  "tokenizer": {"kind": "bpe", "path": "artifacts/frs-tokenizer-32k/0.1.0/tokenizer.json"},
+  "filters": {
+    "min_publication_year": 1800,
+    "max_non_ascii_ratio": 0.2,
+    "join_hyphenated_linebreaks": true,
+    "unwrap_hard_wrapped_lines": true
+  },
+  "near_dedupe": {"enabled": true, "shingle_size": 5, "bands": 16, "rows": 4},
+  "sources": [
+    {"id": "en-public-domain", "kind": "hf", "path": "https://huggingface.co/datasets/example/pd",
+     "licence": "PD", "revision": "snapshot-abc123", "files": [{"path": "rows.jsonl", "sha256": "…"}]},
+    {"id": "code-rust-lang", "path": "/data/rust-lang", "licence": "MIT OR Apache-2.0",
+     "revision": "abc123", "weight": 1.0}
+  ],
+  "split": {"val": 0.01, "heldout": 0.02}
+}
 ```
+
+Every `filters` and `near_dedupe` field is optional; a plan without them keeps
+v1 behaviour apart from near-dedupe, which is on by default.
+
+## Document filters and transforms
+
+Each JSONL row is one document: its `text` field plus, when present, a
+`publication_date` string (`"1875"` or `"1875-06-01"`). The leading year is
+carried with the document; a date without a leading year is unknown. Raw text
+files have no publication year.
+
+| field | default | effect |
+|---|---|---|
+| `min_publication_year` | unset | drop a document whose year is known and below the threshold; an unknown year is kept |
+| `max_non_ascii_ratio` | unset | drop a document whose share of non-ASCII characters is **above** the value (OCR noise, Fraktur); 0–1 |
+| `join_hyphenated_linebreaks` | `false` | `-\n` (or `-\r\n`) between word fragments is removed: `Thor-\nn` → `Thorn` |
+| `unwrap_hard_wrapped_lines` | `false` | a single newline inside a paragraph becomes a space; a blank line is a paragraph boundary and is never joined across |
+
+Transforms run first (hyphenation, then unwrapping), then the filters, then the
+secret scan and dedupe. Every drop is counted by reason in the manifest
+`drop_reasons` and in `stats.json`: `publication_year`, `non_ascii_ratio`,
+`near_duplicate` (alongside `secret`, `duplicate`, `empty`, `invalid_utf8`,
+`jsonl_invalid`, `jsonl_missing_text`).
+
+## Near-dedupe
+
+After exact sha256 dedupe, each surviving document is reduced to word
+`shingle_size`-shingles (byte shingles when it has fewer words), hashed into a
+MinHash signature of `bands × rows` permutations seeded from the plan `seed`,
+and indexed by LSH bands. A document that shares a band bucket with an earlier
+document is a near-duplicate: the first occurrence in source order is kept and
+the later one is dropped as `near_duplicate`. Defaults are 5-word shingles and
+16 bands × 4 rows (64 permutations); `"near_dedupe": {"enabled": false}` turns
+the stage off. The settings used are recorded in the manifest `filters` record.
 
 The plan references `source-index.md` ids; it does not repeat licences or URLs.
 

@@ -44,8 +44,77 @@ pub struct Plan {
     /// `byte` (default) or `bpe` with a `tokenizer.json` path.
     #[serde(default)]
     pub tokenizer: TokenizerSpec,
+    /// Document transforms and filters. Every field is optional, so a v1 plan
+    /// without a `filters` section keeps its exact behaviour.
+    #[serde(default)]
+    pub filters: FiltersSpec,
+    /// Near-duplicate stage. Enabled by default, seeded from `seed`.
+    #[serde(default)]
+    pub near_dedupe: NearDedupeSpec,
     pub sources: Vec<SourceSpec>,
     pub split: SplitSpec,
+}
+
+/// Per-document transforms and filters. Transforms run first, then the
+/// filters; a dropped document is counted under its reason in the manifest.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct FiltersSpec {
+    /// Drop documents whose publication year is known and below this.
+    /// Documents with no publication year are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_publication_year: Option<i32>,
+    /// Drop documents whose share of non-ASCII characters exceeds this
+    /// (OCR noise, Fraktur). Must be between 0 and 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_non_ascii_ratio: Option<f32>,
+    /// Repair hard-wrapped hyphenation: `-\n` between word fragments is removed.
+    #[serde(default)]
+    pub join_hyphenated_linebreaks: bool,
+    /// Join hard-wrapped lines inside a paragraph with a space. A blank line is
+    /// a paragraph boundary and is never joined across.
+    #[serde(default)]
+    pub unwrap_hard_wrapped_lines: bool,
+}
+
+/// MinHash/LSH near-duplicate settings. The defaults are 5-word shingles and
+/// 16 bands of 4 rows (64 hash permutations).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NearDedupeSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_shingle_size")]
+    pub shingle_size: usize,
+    #[serde(default = "default_bands")]
+    pub bands: usize,
+    #[serde(default = "default_rows")]
+    pub rows: usize,
+}
+
+impl Default for NearDedupeSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shingle_size: default_shingle_size(),
+            bands: default_bands(),
+            rows: default_rows(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_shingle_size() -> usize {
+    5
+}
+
+fn default_bands() -> usize {
+    16
+}
+
+fn default_rows() -> usize {
+    4
 }
 
 /// Which tokenizer turns documents into ids. `byte` is the v1 default; `bpe`
@@ -275,6 +344,24 @@ impl Plan {
             }
             if !source.weight.is_finite() || source.weight < 0.0 {
                 bail!("source '{}' has an invalid weight", source.id);
+            }
+        }
+
+        if let Some(ratio) = self.filters.max_non_ascii_ratio {
+            if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+                bail!("plan filter max_non_ascii_ratio={ratio} must be between 0 and 1");
+            }
+        }
+        if self.near_dedupe.enabled {
+            if self.near_dedupe.shingle_size == 0 {
+                bail!("plan near_dedupe.shingle_size must be greater than zero");
+            }
+            if self.near_dedupe.bands == 0 || self.near_dedupe.rows == 0 {
+                bail!("plan near_dedupe bands and rows must be greater than zero");
+            }
+            let permutations = self.near_dedupe.bands.saturating_mul(self.near_dedupe.rows);
+            if permutations > 4096 {
+                bail!("plan near_dedupe bands*rows={permutations} is too large (max 4096)");
             }
         }
 
