@@ -105,3 +105,57 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 | master-free training does not scale | keep latent, ship ternary only |
 | export of looped/MoE artefacts stays unimplemented | M1.1 is a gate, not an afterthought |
 | corpus slices drift from the harness format | generate through the harness |
+
+## Where we are (2026-12-19)
+
+| fact | value | label |
+|---|---|---|
+| alpha releases | `v0.3.0-alpha.1`, `.2`, `.3` published (tag-driven CI, 5 platform binaries each) | Verified (GitHub Actions release run) |
+| integration PRs merged | 19 (#170–#191 range) | Verified (GitHub) |
+| branch inventory | ~140 branches triaged: 83 dead deleted, 73 subsumed by main, 26 with unique content | Verified (`/tmp` triage report, this session) |
+| new attention features | MLA/GHLAT, attention-residual, value-residual, GTA, hyper-connection skips | Implemented (unit/config tests; no training run yet) |
+| corpus prep | publication-year and OCR filters, hyphenation repair, hard-wrap unwrap, NFC, seeded MinHash/LSH dedupe | Implemented (`cargo test --lib corpus`: 85 passed) |
+| code-aware tokenizer | `--pre-tokenizer code`, `--digits-split`, `--indent-tokens` | Implemented (`cargo test --lib tokenizer`: 38 passed) |
+| BlockAttnRes + MLA | latent KV in the block path | In flight (`feat/block-attnres-mla`) |
+| expandable experts | key-augmented router, expansion plan | In flight (`feat/expandable-experts`) |
+| expert packaging | `ferrisres.expert.v1` artefact | In flight (`feat/expert-packaging`) |
+| Co-LMLM | continuous-query retrieval + copy prototype | In flight (`feat/co-lmlm`) |
+| SRFT KV rotation | Hadamard rotation + Gaussian Lloyd–Max in the KV cache | In flight (`feat/turboquant-srft`) |
+
+## Queued: context and memory
+
+| item | state | label |
+|---|---|---|
+| wire `circular_kv` into the generators (zero-copy StreamingLLM eviction) | designed in `src/inference/circular_kv.rs`; compaction copy is the current path | Designed |
+| O(blocks) memory in the BlockAttnRes path (token KV only for the current block) | needs `feat/block-attnres-mla` first | Designed |
+| 1M-context validation | KV math fits at 111M with 8-bit KV (~0.8 GiB); needs YaRN quality eval, buffer-limit checks and prefill timing | Designed |
+| MoBA-style top-k block selection | arXiv:2502.13189; could make inter-block attention sparse | Designed |
+| SRFT/2-bit KV default | arXiv:2611.29092; implement, measure PPL, then decide | In progress |
+
+## Queued: CPU/GPU parity
+
+| gap | side | label |
+|---|---|---|
+| MoE expert weight upload | GPU training path | Implemented, not wired (`upload.rs` TODO) |
+| cached decode for linear/hybrid attention | CPU refuses `Hybrid3To1` | Implemented, refuses on CPU |
+| sparse ternary matmul dispatch | GPU forward path | Kernel exists, not dispatched |
+| GPU RoPE in the model-mapper path | GPU | TODO |
+| GQA + RoPE + sliding window | one CPU path | TODO |
+| ternary inference for linear-attention state | CPU | Refuses |
+
+## Queued: expert system
+
+| item | label |
+|---|---|
+| collision checks (index/name/key/gate-row) at merge time | Designed (`docs/design/expandable-experts.md`) |
+| dynamic expert count from the registry, not config | Designed |
+| mmap expert storage + VRAM hot-set residency | Designed |
+| optional n-gram table sidecar per expert | Designed (`docs/design/expert-packaging.md`) |
+
+## Queued: data and tokenizer
+
+| item | label |
+|---|---|
+| build the EN/DE corpus with the new filters | Designed (plan format documented) |
+| annealing upsample of clean prose in the last 10–20% of training | Designed |
+| 32k vs 64k–100k vocabulary decision for a from-scratch bilingual+code model | Designed |
