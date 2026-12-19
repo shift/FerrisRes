@@ -52,6 +52,39 @@ and their tests; the defect that `ast_edit` wrote broken trees (now gated).
 **Missing.** A 30-task benchmark with a text-tool arm, token accounting and
 turns-to-verify. The protocol exists (`token-economics.md`); the run does not.
 
+### D. Identity-preserving sparse-delta edits over a frozen quant base
+
+**Status: assessment, 2026-12-19.** Not ready as a capability paper; borderline
+as a workshop/systems note. Evidence plan pre-registered in
+`docs/tasks/sleep-cycle-evidence.md`.
+
+**Claim (the part that exists).** A sparse-delta overlay — semantic keys,
+per-entry preconditions, output-space correction over the *unchanged* fused
+quant GEMV — can be made **provably identity-preserving**: empty overlay,
+apply→remove and A→B→A are bit-identical to base on a frozen 20-prompt corpus
+(gw), correction parity vs a patched-F32 reference is 1.46e-4 ≤ 1e-3, the
+apparatus refuses all 10 deliberately-bad fixtures by name with 0 guard
+violations, and the KV-contract swap (flush + re-prefill) is bit-identical to
+a fresh run (reprefill median 242.6 ms). The publishable content is the
+verification methodology **and the negatives**: no tok/s gain, Row B BLOCKED
+for lack of real failure logs, one CPU gateway only.
+
+**Missing for the methodology+capability paper.**
+1. Capability evidence — ≥1 real held-out failure cluster red→green (Row B;
+   blocked on real logs, never fabricated).
+2. The nnz-quality curve — at what nnz does random-coordinate editing start
+   degrading greedy behaviour. **First data point exists** (gw, delta 0.25:
+   0/20 argmax flips to nnz=512, first flip 1/20 at nnz=4096; flat cost —
+   `docs/research/diffset-p6-nnz-quality.md`); the curve needs extension
+   (other deltas/tensors/models) before it is a paper figure.
+3. A baseline arm — sparse-vs-LoRA capability ablation (separate task) or
+   re-quantized merge.
+4. Hardware breadth — GPU quant path and ≥1 second model/format; every number
+   so far is one CPU gateway.
+
+**Venue (if written now).** Workshop/artifact note on verifiable weight edits;
+the honesty rules and refusal-by-name apparatus are the contribution.
+
 ## Near-term (needs weeks and runs)
 
 | candidate | claim | missing |
@@ -60,6 +93,7 @@ turns-to-verify. The protocol exists (`token-economics.md`); the run does not.
 | **Does harness specialisation transfer?** | a small model trained on one harness transfers to a minimal ReAct scaffold only if the surface was randomised; preregistered falsification | the model, the second harness, the unseen-tool split |
 | **Trained compaction at 111M** | behaviour-distortion training (RECAP) works at 111M/8k, with the typed notebook | training, RL budget, the divergence eval |
 | **HAD residual for small agents** | distilling what the teacher adds *beyond* the harness beats imitating the full output | teacher trajectories, the harness-state contrast |
+| **Sparse-delta edits: capability** (candidate D above) | a retrieved prior verified edit episode fixes a held-out failure cluster, and the nnz-quality curve bounds how far edits can go | real failure logs (Row B), the nnz-quality sweep, a baseline arm, cross-hardware runs |
 
 Each is a real question with a clean design, and a negative result is publishable
 because the gates are preregistered.

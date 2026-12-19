@@ -74,6 +74,21 @@
     "Pre-existing multi_gpu::launcher timing flake under CPU contention (docs/research/diffset-p4-results.md)",
     "P1 test bug found and fixed en route: gate (d) left overlay A attached, corrupting gate (a) baseline for prompt 1; fixed in e88ee71 (docs/research/diffset-p1-results.md)"
   ],
+  "sleep_cycle_evidence": {
+    "nnz_quality_curve": {
+      "host": "gw",
+      "levels_nnz": [1, 8, 64, 512, 4096],
+      "argmax_flips": ["0/20", "0/20", "0/20", "0/20", "1/20"],
+      "max_abs_logit_delta": [0.0323, 0.0856, 0.175, 0.7759, 2.5955],
+      "mean_forward_ms": [300.2, 299.8, 303.6, 299.7, 306.7],
+      "delta_magnitude": 0.25,
+      "sign_seed": "0x9E3779B97F4A7C15",
+      "disabled_control_bit_identical": true,
+      "doc": "docs/research/diffset-p6-nnz-quality.md",
+      "tag": "[M]"
+    },
+    "preregistration": "docs/tasks/sleep-cycle-evidence.md"
+  },
   "cost_per_accepted_fix_sec": null,
   "cost_per_accepted_fix_note": "n/a: 0 accepted fixes (Row B BLOCKED)",
   "test_suite": {

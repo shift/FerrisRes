@@ -11748,7 +11748,6 @@ mod tests {
     fn sparse_overlay_gw_swap_reprefill() {
         use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
         use crate::inference::sampling::sample_argmax;
-        use std::time::Instant;
 
         let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
             eprintln!("set FERRISRES_MINICPM_GGUF to run the gw swap/reprefill gate");
@@ -11759,7 +11758,10 @@ mod tests {
 
         let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
             Ok(path) => {
-                let tok = crate::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(&gguf)).unwrap();
+                let tok = crate::model::gguf_tokenizer::GgufTokenizer::from_path(
+                    std::path::Path::new(&gguf),
+                )
+                .unwrap();
                 let text = std::fs::read_to_string(&path).unwrap();
                 text.lines()
                     .filter(|l| !l.trim().is_empty())
@@ -11812,7 +11814,8 @@ mod tests {
             let mut cache = teacher.new_kv_cache(capacity);
             let base_cached = teacher.forward_cached(tokens, &mut cache);
             assert_eq!(
-                base_last, &base_cached[..],
+                base_last,
+                &base_cached[..],
                 "cached prefill must equal the full forward's last position (prompt {i})"
             );
 
@@ -11840,7 +11843,9 @@ mod tests {
             let mut teacher_nf = ModelTeacher::new(model.clone());
             let mut cache_nf = teacher_nf.new_kv_cache(capacity);
             let _ = teacher_nf.forward_cached(tokens, &mut cache_nf);
-            teacher_nf.model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            teacher_nf
+                .model
+                .attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
             let logits_stale = teacher_nf.forward_cached(&[tok0], &mut cache_nf);
             assert_ne!(
                 logits_stale, logits_flushed,
@@ -11857,6 +11862,141 @@ mod tests {
             "swap/reprefill gate passed on {} prompt(s); flush+re-prefill ms: min={min:.1} median={median:.1} mean={mean:.1} max={max:.1}",
             prompts.len()
         );
+    }
+
+    /// nnz-quality curve (sleep-cycle evidence target 1, pre-registered in
+    /// `docs/tasks/sleep-cycle-evidence.md`): at what nnz does
+    /// random-coordinate editing start degrading greedy behaviour? Run on gw:
+    /// `FERRISRES_MINICPM_GGUF=~/models/MiniCPM5-1B-Q4_K_M.gguf \
+    ///  [FERRISRES_PROMPT_CORPUS=docs/research/diffset-prompt-corpus.txt] \
+    ///  cargo test --release --ignored sparse_overlay_gw_nnz_quality_sweep -- --nocapture`
+    ///
+    /// Per level: argmax-flip rate vs base, max|Δlogit| vs base, mean forward
+    /// wall time. Control: the same level with the correction disabled must
+    /// reproduce the base bit-identically (a wiring bug must not masquerade
+    /// as degradation). Signs come from a seeded splitmix64 (frozen seed
+    /// below); coordinates spread by prime strides so entries land on
+    /// distinct (row, col) pairs.
+    #[test]
+    #[ignore]
+    fn sparse_overlay_gw_nnz_quality_sweep() {
+        use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
+        use crate::inference::sampling::sample_argmax;
+        use std::time::Instant;
+
+        const SEED: u64 = 0x9E3779B97F4A7C15;
+        fn splitmix64(x: u64) -> u64 {
+            let mut z = x.wrapping_add(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
+        }
+
+        let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
+            eprintln!("set FERRISRES_MINICPM_GGUF to run the gw nnz-quality sweep");
+            return;
+        };
+        let mut model =
+            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+
+        let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
+            Ok(path) => {
+                let tok = crate::model::gguf_tokenizer::GgufTokenizer::from_path(
+                    std::path::Path::new(&gguf),
+                )
+                .unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        let mut ids = tok.encode(line);
+                        if ids.first() == Some(&0) {
+                            ids.remove(0);
+                        }
+                        ids
+                    })
+                    .collect()
+            }
+            Err(_) => vec![vec![608, 4894, 304, 6918, 357]],
+        };
+        eprintln!("running nnz-quality sweep on {} prompt(s)", prompts.len());
+
+        let qw = model.quant_weights.as_ref().expect("quant weights");
+        let rows = qw.layers[0].q_proj.rows;
+        let cols = qw.layers[0].q_proj.cols;
+        eprintln!("blk.0.q_proj shape = {rows}x{cols}");
+        let vs = model.config.vocab_size;
+
+        // Base last-position logits, once per prompt.
+        model.sparse_overlay = None;
+        let base_last: Vec<Vec<f32>> = prompts
+            .iter()
+            .map(|t| {
+                let l = ModelTeacher::new(model.clone()).forward(t);
+                l[(l.len() - vs)..].to_vec()
+            })
+            .collect();
+        let base_argmax: Vec<usize> = base_last.iter().map(|l| sample_argmax(l)).collect();
+
+        println!("nnz | argmax flips | max|Δlogit| | mean forward (ms)");
+        println!("----+--------------+--------------+--------------------");
+        for &nnz in &[1usize, 8, 64, 512, 4096] {
+            let entries: Vec<SparseEntry> = (0..nnz)
+                .map(|i| SparseEntry {
+                    tensor: "blk.0.q_proj".into(),
+                    row: ((i as u64 * 7919) % rows as u64) as usize,
+                    col: ((i as u64 * 104729) % cols as u64) as usize,
+                    delta: if splitmix64(SEED ^ i as u64) & 1 == 0 {
+                        0.25
+                    } else {
+                        -0.25
+                    },
+                    expected_old: None,
+                    expected_old_hash: None,
+                })
+                .collect();
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(
+                SparseDeltaOverlay::new(entries),
+            ));
+
+            // Control: disabled correction must reproduce the base exactly.
+            model.set_sparse_enabled(false);
+            let control = ModelTeacher::new(model.clone()).forward(&prompts[0]);
+            model.set_sparse_enabled(true);
+            assert_eq!(
+                &control[(control.len() - vs)..],
+                &base_last[0][..],
+                "nnz={nnz}: disabled control must be bit-identical to base"
+            );
+
+            let mut flips = 0usize;
+            let mut max_delta = 0.0f32;
+            let mut total = 0.0f64;
+            for (i, t) in prompts.iter().enumerate() {
+                let start = Instant::now();
+                let l = ModelTeacher::new(model.clone()).forward(t);
+                total += start.elapsed().as_secs_f64();
+                let last = &l[(l.len() - vs)..];
+                if sample_argmax(last) != base_argmax[i] {
+                    flips += 1;
+                }
+                max_delta = max_delta.max(
+                    last.iter()
+                        .zip(base_last[i].iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max),
+                );
+            }
+            let mean_ms = total / prompts.len() as f64 * 1e3;
+            println!(
+                "{nnz:>3} | {:>5}/{:<5} | {:>11.4} | {:>18.1}",
+                flips,
+                prompts.len(),
+                max_delta,
+                mean_ms
+            );
+        }
+        model.sparse_overlay = None;
     }
 
     /// LoRA forward identity on the frozen Q4_K_M base (LoRA-lifecycle P1):
