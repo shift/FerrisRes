@@ -160,6 +160,9 @@ fn heldout_never_in_train() {
         "seq_len": seq_len,
         "seed": 7,
         "tokenizer": {"kind": "byte"},
+        // The fixtures differ only by a number, so near-dedupe would drop one;
+        // this test is about eval isolation, not dedupe.
+        "near_dedupe": {"enabled": false},
         "sources": [source("fixture", &source_dir)],
         "split": {"val": 0.0, "heldout": 0.5}
     });

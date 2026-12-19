@@ -29,13 +29,6 @@ jobs:
             artifact: ferrisres-x86_64-linux
             build_flags: ""
 
-          # Linux x86_64 (musl — fully static)
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-22.04
-            features: vulkan
-            artifact: ferrisres-x86_64-linux-musl
-            build_flags: ""
-
           # Linux aarch64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
