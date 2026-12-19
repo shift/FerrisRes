@@ -7,6 +7,7 @@ pub mod edit;
 pub mod error;
 pub mod eval;
 pub mod eval_results;
+pub mod in_weights_wasm;
 pub mod inference;
 pub mod model;
 pub mod multi_gpu;
