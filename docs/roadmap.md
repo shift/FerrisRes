@@ -427,3 +427,28 @@ FerrisRes's.
 | copy/pointer head | toy in Co-LMLM | exact copying from retrieved content |
 | continuous-query head | toy in Co-LMLM | retrieval queries mid-forward |
 | reward/verifier head | proposed | self-improvement and best-of-n |
+
+Full inventory of existing `*Head` structs in the tree (2026-12-19):
+
+| head | file | role |
+|---|---|---|
+| LMHead | `src/model/lm_head.rs` | next-token |
+| MtpHead | `src/model/cpu_block_attn_res.rs` | multi-token prediction |
+| VisionHead, SpeechHead, VideoHead | `src/model/generation_head.rs` | multimodal generation |
+| AstHead | `src/inference/formal.rs` | emits typed AST nodes instead of flat tokens - **in scope** for the AST-edit / in-model type-checker work |
+| DiagnosticHead | `src/inference/medtech.rs` | patient deterioration |
+| PostgresMutationHead | `src/inference/erp.rs` | PostgreSQL mutations |
+| MockInterventionHead | `src/inference/igaming.rs` | iGaming intervention (mock) |
+| PLCActionHead | `src/inference/scada.rs` | PLC control signals |
+| RemediationHead | `src/inference/aiops.rs` | K8s remediation actions |
+| ProteinFoldingHead, FirewallActionHead, VectorMapHead | `src/inference/science2.rs` | science/security regression heads |
+| ActionHead | `src/inference/vla.rs` | VLA action output |
+| DriveByWireHead | `src/inference/lidar.rs` | vehicle control |
+| RoutingHead | `src/inference/supply_chain.rs` | route generation |
+| TactileHead | `src/inference/tactile.rs` | per-actuator projection |
+| OrderHead | `src/inference/trading.rs` | trading orders |
+| WaveformHead, PwmHead | `src/inference/ee.rs` | RF waveform regression, PWM/power |
+| CircularWriteHead | `src/inference/circular_kv.rs` | ring-buffer write pointer (not a model head) |
+
+`AstHead` is in scope for the remaining work: it is the structured-output
+head that pairs with the AST-edit action space and the in-model type checker.
