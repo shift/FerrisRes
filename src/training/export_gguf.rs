@@ -1174,6 +1174,8 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
     }
 
     let model = CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         embed_tokens,
         lm_head,
         final_norm,

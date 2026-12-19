@@ -143,6 +143,8 @@ fn make_model(vocab: usize) -> CpuBlockAttnResModel {
         .collect();
 
     CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         layers,
         embed_tokens: pseudo(vocab * HIDDEN, 140.0, 0.5),
         lm_head: pseudo(HIDDEN * vocab, 150.0, 0.5),

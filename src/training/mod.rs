@@ -8,6 +8,7 @@ pub mod bit_moe;
 pub mod block_backward;
 pub mod checkpoint;
 pub mod checkpointing;
+pub mod co_lmlm;
 pub mod cpu_offload;
 pub mod dataset;
 pub mod export;
@@ -16,6 +17,7 @@ pub mod f32_trainer;
 pub mod gpu_train_loop;
 pub mod gpu_trainer;
 pub mod gradient_accum;
+pub mod loop_conversion;
 pub mod lora;
 pub mod native_eval;
 pub mod optimizer;
@@ -38,6 +40,10 @@ pub use armor_trainer::{
 };
 pub use async_offload::AsyncGradientOffload;
 pub use checkpointing::CheckpointStore;
+pub use co_lmlm::{
+    copy_loss, CoLmlmConfig, CoLmlmModel, CoLmlmOutput, ContinuousQueryHead, CopyHead, KbEntry,
+    KnowledgeBase, RetrievedEntry, XorShift64,
+};
 pub use cpu_offload::CpuGradientBuffer;
 pub use dataset::{
     load_dataset, load_dataset_with, speaker_line, ChatTemplate, DataFormat, DatasetError,

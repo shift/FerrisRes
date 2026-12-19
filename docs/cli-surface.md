@@ -69,6 +69,7 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `--yarn-scale`, `--armor`, `--cognitive` | release | |
 | `--persist-kv`, `--kv-path` | release | Hull-KV persistence (skeleton path) |
 | `--prefix-cache <dir>`, `--cache-budget-bytes <n>` | `feat/prefix-cache-wiring` | opt-in prefix KV cache (default off; budget default 64 MiB); native-checkpoint and student paths, keyed by model/config + tokenizer + principal |
+| `ferrisres convert --input <gguf\|safetensors> --output <checkpoint.frs> --visits <n>` | `feat/loop-conversion` | imports a model into the native structure and writes an `FRTRAIN1` checkpoint with looped depth; `train --resume` and `infer --model-path` read it; see `loop-conversion.md` |
 
 ## Planned, not present
 

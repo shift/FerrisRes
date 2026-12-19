@@ -1,0 +1,181 @@
+# In-weights WASM CPU
+
+Status: prototype (`feat/in-weights-wasm`), implemented in
+`src/in_weights_wasm.rs`.
+
+## Motivation
+
+[Qwenputer](https://github.com/divagr18/qwenputer) explores the idea of a
+RISC-V CPU compiled into pretrained transformer weights: the instruction set
+semantics live in the weights, and executing a program is running the
+transformer. This prototype takes the same thesis to its smallest useful
+form for this repository: compile a tiny straight-line WASM subset into a
+sequence of f32 layer operations, where **the layers are computed by a
+compiler, not learned**, and validate every step against a real `wasmi`
+interpreter.
+
+The exercise separates two questions that are easy to conflate:
+
+1. *Can a program be represented exactly as a fixed sequence of tensor
+   operations?* (this prototype: yes, for a straight-line i32 subset)
+2. *Can those tensor operations be embedded in a transformer and learned or
+   distilled?* (Qwenputer's territory; out of scope here - no training, no
+   GPU code)
+
+## The subset
+
+| instruction | opcode | immediate                     |
+|-------------|--------|-------------------------------|
+| `i32.const` | `0x41` | 4-byte little-endian `i32`     |
+| `i32.add`   | `0x6a` | -                             |
+| `i32.sub`   | `0x6b` | -                             |
+| `i32.mul`   | `0x6c` | -                             |
+| `local.get` | `0x20` | 4-byte little-endian `u32`     |
+| `local.set` | `0x21` | 4-byte little-endian `u32`     |
+| `drop`      | `0x1a` | -                             |
+
+`Program::parse(&[u8])` reads this flat stream. The opcode *values* are the
+real WebAssembly opcodes, but the stream is deliberately not the WebAssembly
+binary format: no sections, no LEB128, no types. The point of the prototype
+is the compilation, not the parser.
+
+## Machine state
+
+A running machine is one flat f32 vector:
+
+```text
+[ 1.0 | stack[0..stack_depth] | locals[0..num_locals] ]
+  ^            ^                        ^
+  |            |                        `- local variables
+  |            `- operand stack slots
+  `- constant slot, always 1.0
+```
+
+The constant slot keeps every layer affine-free: writing a constant `c` to a
+slot is the linear row `c * e_const`, because the constant slot already holds
+`1.0`.
+
+`MachineState { stack, locals, top }` is the decoded view of that vector.
+Because the subset is straight-line code, the stack pointer after every
+instruction is known at compile time: it is never stored inside the state,
+which keeps every layer a pure map on values.
+
+## Layers
+
+One `CompiledLayer` per instruction. A layer computes
+
+```text
+y_i = sum_j A[i, j] * x_j  +  sum_{j, k} Q[i, j, k] * x_j * x_k
+```
+
+`w` packs the matrix `A` (n x n) followed by the bilinear readout tensor `Q`
+(n x n x n), where `n = 1 + stack_depth + num_locals`.
+
+Construction per instruction (identity everywhere unless stated):
+
+| instruction  | layer construction                                                    |
+|--------------|------------------------------------------------------------------------|
+| `i32.const c`| row of the pushed slot := `c * e_const`                                |
+| `local.get k`| row of the pushed slot := `e_local[k]`                                  |
+| `local.set k`| row of `local[k]` := `e_top`; row of the popped slot := 0              |
+| `drop`       | row of the popped slot := 0                                            |
+| `i32.add`    | row of the lower operand := `e_a + e_b`; row of `b` := 0               |
+| `i32.sub`    | row of the lower operand := `e_a - e_b`; row of `b` := 0               |
+| `i32.mul`    | `Q[dest, a, b] = 1`; linear rows of `dest` and `b` := 0                 |
+
+`i32.mul` is the only non-linear instruction. A fixed linear map cannot
+multiply two dynamic state values - any composition of linear maps is still
+linear - so the compiler emits the minimal bilinear readout with a single
+non-zero coefficient. `apply` then evaluates exactly one product,
+`1.0 * x_a * x_b`, which is the same f32 multiply a scalar CPU performs.
+`i32.add` and `i32.sub` remain purely linear (a "bilinear readout" is not
+needed for them: their sum rows are a single linear step).
+
+## The wasmi oracle
+
+`Program::wasm_module(num_locals)` emits a genuine WebAssembly binary:
+
+- type section (`0x60`, `i32` params for the locals, one `i32` result per
+  live stack value),
+- function and export sections (`run`),
+- code section with the same instruction stream, LEB128 immediates and a
+  trailing `end`.
+
+`run_wasmi(bytes, params)` instantiates it with wasmi and returns the `i32`
+results. Tests compare:
+
+- **every instruction step by step**: for each prefix of a program, the
+  prefix is emitted as a module that additionally returns all locals, and
+  the decoded `MachineState` of the compiled layers is compared against
+  wasmi's stack and locals;
+- **50 random straight-line programs**: generated by a deterministic LCG,
+  filtered to programs whose intermediate values stay in f32's exactly
+  representable integer range, and compared exactly against wasmi's final
+  output;
+- **determinism**: the same program compiled twice produces bit-identical
+  layer weights.
+
+## Exact vs approximate
+
+- **Exact in real arithmetic**: all seven instructions. The layer algebra
+  (affine + bilinear) is closed under everything the subset does.
+- **Exact in f32**: for integer values with `|v| <= 2^24`, f32 represents
+  integers exactly; one f32 add/sub/mul of such values is exact whenever the
+  result stays in range. The `i32.mul` layer is a single product term, so it
+  is the correctly rounded f32 product - not an approximation of a larger
+  sum.
+- **Not modelled**: i32 wrapping (wasm wraps at 32 bits, f32 does not
+  overflow at all), 32-bit bit-exactness beyond 2^24, signed/unsigned
+  distinctions, control flow, memory, calls, traps, and non-i32 values.
+- **Structural approximation**: the bilinear layer is a tensor of order
+  three, not a matrix. The linear part of every layer is an honest matrix;
+  the bilinear part is the minimal extension that makes multiplication
+  exact. In a transformer, this would be realised by a nonlinearity (an MLP)
+  approximating the product - here no approximation is needed at the
+  algebraic level.
+
+## Mapping to real in-weights CPUs (Qwenputer)
+
+The shared thesis is that a CPU can be *described* by weights and executed by
+a tensor program. Differences of this prototype:
+
+- weights are computed by a compiler, not pretrained or learned;
+- the state is an explicit activation vector (stack + locals), not hidden
+  states inside a transformer;
+- the program is straight-line, so the program counter and stack pointer are
+  static - no data-dependent routing is needed;
+- the instruction set is a WASM subset, not RISC-V.
+
+In Qwenputer the same ingredients appear as a fetch-decode-execute loop over
+a register file: instruction fetch becomes attention over instruction memory,
+decode becomes comparisons in MLPs, and execute becomes the arithmetic data
+path. This prototype covers the data path exactly and leaves the control
+plane for the next step.
+
+## Next steps
+
+1. **Structured control flow** (`block`, `loop`, `if`, `br`, `br_if`): needs
+   a program counter in the state and data-dependent routing. In transformer
+   terms: attention over an instruction memory for fetch, plus a predicated
+   state update. A useful intermediate milestone is compile-time branch
+   resolution when the condition is statically known.
+2. **Memory cells in linear-attention state**: model WASM linear memory as a
+   key-value state. A store is a rank-1 update of the attention state, a load
+   is a query against it - the same algebra as a KV cache with the delta
+   rule. This is the natural place where "memory in the weights/state"
+   becomes concrete.
+3. **Calls and frames**: multiple stack regions, or a stack of state
+   vectors.
+4. **Approximate nonlinear operations**: bitwise ops, division, shifts via
+   small MLPs (this is where approximation honestly enters).
+5. **Weight compression**: the bilinear tensor is `O(n^3)` per layer; most
+   of it is zeros. Sparse/low-rank factorisations are the obvious follow-up.
+6. **Real binaries**: parse actual `.wasm` with `wasmparser` into this IR
+   instead of the toy encoding.
+
+## Reproduce
+
+```sh
+nix develop --command cargo check --lib
+nix develop --command cargo test --lib in_weights_wasm
+```

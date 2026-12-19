@@ -53,6 +53,9 @@ tower = { version = "0.5", features = ["util"] }
 # not pay for wgpu/naga at -O3. `cargo build` keeps the dev profile.
 [profile.test]
 opt-level = 3
+# Keep file/line information for backtraces but drop full DWARF: test binaries
+# across the workspace are large and linking them dominates rebuild time.
+debug = "line-tables-only"
 
 [profile.test.package."*"]
 opt-level = 0

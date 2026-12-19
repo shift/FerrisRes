@@ -336,6 +336,7 @@ fn tiny_llama_config() -> ferrisres::model::model_mapper::ModelConfig {
         max_position_embeddings: 32,
         sliding_window: 0,
         moe_layers: Vec::new(),
+        block_boundaries: Vec::new(),
         hidden_size_per_layer_input: None,
         final_logit_softcapping: None,
         embedding_scale: 1.0,

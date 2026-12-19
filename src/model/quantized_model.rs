@@ -291,6 +291,8 @@ mod tests {
             .collect();
 
         CpuBlockAttnResModel {
+            halting: None,
+            halting_head: None,
             layers,
             embed_tokens: (0..vs * hd).map(|i| i as f32 * 0.001).collect(),
             lm_head: (0..hd * vs).map(|i| i as f32 * 0.001).collect(),

@@ -3303,6 +3303,8 @@ mod tests {
         fill_uniform(&mut lm_head, init_scale(h), &mut rng);
 
         CpuBlockAttnResModel {
+            halting: None,
+            halting_head: None,
             layers,
             embed_tokens: embed,
             lm_head,

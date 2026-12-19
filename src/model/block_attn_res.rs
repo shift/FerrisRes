@@ -183,6 +183,15 @@ pub struct BlockAttnResLayer {
     /// Optional causal conv mixer on K (after projection, before norm/RoPE).
     k_conv: Option<CausalConv1d>,
 
+    // MLA latent projection weights (only created when latent_dim is Some)
+    q_latent: Option<Linear>,
+    k_latent: Option<Linear>,
+    v_latent: Option<Linear>,
+    out_latent: Option<Linear>,
+
+    /// MLA latent dimension (0 when disabled).
+    latent_dim: usize,
+
     #[allow(dead_code)]
     pseudo_query: GpuBuffer,
     #[allow(dead_code)]
@@ -248,6 +257,33 @@ impl BlockAttnResLayer {
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
 
+        // MLA: optional latent attention path. `latent_dim == 0` disables it
+        // and leaves every dimension below identical to the non-MLA path.
+        let latent_dim = config.latent_dim.unwrap_or(0);
+        if latent_dim > 0
+            && (num_heads == 0 || latent_dim % num_heads != 0 || latent_dim / num_heads == 0)
+        {
+            return Err(crate::error::FerrisResError::Shape(format!(
+                "latent_dim {} must be a positive multiple of attention_heads {}",
+                latent_dim, num_heads
+            )));
+        }
+        let use_mla = latent_dim > 0;
+        // Per-head width used by the norms/RoPE/attention kernels. In MLA mode
+        // attention runs on latent vectors, so each head carries
+        // `latent_dim / num_heads` values.
+        let attn_head_dim = if use_mla {
+            latent_dim / num_heads
+        } else {
+            head_dim
+        };
+        let attn_dim = num_heads * attn_head_dim;
+        // Q/K/V projection output widths. In MLA mode the projections feed the
+        // hidden_dim -> latent_dim down-projections, so they output hidden_dim
+        // (mirroring StandardTransformerLayer).
+        let proj_q_dim = if use_mla { config.hidden_dim } else { q_dim };
+        let proj_kv_dim = if use_mla { config.hidden_dim } else { kv_dim };
+
         let (q_conv, k_conv) = match &config.qk_conv_mixer {
             Some(mixer) => {
                 if mixer.kernel_size == 0 {
@@ -259,7 +295,7 @@ impl BlockAttnResLayer {
                     Some(CausalConv1d::new(
                         Arc::clone(&device),
                         Arc::clone(&queue),
-                        q_dim,
+                        proj_q_dim,
                         mixer.groups,
                         mixer.kernel_size,
                     )?)
@@ -270,7 +306,7 @@ impl BlockAttnResLayer {
                     Some(CausalConv1d::new(
                         Arc::clone(&device),
                         Arc::clone(&queue),
-                        kv_dim,
+                        proj_kv_dim,
                         mixer.groups,
                         mixer.kernel_size,
                     )?)
@@ -283,9 +319,9 @@ impl BlockAttnResLayer {
         };
 
         tracing::info!(
-            "Creating BlockAttnResLayer {}: hidden={} q_dim={} kv_dim={} intermediate={} heads={} kv_heads={} head_dim={} theta={} rotary={} gelu={} kv_shared={}",
+            "Creating BlockAttnResLayer {}: hidden={} q_dim={} kv_dim={} intermediate={} heads={} kv_heads={} head_dim={} theta={} rotary={} gelu={} kv_shared={} latent_dim={}",
             layer_number, config.hidden_dim, q_dim, kv_dim, intermediate_dim,
-            num_heads, num_kv_heads, head_dim, rope_theta, partial_rotary_factor, use_gelu, kv_shared
+            num_heads, num_kv_heads, head_dim, rope_theta, partial_rotary_factor, use_gelu, kv_shared, latent_dim
         );
 
         let attn_norm = RmsNormOp::new(&device)?;
@@ -305,21 +341,21 @@ impl BlockAttnResLayer {
             Arc::clone(&device),
             Arc::clone(&queue),
             config.hidden_dim,
-            q_dim,
+            proj_q_dim,
             false,
         )?;
         let k_proj = Linear::new(
             Arc::clone(&device),
             Arc::clone(&queue),
             config.hidden_dim,
-            kv_dim,
+            proj_kv_dim,
             false,
         )?;
         let v_proj = Linear::new(
             Arc::clone(&device),
             Arc::clone(&queue),
             config.hidden_dim,
-            kv_dim,
+            proj_kv_dim,
             false,
         )?;
         let out_proj = Linear::new(
@@ -329,6 +365,44 @@ impl BlockAttnResLayer {
             config.hidden_dim,
             false,
         )?;
+
+        // MLA latent projection modules (constructed only when latent_dim > 0).
+        // Q/K/V: hidden_dim -> latent_dim, de-projection: latent_dim -> q_dim so
+        // the existing `out_proj` stays unchanged.
+        let (q_latent, k_latent, v_latent, out_latent) = if use_mla {
+            (
+                Some(Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    config.hidden_dim,
+                    latent_dim,
+                    false,
+                )?),
+                Some(Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    config.hidden_dim,
+                    latent_dim,
+                    false,
+                )?),
+                Some(Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    config.hidden_dim,
+                    latent_dim,
+                    false,
+                )?),
+                Some(Linear::new(
+                    Arc::clone(&device),
+                    Arc::clone(&queue),
+                    latent_dim,
+                    q_dim,
+                    false,
+                )?),
+            )
+        } else {
+            (None, None, None, None)
+        };
 
         let (ff_up, ff_gate, ff_down, moe_linear) = if config.use_moe {
             let moe = if config.use_packed_moe_experts
@@ -406,13 +480,20 @@ impl BlockAttnResLayer {
             false,
         )?;
 
-        // Value residual projection: kv_dim -> q_dim (only when enabled)
+        // Value residual projection (only when enabled). It maps the V stream
+        // into the attention-output space: kv_dim -> q_dim normally, and
+        // hidden_dim -> attention width in MLA mode.
+        let (value_residual_in, value_residual_out) = if use_mla {
+            (proj_kv_dim, attn_dim)
+        } else {
+            (kv_dim, q_dim)
+        };
         let value_residual_proj = if config.value_residual {
             Some(Linear::new(
                 Arc::clone(&device),
                 Arc::clone(&queue),
-                kv_dim,
-                q_dim,
+                value_residual_in,
+                value_residual_out,
                 false,
             )?)
         } else {
@@ -484,6 +565,12 @@ impl BlockAttnResLayer {
 
             q_conv,
             k_conv,
+
+            q_latent,
+            k_latent,
+            v_latent,
+            out_latent,
+            latent_dim,
 
             pseudo_query,
             attn_res_proj,
@@ -624,6 +711,124 @@ impl BlockAttnResLayer {
         self.ple_projection.as_ref()
     }
 
+    // --- MLA accessors (for weight loading) ---
+
+    /// Access the Q latent down-projection (present only in MLA mode).
+    pub fn q_latent(&self) -> Option<&Linear> {
+        self.q_latent.as_ref()
+    }
+
+    /// Access the K latent down-projection (present only in MLA mode).
+    pub fn k_latent(&self) -> Option<&Linear> {
+        self.k_latent.as_ref()
+    }
+
+    /// Access the V latent down-projection (present only in MLA mode).
+    pub fn v_latent(&self) -> Option<&Linear> {
+        self.v_latent.as_ref()
+    }
+
+    /// Access the latent de-projection (present only in MLA mode).
+    pub fn out_latent(&self) -> Option<&Linear> {
+        self.out_latent.as_ref()
+    }
+
+    /// Latent dimension (0 when MLA is disabled).
+    pub fn latent_dim(&self) -> usize {
+        self.latent_dim
+    }
+
+    /// Whether the MLA latent attention path is active.
+    fn use_mla(&self) -> bool {
+        self.latent_dim > 0
+    }
+
+    /// Per-head width used by the norms/RoPE/attention kernels.
+    fn attn_head_dim(&self) -> usize {
+        if self.use_mla() {
+            self.latent_dim / self.num_heads
+        } else {
+            self.head_dim
+        }
+    }
+
+    /// Total per-position width in the attention/KV space.
+    fn attn_dim(&self) -> usize {
+        self.num_heads * self.attn_head_dim()
+    }
+
+    /// Q projection output width (hidden_dim in MLA mode).
+    fn proj_q_dim(&self) -> usize {
+        if self.use_mla() {
+            self.hidden_dim
+        } else {
+            self.num_heads * self.head_dim
+        }
+    }
+
+    /// K/V projection output width (hidden_dim in MLA mode).
+    fn proj_kv_dim(&self) -> usize {
+        if self.use_mla() {
+            self.hidden_dim
+        } else {
+            self.num_kv_heads * self.head_dim
+        }
+    }
+
+    /// Project Q/K/V into latent space through the MLA down-projections.
+    /// Buffers are `[seq_len, hidden_dim]`; the result is
+    /// `[seq_len, latent_dim]` each. Mirrors `StandardTransformerLayer::project_latent`.
+    fn project_latent(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        seq_len: u32,
+    ) -> Result<(GpuBuffer, GpuBuffer, GpuBuffer)> {
+        let f32_size = std::mem::size_of::<f32>();
+        let bytes = seq_len as usize * self.latent_dim * f32_size;
+        let q_lat = GpuBuffer::new(&self.device, bytes, Some("block_q_latent"))?;
+        let k_lat = GpuBuffer::new(&self.device, bytes, Some("block_k_latent"))?;
+        let v_lat = GpuBuffer::new(&self.device, bytes, Some("block_v_latent"))?;
+
+        if let Some(ref q_latent) = self.q_latent {
+            q_latent.forward(encoder, q, &q_lat, seq_len)?;
+        }
+        if let Some(ref k_latent) = self.k_latent {
+            k_latent.forward(encoder, k, &k_lat, seq_len)?;
+        }
+        if let Some(ref v_latent) = self.v_latent {
+            v_latent.forward(encoder, v, &v_lat, seq_len)?;
+        }
+
+        Ok((q_lat, k_lat, v_lat))
+    }
+
+    /// De-project the latent attention output back to `q_dim` through
+    /// `out_latent`, ready for the existing `out_proj`.
+    /// Mirrors `StandardTransformerLayer::deproject_latent`.
+    fn deproject_latent(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        attn_out: &GpuBuffer,
+        seq_len: u32,
+    ) -> Result<GpuBuffer> {
+        let q_dim = self.num_heads * self.head_dim;
+        let f32_size = std::mem::size_of::<f32>();
+        let out_buf = GpuBuffer::new(
+            &self.device,
+            seq_len as usize * q_dim * f32_size,
+            Some("block_deproject_out"),
+        )?;
+
+        if let Some(ref out_latent) = self.out_latent {
+            out_latent.forward(encoder, attn_out, &out_buf, seq_len)?;
+        }
+
+        Ok(out_buf)
+    }
+
     pub fn forward_intra_block(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -677,60 +882,81 @@ impl BlockAttnResLayer {
         // 2. Q, K, V projections (with per-layer dims)
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
+        let use_mla = self.use_mla();
+        let attn_head_dim = self.attn_head_dim();
+        let attn_dim = self.attn_dim();
+        let proj_q_dim = self.proj_q_dim();
+        let proj_kv_dim = self.proj_kv_dim();
+        // Width of the tensors entering the per-head norms. In MLA mode Q, K
+        // and V all live in latent space.
+        let kv_width = if use_mla { attn_dim } else { kv_dim };
+        // Width of the attention output (before the output projection).
+        let out_width = if use_mla { attn_dim } else { q_dim };
+        let f32_size = std::mem::size_of::<f32>();
 
         let q_buf = GpuBuffer::new(
             &self.device,
-            batch_size as usize * q_dim * std::mem::size_of::<f32>(),
+            batch_size as usize * proj_q_dim * f32_size,
             Some("intra_q"),
         )?;
         let k_buf = GpuBuffer::new(
             &self.device,
-            batch_size as usize * kv_dim * std::mem::size_of::<f32>(),
+            batch_size as usize * proj_kv_dim * f32_size,
             Some("intra_k"),
         )?;
         let v_buf = GpuBuffer::new(
             &self.device,
-            batch_size as usize * kv_dim * std::mem::size_of::<f32>(),
+            batch_size as usize * proj_kv_dim * f32_size,
             Some("intra_v"),
         )?;
         self.q_proj.forward(encoder, &normed, &q_buf, batch_size)?;
         self.k_proj.forward(encoder, &normed, &k_buf, batch_size)?;
         self.v_proj.forward(encoder, &normed, &v_buf, batch_size)?;
 
+        // MLA: down-project Q/K/V into latent space before the per-head norms.
+        let (q_attn, k_attn, v_attn) = if use_mla {
+            self.project_latent(encoder, &q_buf, &k_buf, &v_buf, batch_size)?
+        } else {
+            (q_buf.clone(), k_buf.clone(), v_buf.clone())
+        };
+
         // 3. Per-head Q/K/V RMSNorm (Gemma 4 features 3-4)
-        let q_normed = GpuBuffer::new(&self.device, q_buf.size() as usize, Some("intra_q_normed"))?;
-        let k_normed = GpuBuffer::new(&self.device, k_buf.size() as usize, Some("intra_k_normed"))?;
-        let v_normed = GpuBuffer::new(&self.device, v_buf.size() as usize, Some("intra_v_normed"))?;
+        let q_normed =
+            GpuBuffer::new(&self.device, q_attn.size() as usize, Some("intra_q_normed"))?;
+        let k_normed =
+            GpuBuffer::new(&self.device, k_attn.size() as usize, Some("intra_k_normed"))?;
+        let v_normed =
+            GpuBuffer::new(&self.device, v_attn.size() as usize, Some("intra_v_normed"))?;
         self.q_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            &q_buf,
+            &q_attn,
             &q_normed,
             batch_size,
-            q_dim as u32,
+            attn_dim as u32,
         )?;
         self.k_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            &k_buf,
+            &k_attn,
             &k_normed,
             batch_size,
-            kv_dim as u32,
+            kv_width as u32,
         )?;
         self.v_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            &v_buf,
+            &v_attn,
             &v_normed,
             batch_size,
-            kv_dim as u32,
+            kv_width as u32,
         )?;
 
         // 4. Scaled dot-product attention (seq_len=1 intra-block)
-        let head_dim = self.head_dim as u32;
+        let head_dim = attn_head_dim as u32;
         let num_heads = self.num_heads as u32;
 
         let scores = GpuBuffer::new(
@@ -748,7 +974,7 @@ impl BlockAttnResLayer {
             1u32,
         )?;
 
-        let scale_factor = 1.0f32 / (self.head_dim as f32).sqrt();
+        let scale_factor = 1.0f32 / (head_dim as f32).sqrt();
         self.elementwise.dispatch_scale(
             encoder,
             &scores,
@@ -767,7 +993,7 @@ impl BlockAttnResLayer {
 
         let attn_out = GpuBuffer::new(
             &self.device,
-            batch_size as usize * q_dim * std::mem::size_of::<f32>(),
+            batch_size as usize * out_width * f32_size,
             Some("intra_attn_out"),
         )?;
         self.dispatch_head_weight_mul(
@@ -784,7 +1010,7 @@ impl BlockAttnResLayer {
         if self.value_residual {
             let value_residual_out = GpuBuffer::new(
                 &self.device,
-                batch_size as usize * q_dim * std::mem::size_of::<f32>(),
+                batch_size as usize * out_width * f32_size,
                 Some("intra_value_residual"),
             )?;
             self.value_residual_proj
@@ -796,18 +1022,23 @@ impl BlockAttnResLayer {
                 &attn_out,
                 &value_residual_out,
                 &attn_out,
-                batch_size * q_dim as u32,
+                batch_size * out_width as u32,
             )?;
         }
 
-        // 5. Output projection
+        // 5. Output projection (MLA de-projects latent -> q_dim first)
         let proj_out = GpuBuffer::new(
             &self.device,
             numel as usize * std::mem::size_of::<f32>(),
             Some("intra_proj_out"),
         )?;
+        let proj_in = if use_mla {
+            self.deproject_latent(encoder, &attn_out, batch_size)?
+        } else {
+            attn_out.clone()
+        };
         self.out_proj
-            .forward(encoder, &attn_out, &proj_out, batch_size)?;
+            .forward(encoder, &proj_in, &proj_out, batch_size)?;
 
         // 6. Post-attention RMSNorm + layer scalar + residual (features 1, 5)
         let post_attn = GpuBuffer::new(
@@ -1009,6 +1240,14 @@ impl BlockAttnResLayer {
         let head_dim = self.head_dim as u32;
         let intermediate_dim = self.intermediate_dim as u32;
         let f32_size = std::mem::size_of::<f32>();
+        let use_mla = self.use_mla();
+        let attn_head_dim = self.attn_head_dim() as u32;
+        // MLA attention width (latent_dim); legacy buffers stay hidden-sized.
+        let attn_width = if use_mla {
+            self.attn_dim()
+        } else {
+            hidden_dim
+        };
 
         let normed = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_normed"))?;
         self.attn_norm.dispatch(
@@ -1036,17 +1275,25 @@ impl BlockAttnResLayer {
         let q_for_rope = q_conv_buf.as_ref().unwrap_or(&q_buf);
         let k_for_rope = k_conv_buf.as_ref().unwrap_or(&k_buf);
 
-        let rope_q = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_rope_q"))?;
-        let rope_k = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_rope_k"))?;
-        self.rope
-            .dispatch_with_offset(encoder, q_for_rope, &rope_q, 1u32, num_heads, head_dim, pos)?;
-        self.rope
-            .dispatch_with_offset(encoder, k_for_rope, &rope_k, 1u32, num_heads, head_dim, pos)?;
+        // MLA: down-project Q/K/V into latent space before RoPE.
+        let (q_attn, k_attn, v_attn) = if use_mla {
+            self.project_latent(encoder, q_for_rope, k_for_rope, &v_buf, 1u32)?
+        } else {
+            (q_for_rope.clone(), k_for_rope.clone(), v_buf.clone())
+        };
 
-        let new_len = kv_cache.update(encoder, &rope_k, &v_buf)?;
+        let rope_q = GpuBuffer::new(&self.device, attn_width * f32_size, Some("decode_rope_q"))?;
+        let rope_k = GpuBuffer::new(&self.device, attn_width * f32_size, Some("decode_rope_k"))?;
+        let rope_head_dim = if use_mla { attn_head_dim } else { head_dim };
+        self.rope
+            .dispatch_with_offset(encoder, &q_attn, &rope_q, 1u32, num_heads, rope_head_dim, pos)?;
+        self.rope
+            .dispatch_with_offset(encoder, &k_attn, &rope_k, 1u32, num_heads, rope_head_dim, pos)?;
+
+        let new_len = kv_cache.update(encoder, &rope_k, &v_attn)?;
 
         let attn_out =
-            GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_attn_out"))?;
+            GpuBuffer::new(&self.device, attn_width * f32_size, Some("decode_attn_out"))?;
         self.flash_decode.dispatch(
             encoder,
             &rope_q,
@@ -1055,12 +1302,17 @@ impl BlockAttnResLayer {
             &attn_out,
             new_len,
             num_heads,
-            head_dim,
+            rope_head_dim,
         )?;
 
         let proj_out =
             GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("decode_proj_out"))?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
+        let proj_in = if use_mla {
+            self.deproject_latent(encoder, &attn_out, 1u32)?
+        } else {
+            attn_out.clone()
+        };
+        self.out_proj.forward(encoder, &proj_in, &proj_out, 1u32)?;
 
         let residual1 = GpuBuffer::new(
             &self.device,
@@ -1170,6 +1422,22 @@ impl BlockAttnResLayer {
         let f32_size = std::mem::size_of::<f32>();
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
+        let use_mla = self.use_mla();
+        let attn_head_dim = self.attn_head_dim() as u32;
+        let attn_dim = self.attn_dim();
+        let proj_q_dim = self.proj_q_dim();
+        let proj_kv_dim = self.proj_kv_dim();
+        // Width entering the per-head norms / KV cache. In MLA mode K and V are
+        // latent vectors; Q is `attn_dim` in both modes.
+        let q_width = attn_dim;
+        let kv_width = if use_mla { attn_dim } else { kv_dim };
+        let out_width = if use_mla { attn_dim } else { q_dim };
+        let q_rope_head_dim = if use_mla { attn_head_dim } else { head_dim };
+        let (k_rope_heads, k_rope_head_dim) = if use_mla {
+            (num_heads, attn_head_dim)
+        } else {
+            (num_kv_heads, head_dim)
+        };
 
         // RMSNorm on input
         let normed = GpuBuffer::new(
@@ -1188,7 +1456,7 @@ impl BlockAttnResLayer {
         )?;
 
         // Q projection → temp buffer
-        let q_buf = GpuBuffer::new(&self.device, q_dim * f32_size, Some("decode_direct_q"))?;
+        let q_buf = GpuBuffer::new(&self.device, proj_q_dim * f32_size, Some("decode_direct_q"))?;
         self.q_proj.forward(encoder, &normed, &q_buf, 1u32)?;
 
         // Optional causal Q conv mixer, before the per-head norm.
@@ -1196,24 +1464,37 @@ impl BlockAttnResLayer {
             self.conv_decode_opt(encoder, &self.q_conv, &q_buf, "decode_direct_q_conv")?;
         let q_for_norm = q_conv_buf.as_ref().unwrap_or(&q_buf);
 
+        // MLA: down-project Q into latent space before the per-head norm.
+        let q_attn = if use_mla {
+            let out =
+                GpuBuffer::new(&self.device, q_width * f32_size, Some("decode_direct_q_latent"))?;
+            self.q_latent
+                .as_ref()
+                .unwrap()
+                .forward(encoder, q_for_norm, &out, 1u32)?;
+            out
+        } else {
+            q_for_norm.clone()
+        };
+
         // Per-head Q RMSNorm
         let q_normed = GpuBuffer::new(
             &self.device,
-            q_dim * f32_size,
+            q_width * f32_size,
             Some("decode_direct_q_normed"),
         )?;
         self.q_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            q_for_norm,
+            &q_attn,
             &q_normed,
             1u32,
-            q_dim as u32,
+            q_width as u32,
         )?;
 
         // K projection → temp buffer → K RMSNorm → cache slot
-        let k_buf = GpuBuffer::new(&self.device, kv_dim * f32_size, Some("decode_direct_k"))?;
+        let k_buf = GpuBuffer::new(&self.device, proj_kv_dim * f32_size, Some("decode_direct_k"))?;
         self.k_proj.forward(encoder, &normed, &k_buf, 1u32)?;
 
         // Optional causal K conv mixer, before the per-head norm.
@@ -1221,27 +1502,44 @@ impl BlockAttnResLayer {
             self.conv_decode_opt(encoder, &self.k_conv, &k_buf, "decode_direct_k_conv")?;
         let k_for_norm = k_conv_buf.as_ref().unwrap_or(&k_buf);
 
+        // MLA: down-project K into latent space before the per-head norm.
+        let k_attn = if use_mla {
+            let out =
+                GpuBuffer::new(&self.device, kv_width * f32_size, Some("decode_direct_k_latent"))?;
+            self.k_latent
+                .as_ref()
+                .unwrap()
+                .forward(encoder, k_for_norm, &out, 1u32)?;
+            out
+        } else {
+            k_for_norm.clone()
+        };
+
         // Per-head K RMSNorm
         let k_normed = GpuBuffer::new(
             &self.device,
-            kv_dim * f32_size,
+            kv_width * f32_size,
             Some("decode_direct_k_normed"),
         )?;
         self.k_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            k_for_norm,
+            &k_attn,
             &k_normed,
             1u32,
-            kv_dim as u32,
+            kv_width as u32,
         )?;
 
         // Copy K into cache slot then apply RoPE in-place
         let pos = effective_pos.unwrap_or_else(|| kv_cache.current_len());
-        let per_pos_bytes = num_kv_heads as u64 * head_dim as u64 * f32_size as u64;
+        let per_pos_bytes = if use_mla {
+            attn_dim as u64 * f32_size as u64
+        } else {
+            num_kv_heads as u64 * head_dim as u64 * f32_size as u64
+        };
         let slot_offset = kv_cache.current_len() as u64 * per_pos_bytes;
-        let kv_row_bytes = kv_dim as u64 * f32_size as u64;
+        let kv_row_bytes = kv_width as u64 * f32_size as u64;
 
         encoder.copy_buffer_to_buffer(
             k_normed.buffer(),
@@ -1258,34 +1556,54 @@ impl BlockAttnResLayer {
             slot_offset,
             kv_row_bytes,
             1u32,
-            num_kv_heads,
-            head_dim,
+            k_rope_heads,
+            k_rope_head_dim,
             pos,
         )?;
 
         // V projection → temp → V norm → cache
-        let v_buf = GpuBuffer::new(&self.device, kv_dim * f32_size, Some("decode_direct_v"))?;
+        let v_buf = GpuBuffer::new(&self.device, proj_kv_dim * f32_size, Some("decode_direct_v"))?;
         self.v_proj.forward(encoder, &normed, &v_buf, 1u32)?;
+
+        // MLA: down-project V into latent space before the per-head norm.
+        let v_attn = if use_mla {
+            let out =
+                GpuBuffer::new(&self.device, kv_width * f32_size, Some("decode_direct_v_latent"))?;
+            self.v_latent
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &v_buf, &out, 1u32)?;
+            out
+        } else {
+            v_buf.clone()
+        };
 
         let v_normed = GpuBuffer::new(
             &self.device,
-            kv_dim * f32_size,
+            kv_width * f32_size,
             Some("decode_direct_v_normed"),
         )?;
         self.v_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            &v_buf,
+            &v_attn,
             &v_normed,
             1u32,
-            kv_dim as u32,
+            kv_width as u32,
         )?;
 
         // RoPE on Q (needs its own buffer)
-        let rope_q = GpuBuffer::new(&self.device, q_dim * f32_size, Some("decode_direct_rope_q"))?;
-        self.rope
-            .dispatch_with_offset(encoder, &q_normed, &rope_q, 1u32, num_heads, head_dim, pos)?;
+        let rope_q = GpuBuffer::new(&self.device, q_width * f32_size, Some("decode_direct_rope_q"))?;
+        self.rope.dispatch_with_offset(
+            encoder,
+            &q_normed,
+            &rope_q,
+            1u32,
+            num_heads,
+            q_rope_head_dim,
+            pos,
+        )?;
 
         // V: copy into cache (no RoPE needed for V)
         let v_slot_offset = kv_cache.current_len() as u64 * per_pos_bytes;
@@ -1302,7 +1620,7 @@ impl BlockAttnResLayer {
         // Flash decode attention
         let attn_out = GpuBuffer::new(
             &self.device,
-            q_dim * f32_size,
+            out_width * f32_size,
             Some("decode_direct_attn_out"),
         )?;
 
@@ -1314,14 +1632,14 @@ impl BlockAttnResLayer {
             &attn_out,
             new_len,
             num_heads,
-            head_dim,
+            q_rope_head_dim,
         )?;
 
         // Value residual learning: fuse V @ W_resid into attention tail
         if self.value_residual {
             let value_residual_out = GpuBuffer::new(
                 &self.device,
-                q_dim * f32_size,
+                out_width * f32_size,
                 Some("decode_direct_value_residual"),
             )?;
             self.value_residual_proj
@@ -1333,17 +1651,22 @@ impl BlockAttnResLayer {
                 &attn_out,
                 &value_residual_out,
                 &attn_out,
-                q_dim as u32,
+                out_width as u32,
             )?;
         }
 
-        // Output projection
+        // Output projection (MLA de-projects latent -> q_dim first)
         let proj_out = GpuBuffer::new(
             &self.device,
             hidden_dim * f32_size,
             Some("decode_direct_proj"),
         )?;
-        self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
+        let proj_in = if use_mla {
+            self.deproject_latent(encoder, &attn_out, 1u32)?
+        } else {
+            attn_out.clone()
+        };
+        self.out_proj.forward(encoder, &proj_in, &proj_out, 1u32)?;
 
         // Post-attention RMSNorm + layer scalar + residual
         let post_attn = GpuBuffer::new(
@@ -1536,6 +1859,16 @@ impl BlockAttnResLayer {
         let numel = seq_len * hidden_dim as u32;
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
+        let use_mla = self.use_mla();
+        let attn_head_dim = self.attn_head_dim() as u32;
+        let attn_dim = self.attn_dim();
+        let proj_q_dim = self.proj_q_dim();
+        let proj_kv_dim = self.proj_kv_dim();
+        // Width entering the per-head norms. MLA runs attention on latent
+        // vectors; Q is `attn_dim` in both modes (q_dim == heads * head_dim).
+        let kv_width = if use_mla { attn_dim } else { kv_dim };
+        let out_width = if use_mla { attn_dim } else { q_dim };
+        let attn_head_dim_all = if use_mla { attn_head_dim } else { head_dim };
 
         // Pre-attention RMSNorm
         let normed = GpuBuffer::new(
@@ -1556,17 +1889,17 @@ impl BlockAttnResLayer {
         // Q, K, V projections
         let q_buf = GpuBuffer::new(
             &self.device,
-            seq_len as usize * q_dim * f32_size,
+            seq_len as usize * proj_q_dim * f32_size,
             Some("prefill_q"),
         )?;
         let k_buf = GpuBuffer::new(
             &self.device,
-            seq_len as usize * kv_dim * f32_size,
+            seq_len as usize * proj_kv_dim * f32_size,
             Some("prefill_k"),
         )?;
         let v_buf = GpuBuffer::new(
             &self.device,
-            seq_len as usize * kv_dim * f32_size,
+            seq_len as usize * proj_kv_dim * f32_size,
             Some("prefill_v"),
         )?;
         self.q_proj.forward(encoder, &normed, &q_buf, seq_len)?;
@@ -1581,48 +1914,55 @@ impl BlockAttnResLayer {
         let q_for_norm = q_conv_buf.as_ref().unwrap_or(&q_buf);
         let k_for_norm = k_conv_buf.as_ref().unwrap_or(&k_buf);
 
+        // MLA: down-project Q/K/V into latent space before the per-head norms.
+        let (q_attn, k_attn, v_attn) = if use_mla {
+            self.project_latent(encoder, q_for_norm, k_for_norm, &v_buf, seq_len)?
+        } else {
+            (q_for_norm.clone(), k_for_norm.clone(), v_buf.clone())
+        };
+
         // Per-head Q/K/V RMSNorm
         let q_normed = GpuBuffer::new(
             &self.device,
-            q_buf.size() as usize,
+            q_attn.size() as usize,
             Some("prefill_q_normed"),
         )?;
         let k_normed = GpuBuffer::new(
             &self.device,
-            k_buf.size() as usize,
+            k_attn.size() as usize,
             Some("prefill_k_normed"),
         )?;
         let v_normed = GpuBuffer::new(
             &self.device,
-            v_buf.size() as usize,
+            v_attn.size() as usize,
             Some("prefill_v_normed"),
         )?;
         self.q_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            q_for_norm,
+            &q_attn,
             &q_normed,
             seq_len,
-            q_dim as u32,
+            attn_dim as u32,
         )?;
         self.k_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            k_for_norm,
+            &k_attn,
             &k_normed,
             seq_len,
-            kv_dim as u32,
+            kv_width as u32,
         )?;
         self.v_norm.dispatch(
             &self.device,
             &self.queue,
             encoder,
-            &v_buf,
+            &v_attn,
             &v_normed,
             seq_len,
-            kv_dim as u32,
+            kv_width as u32,
         )?;
 
         // RoPE
@@ -1637,16 +1977,27 @@ impl BlockAttnResLayer {
             k_normed.size() as usize,
             Some("prefill_rope_k"),
         )?;
+        let (k_rope_heads, k_rope_head_dim) = if use_mla {
+            (num_heads, attn_head_dim)
+        } else {
+            (num_kv_heads, head_dim)
+        };
         self.rope.dispatch_with_offset(
-            encoder, &q_normed, &rope_q, seq_len, num_heads, head_dim, pos,
+            encoder,
+            &q_normed,
+            &rope_q,
+            seq_len,
+            num_heads,
+            attn_head_dim_all,
+            pos,
         )?;
         self.rope.dispatch_with_offset(
             encoder,
             &k_normed,
             &rope_k,
             seq_len,
-            num_kv_heads,
-            head_dim,
+            k_rope_heads,
+            k_rope_head_dim,
             pos,
         )?;
 
@@ -1656,41 +2007,56 @@ impl BlockAttnResLayer {
         // Prefill attention (causal)
         let attn_out = GpuBuffer::new(
             &self.device,
-            seq_len as usize * q_dim * f32_size,
+            seq_len as usize * out_width * f32_size,
             Some("prefill_attn_out"),
         )?;
         self.prefill_attn.dispatch(
-            encoder, &rope_q, &rope_k, &v_normed, &attn_out, seq_len, num_heads, head_dim,
+            encoder,
+            &rope_q,
+            &rope_k,
+            &v_normed,
+            &attn_out,
+            seq_len,
+            num_heads,
+            attn_head_dim_all,
         )?;
 
         // Value residual learning: add V @ W_resid to attn_out
         if self.value_residual {
             let value_residual_out = GpuBuffer::new(
                 &self.device,
-                seq_len as usize * q_dim * f32_size,
+                seq_len as usize * out_width * f32_size,
                 Some("prefill_value_residual"),
             )?;
+            // Non-MLA keeps feeding the normed V (as before); MLA feeds the
+            // pre-latent V because the residual projection is hidden-sized.
+            let vr_input = if use_mla { &v_buf } else { &v_normed };
             self.value_residual_proj
                 .as_ref()
                 .unwrap()
-                .forward(encoder, &v_normed, &value_residual_out, seq_len)?;
+                .forward(encoder, vr_input, &value_residual_out, seq_len)?;
             self.elementwise.dispatch_add(
                 encoder,
                 &attn_out,
                 &value_residual_out,
                 &attn_out,
-                seq_len * q_dim as u32,
+                seq_len * out_width as u32,
             )?;
         }
 
-        // Output projection
+        // Output projection (MLA de-projects latent -> q_dim first)
         let proj_out = GpuBuffer::new(
             &self.device,
             seq_len as usize * hidden_dim * f32_size,
             Some("prefill_proj_out"),
         )?;
+        let proj_in = if use_mla {
+            self.deproject_latent(encoder, &attn_out, seq_len)?
+        } else {
+            attn_out.clone()
+        };
         self.out_proj
-            .forward(encoder, &attn_out, &proj_out, seq_len)?;
+            .forward(encoder, &proj_in, &proj_out, seq_len)?;
 
         // Post-attention RMSNorm + layer scalar + residual
         let post_attn = GpuBuffer::new(
@@ -1976,16 +2342,89 @@ impl BlockAttnResLayer {
         )?;
 
         let scale = 1.0f32 / (self.hidden_dim as f32).sqrt();
-        self.inter_block_attn.dispatch(
-            encoder,
-            query,
-            &normed_keys,
-            attn_output,
-            batch_size,
-            num_entries,
-            hidden_dim,
-            scale,
-        )?;
+        if self.use_mla() {
+            let latent_dim = self.latent_dim;
+            let f32_size = std::mem::size_of::<f32>();
+            // Operate the inter-block attention in latent space: block summary
+            // keys and the current block query are down-projected first.
+            let latent_keys = GpuBuffer::new(
+                &self.device,
+                num_entries as usize * batch_size as usize * latent_dim * f32_size,
+                Some("inter_latent_keys"),
+            )?;
+            self.k_latent.as_ref().unwrap().forward(
+                encoder,
+                &normed_keys,
+                &latent_keys,
+                num_entries * batch_size,
+            )?;
+            let latent_query = GpuBuffer::new(
+                &self.device,
+                batch_size as usize * latent_dim * f32_size,
+                Some("inter_latent_query"),
+            )?;
+            self.q_latent.as_ref().unwrap().forward(
+                encoder,
+                query,
+                &latent_query,
+                batch_size,
+            )?;
+
+            let latent_out = GpuBuffer::new(
+                &self.device,
+                batch_size as usize * latent_dim * f32_size,
+                Some("inter_latent_out"),
+            )?;
+            let latent_scale = 1.0f32 / (latent_dim as f32).sqrt();
+            self.inter_block_attn.dispatch(
+                encoder,
+                &latent_query,
+                &latent_keys,
+                &latent_out,
+                batch_size,
+                num_entries,
+                latent_dim as u32,
+                latent_scale,
+            )?;
+
+            // De-project latent -> q_dim, then through the existing out_proj
+            // back to hidden space for the residual add.
+            let q_dim = self.num_heads * self.head_dim;
+            let deproj = GpuBuffer::new(
+                &self.device,
+                batch_size as usize * q_dim * f32_size,
+                Some("inter_deproject"),
+            )?;
+            self.out_latent
+                .as_ref()
+                .unwrap()
+                .forward(encoder, &latent_out, &deproj, batch_size)?;
+            let proj = GpuBuffer::new(
+                &self.device,
+                batch_size as usize * self.hidden_dim * f32_size,
+                Some("inter_out_proj"),
+            )?;
+            self.out_proj
+                .forward(encoder, &deproj, &proj, batch_size)?;
+            encoder.copy_buffer_to_buffer(
+                proj.buffer(),
+                0,
+                attn_output.buffer(),
+                0,
+                proj.size() as u64,
+            );
+        } else {
+            self.inter_block_attn.dispatch(
+                encoder,
+                query,
+                &normed_keys,
+                attn_output,
+                batch_size,
+                num_entries,
+                hidden_dim,
+                scale,
+            )?;
+        }
 
         tracing::debug!(
             "BlockAttnResLayer::forward_inter_block layer={} complete",
