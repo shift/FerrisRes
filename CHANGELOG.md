@@ -10,6 +10,23 @@ Pre-1.0 minor versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.3] - 2026-12-19
+
+### Added
+- Corpus preparation for EN/DE public-domain pre-training: per-document
+  publication metadata, plan filters (`min_publication_year`,
+  `max_non_ascii_ratio`), transforms (hyphenation repair, hard-wrap
+  unwrapping, optional NFC), and seeded MinHash/LSH near-duplicate dedupe
+  across sources (`src/corpus/`)
+- Code-aware tokenizer training: `--pre-tokenizer code` (Llama-3-style
+  regex), `--digits-split`, `--indent-tokens`; defaults unchanged, the
+  shipped 32k artefact is untouched (`src/tokenizer/train.rs`)
+- Bulk integration of 20 conflict-free branches (docs, data, tools,
+  notebooks, cognitive wiring, visit-faithful decode)
+
+### Fixed
+- Release workflow: the musl leg no longer blocks releases
+
 ## [0.3.0-alpha.2] - 2026-12-19
 
 Second alpha: eleven integration branches merged on top of alpha.1.
