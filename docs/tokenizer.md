@@ -34,6 +34,7 @@ separate major versions.
 | unknown token | none | byte fallback makes every input representable |
 | normalisation | **none** (no NFC, no lowercasing) | Rust, Nix and Python are whitespace- and case-sensitive; normalising changes source |
 | pre-tokeniser | byte-level, whitespace-preserving | indentation must survive a round trip |
+| pre-tokeniser, code mode | `--pre-tokenizer code`: a Llama-3/StarCoder-style `Split` regex sequence, then the byte-level mapping | Rust operators and JSON punctuation stay whole; the default is unchanged |
 | specials | a fixed block, see below | chat and tools need stable ids |
 | tying | embeddings tied for Nano/Small | the head must not be the model |
 
@@ -92,6 +93,40 @@ is a different artefact.
 Build it with the `tokenizers` crate in a `ferrisres tokenizer train` command;
 no Python, no notebooks in the build path.
 
+### Bilingual EN/DE + Rust/JSON mix
+
+For a bilingual model that also writes Rust and JSON, train on:
+
+| share | content |
+|---:|---|
+| 40% | English prose |
+| 30% | German prose |
+| 20% | Rust source, tests and docs |
+| 10% | JSON (tool schemas, configs, API payloads) |
+
+Use `--pre-tokenizer code` for this mix. It replaces the GPT-2 byte-level
+regex with a Llama-3/StarCoder-style regex: contractions, letters with an
+optional leading space, numbers of up to three digits, punctuation clusters
+with an optional leading space, and whitespace runs ending at newlines. The
+byte-level mapping is still applied after the split and the byte-level decoder
+is kept, so encode/decode stays lossless. Two companion flags tune it:
+
+- `--digits-split` splits numbers into single digits (`\p{N}` instead of
+  `\p{N}{1,3}`), so arithmetic and JSON numbers stay consistent.
+- `--indent-tokens` registers `"  "`, `"    "`, `"        "` and
+  `"            "` as non-special added tokens, so a 2-space indentation level
+  is a single token.
+
+The defaults are unchanged: without flags, training uses the GPT-2 byte-level
+pre-tokenizer and produces the same `tokenizer.json` as before. The committed
+32k artefact is unchanged.
+
+For a bilingual + code model trained from scratch, **64k–100k** is the
+recommended vocabulary size: German compounds and code identifiers both pay a
+large tax at 32k, and the byte fallback keeps the vocabulary safe on thin
+corpora. The 32k artefact stays the shipped Nano/Small tokenizer until a new
+artefact is trained, hashed and versioned.
+
 ## Gates
 
 | gate | pass |
@@ -134,7 +169,7 @@ is the same class of bug as the 4.89 gradient.
 ## CLI
 
 ```
-ferrisres tokenizer train --corpus <dir-or-file> --vocab 32768 --out <dir> [--licence-map licences.json]
+ferrisres tokenizer train --corpus <dir-or-file> --vocab 32768 --out <dir> [--licence-map licences.json] [--pre-tokenizer byte-level|code] [--digits-split] [--indent-tokens]
 ferrisres tokenizer inspect --tokenizer <tokenizer.json>
 ferrisres tokenizer fertility --tokenizer <tokenizer.json> --text <file>
 ferrisres tokenizer validate --tokenizer <tokenizer.json> --checkpoint <prefix|.safetensors|.json>
@@ -227,7 +262,8 @@ is given; resuming with a different tokenizer is a named error, not a surprise.
 
 ## What is not decided here
 
-- Whether German justifies a 40k vocab; measure fertility first.
+- Whether the bilingual+code tier moves past 32k; the recommendation above is
+  64k–100k, measure fertility first.
 - Whether the agentic `<delegate>` pair needs a sub-agent addressing convention
   (`<delegate>name(args)`); this is an agent-runtime decision, not a tokenizer one.
 - Whether the code tokenizer should include repository-structure markers

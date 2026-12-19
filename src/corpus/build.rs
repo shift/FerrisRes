@@ -3,11 +3,13 @@
 //! Pipeline: acquire (local, git or hf source) -> licence gate -> scan ->
 //! filter -> dedupe -> tokenize -> pack -> shard -> split -> manifest.
 
+use crate::corpus::near_dedupe::{MinHashConfig, NearDedupe};
 use crate::corpus::plan::{
     classify_split, sha256_hex, Plan, Split, TokenizerRecord, TokenizerSpec,
 };
 use crate::corpus::secret;
 use crate::corpus::stats::Stats;
+use crate::corpus::text::{parse_publication_year, DocumentFilters, TextDocument};
 use crate::model::tokenizer::{HfTokenizer, SimpleTokenizer};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -74,11 +76,32 @@ pub struct FileRecord {
     pub split: Split,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FiltersRecord {
     pub extensions: Vec<String>,
     pub boundary_policy: String,
     pub remainder_policy: String,
+    /// Plan minimum publication year, when one was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_publication_year: Option<i32>,
+    /// Plan non-ASCII ratio ceiling, when one was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_non_ascii_ratio: Option<f32>,
+    #[serde(default)]
+    pub join_hyphenated_linebreaks: bool,
+    #[serde(default)]
+    pub unwrap_hard_wrapped_lines: bool,
+    /// Near-dedupe settings, or `None` when the stage was disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_dedupe: Option<NearDedupeRecord>,
+}
+
+/// The near-dedupe stage as applied by a build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearDedupeRecord {
+    pub shingle_size: usize,
+    pub bands: usize,
+    pub rows: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,14 +418,26 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
     let mut drop_reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut secret_findings = 0u64;
     let mut secret_documents_dropped = 0u64;
+    let filters = DocumentFilters::from_spec(&plan.filters);
+    let mut near_dedupe = if plan.near_dedupe.enabled {
+        Some(NearDedupe::new(MinHashConfig {
+            shingle_size: plan.near_dedupe.shingle_size,
+            bands: plan.near_dedupe.bands,
+            rows: plan.near_dedupe.rows,
+            seed: plan.seed,
+        }))
+    } else {
+        None
+    };
 
     for raw in raw_files {
-        // One JSONL file is one document. Raw text is split into bounded,
-        // independent chunks before scanning, so one secret paragraph or one
-        // invalid UTF-8 sequence drops only its own chunk.
-        let chunks: Vec<Vec<u8>> = if raw.extension == "jsonl" {
-            match jsonl_text(&raw.bytes) {
-                Ok(text) => vec![text.into_bytes()],
+        // One JSONL row is one document (with its own publication year). Raw
+        // text is split into bounded, independent chunks before scanning, so
+        // one secret paragraph or one invalid UTF-8 sequence drops only its
+        // own chunk.
+        let chunks: Vec<TextDocument> = if raw.extension == "jsonl" {
+            match jsonl_documents(&raw.bytes) {
+                Ok(documents) => documents,
                 Err(reason) => {
                     *drop_reasons.entry(reason.to_string()).or_insert(0) += 1;
                     continue;
@@ -411,7 +446,7 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
         } else {
             split_text_documents(&raw.bytes)
                 .into_iter()
-                .map(|chunk| chunk.to_vec())
+                .map(|chunk| TextDocument::from_text(chunk.to_vec()))
                 .collect()
         };
 
@@ -421,7 +456,7 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
         }
 
         for chunk in chunks {
-            let text = match String::from_utf8(chunk) {
+            let text = match String::from_utf8(chunk.text) {
                 Ok(text) => text,
                 Err(_) => {
                     *drop_reasons.entry("invalid_utf8".to_string()).or_insert(0) += 1;
@@ -429,13 +464,19 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
                 }
             };
 
-            let trimmed = text.trim();
+            let transformed = filters.transform(&text);
+            let trimmed = transformed.trim();
             if trimmed.is_empty() {
                 *drop_reasons.entry("empty".to_string()).or_insert(0) += 1;
                 continue;
             }
 
-            let hits = secret::scan(&text);
+            if let Some(reason) = filters.drop_reason(trimmed, chunk.publication_year) {
+                *drop_reasons.entry(reason.to_string()).or_insert(0) += 1;
+                continue;
+            }
+
+            let hits = secret::scan(&transformed);
             if !hits.is_empty() {
                 secret_findings += hits.len() as u64;
                 secret_documents_dropped += 1;
@@ -449,9 +490,18 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
                 continue;
             }
 
+            if let Some(near_dedupe) = near_dedupe.as_mut() {
+                if !near_dedupe.insert(trimmed) {
+                    *drop_reasons
+                        .entry("near_duplicate".to_string())
+                        .or_insert(0) += 1;
+                    continue;
+                }
+            }
+
             let split = classify_split(&dedupe_hash, plan.split.val, plan.split.heldout);
             let tokens: Vec<u16> = tokenizer
-                .encode(&text)
+                .encode(&transformed)
                 .into_iter()
                 .map(|id| id as u16)
                 .collect();
@@ -460,7 +510,7 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
                 source_id: raw.source_id.clone(),
                 rel_path: raw.rel_path.clone(),
                 raw_sha256: raw.sha256.clone(),
-                bytes: text.len() as u64,
+                bytes: transformed.len() as u64,
                 tokens,
                 split,
             });
@@ -598,6 +648,15 @@ pub fn build(plan_path: &Path, out: &Path, resume: bool) -> Result<BuildSummary>
                 .collect(),
             boundary_policy: BOUNDARY_POLICY.to_string(),
             remainder_policy: REMAINDER_POLICY.to_string(),
+            min_publication_year: plan.filters.min_publication_year,
+            max_non_ascii_ratio: plan.filters.max_non_ascii_ratio,
+            join_hyphenated_linebreaks: plan.filters.join_hyphenated_linebreaks,
+            unwrap_hard_wrapped_lines: plan.filters.unwrap_hard_wrapped_lines,
+            near_dedupe: plan.near_dedupe.enabled.then(|| NearDedupeRecord {
+                shingle_size: plan.near_dedupe.shingle_size,
+                bands: plan.near_dedupe.bands,
+                rows: plan.near_dedupe.rows,
+            }),
         },
         packing: PackingRecord {
             seq_len: plan.seq_len,
@@ -815,11 +874,11 @@ fn split_long_paragraph(mut paragraph: &[u8]) -> Vec<&[u8]> {
     pieces
 }
 
-/// Extract the `text` field from every non-empty JSONL line. One file is one
-/// document; lines are joined with a newline.
-fn jsonl_text(bytes: &[u8]) -> std::result::Result<String, &'static str> {
+/// Extract one document per non-empty JSONL line: its `text` field and the
+/// optional `publication_date` metadata.
+fn jsonl_documents(bytes: &[u8]) -> std::result::Result<Vec<TextDocument>, &'static str> {
     let text = std::str::from_utf8(bytes).map_err(|_| "invalid_utf8")?;
-    let mut out = String::new();
+    let mut documents = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
@@ -829,12 +888,15 @@ fn jsonl_text(bytes: &[u8]) -> std::result::Result<String, &'static str> {
             .get("text")
             .and_then(|field| field.as_str())
             .ok_or("jsonl_missing_text")?;
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(field);
+        documents.push(TextDocument {
+            text: field.as_bytes().to_vec(),
+            publication_year: value
+                .get("publication_date")
+                .and_then(|date| date.as_str())
+                .and_then(parse_publication_year),
+        });
     }
-    Ok(out)
+    Ok(documents)
 }
 
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -976,6 +1038,9 @@ mod tests {
             "seq_len": seq_len,
             "seed": 17,
             "tokenizer": {"kind": "byte"},
+            // These tests are about chunk granularity, not near-dedupe; the
+            // repeated filler paragraphs would otherwise collapse to one doc.
+            "near_dedupe": {"enabled": false},
             "sources": [{
                 "id": "fixture",
                 "path": source_dir.to_string_lossy(),
@@ -1107,6 +1172,108 @@ mod tests {
         );
         assert_eq!(manifest.counts.tokens, 0);
         assert_eq!(manifest.counts.documents, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jsonl_publication_date_reaches_the_year_filter() {
+        let root = temp_root("publication-year");
+        let source_dir = root.join("source");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+        let rows = concat!(
+            "{\"text\":\"an old document\",\"publication_date\":\"1800\"}\n",
+            "{\"text\":\"a modern document\",\"publication_date\":\"1900-06-01\"}\n",
+            "{\"text\":\"an undated document\"}\n",
+        );
+        fs::write(source_dir.join("rows.jsonl"), rows).expect("write jsonl");
+        let plan = serde_json::json!({
+            "name": "publication-year",
+            "version": "0.1.0",
+            "seq_len": 16,
+            "seed": 17,
+            "tokenizer": {"kind": "byte"},
+            "filters": {"min_publication_year": 1850},
+            "near_dedupe": {"enabled": false},
+            "sources": [{
+                "id": "fixture",
+                "path": source_dir.to_string_lossy(),
+                "licence": "MIT OR Apache-2.0",
+                "revision": "abc123",
+                "weight": 1.0
+            }],
+            "split": {"val": 0.0, "heldout": 0.0}
+        });
+        let plan_path = root.join("plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let out = root.join("out");
+        let summary = build(&plan_path, &out, false).expect("build");
+
+        assert_eq!(
+            summary.drop_reasons.get("publication_year"),
+            Some(&1),
+            "only the dated document below the threshold is dropped"
+        );
+        let manifest = read_manifest(&out);
+        assert_eq!(manifest.counts.documents, 2, "undated document is kept");
+        assert_eq!(manifest.filters.min_publication_year, Some(1850));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn near_duplicate_documents_are_counted() {
+        let root = temp_root("near-duplicate");
+        let source_dir = root.join("source");
+        fs::create_dir_all(&source_dir).expect("create source dir");
+        let text = (0..200)
+            .map(|index| format!("word{index} "))
+            .collect::<String>();
+        let changed = format!("{text}one different trailing word");
+        fs::write(source_dir.join("changed.txt"), &changed).expect("write changed");
+        fs::write(source_dir.join("original.txt"), &text).expect("write original");
+        let plan = serde_json::json!({
+            "name": "near-duplicate",
+            "version": "0.1.0",
+            "seq_len": 64,
+            "seed": 17,
+            "tokenizer": {"kind": "byte"},
+            "sources": [{
+                "id": "fixture",
+                "path": source_dir.to_string_lossy(),
+                "licence": "MIT OR Apache-2.0",
+                "revision": "abc123",
+                "weight": 1.0
+            }],
+            "split": {"val": 0.0, "heldout": 0.0}
+        });
+        let plan_path = root.join("plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let out = root.join("out");
+        let summary = build(&plan_path, &out, false).expect("build");
+
+        assert_eq!(
+            summary.drop_reasons.get("near_duplicate"),
+            Some(&1),
+            "the later near-copy is dropped: {:?}",
+            summary.drop_reasons
+        );
+        assert_eq!(summary.documents, 1);
+        let manifest = read_manifest(&out);
+        assert_eq!(
+            manifest.filters.near_dedupe,
+            Some(NearDedupeRecord {
+                shingle_size: 5,
+                bands: 16,
+                rows: 4,
+            })
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
