@@ -134,10 +134,11 @@ def main() -> int:
         "id": DATASET_ID,
         "licenses": [{"name": "other"}],
         "isPrivate": True,
-        "description": "Agentic-template procedure text: 64 shipped agentic-loop "
-                       "workflows plus harness-verified teacher traces (Gemma-4-E4B "
-                       "for short, Qwen4-35B-A3B for workflows). Rendered in "
-                       "ChatTemplate::Agentic span order.",
+        "description": "Agentic-template procedure text: 128 rows from the 64 shipped "
+                       "agentic-loop workflows (choice + full) plus harness-verified "
+                       "teacher traces from Gemma-4-E4B-it-MTP-GGUF short prompts. "
+                       "Rendered in ChatTemplate::Agentic span order. "
+                       "Workflow-generation traces are not included.",
     }, indent=2) + "\n")
 
     kaggle = shutil.which("kaggle")

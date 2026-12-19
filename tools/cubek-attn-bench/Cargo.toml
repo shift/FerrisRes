@@ -1,0 +1,32 @@
+[package]
+name = "cubecl-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone: this crate pins CubeCL/CubeK independently of the FerrisRes
+# workspace, so it must not be absorbed by it.
+[workspace]
+
+[dependencies]
+# Pinned. 0.11.4 / 0.3.1 is the newest *stable* pair (0.12.0-pre.x / 0.4.0-pre.x is alpha).
+cubecl = { version = "=0.11.4", features = ["cuda"] }
+cubecl-runtime = "=0.11.4"
+cubek = { version = "=0.3.1", features = [
+    "matmul",
+    "matmul-tiled",
+    "matmul-multi-level",
+    "attention",
+    "stdlib",
+] }
+# Direct deps for the framework's tensor-core attention routine.
+cubek-attention = "=0.3.1"
+cubek-matmul = { version = "=0.3.1", features = ["multi-level"] }
+cubek-std = "=0.3.1"
+half = "=2.7.1"
+
+[profile.release]
+debug = false
+lto = false
+codegen-units = 16
+incremental = false
