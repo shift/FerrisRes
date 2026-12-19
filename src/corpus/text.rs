@@ -135,6 +135,7 @@ pub struct DocumentFilters {
     pub max_non_ascii_ratio: Option<f32>,
     pub join_hyphenated_linebreaks: bool,
     pub unwrap_hard_wrapped_lines: bool,
+    pub normalize_nfc: bool,
 }
 
 impl DocumentFilters {
@@ -144,6 +145,7 @@ impl DocumentFilters {
             max_non_ascii_ratio: spec.max_non_ascii_ratio,
             join_hyphenated_linebreaks: spec.join_hyphenated_linebreaks,
             unwrap_hard_wrapped_lines: spec.unwrap_hard_wrapped_lines,
+            normalize_nfc: spec.normalize_nfc,
         }
     }
 
@@ -156,6 +158,10 @@ impl DocumentFilters {
         }
         if self.unwrap_hard_wrapped_lines {
             transformed = unwrap_hard_wrapped_lines(&transformed);
+        }
+        if self.normalize_nfc {
+            use unicode_normalization::UnicodeNormalization;
+            transformed = transformed.nfc().collect();
         }
         transformed
     }
@@ -258,5 +264,20 @@ mod tests {
             ..DocumentFilters::default()
         };
         assert_eq!(filters.transform("Thor-\nn went\nhome"), "Thorn went home");
+    }
+
+    #[test]
+    fn nfc_normalisation_composes_umlauts() {
+        let filters = DocumentFilters {
+            normalize_nfc: true,
+            ..DocumentFilters::default()
+        };
+        // "a" + combining diaeresis becomes the precomposed umlaut.
+        assert_eq!(filters.transform("Ba\u{308}r"), "B\u{e4}r");
+        // Already-composed text is unchanged.
+        assert_eq!(filters.transform("Gr\u{fc}\u{df}e"), "Gr\u{fc}\u{df}e");
+        // Off by default: the decomposed sequence is preserved byte for byte.
+        let off = DocumentFilters::default();
+        assert_eq!(off.transform("Ba\u{308}r"), "Ba\u{308}r");
     }
 }

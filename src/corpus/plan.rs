@@ -74,6 +74,13 @@ pub struct FiltersSpec {
     /// a paragraph boundary and is never joined across.
     #[serde(default)]
     pub unwrap_hard_wrapped_lines: bool,
+    /// Normalise documents to Unicode NFC. German public-domain text from
+    /// mixed sources mixes precomposed (ä) and decomposed (a + U+0308)
+    /// sequences; the tokenizer deliberately has no normaliser, so the corpus
+    /// is normalised here instead. Off by default to keep existing corpora
+    /// byte-identical.
+    #[serde(default)]
+    pub normalize_nfc: bool,
 }
 
 /// MinHash/LSH near-duplicate settings. The defaults are 5-word shingles and
