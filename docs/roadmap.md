@@ -242,3 +242,27 @@ depth (`visits`).
 
 Entry gate: a compiled 4-bit ALU + register file in 1–2 layers executes a
 toy program and matches a reference interpreter on all instructions.
+
+## Queued: WASM as the model's substrate
+
+Two distinct uses of WebAssembly, both enabled by the `wasmi` interpreter
+already in the engine (`src/inference/wasm_sandbox.rs`):
+
+### A. WASM as the action and validation space (tool path)
+The model edits code as a tree-sitter AST patch; the engine applies it,
+lowers the result to a WASM module, `wasmi` validates the module (WASM's type
+system rejects malformed code before execution), and the sandbox runs it
+against tests. Every edit is compiler-checked and executed before acceptance.
+Needs: an AST-edit tool, and a source -> WASM step (`rustc --target
+wasm32-wasip1` or a small lowering for a toy language).
+
+### B. WASM as the ISA compiled into the weights (`feat/in-weights-wasm`)
+Compile a tiny WASM subset (i32 const/add/mul/sub, local.get/set, block/loop)
+into transformer layers, and use `wasmi` as the reference oracle for free:
+every instruction step can be replayed through the real interpreter, exactly
+as Qwenputer replays RISC-V traces through its reference machine. WASM is
+easier to compile than RISC-V: a typed stack machine with structured control
+flow and no register allocation.
+
+Entry gate: compiled i32 ALU + locals in 1-2 layers execute straight-line
+programs and match `wasmi` on all instructions and random programs.
