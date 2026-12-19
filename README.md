@@ -560,6 +560,7 @@ See [docs/distillation.md](docs/distillation.md) for the full guide.
 | [Performance on this host](docs/performance-this-host.md) | Measured prefill/decode, host caveats, iGPU comparison |
 | [Architecture](docs/architecture.md) | Block AttnRes deep dive |
 | [Distillation](docs/distillation.md) | Gemma 4 → Block AttnRes conversion |
+| [Loop conversion](docs/loop-conversion.md) | Import a model into the native structure with looped depth |
 | [Security](docs/security.md) | Bind guard, server auth, cluster trust boundary |
 | [Vulkan GGUF](docs/vulkan-gguf.md) | Resident pipeline, quant kernels, conformance |
 | [Prefix cache](docs/prefix-cache-gguf.md) / [tool prefix](docs/tool-prefix-cache.md) | KV reuse for prompts and tool lists |
