@@ -38,6 +38,8 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `--data`, `--data-format`, `--chat-template`, `--require-provenance` | release | |
 | `--output`, `--checkpoint-every`, `--resume`, `--log-every` | release | |
 | `--converge`, `--converge-patience` | release | stop on a plateau |
+| `ferrisres synthetic generate` | `feat/hosted-synthetic-generator` | OpenAI-compatible hosted SFT/tool-trace text only (no hidden states/KD logits); provider URL/key/model from env or gitignored config |
+| `ferrisres synthetic validate` | `feat/hosted-synthetic-generator` | dataset-format/provenance/tokenizer counts and rejections |
 
 ## Benchmarks
 
@@ -65,19 +67,21 @@ released when it is in a tagged `.deb`. The Rust API reference is separate
 | `--prompt`, `--max-tokens`, `--temperature`, `--template` | release | |
 | `--stop-sequences` | release | comma-separated or repeated; defaults to `<done>` (`infer` and `serve`) |
 | `--yarn-scale`, `--armor`, `--cognitive` | release | |
-| `--persist-kv`, `--kv-path` | release | prefix cache |
+| `--persist-kv`, `--kv-path` | release | Hull-KV persistence (skeleton path) |
+| `--prefix-cache <dir>`, `--cache-budget-bytes <n>` | `feat/prefix-cache-wiring` | opt-in prefix KV cache (default off; budget default 64 MiB); native-checkpoint and student paths, keyed by model/config + tokenizer + principal |
 
 ## Planned, not present
 
 | command | owner |
 |---|---|
-| `ferrisres export --checkpoint … --output …` | in 0.2.4 (`int/kaggle-deb` `efdde0b`) | writes `.safetensors` + `.json`; `infer --model-format safetensors` loads it |
+| `ferrisres export --checkpoint … --output … [--format safetensors\|gguf] [--quant f32\|f16\|q8_0] [--tokenizer <path>]` | in 0.2.4 (`int/kaggle-deb` `efdde0b`) + `feat/gguf-export` | safetensors writes `.safetensors` + `.json`; gguf writes `<output>.gguf` with config/tokenizer metadata; `infer --model-format safetensors\|gguf` loads the native artefact; `q4_k_m`, ternary, looped and MoE GGUF export are named refusals |
 | `ferrisres infer --activation-report <path>` | `weights-usage.md` |
 | `ferrisres edit verify/apply --base … --manifest … --out …` | `weights-usage.md` |
 | `ferrisres corpus build/verify/stats/sample` | `corpus-builder.md` |
 | `ferrisres eval --suite …` | `eval-runner.md` |
 | `ferrisres eval-results --dataset-id … --task-id … --value …` | `eval-results.md` |
-| `ferrisres tokenizer train/inspect/fertility` | `tokenizer.md` |
+| `ferrisres evaluate --checkpoint … --tokenizer … --data …` | eval foundation | held-out native loss/perplexity; validates tokenizer, reports ablation flags |
+| `ferrisres tokenizer train/inspect/fertility/validate` | tokenizer | deterministic BPE trainer + fail-closed validation |
 | `ferrisres identity` | `model-identity.md` |
 | `ferrisres embed --head …` | `embedding-head.md` |
 

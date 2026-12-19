@@ -10,22 +10,38 @@ Cache **stable work**, key it by everything that changes the result, scope it to
 the principal, and prove a hit equals a fresh computation. Never cache a user's
 answer, a time-dependent decision, or a secret.
 
-## Prefix KV cache (implemented)
+## Prefix KV cache (implemented and wired)
 
-`feat/prefix-kv-cache` @ `9960441`: SHA-256 key over model fingerprint, tokenizer
-version, principal scope and the exact token ids; longest-prefix lookup; an LRU
-bounded by real buffer bytes; a checksummed disk tier where corruption is a miss;
-scope isolation. The equality gate is a next-token logit difference of
-**1.19e-7** against a cold prefill. The wall win is smaller than the token win —
-12.98 s → 6.46 s on this host — because the suffix currently goes through
-`forward_decode` one token at a time; batched suffix prefill needs a `start_pos`
-API. The cache is not wired to `infer` yet (`tasks/prefix-cache-wiring.md`).
+`feat/prefix-kv-cache` @ `9960441` added the store: SHA-256 key over model
+fingerprint, tokenizer version, principal scope and the exact token ids;
+longest-prefix lookup; an LRU bounded by real buffer bytes; a checksummed disk
+tier where corruption is a miss; scope isolation. The equality gate is a
+next-token logit difference of **1.19e-7** against a cold prefill.
+
+`feat/prefix-cache-wiring` wires it into `ferrisres infer` behind
+`--prefix-cache <dir>` (**opt-in, off by default**) and
+`--cache-budget-bytes <n>` (default 64 MiB). The key also includes a runtime
+config identity (format, preset, `--student`, MoE experts, visits, KV sharing,
+local window, LoRA path); tokenizer version is the tokenizer file's SHA-256, and
+principal is `FERRISRES_PRINCIPAL` else `USER`/`LOGNAME`. Native-checkpoint
+(`CpuTokenGenerator`) and `--student` (`CpuTokenGenerator` / `generate_student`)
+paths reuse the longest exact token prefix; the teacher and skeleton paths and
+`serve` stay full-forward. Tests: 7 integration tests in
+`tests/prefix_cache_wiring.rs` (hit equals cold within 1e-5 — measured max |Δlogit| 1.788e-7 — principal/model/
+tokenizer/config invalidation, mismatch miss, LRU budget, disk corruption,
+synthetic checkpoint CLI end-to-end) plus 12 library tests in
+`src/inference/prefix_kv_cache.rs` (11 active + 1 ignored timing benchmark). The
+wall win is smaller than the token win — 12.98 s → 6.46 s on this host in the
+library benchmark — because the suffix goes through `forward_decode` one token
+at a time; batched suffix prefill (`start_pos`), per-scope disk quotas, disk
+reclamation, exact-match logits reuse, and wiring the teacher/`serve` paths
+remain open (`tasks/prefix-cache-wiring.md`).
 
 ## The inventory
 
 | cache | what it avoids | expected | effort | risk |
 |---|---|---|---|---|
-| **Soul/tool/principal prefix KV** (`tasks/soul-cache.md`) | re-prefilling 1–5k stable tokens every turn | **implemented at `9960441`**: 2,000 → 500 prefilled on a 1,500 shared prefix; equality 1.19e-7; 12 tests | done (library); CLI wiring open | **privacy: the key includes the principal**; no cross-principal hit |
+| **Soul/tool/principal prefix KV** (`tasks/soul-cache.md`) | re-prefilling 1–5k stable tokens every turn | **implemented at `9960441` and wired on `feat/prefix-cache-wiring`**: 300 → 100 prefilled on a 200 shared prefix (CLI e2e + logits equality); library 2,000 → 500; equality ≤1e-5 (library 1.19e-7); 7 integration + 12 library tests | done (opt-in CLI + library); batched suffix prefill / teacher / `serve` paths open | **privacy: the key includes the principal**; no cross-principal hit |
 | **Conversation prefix KV** | re-prefilling the whole history each turn | **large on multi-turn** | days | window/summary staleness |
 | **Unchanged suffix after an edit** | re-prefilling text a notebook edit did not change | up to 15% prefill (reported) | days | an edit must be an invalidation point, not a flush |
 | **Rendered tool/skill text** | re-rendering the same tool block and skill text | small CPU, feeds the KV cache | hours | tool-set hash |
@@ -38,8 +54,12 @@ API. The cache is not wired to `infer` yet (`tasks/prefix-cache-wiring.md`).
 | **Single-flight** | two identical model calls at once | moderate on the API | hours | none |
 | **Weight pre-touch** | page faults on first token | TTFT/jitter | hours | RAM |
 
-Not a cache, but the same class of saving: **speculative decoding** (Nano draft)
-and **tool-block selection** (top-k instead of the full registry).
+Not a cache, but the same class of saving: **speculative decoding** and
+**tool-block selection** (top-k instead of the full registry). An opt-in
+fixed-pool `ngram-mod` drafter (16 MiB default pool, greedy-only, default off)
+is implemented on the CPU/GPU generators; design, flags, tests, and the
+explicit "no real-model tokens/s measurement yet" gap are in
+`docs/speculative-decoding.md`. The Nano neural draft remains unbuilt.
 
 ## Order
 

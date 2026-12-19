@@ -5,6 +5,7 @@ pub mod corpus;
 pub mod device;
 pub mod edit;
 pub mod error;
+pub mod eval;
 pub mod eval_results;
 pub mod inference;
 pub mod model;
@@ -42,6 +43,7 @@ pub use training::lora::{LoraConfig, LoraLayer, LoraManager};
 pub use training::{AdamOptimizer, CrossEntropyLoss, SgdOptimizer};
 pub mod security;
 pub mod server;
+pub mod synthetic;
 pub use security::{
     armor::ArmorConfig, armor::ArmorLayer, armor::SecurityVerdict, armor::ViolationRecord,
     armor::ViolationSource,

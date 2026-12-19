@@ -16,6 +16,10 @@ Training keeps f32/bf16 shadow weights and quantises at export; the packed
 decode kernel already reads 2 bits per expert weight, so "1.x bit" describes
 the number of levels, not the storage.
 
+The GPU `MoELinear` path is still f32 by default. Packed 2-bit expert storage,
+an optional zero-output skip route and an optional EDA router are opt-in via
+`BlockAttnResConfig`; see [`moe-kernels.md`](moe-kernels.md).
+
 For Base (598M, 151k vocab): experts ~104 MB, head ~78 MB, attention ~13 MB,
 ≈195 MB total.
 
@@ -51,7 +55,7 @@ capacity to spend.
 | compute | two narrow binary matmuls + scalings; the engine has no binary-matmul kernel and wgpu will not use tensor cores here |
 | quality at 0.6B | the sub-1-bit regime is where small models lose the most; at 1.0 bpp it is already far below BF16 at 8B |
 | licence | the reference implementation is **CC BY-NC 4.0**; a commercially licensed engine cannot ship it, and a reimplementation is a legal review |
-| effort | new layer type, new kernel, QAT+KD pipeline, on top of a stub `train` and a broken distill LoRA gradient |
+| effort | new layer type, new kernel, QAT+KD pipeline, on top of a wired `train` and a real distill LoRA gradient |
 
 **Decision: no, not now.**
 

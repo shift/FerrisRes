@@ -28,6 +28,7 @@
 //!
 //! Config is stored as a separate JSON file alongside the safetensors.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{FerrisResError, Result};
@@ -117,8 +118,44 @@ pub struct BlockMoeResConfig {
     /// Auxiliary MTP loss weight from training, retained for reporting.
     #[serde(default)]
     pub mtp_loss_weight: Option<f32>,
+    /// Opt-in: load MoE experts as packed 2-bit ternary blocks. Default false
+    /// keeps the historical unpacked path; old JSON deserializes unchanged.
+    #[serde(default)]
+    pub use_packed_moe_experts: bool,
+    /// Opt-in: append a zero-output skip route to CPU MoE routing.
+    #[serde(default)]
+    pub moe_skip_expert: bool,
+    /// Constant bias on the skip route logit.
+    #[serde(default)]
+    pub moe_skip_bias: f32,
+    /// Opt-in EDA router metadata (persisted for parity with BlockAttnResConfig).
+    #[serde(default)]
+    pub use_eda_router: bool,
+    #[serde(default)]
+    pub eda_router_hidden: usize,
+    #[serde(default)]
+    pub eda_router_state_dim: usize,
+    #[serde(default = "default_router_states_scale")]
+    pub router_states_scale: f32,
+    /// Tokenizer artefact name recorded in the config (docs/tokenizer.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<String>,
+    /// Tokenizer artefact version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_version: Option<String>,
+    /// Lowercase hex SHA-256 of `tokenizer.json`; checked by
+    /// `ferrisres tokenizer validate` and before held-out evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_sha256: Option<String>,
+    /// Optional expected special-token ids (`token -> id`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub special_tokens: BTreeMap<String, u32>,
     // Per-layer config (compressed — only stores deviations from defaults)
     pub layer_configs: Vec<LayerConfig>,
+}
+
+fn default_router_states_scale() -> f32 {
+    1.0
 }
 
 fn default_visits() -> usize {
@@ -450,6 +487,60 @@ pub fn load_model_with_kv_sharing(
     load_model_impl(path, Some((kv_sharing, local_window)))
 }
 
+/// Refuse a packed-MoE checkpoint whose expert tensors are missing or
+/// ambiguous instead of silently falling back to the unpacked path.
+fn validate_packed_moe_tensors(
+    mmap: &crate::model::safetensors::MmapedSafetensors,
+    pfx: &str,
+    layer_idx: usize,
+    num_experts: usize,
+) -> Result<()> {
+    if num_experts == 0 {
+        return Err(FerrisResError::CheckpointTensor(format!(
+            "layer {} has use_packed_moe_experts=true but num_experts is 0",
+            layer_idx
+        )));
+    }
+    let prefix = format!("{}.moe.expert.", pfx);
+    let mut actual: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for name in mmap.tensor_names() {
+        if let Some(rest) = name.strip_prefix(&prefix) {
+            actual.insert(rest.to_string());
+        }
+    }
+    let mut expected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for e in 0..num_experts {
+        for proj in ["gate", "up", "down"] {
+            expected.insert(format!("{}.{}", e, proj));
+        }
+    }
+    let missing: Vec<&String> = expected.difference(&actual).collect();
+    if !missing.is_empty() {
+        return Err(FerrisResError::CheckpointTensor(format!(
+            "layer {} has use_packed_moe_experts=true but tensor(s) are missing: {}",
+            layer_idx,
+            missing
+                .iter()
+                .map(|s| format!("'{}{}'", prefix, s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let extra: Vec<&String> = actual.difference(&expected).collect();
+    if !extra.is_empty() {
+        return Err(FerrisResError::CheckpointTensor(format!(
+            "layer {} has use_packed_moe_experts=true but has ambiguous extra expert tensor(s): {}",
+            layer_idx,
+            extra
+                .iter()
+                .map(|s| format!("'{}{}'", prefix, s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn load_model_impl(
     path: &str,
     expected_kv: Option<(KvSharing, usize)>,
@@ -468,6 +559,14 @@ fn load_model_impl(
     })?;
     let config: BlockMoeResConfig = serde_json::from_str(&config_json)
         .map_err(|e| FerrisResError::Shape(format!("Failed to parse config: {}", e)))?;
+    if config.use_eda_router
+        && (config.eda_router_hidden == 0 || config.eda_router_state_dim > config.eda_router_hidden)
+    {
+        return Err(FerrisResError::Shape(format!(
+            "invalid EDA router config: hidden={} state_dim={} (need hidden > 0 and state_dim <= hidden)",
+            config.eda_router_hidden, config.eda_router_state_dim
+        )));
+    }
 
     if let Some(spec) = config.rirope {
         tracing::warn!(
@@ -568,14 +667,72 @@ fn load_model_impl(
 
         // MoE or dense FFN
         let moe = if lc.has_moe {
+            if config.use_packed_moe_experts {
+                validate_packed_moe_tensors(&mmap, &pfx, i, lc.num_experts)?;
+            }
             let gate_weights = load(&format!("{}.moe.router", pfx))?;
             let mut expert_gate = Vec::with_capacity(lc.num_experts);
             let mut expert_up = Vec::with_capacity(lc.num_experts);
             let mut expert_down = Vec::with_capacity(lc.num_experts);
+            let mut packed_up_fp32: Vec<Vec<f32>> = Vec::new();
+            let mut packed_down_fp32: Vec<Vec<f32>> = Vec::new();
+            let up_len = lc.inter_dim * config.hidden_dim;
+            let down_len = config.hidden_dim * lc.inter_dim;
             for e in 0..lc.num_experts {
-                let gate_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.gate", pfx, e))?;
-                let up_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.up", pfx, e))?;
-                let down_fp32: Vec<f32> = load(&format!("{}.moe.expert.{}.down", pfx, e))?;
+                let gate_name = format!("{}.moe.expert.{}.gate", pfx, e);
+                let up_name = format!("{}.moe.expert.{}.up", pfx, e);
+                let down_name = format!("{}.moe.expert.{}.down", pfx, e);
+                let load_moe = |name: &str| -> Result<Vec<f32>> {
+                    mmap.get_tensor_f32(name).map_err(|err| {
+                        FerrisResError::CheckpointTensor(format!(
+                            "layer {} tensor '{}' not found: {:?}",
+                            i, name, err
+                        ))
+                    })
+                };
+                let gate_fp32: Vec<f32> = if config.use_packed_moe_experts {
+                    load_moe(&gate_name)?
+                } else {
+                    load(&gate_name)?
+                };
+                let up_fp32: Vec<f32> = if config.use_packed_moe_experts {
+                    load_moe(&up_name)?
+                } else {
+                    load(&up_name)?
+                };
+                let down_fp32: Vec<f32> = if config.use_packed_moe_experts {
+                    load_moe(&down_name)?
+                } else {
+                    load(&down_name)?
+                };
+                if config.use_packed_moe_experts {
+                    if gate_fp32.len() != up_len {
+                        return Err(FerrisResError::CheckpointTensor(format!(
+                            "tensor '{}' has {} elements, expected {}",
+                            gate_name,
+                            gate_fp32.len(),
+                            up_len
+                        )));
+                    }
+                    if up_fp32.len() != up_len {
+                        return Err(FerrisResError::CheckpointTensor(format!(
+                            "tensor '{}' has {} elements, expected {}",
+                            up_name,
+                            up_fp32.len(),
+                            up_len
+                        )));
+                    }
+                    if down_fp32.len() != down_len {
+                        return Err(FerrisResError::CheckpointTensor(format!(
+                            "tensor '{}' has {} elements, expected {}",
+                            down_name,
+                            down_fp32.len(),
+                            down_len
+                        )));
+                    }
+                    packed_up_fp32.push(up_fp32.clone());
+                    packed_down_fp32.push(down_fp32.clone());
+                }
                 expert_gate.push(crate::model::cpu_moe::TernaryExpert::from_fp32(
                     &gate_fp32,
                     lc.inter_dim,
@@ -592,6 +749,17 @@ fn load_model_impl(
                     lc.inter_dim,
                 ));
             }
+            let packed_experts = if config.use_packed_moe_experts {
+                Some(crate::model::moe_packed::PackedMoEExperts::from_fp32(
+                    &packed_up_fp32,
+                    &packed_down_fp32,
+                    config.hidden_dim,
+                    lc.inter_dim,
+                    crate::model::ternary::DEFAULT_BLOCK_SIZE,
+                ))
+            } else {
+                None
+            };
             Some(CpuMoELayer {
                 gate_weights,
                 expert_gate,
@@ -603,6 +771,23 @@ fn load_model_impl(
                 intermediate_dim: lc.inter_dim,
                 hidden_dim: config.hidden_dim,
                 use_gelu: lc.use_gelu,
+                packed_experts,
+                skip_bias: config.moe_skip_expert.then_some(config.moe_skip_bias),
+                eda_router: if config.use_eda_router {
+                    let mut cfg = crate::model::eda_router::EdaRouterConfig::new(
+                        config.hidden_dim,
+                        config.eda_router_hidden.max(config.eda_router_state_dim),
+                        config.eda_router_state_dim,
+                        lc.num_experts,
+                    );
+                    cfg.enabled = true;
+                    cfg.router_states_scale = config.router_states_scale;
+                    Some(std::sync::Mutex::new(
+                        crate::model::eda_router::EdaRouter::new(cfg),
+                    ))
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -783,6 +968,60 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         tie_embeddings: model.lm_head.is_empty(),
         mtp_present: model.mtp.is_some(),
         mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight),
+        use_packed_moe_experts: model
+            .layers
+            .iter()
+            .any(|l| l.moe.as_ref().is_some_and(|m| m.packed_experts.is_some())),
+        moe_skip_expert: model
+            .layers
+            .iter()
+            .any(|l| l.moe.as_ref().is_some_and(|m| m.skip_bias.is_some())),
+        moe_skip_bias: model
+            .layers
+            .iter()
+            .find_map(|l| l.moe.as_ref().and_then(|m| m.skip_bias))
+            .unwrap_or(0.0),
+        use_eda_router: model
+            .layers
+            .iter()
+            .any(|l| l.moe.as_ref().is_some_and(|m| m.eda_router.is_some())),
+        eda_router_hidden: model
+            .layers
+            .iter()
+            .find_map(|l| {
+                l.moe.as_ref().and_then(|m| {
+                    m.eda_router
+                        .as_ref()
+                        .map(|r| r.lock().unwrap().config.router_hidden)
+                })
+            })
+            .unwrap_or(0),
+        eda_router_state_dim: model
+            .layers
+            .iter()
+            .find_map(|l| {
+                l.moe.as_ref().and_then(|m| {
+                    m.eda_router
+                        .as_ref()
+                        .map(|r| r.lock().unwrap().config.state_dim)
+                })
+            })
+            .unwrap_or(0),
+        router_states_scale: model
+            .layers
+            .iter()
+            .find_map(|l| {
+                l.moe.as_ref().and_then(|m| {
+                    m.eda_router
+                        .as_ref()
+                        .map(|r| r.lock().unwrap().config.router_states_scale)
+                })
+            })
+            .unwrap_or(1.0),
+        tokenizer: None,
+        tokenizer_version: None,
+        tokenizer_sha256: None,
+        special_tokens: BTreeMap::new(),
         layer_configs,
     }
 }
@@ -812,6 +1051,17 @@ mod tests {
             tie_embeddings: false,
             mtp_present: false,
             mtp_loss_weight: None,
+            use_packed_moe_experts: false,
+            moe_skip_expert: false,
+            moe_skip_bias: 0.0,
+            use_eda_router: false,
+            eda_router_hidden: 0,
+            eda_router_state_dim: 0,
+            router_states_scale: 1.0,
+            tokenizer: None,
+            tokenizer_version: None,
+            tokenizer_sha256: None,
+            special_tokens: Default::default(),
             layer_configs: vec![],
         };
         let json = serde_json::to_string(&config).unwrap();

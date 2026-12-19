@@ -644,6 +644,7 @@ impl ModelConfig {
             "qwen2-5-14b" => Ok(ModelConfig::qwen2_5_14b()),
             "qwen2-5-32b" => Ok(ModelConfig::qwen2_5_32b()),
             "qwen3-30b-a3b" => Ok(ModelConfig::qwen3_30b_a3b()),
+            "qwen4-35b-a3b" => Ok(ModelConfig::qwen4_35b_a3b()),
             "minicpm5-1b" => Ok(ModelConfig::minicpm5_1b()),
             "minicpm5-2b" => Ok(ModelConfig::minicpm5_2b()),
             "minicpm5-15b-a2.5b" | "minicpm5-15b-a2_5b" => Ok(ModelConfig::minicpm5_15b_a2_5b()),
@@ -660,7 +661,7 @@ impl ModelConfig {
             other => Err(format!(
                 "Unknown model config: '{}'. Valid: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, \
                  llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, \
-                 qwen3-30b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, \
+                 qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, \
                  qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, \
                  llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, \
                  smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b",
@@ -1457,6 +1458,75 @@ impl ModelConfig {
         }
     }
 
+    /// Qwen 4.0 35B A3B ("qwen4exp") config.
+    ///
+    /// Dimensions are taken from the real GGUF metadata
+    /// (`Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS.gguf`):
+    ///   qwen4exp.embedding_length          = 2048
+    ///   qwen4exp.block_count               = 41
+    ///   qwen4exp.attention.head_count      = 16
+    ///   qwen4exp.attention.head_count_kv   = 2
+    ///   qwen4exp.expert_count              = 256
+    ///   qwen4exp.expert_feed_forward_length = 512
+    ///   qwen4exp.expert_used_count         = 8
+    ///   qwen4exp.embedding_length_per_layer_input = 128 (PLE)
+    ///   qwen4exp.context_length            = 1048576
+    ///   qwen4exp.ssm.*                     = Gated DeltaNet (inner=4096, state=128)
+    ///   qwen4exp.nextn_predict_layers      = 1 (MTP)
+    ///
+    /// The block layout is a Qwen3-Next-style hybrid: three linear-attention
+    /// (SSM / Gated DeltaNet) layers followed by one full-attention layer,
+    /// repeating.  Full-attention layers are 3,7,11,...,39,40.
+    ///
+    /// NOTE: the standard transformer path in this crate does not yet model
+    /// the SSM (Gated DeltaNet) linear-attention layers, the per-layer-
+    /// embedding (PLE) hash tables, hyper-connections, or the MTP head.  This
+    /// preset captures the dense/attention/MoE dimensions so that loading and
+    /// shape inference are correct; a faithful forward pass needs the work in
+    /// `docs/qwen4-integration-plan.md` phase 2.
+    pub fn qwen4_35b_a3b() -> Self {
+        // 41 blocks: linear layers everywhere except the full-attention
+        // layers at indices 3,7,11,...,39 and the final block 40.
+        let num_layers = 41usize;
+        let mut layer_types = vec!["linear_attention".to_string(); num_layers];
+        for i in (3..num_layers - 1).step_by(4) {
+            layer_types[i] = "full_attention".to_string();
+        }
+        layer_types[num_layers - 1] = "full_attention".to_string();
+
+        Self {
+            hidden_dim: 2048,
+            num_layers,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 128,
+            intermediate_dim: 512,
+            num_experts: 256,
+            // One shared expert on every MoE layer (see the integration plan).
+            num_shared_experts: 1,
+            top_k: 8,
+            vocab_size: 248320,
+            max_position_embeddings: 1048576,
+            sliding_window: 0,
+            moe_layers: (0..num_layers).collect(),
+            hidden_size_per_layer_input: Some(128),
+            final_logit_softcapping: None,
+            embedding_scale: 1.0,
+            sandwich_post_attn_norm: false,
+            ffn_activation: FfnActivation::Silu,
+            qk_norm: false,
+            v_norm: false,
+            attn_scale: 1.0 / (128f32).sqrt(),
+            rope_interleaved: false,
+            layer_types,
+            global_head_dim: 128,
+            rope_theta_sliding: 10000000.0,
+            rope_theta_full: 10000000.0,
+            partial_rotary_factor_full: 0.5,
+            num_kv_shared_layers: 0,
+        }
+    }
+
     /// LLaMA 3.2 1B config (implemented-unverified).
     pub fn llama3_2_1b() -> Self {
         Self::llama_dense(2048, 16, 32, 8, 64, 8192, 128256, 131072, 0, 500_000.0)
@@ -1661,6 +1731,7 @@ impl ModelConfig {
         let layers_per_block = self.num_layers;
 
         BlockAttnResConfig {
+            vocab_size: self.vocab_size,
             hidden_dim: self.hidden_dim,
             num_blocks,
             block_size,
@@ -1672,6 +1743,7 @@ impl ModelConfig {
             top_k: self.top_k,
             use_moe: self.num_experts > 1,
             value_residual: false,
+            ..BlockAttnResConfig::new(self.hidden_dim)
         }
     }
 
@@ -1970,6 +2042,56 @@ pub fn kl_divergence_loss(
     } else {
         0.0
     }
+}
+
+/// KL divergence between temperature-scaled teacher and student logits,
+/// together with its gradient w.r.t. `student_logits` (mean over positions).
+///
+/// `d_student_logits[t, v] = (softmax(student/T)[t, v] - softmax(teacher/T)[t, v]) / (T * seq)`.
+pub fn kl_divergence_loss_and_grad(
+    teacher_logits: &[f32],
+    student_logits: &[f32],
+    temperature: f32,
+    vocab_size: usize,
+    seq_len: usize,
+) -> (f32, Vec<f32>) {
+    let scale = 1.0 / temperature;
+    let inv_seq = 1.0 / seq_len.max(1) as f32;
+    let mut total_loss = 0.0f32;
+    let mut d_logits = vec![0.0f32; seq_len * vocab_size];
+    let mut t_probs = vec![0.0f32; vocab_size];
+    let mut s_probs = vec![0.0f32; vocab_size];
+
+    for t in 0..seq_len {
+        let offset = t * vocab_size;
+        let mut t_max = f32::NEG_INFINITY;
+        let mut s_max = f32::NEG_INFINITY;
+        for v in 0..vocab_size {
+            let tv = teacher_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            let sv = student_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            t_max = t_max.max(tv);
+            s_max = s_max.max(sv);
+        }
+        let mut t_sum = 0.0f32;
+        let mut s_sum = 0.0f32;
+        for v in 0..vocab_size {
+            let tv = teacher_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            let sv = student_logits.get(offset + v).copied().unwrap_or(0.0) * scale;
+            t_probs[v] = (tv - t_max).exp();
+            s_probs[v] = (sv - s_max).exp();
+            t_sum += t_probs[v];
+            s_sum += s_probs[v];
+        }
+        for v in 0..vocab_size {
+            t_probs[v] /= t_sum;
+            s_probs[v] /= s_sum;
+            if t_probs[v] > 1e-10 {
+                total_loss += t_probs[v] * (t_probs[v].ln() - s_probs[v].max(1e-10).ln());
+            }
+            d_logits[offset + v] = (s_probs[v] - t_probs[v]) * scale * inv_seq;
+        }
+    }
+    (total_loss * inv_seq, d_logits)
 }
 
 /// Compute distillation gradients for Block Summary weights.
@@ -8948,8 +9070,12 @@ pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<Ma
         }
     }
 
-    // Map GGUF tensor names to HuggingFace names
-    let name_map = gguf.standard_name_map();
+    // Map GGUF tensor names to HuggingFace-style names.
+    let name_map = if gguf.architecture() == "qwen4exp" {
+        gguf.qwen4_name_map()
+    } else {
+        gguf.standard_name_map()
+    };
 
     // Load all tensors and map names. Dequantisation of independent tensors is
     // embarrassingly parallel, which cuts the (otherwise minutes-long) load.

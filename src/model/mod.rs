@@ -8,6 +8,7 @@ pub mod cpu_block_attn_res;
 pub mod cpu_linear;
 pub mod cpu_moe;
 pub mod dispatcher;
+pub mod eda_router;
 pub mod embedding;
 pub mod expert_loader;
 pub mod generation_head;
@@ -24,6 +25,8 @@ pub mod lm_head;
 pub mod model;
 pub mod model_mapper;
 pub mod moe_linear;
+pub mod moe_packed;
+pub mod moe_routing;
 pub mod qa_tokenizer;
 pub mod quant_gemv;
 pub mod quant_gpu;
@@ -56,7 +59,7 @@ pub mod vision;
 pub mod vqvae;
 
 pub use block_attn_res::BlockAttnResLayer;
-pub use config::BlockAttnResConfig;
+pub use config::{BlockAttnResConfig, Conv1dMixerConfig};
 pub use dispatcher::{
     AnyModel, AnyModelConfig, ArchitectureDetector, ArchitectureHint, DetectedArchitecture,
 };

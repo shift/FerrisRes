@@ -3,3 +3,7 @@
 # Force single-thread execution for the integration test harness.
 [env]
 RUST_TEST_THREADS = "1"
+# The CLI has grown to 21 top-level commands; building the clap command tree
+# for `Cli::try_parse_from` in a binary test overflows the default 2 MiB test
+# thread stack. 8 MiB gives the derive-generated parser room to recurse.
+RUST_MIN_STACK = "8388608"

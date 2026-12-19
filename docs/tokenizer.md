@@ -1,8 +1,13 @@
 # Tokenizer
 
-Status: **specification, 2026-11-26.** No 32k tokenizer exists; `train` uses the
-259-token byte tokenizer. This fixes the design, the corpus, the gates, and the
-distillation problem it creates.
+Status: **training, inspection, fertility and fail-closed validation exist.**
+`tokenizer train` builds the byte-level BPE with the fixed special block;
+`tokenizer inspect`, `tokenizer fertility` and `tokenizer validate` exist in the
+CLI. A 32,768-token artefact trained on a small licence-clean sample is
+committed at `artifacts/frs-tokenizer-32k/0.1.0/` (experimental sample, not the
+full weighted production mix). `train` still defaults to the 259-token byte
+tokenizer unless `--tokenizer` is passed. This fixes the design, the corpus,
+the gates, and the distillation problem it creates.
 
 ## Why a 32k tokenizer, and why not 151k
 
@@ -124,6 +129,72 @@ three honest options:
 Recommendation: **1 first, 2 for the shipping Small, 3 as the fallback.** Do not
 quietly pretend the vocabularies match; a logit tensor copied across vocabularies
 is the same class of bug as the 4.89 gradient.
+
+
+## CLI
+
+```
+ferrisres tokenizer train --corpus <dir-or-file> --vocab 32768 --out <dir> [--licence-map licences.json]
+ferrisres tokenizer inspect --tokenizer <tokenizer.json>
+ferrisres tokenizer fertility --tokenizer <tokenizer.json> --text <file>
+ferrisres tokenizer validate --tokenizer <tokenizer.json> --checkpoint <prefix|.safetensors|.json>
+ferrisres tokenizer validate --tokenizer <tokenizer.json> --config <config.json>
+```
+
+`tokenizer validate` is fail-closed and checks the tokenizer against the model
+config (or the sibling JSON of a native checkpoint):
+
+- tokenizer `vocab_size` equals config `vocab_size`, and the native
+  checkpoint's `embed_tokens` row count when weights are present;
+- `tokenizer_sha256`, when recorded in the config, equals the SHA-256 of the
+  tokenizer bytes;
+- every token in [`SPECIAL_TOKENS`] exists at its canonical id, optional config
+  `special_tokens` entries agree, and special ids are unique;
+- deterministic sample text (every ASCII code point, Latin-1/UTF-8 text,
+  indentation, tabs and trailing spaces, plus optional `--sample <file>`)
+  round-trips through encode/decode;
+- no encoded id is outside the vocabulary or equal to a `<unk>` id.
+
+Mismatches exit non-zero with a named error and no fallback:
+`tokenizer_vocab_mismatch`, `tokenizer_checkpoint_vocab_mismatch`,
+`tokenizer_sha256_mismatch`, `tokenizer_special_missing`,
+`tokenizer_special_id_mismatch`, `tokenizer_special_id_duplicate`,
+`tokenizer_unknown_token`, `tokenizer_roundtrip_mismatch`,
+`tokenizer_config_missing_vocab_size`, `tokenizer_sample_invalid_utf8`.
+
+### Pairing a tokenizer with a checkpoint
+
+`tokenizer train` writes `tokenizer.json`, `special_tokens.json`,
+`sample-manifest.jsonl` and `SHA256SUMS`; `sample-manifest.jsonl` records each
+training file's relative path, SHA-256, byte size and licence. The sampler is
+deterministic (paths sorted before hashing/training), so two runs on the same
+input and `--vocab` produce the same `tokenizer.json` hash.
+
+To pair the artefact with a native checkpoint config, record these fields in
+its JSON (already present in `BlockMoeResConfig` with serde defaults so old
+checkpoints still load). For GGUF, `ferrisres export --format gguf --tokenizer
+<tokenizer.json|artefact-dir>` validates the vocabulary and records
+`tokenizer.ferrisres.{name,version,sha256,vocab_size}` plus
+`tokenizer.ggml.model = "gpt2"`:
+
+```json
+{
+  "vocab_size": 32768,
+  "tokenizer": "frs-tokenizer-32k",
+  "tokenizer_version": "0.1.0",
+  "tokenizer_sha256": "98aa17a1e7d02e033647dd171d26a73872a2ae49b341bb39d1ce5387963feaf8",
+  "special_tokens": { "<pad>": 0, "<bos>": 1, "<eos>": 2 }
+}
+```
+
+For the committed experimental 32k artefact the `tokenizer_sha256` is
+`98aa17a1e7d02e033647dd171d26a73872a2ae49b341bb39d1ce5387963feaf8`. Run
+`ferrisres tokenizer validate` after changing either side; `ferrisres evaluate`
+runs the same validation before scoring any held-out token (see
+`eval-foundation.md`). The committed artefact was trained on a small 5,684-file
+(~24 MB) licence-clean sample, not the production weighted mix below; it is a
+deterministic build proof, and changing the sample or vocabulary is a new
+tokenizer version.
 
 ## Artefacts
 
