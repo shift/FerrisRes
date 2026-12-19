@@ -2,7 +2,7 @@
 
 FerrisRes is a pure-Rust inference and training engine for small language models, built on
 [wgpu](https://github.com/gfx-rs/wgpu) (Vulkan, Metal, DX12, WebGPU). It runs GGUF
-checkpoints from other ecosystems, trains a native 111M research model, and exposes an
+checkpoints from other ecosystems, trains its own research models natively, and exposes an
 agentic tool loop, an OpenAI-style server and a phase-1 inference cluster. There is no
 Python or PyTorch in the runtime path.
 
@@ -19,7 +19,6 @@ Python or PyTorch in the runtime path.
 
 | path | state |
 |---|---|
-| **Native 111M (`frs-s`)** | verified **gate run**: 977 steps, loss 7.87→3.50, 460 tok/s on a T4, MTP + RiRoPE, FRTRAIN1 v6 resume. **No validated shipping checkpoint yet.** See [`docs/research/111m-real-run.md`](docs/research/111m-real-run.md). |
 | **MiniCPM5-1B** | verified GGUF decode (Q4_K_M). Greedy `The capital of France is` → ` Paris, a city …`; short-context decode **9.89 tok/s**, prefill **12.94 tok/s**, warm-cache prefill **0.122 s**, peak RSS ~648 MiB on `gw`. |
 | **MiniCPM5-2B** | verified GGUF decode (Q4_K_M); peak RSS **1,478,464 KB**. |
 | **Qwen2.5-Coder-7B-Instruct** | verified Q6_K GGUF with **Q/K/V projection biases**. Greedy first token **12095** (` Paris`), then ` Paris. The capital of Spain is Madrid. …`. |
@@ -58,8 +57,10 @@ target/release/ferrisres infer \
   --prompt "The capital of France is" --max-tokens 8 --threads 5 --temperature 0
 ```
 
-The native 111M model is exercised through the training/export gate rather than a shipped
-checkpoint; see [`docs/model-card-frs-s.md`](docs/model-card-frs-s.md) and
+The native model (`frs-s`, 111M) is not in the table above because it has no validated
+shipping checkpoint yet. What exists is a verified **gate run**: 977 steps, loss
+7.87→3.50, 460 tok/s on a T4, MTP + RiRoPE, FRTRAIN1 v6 resume. See
+[`docs/model-card-frs-s.md`](docs/model-card-frs-s.md) and
 [`docs/research/111m-real-run.md`](docs/research/111m-real-run.md).
 
 ## Alpha line (2026-12-19)
