@@ -78,6 +78,10 @@ pub struct ForwardOutput {
     pub activations: Vec<LayerActivations>,
     /// Post-final-norm hidden states (input to lm_head): [seq, hidden_dim]
     pub final_hidden: Vec<f32>,
+    /// Adaptive-depth halting statistics when the visit loop ran with
+    /// halting enabled; `None` for the fixed-depth paths, so existing
+    /// callers are unchanged.
+    pub halting: Option<crate::model::halting::HaltingOutput>,
 }
 
 /// CPU-only BlockAttnResLayer with full Gemma 4 architectural support.
@@ -874,6 +878,13 @@ pub struct CpuBlockAttnResModel {
     /// weights. `None` means the checkpoint has no MTP module, and `--mtp`
     /// refuses instead of drafting from an untrained head.
     pub mtp: Option<MtpHead>,
+
+    /// Adaptive-depth halting configuration for the visit loop. `None` keeps
+    /// the fixed-depth behaviour bit-for-bit.
+    pub halting: Option<crate::model::halting::HaltingConfig>,
+    /// Learned halting head used together with [`Self::halting`]. Halting runs
+    /// only when both are set.
+    pub halting_head: Option<crate::model::halting::HaltingHead>,
 }
 
 /// Inference-side copy of the trained native MTP module.
@@ -1047,7 +1058,29 @@ impl CpuBlockAttnResModel {
     }
 
     /// Full forward pass: token IDs → logits.
+    ///
+    /// When adaptive halting is configured (both [`Self::halting`] and
+    /// [`Self::halting_head`] set) the logits come from the blended visit
+    /// outputs; [`Self::forward_with_halting`] additionally returns the
+    /// per-token halting weights.
     pub fn forward(&self, token_ids: &[u32]) -> Vec<f32> {
+        self.forward_with_halting(token_ids).0
+    }
+
+    /// Full forward pass that also reports adaptive-depth halting statistics.
+    ///
+    /// With halting enabled every position computes its own halting
+    /// probability after each visit. A token's weight for visit `v` is
+    /// `p_v * prod_{j<v} (1 - p_j)`; once `min_visits` have run and the
+    /// cumulative mass reaches `threshold`, the token halts and its current
+    /// visit takes the remainder. The hidden state is the weighted blend of
+    /// the visit outputs and the loop stops as soon as every position has
+    /// halted. With halting disabled this is exactly [`Self::forward`] and the
+    /// second element is `None`.
+    pub fn forward_with_halting(
+        &self,
+        token_ids: &[u32],
+    ) -> (Vec<f32>, Option<crate::model::halting::HaltingOutput>) {
         self.assert_full_attention("CpuBlockAttnResModel::forward");
         let seq = token_ids.len();
         let hd = self.hidden_dim;
@@ -1093,7 +1126,52 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
 
-        for _visit in 0..self.visits.max(1) {
+        // Adaptive-depth state. With halting disabled none of this runs and
+        // the loop below is the fixed-depth loop unchanged.
+        let halting = match (&self.halting, &self.halting_head) {
+            (Some(config), Some(head)) => Some((config, head)),
+            _ => None,
+        };
+        let max_visits = match halting {
+            Some((config, _)) => config.effective_max_visits(self.visits),
+            None => self.visits.max(1),
+        };
+        let (halt_threshold, min_visits) = match halting {
+            Some((config, _)) => config.normalized(max_visits),
+            None => (1.0, 1),
+        };
+        // Per-position ACT state: accumulated blend, unassigned mass and the
+        // per-visit weights reported back to the caller.
+        let mut blend = if halting.is_some() {
+            vec![0.0f32; seq * hd]
+        } else {
+            Vec::new()
+        };
+        let mut remaining = if halting.is_some() {
+            vec![1.0f32; seq]
+        } else {
+            Vec::new()
+        };
+        let mut halted = if halting.is_some() {
+            vec![false; seq]
+        } else {
+            Vec::new()
+        };
+        let mut weight_rows = if halting.is_some() {
+            vec![vec![0.0f32; max_visits]; seq]
+        } else {
+            Vec::new()
+        };
+        let mut expected = if halting.is_some() {
+            vec![0.0f32; seq]
+        } else {
+            Vec::new()
+        };
+
+        for visit in 0..max_visits {
+            if halting.is_some() && halted.iter().all(|&done| done) {
+                break;
+            }
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 // Get PLE slice for this layer
                 let ple_slice = ple_precomputed.as_ref().map(|pre| {
@@ -1146,6 +1224,35 @@ impl CpuBlockAttnResModel {
                     }
                 }
             }
+
+            // Adaptive-depth halting: every position weighs this visit's
+            // output by its own halting weight and halts once its cumulative
+            // mass crosses the threshold (or the visit budget runs out).
+            if let Some((_, head)) = halting {
+                let last_visit = visit + 1 == max_visits;
+                for t in 0..seq {
+                    if halted[t] {
+                        continue;
+                    }
+                    let p = head.probability(&hidden[t * hd..(t + 1) * hd]);
+                    // Halting mass this visit would complete.
+                    let cumulative = 1.0 - remaining[t] * (1.0 - p);
+                    let halt_now =
+                        last_visit || (visit + 1 >= min_visits && cumulative >= halt_threshold);
+                    let (w, left) = crate::model::halting::halt_step(p, remaining[t], halt_now);
+                    for d in 0..hd {
+                        blend[t * hd + d] += w * hidden[t * hd + d];
+                    }
+                    weight_rows[t][visit] = w;
+                    expected[t] += (visit + 1) as f32 * w;
+                    remaining[t] = left;
+                    halted[t] = halt_now;
+                }
+            }
+        }
+
+        if halting.is_some() {
+            hidden = blend;
         }
 
         // 4. Final norm + LM head
@@ -1159,7 +1266,11 @@ impl CpuBlockAttnResModel {
             }
         }
 
-        logits
+        let halting_output = halting.map(|_| crate::model::halting::HaltingOutput {
+            weights: weight_rows,
+            expected_visits: expected,
+        });
+        (logits, halting_output)
     }
 
     /// Prefill forward: processes all prompt tokens, populates KV cache.
@@ -4723,6 +4834,8 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
     let layers_per_block = (config.num_layers + num_blocks - 1) / num_blocks;
 
     CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         layers,
         embed_tokens: teacher.embed_tokens.clone(),
         lm_head,
@@ -5221,6 +5334,8 @@ mod tests {
             .collect();
 
         CpuBlockAttnResModel {
+            halting: None,
+            halting_head: None,
             layers,
             embed_tokens: det_weights(TINY_VOCAB * hd, 0xDEAD_BEEF, 0.2),
             lm_head: det_weights(hd * TINY_VOCAB, 0xFEED_FACE, 0.2),
@@ -5435,5 +5550,170 @@ mod tests {
         let mut no_window_cache = tiny_cache(&no_window);
         let _ = no_window.forward_prefill(&TINY_TOKENS, &mut no_window_cache);
         assert_eq!(no_window_cache.layers.len(), TINY_LAYERS);
+    }
+
+    // ---- Adaptive-depth halting ----
+
+    use crate::model::halting::{
+        cumulative_halt, ponder_loss, HaltingConfig, HaltingHead, HaltingOutput,
+    };
+
+    fn halting_config() -> HaltingConfig {
+        HaltingConfig {
+            max_visits: 0,
+            threshold: 0.9,
+            ponder_weight: 0.01,
+            min_visits: 1,
+        }
+    }
+
+    fn constant_head(bias: f32) -> HaltingHead {
+        HaltingHead {
+            weight: vec![0.0; TINY_HIDDEN],
+            bias,
+        }
+    }
+
+    fn worst_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// A head that always says "keep going" (p ~ 0) must reproduce the fixed
+    /// full-depth forward, and every token must use every visit.
+    #[test]
+    fn halting_zero_probability_matches_full_depth() {
+        let mut model = tiny_model(KvSharing::PerVisit, 0, 3);
+        let full = model.forward(&TINY_TOKENS);
+
+        model.halting = Some(halting_config());
+        model.halting_head = Some(constant_head(-30.0));
+        let (logits, stats) = model.forward_with_halting(&TINY_TOKENS);
+        let stats = stats.expect("halting is enabled, so stats must be returned");
+
+        assert_eq!(logits.len(), full.len());
+        assert!(
+            worst_diff(&logits, &full) < 1e-4,
+            "p~0 blend differs from the full-depth forward by {}",
+            worst_diff(&logits, &full)
+        );
+        assert_eq!(stats.weights.len(), TINY_TOKENS.len());
+        for &visits in &stats.expected_visits {
+            assert!(
+                (visits - 3.0).abs() < 1e-3,
+                "p~0 should use all three visits, got {visits}"
+            );
+        }
+    }
+
+    /// A head that always says "stop" (p ~ 1) must halt after one visit.
+    #[test]
+    fn halting_unit_probability_uses_one_visit() {
+        let mut model = tiny_model(KvSharing::PerVisit, 0, 3);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(constant_head(30.0));
+        let (logits, stats) = model.forward_with_halting(&TINY_TOKENS);
+        let stats = stats.expect("halting is enabled, so stats must be returned");
+
+        for &visits in &stats.expected_visits {
+            assert!(
+                (visits - 1.0).abs() < 1e-6,
+                "p~1 should use exactly one visit, got {visits}"
+            );
+        }
+        for row in &stats.weights {
+            assert_eq!(row[0], 1.0);
+            assert!(row[1..].iter().all(|&w| w == 0.0));
+        }
+
+        // The result is the one-visit model's forward.
+        let one = tiny_model(KvSharing::PerVisit, 0, 1);
+        let expected = one.forward(&TINY_TOKENS);
+        assert!(
+            worst_diff(&logits, &expected) < 1e-5,
+            "one-visit blend differs from visits=1 by {}",
+            worst_diff(&logits, &expected)
+        );
+    }
+
+    /// Whatever the head does, each token's blend weights form a distribution
+    /// and the expected depth stays within the visit bounds.
+    #[test]
+    fn halting_weights_sum_to_one_per_token() {
+        let mut model = tiny_model(KvSharing::PerVisit, 0, 4);
+        model.halting = Some(HaltingConfig {
+            threshold: 0.7,
+            ..halting_config()
+        });
+        model.halting_head = Some(HaltingHead::new_random(TINY_HIDDEN, 0x5EED));
+
+        let (logits, stats) = model.forward_with_halting(&TINY_TOKENS);
+        let stats = stats.expect("halting is enabled, so stats must be returned");
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert_eq!(stats.weights.len(), TINY_TOKENS.len());
+        for row in &stats.weights {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "blend weights sum to {sum}");
+            assert!(row.iter().all(|&w| w >= 0.0));
+        }
+        for &visits in &stats.expected_visits {
+            assert!(
+                visits >= 1.0 - 1e-5 && visits <= 4.0 + 1e-5,
+                "expected visits {visits} outside [1, 4]"
+            );
+        }
+    }
+
+    /// The ponder loss falls as the head is pushed toward fewer visits, both
+    /// when its bias is raised and after one gradient step.
+    #[test]
+    fn ponder_loss_decreases_toward_lower_visit_count() {
+        let model = tiny_model(KvSharing::PerVisit, 0, 3);
+        let hidden = model
+            .forward_with_hidden_states(&TINY_TOKENS)
+            .pop()
+            .expect("hidden states are produced");
+        let loss = |head: &HaltingHead| {
+            let p = head.probability(&hidden);
+            ponder_loss(&cumulative_halt(&[p, p, p]), Some(1.0)).0
+        };
+
+        let shallow = constant_head(2.0);
+        let deep = constant_head(-2.0);
+        assert!(
+            loss(&shallow) < loss(&deep),
+            "a head biased to halt earlier must have the lower ponder loss"
+        );
+
+        // A few small gradient steps on the head lower the loss further.
+        let mut head = constant_head(-2.0);
+        let before = loss(&head);
+        for _ in 0..10 {
+            let p = head.probability(&hidden);
+            let (_, d_probs) = ponder_loss(&cumulative_halt(&[p, p, p]), Some(1.0));
+            let (d_weight, d_bias) = head.backward(&hidden, d_probs[0]);
+            for (w, g) in head.weight.iter_mut().zip(&d_weight) {
+                *w -= 0.05 * g;
+            }
+            head.bias -= 0.05 * d_bias;
+        }
+        assert!(
+            loss(&head) < before,
+            "ponder loss did not fall after the update: {before} -> {}",
+            loss(&head)
+        );
+    }
+
+    /// Halting disabled keeps the old output shape: no stats, and forward is
+    /// the fixed-depth result.
+    #[test]
+    fn halting_disabled_reports_no_stats() {
+        let model = tiny_model(KvSharing::PerVisit, 0, 2);
+        let (logits, stats) = model.forward_with_halting(&TINY_TOKENS);
+        assert!(stats.is_none());
+        assert_eq!(logits, model.forward(&TINY_TOKENS));
+        let _: Option<HaltingOutput> = None;
     }
 }
