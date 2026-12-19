@@ -32,6 +32,38 @@ genuinely good at it.
 This is the difference between *retrieval* (read it again next time) and
 *learning* (the weights changed). RAG is the first; this is the second.
 
+## The daily cycle (the target)
+
+A device running agentic-loop + FerrisRes should, over the course of a day,
+learn a large percentage of the tasks it was asked and did not know, so that
+the next day it does know them. That is the acceptance direction for the loop:
+
+1. **Capture** - every task, its attempts, the corrections and the verified
+   outcome.
+2. **Select** - what was actually not known: failures, low confidence, new
+   tools or domains.
+3. **Consolidate** - adapters or distillation folded in, with replay of old
+   competence so the day's learning does not overwrite last week's.
+4. **Verify** - the next day, on *held-out instances of the same task
+   families*, plus a retention set of old skills.
+5. **Report** - what improved, what regressed, and what was not learned.
+
+What keeps the claim honest:
+
+- the next-day test uses new instances of the same family, not the exact
+  prompts that were trained on;
+- the denominator is named: "a large percentage" of which tasks - all asked
+  tasks, or the ones it got wrong?
+- a wrong but plausible answer is never learned: verification comes before
+  consolidation;
+- retention is measured, not assumed. A model that learns the day's tasks by
+  forgetting the week's has not learned.
+
+What is still uncertain: adapter capacity to *store* facts rather than steer
+the model that already has them, forgetting under a day's data, and the cost of
+overnight training on the target hardware. Strix Halo's bandwidth and unified
+memory make it plausible; a 16 GB T4 is the tighter case.
+
 ## Why not a trillion parameters
 
 - **Cost**: training and serving scale with size; a household-scale deployment
