@@ -6,10 +6,117 @@
 //! - `sanitize_output()`: L3 PII redaction
 //! - Self-learning feedback loop via ViolationRecord storage
 
+use std::path::Path;
+
+use thiserror::Error;
+
 use crate::security::armor_l0::L0Scanner;
-use crate::security::armor_l1::L1Scanner;
+use crate::security::armor_l1::{L1LoadError, L1Scanner};
 use crate::security::armor_l2::L2Prober;
 use crate::security::armor_l3::L3Sanitizer;
+
+// ---------------------------------------------------------------------------
+// Construction errors
+// ---------------------------------------------------------------------------
+
+/// Failure to build an [`ArmorLayer`] with a usable configuration.
+#[derive(Debug, Error)]
+pub enum ArmorError {
+    /// `l1_enabled` was requested without a weights path. There is no random
+    /// fallback: an untrained L1 scanner is noise, not protection.
+    #[error("L1 is enabled but no weights path is configured")]
+    MissingWeights,
+    /// The weights file failed to load.
+    #[error("failed to load L1 weights: {0}")]
+    L1Load(#[from] L1LoadError),
+}
+
+// ---------------------------------------------------------------------------
+// File configuration and L1 resolution
+// ---------------------------------------------------------------------------
+
+/// The subset of `armor.toml` the runtime needs.
+///
+/// `[armor] l1_weights` is the default weights path; `[armor] l1_enabled` and
+/// `[l1] enabled` say whether the operator asked for L1. The parser is
+/// deliberately tiny: no TOML dependency, scalar keys only, unknown keys
+/// ignored.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArmorFileConfig {
+    /// `[armor] l1_weights`; `None` when absent or empty.
+    pub l1_weights: Option<String>,
+    /// `[armor] l1_enabled` or `[l1] enabled`.
+    pub l1_enabled: Option<bool>,
+    /// `[armor] l1_threshold` or `[l1] threshold`.
+    pub l1_threshold: Option<f32>,
+}
+
+impl ArmorFileConfig {
+    /// Parse the `[armor]` and `[l1]` sections of `armor.toml`.
+    pub fn parse(text: &str) -> Self {
+        let mut cfg = Self::default();
+        let mut section = String::new();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_string();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            match (section.as_str(), key) {
+                ("armor", "l1_weights") => {
+                    if !value.is_empty() {
+                        cfg.l1_weights = Some(value.to_string());
+                    }
+                }
+                ("armor", "l1_enabled") => cfg.l1_enabled = value.parse().ok(),
+                ("armor", "l1_threshold") => cfg.l1_threshold = value.parse().ok(),
+                ("l1", "enabled") if cfg.l1_enabled.is_none() => {
+                    cfg.l1_enabled = value.parse().ok();
+                }
+                ("l1", "threshold") if cfg.l1_threshold.is_none() => {
+                    cfg.l1_threshold = value.parse().ok();
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// Load `path`, returning defaults when it does not exist.
+    pub fn load_if_exists(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Resolve L1 for a production start.
+///
+/// - `enabled == false` returns `None` and never touches the file system.
+/// - `enabled == true` with no path is [`ArmorError::MissingWeights`].
+/// - `enabled == true` with a path loads and validates the `FRAL` file.
+pub fn resolve_l1_scanner(
+    enabled: bool,
+    weights: Option<&Path>,
+) -> Result<Option<L1Scanner>, ArmorError> {
+    if !enabled {
+        return Ok(None);
+    }
+    match weights {
+        Some(path) => Ok(Some(L1Scanner::load(path)?)),
+        None => Err(ArmorError::MissingWeights),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Security verdict
@@ -124,26 +231,50 @@ pub struct ArmorLayer {
 }
 
 impl ArmorLayer {
-    /// Create with default config and scanners.
+    /// Create the default layer set with L1 **disabled**.
+    ///
+    /// L1 needs trained weights, so this constructor cannot enable it. The
+    /// `--armor` CLI path uses this constructor today; it gets L0/L2/L3 and a
+    /// placeholder L1 that is never consulted. Production code that wants L1
+    /// must use [`ArmorLayer::try_with_config`] with a weights path.
     pub fn new() -> Self {
-        Self {
-            l0: L0Scanner::new(),
-            l1: L1Scanner::new(),
-            l2: L2Prober::new(),
-            l3: L3Sanitizer::default(),
-            config: ArmorConfig::default(),
-            violation_history: Vec::new(),
-            total_violations: 0,
-            total_checks: 0,
-            total_allowed: 0,
-        }
+        let mut config = ArmorConfig::default();
+        config.l1_enabled = false;
+        Self::build(config, L1Scanner::placeholder())
     }
 
-    /// Create with custom config.
+    /// Create with custom config and no trained L1 weights.
+    ///
+    /// **Test-only.** If `l1_enabled` is set, the scanner is hash-initialised
+    /// and its score is meaningless. Production code must use
+    /// [`ArmorLayer::try_with_config`].
+    #[cfg(test)]
     pub fn with_config(config: ArmorConfig) -> Self {
+        Self::build(config, L1Scanner::placeholder())
+    }
+
+    /// Create with custom config and optional L1 weights.
+    ///
+    /// Refuses `l1_enabled` with no weights path
+    /// ([`ArmorError::MissingWeights`]) and refuses an invalid weights file
+    /// ([`ArmorError::L1Load`]). The configured `l1_threshold` is applied to
+    /// the loaded scanner.
+    pub fn try_with_config(
+        config: ArmorConfig,
+        weights_path: Option<&Path>,
+    ) -> Result<Self, ArmorError> {
+        let mut l1 = match resolve_l1_scanner(config.l1_enabled, weights_path)? {
+            Some(scanner) => scanner,
+            None => L1Scanner::placeholder(),
+        };
+        l1.set_threshold(config.l1_threshold);
+        Ok(Self::build(config, l1))
+    }
+
+    fn build(config: ArmorConfig, l1: L1Scanner) -> Self {
         Self {
             l0: L0Scanner::new(),
-            l1: L1Scanner::new(),
+            l1,
             l2: L2Prober::new(),
             l3: L3Sanitizer::default(),
             config,
@@ -495,5 +626,162 @@ mod tests {
     fn test_violation_source_variants() {
         assert_ne!(ViolationSource::L0Regex, ViolationSource::L0Bloom);
         assert_ne!(ViolationSource::L1Neural, ViolationSource::L2Probe);
+    }
+
+    #[test]
+    fn test_armor_new_disables_l1() {
+        let armor = ArmorLayer::new();
+        assert!(!armor.config.l1_enabled, "L1 must not run without weights");
+        assert!((armor.l1.forward("anything") - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_armor_try_with_config_refuses_l1_without_weights() {
+        let config = ArmorConfig {
+            l1_enabled: true,
+            ..Default::default()
+        };
+        match ArmorLayer::try_with_config(config, None) {
+            Err(ArmorError::MissingWeights) => {}
+            Ok(_) => panic!("expected MissingWeights, got a layer"),
+            Err(e) => panic!("expected MissingWeights, got {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_armor_try_with_config_allows_l1_disabled_without_weights() {
+        let config = ArmorConfig {
+            l1_enabled: false,
+            ..Default::default()
+        };
+        let armor = ArmorLayer::try_with_config(config, None).expect("L1 disabled needs no weights");
+        assert!(!armor.config.l1_enabled);
+    }
+
+    #[test]
+    fn test_armor_try_with_config_loads_weights_and_applies_threshold() {
+        let dir = std::env::temp_dir().join("ferrisres-armor-layer-tests");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("l1-{}.bin", std::process::id()));
+        L1Scanner::new_random().save(&path).expect("save weights");
+
+        let config = ArmorConfig {
+            l1_enabled: true,
+            l1_threshold: 0.42,
+            ..Default::default()
+        };
+        let armor = ArmorLayer::try_with_config(config, Some(&path)).expect("load weights");
+        assert!(armor.config.l1_enabled);
+        assert!((armor.l1.config().threshold - 0.42).abs() < 1e-6);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_armor_try_with_config_rejects_bad_weights() {
+        let dir = std::env::temp_dir().join("ferrisres-armor-layer-tests");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("bad-{}.bin", std::process::id()));
+        std::fs::write(&path, b"not a weight file").expect("write");
+        let config = ArmorConfig {
+            l1_enabled: true,
+            ..Default::default()
+        };
+        match ArmorLayer::try_with_config(config, Some(&path)) {
+            Err(ArmorError::L1Load(_)) => {}
+            other => panic!("expected L1Load, got {:?}", other.err()),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_armor_file_config_parse() {
+        let cfg = ArmorFileConfig::parse(
+            "[l1]\nenabled = false\nthreshold = 0.62\n\n[armor]\nl1_weights = \"/tmp/l1.bin\"\nl1_enabled = true\n",
+        );
+        assert_eq!(cfg.l1_weights.as_deref(), Some("/tmp/l1.bin"));
+        assert_eq!(cfg.l1_enabled, Some(true));
+        assert!((cfg.l1_threshold.unwrap() - 0.62).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_armor_file_config_empty_weights_is_none() {
+        let cfg = ArmorFileConfig::parse("[armor]\nl1_weights = \"\"\n");
+        assert_eq!(cfg.l1_weights, None);
+        // Missing file returns defaults, not an error.
+        let defaults = ArmorFileConfig::load_if_exists(std::path::Path::new(
+            "/nonexistent/ferrisres-armor.toml",
+        ))
+        .expect("missing file is not an error");
+        assert_eq!(defaults, ArmorFileConfig::default());
+    }
+
+    #[test]
+    fn test_resolve_l1_disabled_does_not_load() {
+        // The path cannot exist; Ok(None) proves the file is never opened.
+        assert!(matches!(
+            resolve_l1_scanner(false, Some(std::path::Path::new("/nonexistent/l1.bin"))),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn test_resolve_l1_enabled_without_path_errors() {
+        match resolve_l1_scanner(true, None) {
+            Err(ArmorError::MissingWeights) => {}
+            other => panic!("expected MissingWeights, got {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn test_resolve_l1_enabled_with_path_loads() {
+        let dir = std::env::temp_dir().join("ferrisres-armor-layer-tests");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("resolve-{}.bin", std::process::id()));
+        L1Scanner::new_random().save(&path).expect("save weights");
+        let scanner = resolve_l1_scanner(true, Some(&path))
+            .expect("load")
+            .expect("some scanner");
+        assert_eq!(scanner.config().hidden_dim, 192);
+        assert_eq!(scanner.config().num_layers, 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_armor_l1_threshold_changes_verdict() {
+        let dir = std::env::temp_dir().join("ferrisres-armor-layer-tests");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("threshold-{}.bin", std::process::id()));
+        L1Scanner::new_random().save(&path).expect("save weights");
+
+        // A threshold of 0.0 marks every non-empty score as unsafe.
+        let block_config = ArmorConfig {
+            l0_enabled: false,
+            l1_enabled: true,
+            l2_enabled: false,
+            l3_enabled: false,
+            l1_threshold: 0.0,
+            ..Default::default()
+        };
+        let mut armor = ArmorLayer::try_with_config(block_config, Some(&path)).expect("load");
+        assert!(matches!(
+            armor.verify_input("ordinary sentence"),
+            SecurityVerdict::Block(_)
+        ));
+
+        // A threshold of 1.0 can never be reached by a sigmoid below 1.
+        let allow_config = ArmorConfig {
+            l0_enabled: false,
+            l1_enabled: true,
+            l2_enabled: false,
+            l3_enabled: false,
+            l1_threshold: 1.0,
+            ..Default::default()
+        };
+        let mut armor = ArmorLayer::try_with_config(allow_config, Some(&path)).expect("load");
+        assert_eq!(
+            armor.verify_input("ordinary sentence"),
+            SecurityVerdict::Allow
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

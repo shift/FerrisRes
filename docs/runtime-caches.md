@@ -1,5 +1,9 @@
 # Runtime caches
 
+> Merged into `context-management.md` (2026-12-02), §6, with the same inventory
+> and gates. This file is kept only until its inbound links are repointed; do not
+> extend it.
+
 Status: **inventory, 2026-11-26.** The soul/tool prefix cache is the first
 entry. Every cache here needs a hit/miss test and an invalidation test; a cache
 that changes an answer is worse than the work it saves.

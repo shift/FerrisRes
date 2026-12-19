@@ -4,6 +4,10 @@ Status: **designed, not implemented.** This records what the published work says
 matters for a model shaped like ours, and the smallest experiment that would tell us whether
 it helps at 111M. It is not a plan to add it before the baseline exists.
 
+> Kept as its own design: Engram is a *parameter* axis, not a context-window
+> mechanism. `context-management.md` §7 lists it as deferred with its trigger;
+> the paper detail stays here.
+
 ## The work
 
 - *Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models*
