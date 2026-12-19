@@ -302,3 +302,37 @@ Use cases this unlocks:
    instruction cycle over the same compiled weights; loop count = program
    length and KV sharing keeps the state cost flat. A looped computer few
    other engines can express.
+
+### Further use cases for the in-weights CPU
+
+- **Bit-exact replay**: every inference step is reproducible from the trace
+  (unlike latent reasoning) - regression tests, incident debugging, audits.
+- **Stateful rollback**: snapshot/restore the machine state to try a branch and
+  undo it exactly (the KV cache cannot do this for speculative decoding).
+- **Armor policy enforcement**: a compiled automaton that classifies,
+  quarantines or refuses transitions at inference time - the security policy
+  lives in the weights, not the prompt. This is the strongest fit with our
+  safety work.
+- **Certified output**: emit an answer only if an in-weight checker
+  (arithmetic identity, schema, type check) still passes.
+- **Draft verification** for speculative decoding: validate n-gram drafts
+  exactly before acceptance.
+- **Exact scratchpad**: intermediate values in memory instead of hidden state -
+  chain-of-thought without the tokens.
+- **Tool-free utilities**: hashing, base64, date arithmetic, regex, UUIDs.
+- **Multi-session filesystem**: a small in-state filesystem surviving across
+  conversations (Qwenputer: 7.8 -> 83.3 multi-session recall).
+- **In-weight test execution as a training reward**: verifiable reward without
+  a teacher.
+
+### Existing features to wire up (`feat/wire-up`)
+
+| feature | state | wiring |
+|---|---|---|
+| `circular_kv` | fully implemented, zero users | replace the O(window) StreamingLLM compaction copy in the generators |
+| WASM sandbox | wired into the cognitive pipeline, `wasm_sandbox_enabled: false` default | CLI flag to enable it |
+| SRFT/TurboQuant KV | rotation + Lloyd-Max just added | expose via `--kv-cache`, measure PPL, then decide the default |
+| MoE expert upload | `upload.rs` TODO | GPU training from a MoE checkpoint |
+| Sparse ternary dispatch | kernel exists, `gpu_forward` doesn't use it | GPU speedup on the ternary path |
+| GPU RoPE in `model_mapper` | TODO | GPU inference for that path |
+| CPU cached decode for hybrid attention | refuses `Hybrid3To1` | CPU parity |
