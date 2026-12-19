@@ -1743,6 +1743,8 @@ impl ModelConfig {
             top_k: self.top_k,
             use_moe: self.num_experts > 1,
             value_residual: false,
+            // The Gemma config family has no latent attention dimensions.
+            latent_dim: None,
             ..BlockAttnResConfig::new(self.hidden_dim)
         }
     }

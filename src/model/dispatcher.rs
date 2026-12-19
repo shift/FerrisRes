@@ -305,7 +305,14 @@ impl AnyModel {
     ) -> Result<ModelKVCache> {
         let kv_head_dim = match self {
             Self::Standard(m) => m.config().latent_dim.unwrap_or(0),
-            Self::BlockAttnRes(m) => m.config().hidden_dim / m.config().attention_heads,
+            Self::BlockAttnRes(m) => {
+                let c = m.config();
+                let num_heads = c.attention_heads.max(1);
+                match c.latent_dim {
+                    Some(d) if d > 0 => d / num_heads,
+                    _ => c.hidden_dim / num_heads,
+                }
+            }
         } as u32;
         ModelKVCache::new(
             device,
@@ -336,7 +343,7 @@ impl AnyModel {
                     num_layers: c.num_layers,
                     intermediate_dim: c.intermediate_dim,
                     head_dim: c.hidden_dim / c.attention_heads,
-                    latent_dim: None,
+                    latent_dim: c.latent_dim,
                     vocab_size: 0, // BlockAttnResConfig doesn't track vocab_size
                 }
             }
