@@ -8,6 +8,26 @@ How to read this: every item carries one of three labels.
 
 A green compile is not a passing check, and a kernel that "completed" is not a trained model.
 
+## Core principles
+
+Design constraints, not milestones. They explain why the items below are
+ordered the way they are.
+
+1. **Inference is mostly memory movement.** Optimise residency and bytes
+   before FLOPs; a kernel that reads less usually wins.
+2. **Exactness is a feature.** Every faster path is proven against an exact
+   reference path before it can be trusted.
+3. **Measure, or it did not happen.** A number taken under load is fiction;
+   one clean run beats ten plausible ones.
+4. **Attention is retrieval; weights are memory.** Recalling from context is
+   not learning; only parameter updates are.
+5. **Time is part of meaning.** A model's cutoff is an axis, not a footnote:
+   BM is "possibly known", AM is "expected unknown".
+6. **Uncertainty is first-class.** Every output carries its status:
+   verified, implemented, designed, measured, estimated.
+7. **Recurrence is compute allocation.** Loop visits buy thinking at a cost
+   and converge to a fixed point; more passes stop helping.
+
 ## Where we are (2026-11-29)
 
 | fact | value | label |
