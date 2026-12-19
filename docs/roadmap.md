@@ -159,3 +159,30 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 | build the EN/DE corpus with the new filters | Designed (plan format documented) |
 | annealing upsample of clean prose in the last 10–20% of training | Designed |
 | 32k vs 64k–100k vocabulary decision for a from-scratch bilingual+code model | Designed |
+
+## Queued: training validation and precision
+
+| item | label |
+|---|---|
+| train with the new attention features (attention/value residual, GTA, hyper-connections) and compare PPL against the plain stack | Implemented, not run |
+| native FP8 / INT8 training and inference flags (`precision: fp8`, kernel routing with BF16 fallback) | Designed |
+| quantized compute end to end: GPU upload without f32 expansion, f32-fallback GGUF loader retired | Partially implemented |
+| n-gram speculative verify depth adapted by acceptance on MoE (expert-union cost, arXiv:2611.29092 §IV-D) | Designed |
+
+## Queued: safety and session isolation
+
+| item | label |
+|---|---|
+| Landlock + seccomp sandbox around the runtime (read-only worktree, /dev/null-style grants only) | Partially implemented (`security/` modules exist) |
+| red/green verification states for shell-command gates | Designed |
+| memory store that keeps several checkpoint versions under one task entity without replacing it | Designed |
+| data-cursor isolation so copies never clobber another session's uncommitted files | Designed |
+| tool-use support in the prompt/chat-template chain | Designed (chat templates exist) |
+
+## Queued: branch queue
+
+25 local branches still carry unique content (list: `git branch`; triage report
+from 2026-12-18). `chore/rustfmt-all` is deliberately last because a repo-wide
+reformat conflicts with everything. `feat/mlat-implementation` and
+`session/artifacts-20261218` are duplicates of already-merged work and should
+be deleted, not merged.
