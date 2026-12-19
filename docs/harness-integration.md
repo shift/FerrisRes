@@ -1,5 +1,10 @@
 # Harness integration
 
+> The rows that govern context — memory protocol, self-routing, harness activation,
+> evidence literacy — are consolidated in `context-management.md` §3. The rest of
+> this file (injection resistance, failure taxonomy, the full capability matrix)
+> stays here and is not duplicated there.
+
 Status: **design, 2026-11-26.** What "tightly integrated" means beyond tool
 calling: the model knows the harness's vocabulary and respects its boundaries.
 

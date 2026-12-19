@@ -1,5 +1,9 @@
 # Long-running work
 
+> Merged into `context-management.md` (2026-12-02), which owns the compaction,
+> handoff and divergence material. This file is kept only until its inbound
+> links are repointed; do not extend it.
+
 Status: **design, 2026-11-26.** The runtime side exists; the model behaviours are
 a training target and a gate.
 
