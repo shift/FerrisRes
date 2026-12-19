@@ -278,6 +278,12 @@ Use cases this unlocks:
    AST-edit path A).
 4. **Interpretable traces** - the stack, locals and instruction stream are the
    reasoning trace, unlike latent reasoning.
+   Getting it working means: per-instruction state snapshots (`pc`, stack,
+   locals) dumped as JSONL; step-by-step replay through `wasmi` with the first
+   divergence flagged; the traces doubling as supervision for the model's
+   *interface* to the CPU (when to invoke it, how to read results) without
+   training the CPU itself; and trace-based probes for auditing why an answer
+   came out.
 5. **Exact state machines** - parsers, tokenizers, CRC/LFSR, calendar and
    protocol logic as certified subroutines.
 6. **Memory in attention state** - WASM memory mapped onto linear-attention
