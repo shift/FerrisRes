@@ -134,6 +134,12 @@ pub struct BlockAttnResConfig {
     /// `None` keeps the model exactly as before. See `docs/cca-mixer.md`.
     #[serde(default)]
     pub qk_conv_mixer: Option<Conv1dMixerConfig>,
+    /// If `Some(d)`, attention uses Multi-Head Latent Attention (MLA): Q/K/V
+    /// are projected into a `d`-dimensional latent space, the KV cache stores
+    /// latent vectors, and inter-block summaries are attended in latent space.
+    /// `None` keeps the standard block attention exactly as before.
+    #[serde(default)]
+    pub latent_dim: Option<usize>,
 }
 
 fn default_router_states_scale() -> f32 {
@@ -198,6 +204,7 @@ impl BlockAttnResConfig {
             eda_router_state_dim: 0,
             router_states_scale: 1.0,
             qk_conv_mixer: None,
+            latent_dim: None,
         }
     }
 
@@ -223,5 +230,37 @@ impl BlockAttnResConfig {
         // not at config time. This flag enables the feature.
         // Actual boundary detection happens in CpuBlockAttnResModel::forward().
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latent_dim_defaults_to_none() {
+        assert_eq!(BlockAttnResConfig::new(64).latent_dim, None);
+    }
+
+    #[test]
+    fn latent_dim_round_trips() {
+        let mut config = BlockAttnResConfig::new(64);
+        config.latent_dim = Some(64);
+        assert_eq!(config.latent_dim, Some(64));
+    }
+
+    #[test]
+    fn latent_dim_serde_round_trip_and_legacy_default() {
+        let mut config = BlockAttnResConfig::new(64);
+        config.latent_dim = Some(32);
+        let json = serde_json::to_string(&config).unwrap();
+        let back: BlockAttnResConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.latent_dim, Some(32));
+
+        // Old configs without the field deserialize to None.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("latent_dim");
+        let legacy: BlockAttnResConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.latent_dim, None);
     }
 }

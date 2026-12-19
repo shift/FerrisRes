@@ -1106,6 +1106,8 @@ mod tests {
         };
 
         CpuBlockAttnResModel {
+            halting: None,
+            halting_head: None,
             layers: (0..layers).map(mk_layer).collect(),
             embed_tokens: weight(vocab * hd, seed + 7.0, 1.0),
             lm_head: weight(hd * vocab, seed + 8.0, 1.0),

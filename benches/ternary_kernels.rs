@@ -420,6 +420,8 @@ fn build_model() -> CpuBlockAttnResModel {
     let attn_res_proj: Vec<f32> = (0..h * h).map(|_| rng.unit() * 0.01).collect();
 
     CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         layers,
         embed_tokens,
         lm_head,

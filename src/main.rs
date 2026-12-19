@@ -4,7 +4,9 @@ use ferrisres::eval_results::{self, EvalDataset, EvalResult, EvalSource};
 use ferrisres::inference::{CachedKv, EngineConfig, EnginePreset, KvCacheKind, KvCacheStatus};
 use ferrisres::model::model_mapper::{
     self, load_gguf_model, load_mmap_model, DistillationCheckpoint, ModelConfig, ModelTeacher,
+    TeacherSpec,
 };
+use ferrisres::model::gguf::load_gguf;
 use ferrisres::model::tokenizer::HfTokenizer;
 use ferrisres::tokenizer::train::PreTokenizerKind;
 use ferrisres::training::dataset::{load_dataset_with, ChatTemplate, DataFormat, DatasetOptions};
@@ -55,6 +57,12 @@ enum SpecTypeArg {
 #[derive(Subcommand)]
 enum Commands {
     Info,
+
+    /// Inspect a GGUF file: header facts, metadata and tensors by layer.
+    Gguf {
+        #[command(subcommand)]
+        command: GgufCommand,
+    },
 
     /// List every GPU adapter the backend enumerates.
     ///
@@ -374,7 +382,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -635,12 +643,12 @@ enum Commands {
         iterations: u32,
     },
 
-    /// Distill a Gemma 4 model into Block AttnRes format.
+    /// Distill a teacher model into Block AttnRes format.
     Distill {
-        /// Path to Gemma 4 safetensors file.
+        /// Path to model weights (safetensors or GGUF).
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -777,6 +785,9 @@ enum Commands {
         /// Legacy Gemma config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b.
         #[arg(long, default_value = "e2b")]
         config: String,
+        /// Model file format for the legacy path: safetensors or gguf.
+        #[arg(long, default_value = "safetensors")]
+        model_format: String,
         /// Text to evaluate on (legacy inline Gemma path).
         #[arg(long)]
         text: Option<String>,
@@ -893,7 +904,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -1062,6 +1073,19 @@ enum Commands {
     Cluster {
         #[command(subcommand)]
         command: ClusterCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GgufCommand {
+    /// Print header facts, metadata keys and tensor names grouped by layer.
+    Inspect {
+        /// Path to the .gguf file.
+        #[arg(long)]
+        path: std::path::PathBuf,
+        /// Print every tensor with its shape and ggml type.
+        #[arg(long)]
+        tensors: bool,
     },
 }
 
@@ -1239,6 +1263,9 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Info => cmd_info().await,
+        Commands::Gguf { command } => match command {
+            GgufCommand::Inspect { path, tensors } => cmd_gguf_inspect(&path, tensors),
+        },
         Commands::Devices { json } => cmd_devices(json).await,
         Commands::Capabilities { json } => cmd_capabilities(json).await,
         Commands::Tokenizer { command } => cmd_tokenizer(command),
@@ -1619,6 +1646,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Evaluate {
             model_path,
             config,
+            model_format,
             text,
             checkpoint,
             tokenizer,
@@ -1633,6 +1661,7 @@ async fn main() -> anyhow::Result<()> {
             cmd_evaluate(
                 model_path,
                 config,
+                model_format,
                 text,
                 checkpoint,
                 tokenizer,
@@ -1999,6 +2028,70 @@ fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Inspect a GGUF file without loading the model into the engine.
+///
+/// Prints header facts and every metadata key, then groups tensor names by
+/// their `blk.N.` layer prefix (or `other` for tensors outside a layer). With
+/// `tensors`, every tensor is printed with its shape and ggml type.
+fn cmd_gguf_inspect(path: &std::path::Path, tensors: bool) -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+
+    let file = ferrisres::model::gguf::load_gguf(path)?;
+    println!("path        {}", path.display());
+    println!("architecture {}", file.architecture());
+    println!("version     {}", file.version);
+    println!("tensors     {}", file.tensor_count);
+    println!("metadata    {} keys", file.metadata.len());
+    println!("data_offset {}", file.data_offset);
+    println!("alignment   {}", file.alignment);
+
+    println!("\n-- metadata --");
+    let mut keys: Vec<&String> = file.metadata.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = format!("{:?}", file.metadata[key]);
+        let value = if value.len() > 120 {
+            format!("{}…", &value[..120])
+        } else {
+            value
+        };
+        println!("{key} = {value}");
+    }
+
+    println!("\n-- tensors by layer --");
+    let mut layers: BTreeMap<Option<u64>, Vec<&ferrisres::model::gguf::GgufTensorInfo>> = BTreeMap::new();
+    for info in file.tensor_infos.values() {
+        let layer = info
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse::<u64>().ok());
+        layers.entry(layer).or_default().push(info);
+    }
+    for (layer, mut infos) in layers {
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        let label = layer.map_or_else(|| "other".to_string(), |n| format!("blk.{n}"));
+        let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+        println!("{label} ({}): {}", infos.len(), names.join(", "));
+    }
+
+    if tensors {
+        println!("\n-- every tensor --");
+        let mut all: Vec<&ferrisres::model::gguf::GgufTensorInfo> = file.tensor_infos.values().collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        for info in all {
+            println!(
+                "{:<60} {:>12} dims={:?} type={:?}",
+                info.name,
+                info.dimensions.iter().product::<u64>(),
+                info.dimensions,
+                info.ggml_type
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_info() -> anyhow::Result<()> {
@@ -4821,6 +4914,40 @@ fn resolve_model_config(config_name: &str) -> anyhow::Result<model_mapper::Model
     ModelConfig::from_name(config_name).map_err(anyhow::Error::msg)
 }
 
+/// Resolve a teacher spec from `--config`, and for GGUF also from the file's
+/// metadata. Dense teachers are checked strictly; Gemma keeps its preset for
+/// fields GGUF metadata cannot express.
+fn resolve_teacher_spec(
+    config_name: &str,
+    model_path: &str,
+    model_format: &str,
+) -> anyhow::Result<TeacherSpec> {
+    let spec = TeacherSpec::from_config_name(config_name)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    if !spec.supports_distillation() {
+        anyhow::bail!(
+            "Teacher '{}' ({}) is a non-Gemma MoE model. Expert mapping is only \
+             implemented for Gemma 4; see docs/distillation.md.",
+            config_name,
+            spec.arch
+        );
+    }
+
+    let path = std::path::Path::new(model_path);
+    if !path.exists() {
+        anyhow::bail!("Model file not found: {}", model_path);
+    }
+
+    if model_format == "gguf" {
+        let gguf = load_gguf(path)
+            .map_err(|e| anyhow::anyhow!("Failed to read GGUF metadata: {:?}", e))?;
+        spec.reconcile_with_gguf(&gguf, !spec.is_gemma())
+            .map_err(|e| anyhow::anyhow!("{}", e))
+    } else {
+        Ok(spec)
+    }
+}
+
 
 async fn cmd_distill(
     model_path: String,
@@ -4843,101 +4970,27 @@ async fn cmd_distill(
     require_provenance: bool,
     // use_gpu removed — now determined by DispatchPlan from model size + device capabilities
 ) -> anyhow::Result<()> {
-    info!(
-        event = "ferrisres_gemma_4_block_attnres_distillation",
-        "=== FerrisRes Gemma 4 → Block AttnRes Distillation ==="
-    );
+    info!(event = "ferrisres_block_attnres_distillation", "=== FerrisRes Teacher → Block AttnRes Distillation ===");
 
-    // Parse config
-    let config = match config_name.as_str() {
-        "e2b" => { info!(event = "model_config_selected", config = "e2b", "Using Gemma 4 E2B config (dense, ~4 GB)"); ModelConfig::gemma4_e2b() }
-
-        "e4b" => { info!(event = "model_config_selected", config = "e4b", "Using Gemma 4 E4B config (MoE-16, ~8 GB)"); ModelConfig::gemma4_e4b() }
-
-        "12b" => { info!(event = "model_config_selected", config = "12b", "Using Gemma 4 12B config (MoE-128, ~24 GB)"); ModelConfig::gemma4_12b() }
-
-        "27b" => { info!(event = "model_config_selected", config = "27b", "Using Gemma 4 27B config (MoE-128, ~54 GB)"); ModelConfig::gemma4_27b() }
-
-        "27b-mm" => { info!(event = "model_config_selected", config = "27b-mm", "Using Gemma 4 27B Multimodal IT config (dense, 35 layers, ~10 GB)"); ModelConfig::gemma4_27b_mm() }
-
-        "26b-a4b" => { info!(event = "model_config_selected", config = "26b-a4b", "Using Gemma 4 26B A4B config (MoE-128, 30 layers)"); ModelConfig::gemma4_26b_a4b() }
-
-        "31b" => { info!(event = "model_config_selected", config = "31b", "Using Gemma 4 31B config (dense, 60 layers, ~62 GB)"); ModelConfig::gemma4_31b() }
-
-        "llama3-8b" => { info!(event = "model_config_selected", config = "llama3-8b", "Using LLaMA 3.1 8B config"); ModelConfig::llama3_8b() }
-
-        "llama3-70b" => { info!(event = "model_config_selected", config = "llama3-70b", "Using LLaMA 3.1 70B config"); ModelConfig::llama3_70b() }
-
-        "mistral-7b" => { info!(event = "model_config_selected", config = "mistral-7b", "Using Mistral 7B config"); ModelConfig::mistral_7b() }
-
-        "mixtral-8x7b" => { info!(event = "model_config_selected", config = "mixtral-8x7b", "Using Mixtral 8x7B config"); ModelConfig::mixtral_8x7b() }
-
-        "phi3-mini" => { info!(event = "model_config_selected", config = "phi3-mini", "Using Phi-3 Mini config"); ModelConfig::phi3_mini() }
-
-        "qwen2-7b" => { info!(event = "model_config_selected", config = "qwen2-7b", "Using legacy Qwen 2 7B config"); ModelConfig::qwen2_7b() }
-
-        "qwen2-5-0.5b" | "qwen2-5-0_5b" => { info!(event = "model_config_selected", config = "qwen2-5-0.5b", "Using Qwen 2.5 0.5B config"); ModelConfig::qwen2_5_0_5b() }
-
-        "qwen2-5-1.5b" | "qwen2-5-1_5b" => { info!(event = "model_config_selected", config = "qwen2-5-1.5b", "Using Qwen 2.5 1.5B config"); ModelConfig::qwen2_5_1_5b() }
-
-        "qwen2-5-3b" => { info!(event = "model_config_selected", config = "qwen2-5-3b", "Using Qwen 2.5 3B config"); ModelConfig::qwen2_5_3b() }
-
-        "qwen2-5-7b" => { info!(event = "model_config_selected", config = "qwen2-5-7b", "Using Qwen 2.5 7B config"); ModelConfig::qwen2_5_7b() }
-
-        "qwen2-5-14b" => { info!(event = "model_config_selected", config = "qwen2-5-14b", "Using Qwen 2.5 14B config"); ModelConfig::qwen2_5_14b() }
-
-        "qwen2-5-32b" => { info!(event = "model_config_selected", config = "qwen2-5-32b", "Using Qwen 2.5 32B config"); ModelConfig::qwen2_5_32b() }
-
-        "qwen3-30b-a3b" => { info!(event = "model_config_selected", config = "qwen3-30b-a3b", "Using Qwen3 30B A3B MoE config"); ModelConfig::qwen3_30b_a3b() }
-
-        "qwen4-35b-a3b" => { info!(event = "model_config_selected", config = "qwen4-35b-a3b", "Using Qwen 4.0 35B A3B config"); ModelConfig::qwen4_35b_a3b() }
-
-        "minicpm5-1b" => { info!(event = "model_config_selected", config = "minicpm5-1b", "Using MiniCPM5 1B config"); ModelConfig::minicpm5_1b() }
-
-        "minicpm5-2b" => { info!(event = "model_config_selected", config = "minicpm5-2b", "Using MiniCPM5 2B config"); ModelConfig::minicpm5_2b() }
-        "minicpm5-15b-a2.5b" | "minicpm5-15b-a2_5b" => { info!(event = "model_config_selected", config = "minicpm5-15b-a2.5b", "Using MiniCPM5 15B A2.5B MoE config"); ModelConfig::minicpm5_15b_a2_5b() }
-
-        "llama3-2-1b" => { info!(event = "model_config_selected", config = "llama3-2-1b", "Using LLaMA 3.2 1B config (implemented-unverified)"); ModelConfig::llama3_2_1b() }
-
-        "llama3-2-3b" => { info!(event = "model_config_selected", config = "llama3-2-3b", "Using LLaMA 3.2 3B config (implemented-unverified)"); ModelConfig::llama3_2_3b() }
-
-        "mistral-7b-v03" => { info!(event = "model_config_selected", config = "mistral-7b-v03", "Using Mistral 7B v0.3 config (implemented-unverified)"); ModelConfig::mistral_7b_v03() }
-
-        "mistral-nemo-12b" => { info!(event = "model_config_selected", config = "mistral-nemo-12b", "Using Mistral Nemo 12B config (implemented-unverified)"); ModelConfig::mistral_nemo_12b() }
-
-        "ministral-8b" => { info!(event = "model_config_selected", config = "ministral-8b", "Using Ministral 8B config (implemented-unverified)"); ModelConfig::ministral_8b() }
-
-        "smollm2-135m" => { info!(event = "model_config_selected", config = "smollm2-135m", "Using SmolLM2 135M config (implemented-unverified)"); ModelConfig::smollm2_135m() }
-
-        "smollm2-360m" => { info!(event = "model_config_selected", config = "smollm2-360m", "Using SmolLM2 360M config (implemented-unverified)"); ModelConfig::smollm2_360m() }
-
-        "smollm2-1.7b" | "smollm2-1_7b" => { info!(event = "model_config_selected", config = "smollm2-1.7b", "Using SmolLM2 1.7B config (implemented-unverified)"); ModelConfig::smollm2_1_7b() }
-
-        "olmo2-1b" => { info!(event = "model_config_selected", config = "olmo2-1b", "Using OLMo-2 1B config (implemented-unverified)"); ModelConfig::olmo2_1b() }
-
-        "olmo2-7b" => { info!(event = "model_config_selected", config = "olmo2-7b", "Using OLMo-2 7B config (implemented-unverified)"); ModelConfig::olmo2_7b() }
-
-        other => anyhow::bail!("Unknown config '{}'. Use: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, 31b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b", other),
-    };
+    // Load weights
+    info!(event = "loading_weights_from", "Loading weights from: {}", model_path);
+    let spec = resolve_teacher_spec(&config_name, &model_path, &model_format)?;
+    let config = spec.to_model_config();
 
     info!(
         event = "model_config",
+        arch = %spec.arch,
+        attention = ?spec.attention,
+        experts = spec.experts.map(|e| e.count).unwrap_or(0),
         hidden = config.hidden_dim,
         layers = config.num_layers,
         heads = config.num_heads,
         vocab = config.vocab_size,
+        blocks = spec.block_boundaries().len(),
         "model config"
     );
 
-    // Load weights
-    info!(
-        event = "loading_weights_from",
-        "Loading weights from: {}", model_path
-    );
     let path = std::path::Path::new(&model_path);
-    if !path.exists() {
-        anyhow::bail!("Model file not found: {}", model_path);
-    }
 
     // Check RAM BEFORE loading — decide skeleton vs full
     let model_file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -8392,6 +8445,7 @@ async fn cmd_eval_native(
 async fn cmd_evaluate(
     model_path: Option<String>,
     config_name: String,
+    model_format: String,
     text: Option<String>,
     checkpoint: Option<String>,
     tokenizer: Option<String>,
@@ -8475,6 +8529,7 @@ async fn cmd_evaluate(
     cmd_evaluate_legacy_gemma(
         model_path.expect("legacy path requires --model-path"),
         config_name,
+        model_format,
         text.expect("legacy path requires --text"),
     )
     .await
@@ -8483,6 +8538,7 @@ async fn cmd_evaluate(
 async fn cmd_evaluate_legacy_gemma(
     model_path: String,
     config_name: String,
+    model_format: String,
     text: String,
 ) -> anyhow::Result<()> {
     info!(
@@ -8490,18 +8546,16 @@ async fn cmd_evaluate_legacy_gemma(
         "=== FerrisRes Evaluation ==="
     );
 
-    let config = match config_name.as_str() {
-        "e2b" => ModelConfig::gemma4_e2b(),
-        "e4b" => ModelConfig::gemma4_e4b(),
-        "27b-mm" => ModelConfig::gemma4_27b_mm(),
-        "26b-a4b" => ModelConfig::gemma4_26b_a4b(),
-        "31b" => ModelConfig::gemma4_31b(),
-        _ => anyhow::bail!("Use e2b, e4b, 27b-mm, 26b-a4b, or 31b for evaluation"),
-    };
+    let spec = resolve_teacher_spec(&config_name, &model_path, &model_format)?;
+    let config = spec.to_model_config();
 
     let path = std::path::Path::new(&model_path);
-    let model = load_mmap_model(path, config.clone())
-        .map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?;
+    let model = match model_format.as_str() {
+        "gguf" => load_gguf_model(path, config.clone()),
+        "safetensors" => load_mmap_model(path, config.clone()),
+        other => anyhow::bail!("Unknown model format: '{}'. Use 'gguf' or 'safetensors'.", other),
+    }
+    .map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?;
 
     let teacher = ModelTeacher::new(model);
 
@@ -9108,5 +9162,73 @@ mod cli_tests {
             .expect_err("an existing output must be refused");
         assert!(error.to_string().contains("already exists"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+    use clap::Parser;
+
+    /// `--config qwen3-1.7b` must parse and resolve to a dense teacher with
+    /// no expert path. This is the CLI half of the test; the mapping half is
+    /// in `model_mapper::tests`.
+    #[test]
+    fn test_cli_config_qwen3_1_7b_parses() {
+        let cli = Cli::try_parse_from([
+            "ferrisres",
+            "distill",
+            "--model-path",
+            "Qwen3-1.7B.Q4_K_M.gguf",
+            "--config",
+            "qwen3-1.7b",
+        ])
+        .expect("qwen3-1.7b must parse");
+        match cli.command {
+            Commands::Distill { config, .. } => assert_eq!(config, "qwen3-1.7b"),
+            _ => panic!("expected Distill"),
+        }
+        let spec = TeacherSpec::from_config_name("qwen3-1.7b").unwrap();
+        assert!(spec.experts.is_none());
+        assert_eq!(spec.to_model_config().num_experts, 1);
+    }
+
+    #[test]
+    fn test_cli_config_qwen3_0_6b_parses() {
+        let cli = Cli::try_parse_from([
+            "ferrisres",
+            "distill",
+            "--model-path",
+            "Qwen3-0.6B.Q4_K_M.gguf",
+            "--config",
+            "qwen3-0.6b",
+        ])
+        .expect("qwen3-0.6b must parse");
+        match cli.command {
+            Commands::Distill { config, .. } => assert_eq!(config, "qwen3-0.6b"),
+            _ => panic!("expected Distill"),
+        }
+        let spec = TeacherSpec::from_config_name("qwen3-0.6b").unwrap();
+        assert!(spec.experts.is_none());
+        assert_eq!(spec.to_model_config().num_experts, 1);
+    }
+
+    #[test]
+    fn test_cli_evaluate_qwen3_0_6b_gguf_parses() {
+        let cli = Cli::try_parse_from([
+            "ferrisres",
+            "evaluate",
+            "--model-path",
+            "Qwen3-0.6B.Q4_K_M.gguf",
+            "--config",
+            "qwen3-0.6b",
+            "--model-format",
+            "gguf",
+            "--text",
+            "hello",
+        ])
+        .expect("evaluate with qwen3-0.6b must parse");
+        match cli.command {
+            Commands::Evaluate { config, model_format, .. } => {
+                assert_eq!(config, "qwen3-0.6b");
+                assert_eq!(model_format, "gguf");
+            }
+            _ => panic!("expected Evaluate"),
+        }
     }
 }

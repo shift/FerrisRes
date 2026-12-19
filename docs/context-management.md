@@ -138,6 +138,14 @@ Six rules make that a context window rather than a memory hole:
 6. **Retention.** In `kid` mode the summary is memory-only; it is not written, and
    a resumed session starts empty rather than restoring a child's conversation.
 
+**Implemented (milestone 1).** `src/inference/context_notes.rs` holds the
+CPU-side structured state: `ContextNotes` with pinned-fact dedupe and touch,
+importance scoring (source weight + recency, pinned floor), deterministic
+budgeted compaction that always keeps system turns, the last `min_keep_turns`
+turns, and turns intersecting a pinned fact or open job, a bounded summary
+digest of everything dropped, and prompt-prefix rendering. It is a pure module
+with unit tests only; nothing is wired into the agentic loop yet (milestone 2).
+
 ### 3.3 What must survive, and what may be dropped
 
 Never dropped:

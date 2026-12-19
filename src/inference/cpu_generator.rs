@@ -2323,6 +2323,8 @@ mod tests {
         attn_res_proj[0] = 0.1;
 
         CpuBlockAttnResModel {
+            halting: None,
+            halting_head: None,
             layers,
             embed_tokens: rng.weights(vs * hd, 0.5),
             lm_head: rng.weights(hd * vs, 0.5),
@@ -2793,6 +2795,8 @@ mod tests {
             lm_head[v * vocab + v] = 1.0;
         }
         CpuBlockAttnResModel {
+            halting: None,
+            halting_head: None,
             layers: vec![layer],
             embed_tokens: embed,
             lm_head,

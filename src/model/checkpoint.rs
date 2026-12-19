@@ -877,6 +877,8 @@ fn load_model_impl(
     };
 
     let model = CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         embed_tokens,
         lm_head,
         final_norm,
