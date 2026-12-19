@@ -186,3 +186,27 @@ from 2026-12-18). `chore/rustfmt-all` is deliberately last because a repo-wide
 reformat conflicts with everything. `feat/mlat-implementation` and
 `session/artifacts-20261218` are duplicates of already-merged work and should
 be deleted, not merged.
+
+## Queued: looped-depth research (extending existing models)
+
+The engine already has the loop substrate (`visits`, per-visit KV sharing
+modes, BlockAttnRes, MLA). December 2026 literature to act on:
+
+| paper | idea | fit |
+|---|---|---|
+| arXiv:2612.23966 | loop **conversion** of pretrained models, where depth saturates | validates convert+loop+finetune |
+| arXiv:2612.26865 | distil a looped teacher into an untied feed-forward student | fallback if loop conversion degrades |
+| arXiv:2611.36567 (Loo-P) | visit-wise / module-wise residual coefficients, HP transfer across recurrence | maps onto our per-visit design |
+| arXiv:2611.37814 (RLD) | recurrent-depth modulator, residual rectifier, update clipping (<5M params) | fixes overthinking beyond trained depth |
+| arXiv:2612.24497 (HelixLoop) | loop transition blocks at pass exits, built on Attention Residuals | we have the attention-residual piece |
+| arXiv:2612.07005 (CED-Loop) | global KV + local windows, KV invariant to loop count | close to `FirstVisitShared` |
+| arXiv:2612.17080 (LoopExit) | early-exit prefill with cache sharing | generator-side win |
+| arXiv:2612.15467 (MixLoop) | mixed-depth serving with per-depth LoRA | per-request compute budgets |
+| arXiv:2612.11533 (LoopMax) | speculative decoding specialized for loops | n-gram spec path |
+| arXiv:2612.03418 (LoopD), arXiv:2611.40037 (LoopAhead) | diffusion drafting / foresight-guided spec | n-gram spec path |
+
+**Next spike (`feat/loop-conversion`):** add a `convert` path GGUF/safetensors →
+native checkpoint with `--visits N`, fine-tune briefly, and measure PPL recovery;
+then trial Loo-P coefficients and the RLD modulator as the two training-side
+upgrades. Entry gate: the conversion round-trips a small external model and the
+looped fine-tune recovers most of the baseline PPL.
