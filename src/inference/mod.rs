@@ -16,6 +16,7 @@ pub mod ee;
 pub mod emergence_benchmark;
 pub mod episodic_memory;
 pub mod generator;
+pub mod head_dispatcher;
 pub mod host_tools;
 pub mod hull_kv_cache;
 pub mod intrinsic_motivation;
@@ -87,6 +88,9 @@ pub use episodic_memory::{
     RetrievedEpisode, ToolTrace,
 };
 pub use generator::{GenerateConfig, TokenGenerator};
+pub use head_dispatcher::{
+    AstGrammarHead, ComposableHead, HeadDispatcher, HeadFrame, HeadState,
+};
 pub use hull_kv_cache::{Attention2D, HullKVCache, Point2D};
 pub use kv_cache::{LayerKVCache, ModelKVCache};
 pub use llm_computer::{CalmInstruction, CalmOp, LlmComputer, LlmComputerConfig, VmState};
