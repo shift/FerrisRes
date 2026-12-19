@@ -26,7 +26,7 @@
 use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use crate::model::cpu_moe::CpuMoELayer;
 use crate::model::model_mapper::{apply_rope, apply_rope_gqa, gelu_tanh, matmul, rms_norm};
-use crate::model::model_mapper::{FfnWeights, MappedModel};
+use crate::model::model_mapper::{FfnActivation, FfnWeights, MappedModel};
 
 /// Stored activations from a forward pass, used for proper backward.
 ///
@@ -4607,7 +4607,7 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
                             hd,
                         )),
                         None,
-                        true, // Gemma 4 dense FFN uses GeLU
+                        matches!(config.ffn_activation, FfnActivation::GeluTanh),
                     )
                 }
                 FfnWeights::Moe {
@@ -4638,8 +4638,9 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
                             crate::model::cpu_moe::TernaryExpert::from_fp32(d, hd, layer_inter_dim)
                         })
                         .collect();
-                    moe_layer.use_gelu = true; // Gemma 4
-                    (None, None, None, Some(moe_layer), true)
+                    let use_gelu = matches!(config.ffn_activation, FfnActivation::GeluTanh);
+                    moe_layer.use_gelu = use_gelu;
+                    (None, None, None, Some(moe_layer), use_gelu)
                 }
             };
 
@@ -4714,6 +4715,13 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
     // LM head: stored as [hd, vs] in model_mapper (transposed for matmul)
     let lm_head = teacher.lm_head.clone();
 
+    // Block-MoE-Res structure: the teacher's own full-attention layers
+    // (Gemma) or the uniform layer split (dense). The old code hardcoded
+    // E2B's 7 × 5 boundaries here for every model.
+    let boundary_layers = config.block_summary_injection_points();
+    let num_blocks = boundary_layers.len().max(1);
+    let layers_per_block = (config.num_layers + num_blocks - 1) / num_blocks;
+
     CpuBlockAttnResModel {
         layers,
         embed_tokens: teacher.embed_tokens.clone(),
@@ -4735,13 +4743,12 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
         hidden_size_per_layer_input: config.hidden_size_per_layer_input.unwrap_or(0),
         num_kv_shared_layers: config.num_kv_shared_layers,
 
-        // Block-MoE-Res structure: 7 blocks × 5 layers for E2B
         block_config: BlockConfig {
-            num_blocks: 7,
-            layers_per_block: 5,
-            boundary_layers: vec![4, 9, 14, 19, 24, 29, 34], // full attention layers
-            attn_res_proj: vec![0.0f32; hd * hd],            // identity init [hd, hd]
-            attn_res_norm: vec![1.0f32; hd],                 // norm weights = 1.0 (identity)
+            num_blocks,
+            layers_per_block,
+            boundary_layers,
+            attn_res_proj: vec![0.0f32; hd * hd], // identity init [hd, hd]
+            attn_res_norm: vec![1.0f32; hd],       // norm weights = 1.0 (identity)
         },
 
         // LoRA: initialized to None. Call attach_lora() to add adapters.
