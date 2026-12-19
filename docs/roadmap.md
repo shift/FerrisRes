@@ -266,3 +266,27 @@ flow and no register allocation.
 
 Entry gate: compiled i32 ALU + locals in 1-2 layers execute straight-line
 programs and match `wasmi` on all instructions and random programs.
+
+Use cases this unlocks:
+
+1. **Exact arithmetic** where LLMs guess digits (big multiply, modular
+   arithmetic, checksums, bit operations) - Qwenputer: `mul_big` 55% -> 97.5%.
+2. **Code execution with no external runtime** - deterministic, offline,
+   no host sandbox to escape.
+3. **Self-validation before answering** - run the drafted program on the input
+   in-weight and only emit a result the execution agrees with (pairs with the
+   AST-edit path A).
+4. **Interpretable traces** - the stack, locals and instruction stream are the
+   reasoning trace, unlike latent reasoning.
+5. **Exact state machines** - parsers, tokenizers, CRC/LFSR, calendar and
+   protocol logic as certified subroutines.
+6. **Memory in attention state** - WASM memory mapped onto linear-attention
+   state (Qwenputer's DeltaNet RAM); a testbed for recurrent-state and KV work.
+7. **Add exactness to an existing model without retraining** - the CPU layers
+   are compiled, not learned, so they can be prepended to any base checkpoint
+   (Qwenputer does this to Qwen3.5-4B and leaves its weights untouched): bolt a
+   WASM CPU onto an imported Qwen/MiniCPM model.
+8. **Visits as clock cycles** (FerrisRes-specific) - each looped `visit` is one
+   instruction cycle over the same compiled weights; loop count = program
+   length and KV sharing keeps the state cost flat. A looped computer few
+   other engines can express.
