@@ -411,3 +411,19 @@ loops over the input in bounded chunks while far state stays compressed.
 
 Guest expert models keep their own native window; the outer context is
 FerrisRes's.
+
+## Heads inventory (embedded-MoE / looped backbone)
+
+| head | state | purpose |
+|---|---|---|
+| LM head | shipped | next-token |
+| MTP head | shipped (`MtpHead`, `mtp_loss_weight`) | multi-token prediction, feeds speculative decoding |
+| EE domain heads (`src/inference/ee.rs`) | shipped helpers | HDL/Verilog validator with logit masking, Gerber/SPICE + DRC, RF/waveform regression, PWM/power; only relevant to an EE-specialised model |
+| concept tokens (`<concept>`) | shipped | retrieve/store boundary for concept memory (not a head) |
+| decision head | branch `feat/decision-head` (Jev-style calibrated) | abstain/stop/route decisions |
+| halting head | `feat/halting-head` (alpha line) | per-token adaptive loop depth, ACT ponder loss |
+| shallow-loop draft head | proposed | loop-native speculative decoding (LoopMax/LoopD) |
+| tool-intent head | proposed | classify a tool call before generating it |
+| copy/pointer head | toy in Co-LMLM | exact copying from retrieved content |
+| continuous-query head | toy in Co-LMLM | retrieval queries mid-forward |
+| reward/verifier head | proposed | self-improvement and best-of-n |
