@@ -58,6 +58,14 @@ confirmed and extended to nnz=4096.
   `multi_gpu::launcher::tests::one_failing_child_fails_the_run_and_kills_the_rest`
   (timing flake under CPU contention).
 
+## Machine-readable summary
+
+`artifacts/summary.json` carries the structured record (host facts, SHA-256
+pins, identity gates, prefill/decode, retrieval/oracle counts, negatives).
+`reprefill_ms` is recorded as `null` with a note: the overlay is attached
+before the first prefill, so no mid-session KV flush/re-prefill path exists
+in the delivered surface — a recorded gap, not a fabricated number.
+
 ## What this does NOT claim
 
 - No decode tok/s *improvement* from the overlay. There is none: the overlay

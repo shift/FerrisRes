@@ -1,0 +1,83 @@
+{
+  "task": "diffset: sparse-delta overlay substrate + case-based repair-reuse baseline",
+  "branch": "feat/diffset-overlay",
+  "commit": "a4cd024229f567f4c089babb85ee82b95af7e9f1",
+  "host": {
+    "name": "gw",
+    "addr": "shift@192.168.1.148",
+    "cpu": "Intel Core i5-8400T @ 1.70GHz, 6 cores [M]",
+    "mem": "31 GiB total, ~27 GiB available at run time [M]",
+    "kernel": "6.18.36 [M]",
+    "gpu": "none usable (ferrisres info: 'No suitable graphics adapter found'); CPU quant path [M]",
+    "run_constraints": "--threads 3, nice -n 19, ionice -c3, systemd-run --scope -p MemoryMax=6G, loopback binds only",
+    "gateway_degradation_observed": false
+  },
+  "hashes": {
+    "base_gguf": {
+      "path": "/home/shift/models/MiniCPM5-1B-Q4_K_M.gguf (gw)",
+      "sha256": "81b64d05a23b17b34c475f42b3e72fbde62d4b92cc34541f7a8031d0752deafa",
+      "bytes": 688065920,
+      "tag": "[M]"
+    },
+    "prompt_corpus": {
+      "path": "docs/research/diffset-prompt-corpus.txt",
+      "sha256": "3a5942853a25ebded9c6a1a1a7f4a46186c5eb92e4fee9646fc8637a90b71aff",
+      "prompts": 20,
+      "tag": "[M]"
+    },
+    "preregistration": {
+      "path": "docs/research/diffset-acceptance.md",
+      "sha256": "b787fef199a569023f76a9dffeb5af2f8de4cc5dd3a8292c83ad09e5f6e797c2",
+      "note": "frozen before P1 results; never edited after results",
+      "tag": "[M]"
+    }
+  },
+  "threads": 3,
+  "corpus_id": "diffset-prompt-corpus-v1 (20 fixed prompts, sha256 above)",
+  "nnz": 1,
+  "max_abs_logit_delta": 1.46e-4,
+  "max_abs_logit_delta_bound": 1e-3,
+  "identity_gates_passed": true,
+  "identity_gates_detail": {
+    "a_empty_overlay_bit_identical": "PASS 20/20 [M]",
+    "b_apply_remove_bit_identical": "PASS 20/20 [M]",
+    "c_A_B_A_bit_identical": "PASS 20/20 [M]",
+    "d_parity_vs_patched_f32": "PASS, worst max|delta logit| 1.46e-4 <= 1e-3 [M]"
+  },
+  "prefill_decode": {
+    "base": { "prefill_ms": 412, "decode_ms": 1196, "decode_tok_s": 10.03, "tag": "[M]" },
+    "empty_overlay": { "prefill_ms": 392, "decode_ms": 1217, "decode_tok_s": 9.85, "tag": "[M]" },
+    "overlay_A_nnz1": { "prefill_ms": 395, "decode_ms": 1183, "decode_tok_s": 10.14, "tag": "[M]" },
+    "multi_entry_sweep_nnz": "no measurable overhead up to nnz=4096; all deltas within +/-2-3% run-to-run noise, several negative (noise signature) [M]",
+    "note": "single-run wall clock on a production gateway; run-to-run noise +/-2-3% (35 W package limit swings clocks)"
+  },
+  "reprefill_ms": null,
+  "reprefill_note": "NOT separately measured. The overlay is attached before the first prefill (src/main.rs:3126), so the KV cache is built under the corrected weights and no mid-session swap/flush path exists in the delivered surface. Recorded as a gap, not fabricated. [M: code inspection]",
+  "clusters_triaged": 0,
+  "guard_firings_excluded": 0,
+  "reproducible": true,
+  "retrieval_hits": 0,
+  "retrieval_note": "retrieval infrastructure delivered and unit-tested (src/edit/retrieval.rs), exercised only against fixture episodes; fixtures excluded from verified counts",
+  "oracle_rejected": 0,
+  "fixes_verified": 0,
+  "row_b_status": "BLOCKED: no real held-out failure cluster with a deterministic repro exists on repo, dev box, gw, or research docs (searches recorded in docs/research/diffset-p3-results.md). No episode fabricated; no capability row claimed.",
+  "control_regression": null,
+  "control_regression_note": "n/a: no real episodes. Overlay decode tok/s within the host noise band vs base (see prefill_decode). [M]",
+  "apparatus_diff_refusals": 10,
+  "apparatus_diff_refusals_note": "bad-fixture battery via 'ferrisres edit oracle': offset smuggling x2, malformed JSON, delta_sha mismatch, apply-without-model, base_sha mismatch, non-accepted status, absent tensor, expected_old mismatch, expected_old hash mismatch — all refused by name [M, re-verified live on dev box]",
+  "guard_integrity_violations": 0,
+  "negatives_recorded": [
+    "Row B BLOCKED — no real failure logs with deterministic repros; retrieval exercised on fixtures only (docs/research/diffset-p3-results.md)",
+    "No decode tok/s improvement from the overlay; cost within noise (docs/research/diffset-p4-results.md)",
+    "reprefill_ms not measured — no mid-session swap/flush path exists (this file)",
+    "Pre-existing dev-box test failure unrelated to this work: ternary_quantise_parity::device_and_host_quantise_agree_elementwise (1-ULP host/device float difference); re-observed on the new worktree at a4cd024 (2322 passed, 1 failed, 55 ignored) [M]",
+    "Pre-existing multi_gpu::launcher timing flake under CPU contention (docs/research/diffset-p4-results.md)",
+    "P1 test bug found and fixed en route: gate (d) left overlay A attached, corrupting gate (a) baseline for prompt 1; fixed in e88ee71 (docs/research/diffset-p1-results.md)"
+  ],
+  "cost_per_accepted_fix_sec": null,
+  "cost_per_accepted_fix_note": "n/a: 0 accepted fixes (Row B BLOCKED)",
+  "test_suite": {
+    "dev_box_release_lib": "2197 passed, 0 failed, 14 ignored at cda8ff6/e88ee71 [M]",
+    "new_worktree_full_workspace": "2322 passed, 1 failed (pre-existing ternary 1-ULP), 55 ignored at a4cd024 [M]"
+  }
+}
