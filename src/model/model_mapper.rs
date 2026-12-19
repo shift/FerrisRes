@@ -3134,8 +3134,22 @@ impl MappedModel {
         let embed_tokens = get(Gemma4TensorNames::embed_tokens())
             .ok_or_else(|| "Missing embed_tokens".to_string())?;
 
-        // LM head — stored as [vocab_size × hd], transpose to [hd × vocab_size]
+        // LM head — stored as [vocab_size × hd], transpose to [hd × vocab_size].
+        // The tensor's row count is authoritative: some checkpoints pad or
+        // truncate the vocabulary relative to the config, and transposing past
+        // the end of the buffer is an out-of-bounds read.
         let lm_head_raw = get(Gemma4TensorNames::lm_head()).unwrap_or_else(|| embed_tokens.clone());
+        let lm_rows = lm_head_raw.len() / hd;
+        let mut config = config;
+        if lm_rows != config.vocab_size {
+            tracing::warn!(
+                event = "lm_head_vocab_mismatch",
+                tensor_rows = lm_rows,
+                config_vocab = config.vocab_size,
+                "LM head row count differs from the configured vocabulary; using the tensor"
+            );
+            config.vocab_size = lm_rows;
+        }
         let lm_head = transpose(&lm_head_raw, config.vocab_size, hd);
 
         // Final norm
@@ -9122,7 +9136,7 @@ impl MappedModel {
     /// Build model from a raw weight map (used by GGUF and LLaMA loaders).
     /// Infers per-layer dimensions from actual tensor shapes so it works
     /// correctly with any Gemma 4 variant (mixed sliding/full attention).
-    pub fn from_raw_weights(config: ModelConfig, mut weights: RawWeights) -> Result<Self, String> {
+    pub fn from_raw_weights(mut config: ModelConfig, mut weights: RawWeights) -> Result<Self, String> {
         let mut get = |name: &str| -> Option<Vec<f32>> { weights.take(name) };
 
         let hd = config.hidden_dim;
@@ -9139,6 +9153,18 @@ impl MappedModel {
         let lm_head_raw = get("lm_head.weight")
             .or_else(|| get("output.weight"))
             .unwrap_or_else(|| embed_tokens.clone());
+        // The tensor's row count is authoritative: a padded/truncated
+        // vocabulary in the config would make the transpose read past the end.
+        let lm_rows = lm_head_raw.len() / hd;
+        if lm_rows != config.vocab_size {
+            tracing::warn!(
+                event = "lm_head_vocab_mismatch",
+                tensor_rows = lm_rows,
+                config_vocab = config.vocab_size,
+                "LM head row count differs from the configured vocabulary; using the tensor"
+            );
+            config.vocab_size = lm_rows;
+        }
         let lm_head = transpose(&lm_head_raw, config.vocab_size, hd);
 
         // Per-layer token embeddings (PLE) — try standard names
