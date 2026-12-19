@@ -452,3 +452,20 @@ Full inventory of existing `*Head` structs in the tree (2026-12-19):
 
 `AstHead` is in scope for the remaining work: it is the structured-output
 head that pairs with the AST-edit action space and the in-model type checker.
+
+### Additional in-weights CPU candidates (second list)
+
+| candidate | what it does | why it fits |
+|---|---|---|
+| in-weight hash table | dedupe / repetition detection within one generation (a compiled Bloom filter suffices) | the model's weakest exact operation |
+| in-weight stack / queue / heap | structured scratchpad storage | the agentic loop needs more than flat memory |
+| in-weight sorting | deterministic ordering for plans and candidate ranking | exact, small |
+| in-weight diff/patch applier | apply a unified diff exactly | pairs with AST edits |
+| in-weight parser for the tool-call DSL | validate its own `<tool_call>` grammar before emitting | pairs with the tool-intent head |
+| in-weight serializer | read/write agent state (checkpoint the loop to the external FS) | supervisor restart/handoff |
+| in-weight capability check | is this tool allowed / does this model support this op | ties into Armor policy |
+| in-weight clock / budget tracker | step counts, token budgets, deadlines | agentic loop control |
+| in-weight codec | the same 2-bit SRFT dequantiser inside the model | read its own compressed memory consistently |
+| in-weight n-gram counter | maintain the speculative pool exactly inside the loop | replaces the host-side pool |
+| in-weight constraint solver | tiny SAT / linear solve for planning feasibility | exact reasoning aid |
+| in-weight unit converter / rational arithmetic | exact answers in word problems | exact, small |
