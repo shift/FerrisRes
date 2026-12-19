@@ -1,18 +1,20 @@
 //! Corpus builder: licensed sources -> reproducible token shards.
 //!
 //! See `docs/corpus-builder.md` for the full design. This module implements the
-//! local, git and hf source adapters, the local-file stages, and a byte
-//! tokenizer. Near-dedupe and the shipped 32k tokenizer are still to come.
+//! local, git and hf source adapters, the local-file stages (transforms,
+//! filters, exact and MinHash near-dedupe), and byte or BPE tokenization.
 
 pub mod build;
 pub mod eval;
 pub mod generate;
 pub mod inspect;
+pub mod near_dedupe;
 pub mod plan;
 pub mod secret;
 pub mod sources;
 pub mod stats;
 pub mod teacher;
+pub mod text;
 
 pub use build::{build, BuildSummary, Index, Manifest, ShardRecord};
 pub use eval::{describe as describe_eval, run as run_eval, EvalOptions, Report as EvalReport};
