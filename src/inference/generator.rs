@@ -227,7 +227,12 @@ impl TokenGenerator {
     ) -> Result<Self> {
         let config = model.config();
         let num_heads = config.attention_heads as u32;
-        let head_dim = (config.hidden_dim / config.attention_heads) as u32;
+        // MLA stores latent vectors in the KV cache; each position is
+        // `latent_dim` wide, i.e. num_heads * (latent_dim / num_heads).
+        let head_dim = match config.latent_dim {
+            Some(d) if d > 0 => (d / config.attention_heads.max(1)) as u32,
+            _ => (config.hidden_dim / config.attention_heads) as u32,
+        };
         let total_layers = config.total_layers() as u32;
 
         let kv_cache = ModelKVCache::new(
@@ -255,7 +260,10 @@ impl TokenGenerator {
     fn make_kv_cache(&self) -> Result<ModelKVCache> {
         let config = self.model.config();
         let num_heads = config.attention_heads as u32;
-        let head_dim = (config.hidden_dim / config.attention_heads) as u32;
+        let head_dim = match config.latent_dim {
+            Some(d) if d > 0 => (d / config.attention_heads.max(1)) as u32,
+            _ => (config.hidden_dim / config.attention_heads) as u32,
+        };
         let total_layers = config.total_layers() as u32;
         ModelKVCache::new(
             Arc::clone(&self.device),
