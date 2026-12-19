@@ -56,6 +56,12 @@ enum SpecTypeArg {
 enum Commands {
     Info,
 
+    /// Inspect a GGUF file: header facts, metadata and tensors by layer.
+    Gguf {
+        #[command(subcommand)]
+        command: GgufCommand,
+    },
+
     /// List every GPU adapter the backend enumerates.
     ///
     /// The index is the value `WGPU_ADAPTER_INDEX` takes, after sorting by name
@@ -1036,6 +1042,19 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum GgufCommand {
+    /// Print header facts, metadata keys and tensor names grouped by layer.
+    Inspect {
+        /// Path to the .gguf file.
+        #[arg(long)]
+        path: std::path::PathBuf,
+        /// Print every tensor with its shape and ggml type.
+        #[arg(long)]
+        tensors: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ClusterCommand {
     /// Start the cluster controller and OpenAI-compatible proxy.
     Controller {
@@ -1209,6 +1228,9 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Info => cmd_info().await,
+        Commands::Gguf { command } => match command {
+            GgufCommand::Inspect { path, tensors } => cmd_gguf_inspect(&path, tensors),
+        },
         Commands::Devices { json } => cmd_devices(json).await,
         Commands::Capabilities { json } => cmd_capabilities(json).await,
         Commands::Tokenizer { command } => cmd_tokenizer(command),
@@ -1954,6 +1976,70 @@ fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Inspect a GGUF file without loading the model into the engine.
+///
+/// Prints header facts and every metadata key, then groups tensor names by
+/// their `blk.N.` layer prefix (or `other` for tensors outside a layer). With
+/// `tensors`, every tensor is printed with its shape and ggml type.
+fn cmd_gguf_inspect(path: &std::path::Path, tensors: bool) -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+
+    let file = ferrisres::model::gguf::load_gguf(path)?;
+    println!("path        {}", path.display());
+    println!("architecture {}", file.architecture());
+    println!("version     {}", file.version);
+    println!("tensors     {}", file.tensor_count);
+    println!("metadata    {} keys", file.metadata.len());
+    println!("data_offset {}", file.data_offset);
+    println!("alignment   {}", file.alignment);
+
+    println!("\n-- metadata --");
+    let mut keys: Vec<&String> = file.metadata.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = format!("{:?}", file.metadata[key]);
+        let value = if value.len() > 120 {
+            format!("{}…", &value[..120])
+        } else {
+            value
+        };
+        println!("{key} = {value}");
+    }
+
+    println!("\n-- tensors by layer --");
+    let mut layers: BTreeMap<Option<u64>, Vec<&ferrisres::model::gguf::GgufTensorInfo>> = BTreeMap::new();
+    for info in file.tensor_infos.values() {
+        let layer = info
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse::<u64>().ok());
+        layers.entry(layer).or_default().push(info);
+    }
+    for (layer, mut infos) in layers {
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        let label = layer.map_or_else(|| "other".to_string(), |n| format!("blk.{n}"));
+        let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+        println!("{label} ({}): {}", infos.len(), names.join(", "));
+    }
+
+    if tensors {
+        println!("\n-- every tensor --");
+        let mut all: Vec<&ferrisres::model::gguf::GgufTensorInfo> = file.tensor_infos.values().collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        for info in all {
+            println!(
+                "{:<60} {:>12} dims={:?} type={:?}",
+                info.name,
+                info.dimensions.iter().product::<u64>(),
+                info.dimensions,
+                info.ggml_type
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_info() -> anyhow::Result<()> {
