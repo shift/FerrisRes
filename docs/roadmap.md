@@ -286,6 +286,12 @@ Use cases this unlocks:
    came out.
 5. **Exact state machines** - parsers, tokenizers, CRC/LFSR, calendar and
    protocol logic as certified subroutines.
+   Extended to the inference loop this enforces workflows: (a) validate a
+   step after generation, (b) mask logits during generation so an invalid
+   transition is impossible (grammar-constrained decoding with a real PDA),
+   (c) drive the whole loop (`plan -> tool_call -> verify -> respond`) with the
+   state in linear-attention memory. Needs a hook between generator and
+   sampler that reads the compiled state per step.
 6. **Memory in attention state** - WASM memory mapped onto linear-attention
    state (Qwenputer's DeltaNet RAM); a testbed for recurrent-state and KV work.
 7. **Add exactness to an existing model without retraining** - the CPU layers
