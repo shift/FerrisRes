@@ -210,3 +210,16 @@ native checkpoint with `--visits N`, fine-tune briefly, and measure PPL recovery
 then trial Loo-P coefficients and the RLD modulator as the two training-side
 upgrades. Entry gate: the conversion round-trips a small external model and the
 looped fine-tune recovers most of the baseline PPL.
+
+## Queued: external experts as swappable competence sockets
+
+Train the Ferris model with one or more frozen external models registered as
+MoE experts (`feat/external-expert`): the external model supplies general
+competence while our layers, router and the small in/out adapters learn when to
+delegate and how to integrate the answer. Because only the adapters bridge the
+backend, the inner model can be swapped later while every Ferris-format
+parameter stays - at the cost of a short adapter re-calibration (or per-backend
+adapter sets keyed by the backend fingerprint).
+
+Open points: router-collapse regulariser (load balance / routing entropy),
+per-request caching of external calls, adapter provenance per backend.
