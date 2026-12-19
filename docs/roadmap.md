@@ -387,3 +387,27 @@ spawns the worker:
 The validation step can reuse the tree-sitter WASM grammars from the
 agentic-loop AST engine through the `wasmi` sandbox, so edits are parsed by the
 same engine before a build.
+
+## Queued: 1M in / 1M out (`feat/million-context`)
+
+Target for the Small profile: accept 1M tokens and stream 1M tokens out.
+The engine does not need to hold 1M tokens of dense state at once - it
+loops over the input in bounded chunks while far state stays compressed.
+
+- **Chunked prefill**: process the prompt in W-token windows (W = 4k-32k),
+  folding each finished window into block summaries / 2-bit SRFT KV, then
+  continuing. Working memory is O(W + compressed), loop count 1M/W.
+- **Streaming output**: sink + recent-window eviction (wire `circular_kv`)
+  keeps the cache bounded while generating; resumable output streams so a
+  multi-hour run can checkpoint and continue.
+- **Compression defaults**: 2-bit SRFT KV and BlockAttnRes+MLA (both in
+  flight) are what make the far context cheap.
+- **Positions**: YaRN validated at 1M (currently 32k).
+- **Allocation**: paged/growing KV instead of the upfront `max_seq_len`
+  allocation in `LayerKVCache`.
+- **Honest limit**: a 3B-class model cannot do 1M in 8 GB without very
+  aggressive compression; the 111M/Small profile is the target, and
+  wall-clock (hours for 1M output) is the remaining cost.
+
+Guest expert models keep their own native window; the outer context is
+FerrisRes's.
