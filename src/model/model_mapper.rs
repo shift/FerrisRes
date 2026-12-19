@@ -9004,8 +9004,29 @@ fn load_gguf_model_quant(
 /// directly (see [`crate::model::quant_gemv`]). Set `FERRISRES_F32_WEIGHTS=1`
 /// to force the legacy full dequantisation to f32.
 pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<MappedModel, String> {
+    load_gguf_model_with_definition(path, config, None)
+}
+
+/// Load a GGUF model with an optional declarative model definition.
+///
+/// The definition's tensor-name map is merged over the built-in map
+/// (definition entries win) and its dimensions are checked against the
+/// tensors actually present. When a definition is supplied the memory-mapped
+/// quantised fast path is skipped: it addresses tensors by their built-in GGUF
+/// names and cannot honour a custom map.
+pub fn load_gguf_model_with_definition(
+    path: &std::path::Path,
+    config: ModelConfig,
+    definition: Option<&crate::model::definition::ModelDefinition>,
+) -> Result<MappedModel, String> {
     let gguf =
         crate::model::gguf::load_gguf(path).map_err(|e| format!("Failed to load GGUF: {:?}", e))?;
+
+    if let Some(definition) = definition {
+        definition
+            .validate_against_gguf(&gguf)
+            .map_err(|e| format!("{}", e))?;
+    }
 
     // llama.cpp's GGUF converter permutes Q/K weights from the HuggingFace
     // half-split layout into interleaved adjacent pairs. Non-Gemma `llama`
@@ -9059,7 +9080,7 @@ pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<Ma
     }
 
     let force_f32 = std::env::var("FERRISRES_F32_WEIGHTS").as_deref() == Ok("1");
-    if !force_f32 && quant_path_supported(&config) {
+    if definition.is_none() && !force_f32 && quant_path_supported(&config) {
         match load_gguf_model_quant(path, &gguf, config.clone()) {
             Ok(model) => return Ok(model),
             Err(e) => tracing::warn!(
@@ -9071,11 +9092,19 @@ pub fn load_gguf_model(path: &std::path::Path, config: ModelConfig) -> Result<Ma
     }
 
     // Map GGUF tensor names to HuggingFace-style names.
-    let name_map = if gguf.architecture() == "qwen4exp" {
+    let mut name_map = if gguf.architecture() == "qwen4exp" {
         gguf.qwen4_name_map()
     } else {
         gguf.standard_name_map()
     };
+    // A declarative definition refines (and wins over) the built-in map.
+    if let Some(definition) = definition {
+        let sources: Vec<String> = gguf.tensor_infos.keys().cloned().collect();
+        let definition_map = definition
+            .name_map(&sources)
+            .map_err(|e| format!("{}", e))?;
+        name_map.extend(definition_map);
+    }
 
     // Load all tensors and map names. Dequantisation of independent tensors is
     // embarrassingly parallel, which cuts the (otherwise minutes-long) load.

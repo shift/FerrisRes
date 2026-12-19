@@ -7,6 +7,7 @@ pub mod config;
 pub mod cpu_block_attn_res;
 pub mod cpu_linear;
 pub mod cpu_moe;
+pub mod definition;
 pub mod dispatcher;
 pub mod eda_router;
 pub mod embedding;
@@ -60,6 +61,10 @@ pub mod vqvae;
 
 pub use block_attn_res::BlockAttnResLayer;
 pub use config::{BlockAttnResConfig, Conv1dMixerConfig};
+pub use definition::{
+    DefinitionArch, DefinitionDims, DefinitionFeatures, DefinitionMoe, ModelDefinition,
+    TensorMapEntry, TokenizerRef, MODEL_DEFINITION_FORMAT,
+};
 pub use dispatcher::{
     AnyModel, AnyModelConfig, ArchitectureDetector, ArchitectureHint, DetectedArchitecture,
 };
