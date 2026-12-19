@@ -184,6 +184,42 @@ target, e.g. `ptx_sm75`), `hardware.num_streaming_multiprocessors`,
 MMA tile for a dtype triple. This is a **richer** capability query than
 `GpuCapabilities` gets from wgpu today, and it is what a dispatch table needs.
 
+### 1.6 Framework path retry (measured: 1.300 TFLOP/s, still below the gate)
+
+The earlier gate hand-wrote the CMMA kernel. That is not the only option:
+`cubek-attention 0.3.1` (already the pinned version) ships its own
+FlashAttention forward with a `BlackboxAccelerated` strategy. That routine
+composes `cubek-matmul`'s multi-level engine and selects CMMA from the device's
+advertised `features.matmul.cmma` set (`find_instruction_size`), i.e. it is the
+framework's SOTA path rather than a bespoke kernel.
+
+Measured on a T4, 2026-12-11 (`sectionme/ferrisres-clean-ab-t4` v8,
+`b1 h16 s4096 d48`, causal, f16):
+
+| strategy | ms | TFLOP/s |
+|---|---:|---:|
+| `BlackboxAccelerated` p4 | 19.833 | **1.300** |
+| `BlackboxAccelerated` p1, sq2 | 24.509 | 1.052 |
+| `BlackboxAccelerated` p1, skv2 | 22.369 | 1.152 |
+| `BlackboxAccelerated` p2 | 29.541 | 0.873 |
+| `BlackboxAccelerated` p1 | 38.587 | 0.668 |
+| seq 1024, p1 | 1.475 | 1.093 |
+
+The device advertises six f16 CMMA shapes (`m8n32k16`, `m16n16k16`,
+`m32n8k16`, `ptx_sm75`; 40 SMs), so the instructions are present and selected.
+The limit is not the instruction or the framework: it is the same staging and
+fragment-reuse bottleneck the hand-written kernel hit. CubeK's separate f16
+matmul reaches 6.34 TFLOP/s on this T4 with 2.0 MMA per fragment load; attention
+here is far below that.
+
+Verdict: **1.300 TFLOP/s, below the 3 TFLOP/s gate. Do not fund a CubeCL/CubeK
+attention backend.** The forward is only part of a training backend in any case:
+`cubek-attention 0.3.1`'s `backward` module is scaffolded (`todo!()`), and in
+full attention the backward (`attention_bwd_a` ~10.8 s) dominates the step.
+
+The remaining attention lever is algorithmic (a larger sliding window or a
+block-sparse pattern with a real long-context policy), not a framework swap.
+
 ## 2. Kernel inventory and mapping
 
 **Counting method** (reproducible, and the count to use):
