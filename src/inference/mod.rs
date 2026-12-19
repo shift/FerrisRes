@@ -6,6 +6,7 @@ pub mod cognitive_pipeline;
 pub mod concept_memory;
 pub mod consolidation;
 pub mod context_extension;
+pub mod context_notes;
 pub mod cpu_generator;
 pub mod cross_modal;
 pub mod decs;
