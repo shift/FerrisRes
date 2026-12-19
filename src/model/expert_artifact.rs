@@ -243,10 +243,7 @@ impl ExpertArtifact {
                 continue;
             };
             if matches!(kind, "gate" | "up" | "down") {
-                groups
-                    .entry(prefix)
-                    .or_default()
-                    .insert(kind, tensor);
+                groups.entry(prefix).or_default().insert(kind, tensor);
             }
         }
         for (prefix, group) in groups {
