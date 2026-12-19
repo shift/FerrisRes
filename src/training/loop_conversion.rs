@@ -782,6 +782,8 @@ pub fn cpu_model_from_f32(model: &F32Model) -> Result<CpuBlockAttnResModel> {
             attn_res_norm: model.attn_res_norm.clone(),
         },
         lora_manager: None,
+        halting: None,
+        halting_head: None,
         mtp: model.mtp.as_ref().map(|mtp| MtpHead {
             norm_w: mtp.norm_w.clone(),
             proj: mtp.proj.clone(),
