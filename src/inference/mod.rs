@@ -26,6 +26,7 @@ pub mod lsp_tools;
 pub mod matryoshka;
 pub mod mirror_test;
 pub mod model_prefix_cache;
+pub mod model_time;
 pub mod paca;
 pub mod paged_attention;
 pub mod prefix_cache_wiring;
