@@ -1,5 +1,63 @@
 # Paper candidates
 
+## Reassessment 2026-12-19
+
+Status: **assessment of the current alpha line.** The standard is unchanged:
+a paper needs a claim, a baseline, an ablation, reproducibility and a
+licence-clean artefact. What changed since 2026-11-26 is that several research
+spikes now have prototypes, so they can be judged as paper subjects.
+
+### The honest answer
+
+- **Workshop / artefact papers: yes, close on two.** The gradient-audit paper
+  (A below) still has the only complete evidence chain. The new in-weights
+  WASM CPU has an exact construction, a `wasmi` oracle and a passing suite; it
+  is paper-shaped, but its scope (straight-line code) is too small for the
+  claim it wants to make.
+- **Model-quality papers: no.** There is no trained model, no baseline and no
+  ablation numbers. Every claim of the form "feature X improves Y" is [E]
+  until a run exists.
+- **The systems paper: no.** Same reason as before: no trained model, no
+  throughput baseline on the same hardware.
+
+### New candidates from the research spikes
+
+| candidate | evidence today | missing for submission | readiness |
+|---|---|---|---|
+| **Exact WASM subset compiled into transformer weights** (`feat/in-weights-wasm`) | straight-line i32 subset; one layer per instruction; `i32.mul` as the minimal bilinear readout; `wasmi` oracle; 8 tests including 50 random programs and determinism | memory and control flow (extension in progress), embedding into a real layer stack, a scaling/exactness statement, a comparison with Qwenputer | **closest new one**; workshop/artefact |
+| **Composable heads: nested grammar-masked dispatch inside the LM head** (`feat/composable-heads`) | head protocol, `HeadDispatcher` with a nesting stack, an AST grammar head, a design doc | generator wiring, an experiment (constrained vs unconstrained AST validity and repair rate), an ablation of nesting | prototype only |
+| **SRFT rotation + Lloyd-Max KV quantisation** (`feat/srft-kv`) | implementation and unit tests | PPL and long-context accuracy against the unrotated baseline; a bits/quality curve | needs measurement |
+| **BlockAttnRes + MLA** (`feat/block-attn-res-mla`) | implementation | ablation against BlockAttnRes and MLA alone at a fixed budget | needs measurement |
+| **Context notes and compaction** (`feat/context-notes`) | implementation | a long-context task suite showing retention with and without notes | needs measurement |
+| **Looped-depth conversion of dense models** (in progress) | conversion work only | a converted model, quality and latency comparison, a loop-count ablation | far |
+| **External experts as swappable competence sockets** | concept and adapter design | everything experimental (frozen base, trained adapters, re-calibration) | concept |
+| **1M in / 1M out via chunked prefill and compressed far state** | a plan | implementation plus needle and retrieval evals | plan |
+
+Candidates A, B and C below still stand. B still needs an independent benign
+set; C still needs the 30-task benchmark.
+
+### What I would do next
+
+1. **Finish A** (silently wrong gradients): it is the only paper whose
+   evidence chain is complete. Add a second architecture so it is a bug class,
+   not one bug.
+2. **Grow the in-weights WASM artefact**: land memory and control flow with a
+   program counter, write the exactness statement, and boot a small program
+   inside a real transformer layer stack. It is the most novel subject and the
+   one closest to the project's research thesis.
+3. **B** (guardrail operating point): collect the independent benign set.
+4. The quality ablations and the systems paper only after a trained model.
+
+### The blocker for every model-quality paper
+
+One trained model with a released checkpoint and a baseline on the same
+hardware. Without it, a paper is a description of an engine; with it, several
+of the candidates above become measurable ablations.
+
+---
+
+## Assessment 2026-11-26
+
 Status: **assessment, 2026-11-26.** A paper needs a claim, a baseline, an
 ablation, reproducibility and a licence-clean artefact. This filters the project
 by that standard, not by how interesting the engineering is.
