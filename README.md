@@ -15,6 +15,20 @@ Python or PyTorch in the runtime path.
 > [`docs/feature-matrix.md`](docs/feature-matrix.md); measured numbers are in
 > [`docs/performance-this-host.md`](docs/performance-this-host.md).
 
+## Install
+
+Prebuilt binaries for five platforms and a `.deb` are attached to each
+[release](https://github.com/shift/FerrisRes/releases). To build from source:
+
+```bash
+nix develop
+cargo build --release -p ferrisres
+```
+
+The GPU paths need a working Vulkan driver (wgpu also targets Metal, DX12 and
+WebGPU); the CPU path needs none. What has actually been verified per device is
+in [`docs/hardware-matrix.md`](docs/hardware-matrix.md).
+
 ## Verified today
 
 | path | state |
@@ -115,12 +129,9 @@ sharding).
 
 ## Build and test
 
-FerrisRes needs a working Vulkan driver (or a software adapter). The recommended path on
-Linux is the provided Nix dev shell:
+In the Nix dev shell (see [Install](#install)):
 
 ```bash
-nix develop
-cargo build --release -p ferrisres
 cargo test
 ```
 
