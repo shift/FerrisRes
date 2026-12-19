@@ -6,10 +6,11 @@ from other ecosystems, trains a native 111M research model, and exposes an agent
 an OpenAI-style server and a phase-1 inference cluster. There is no Python or PyTorch in the
 runtime path.
 
-> **Status: 2026-12-08.** "Verified" below means a real checkpoint was loaded, tokenised and
-> decoded **by this build**, with the evidence linked. It is not a claim of parity with
-> llama.cpp, and it does not promote presets that have only synthetic tests. The full
-> verified / implemented-unverified / blocked split is in
+> **Status: 2026-12-19.** Current releases: **v0.3.0-alpha.3** (with `.1` and `.2`), CI-built
+> with five platform binaries and a `.deb`. "Verified" below means a real checkpoint was
+> loaded, tokenised and decoded **by this build**, with the evidence linked. It is not a
+> claim of parity with llama.cpp, and it does not promote presets that have only synthetic
+> tests. The full verified / implemented-unverified / blocked split is in
 > [`docs/feature-matrix.md`](docs/feature-matrix.md); measured numbers are in
 > [`docs/performance-this-host.md`](docs/performance-this-host.md).
 
@@ -60,6 +61,30 @@ The native 111M model is exercised through the training/export gate rather than 
 checkpoint; see [`docs/model-card-frs-s.md`](docs/model-card-frs-s.md) and
 [`docs/research/111m-real-run.md`](docs/research/111m-real-run.md).
 
+## Alpha line (2026-12-19)
+
+Merged since the 2026-12-08 status above:
+
+- **Looped depth and MoE on the native model** — `--visits`, `--experts` and
+  `--tie-embeddings` are part of the training shape, on CPU and on the wgpu path.
+  The GPU trainer checkpoints per visit, which keeps a looped forward inside a
+  T4's 16 GB (measured: 9.5 GiB peak at seq 4096, 2 visits, versus an OOM
+  without it). The end-to-end Kaggle gate at the full shape is still open (see
+  below).
+- **Two-process local SGD** — process-per-GPU sharding with weight exchange and
+  resume, verified on two physical T4s at seq 2048; the seq-4096 pre-flight has
+  not been run. Quota is charged per clock hour, so two cards doing disjoint
+  shards is the scheme's main payoff.
+- **Pluggable KV backends** — the `--engine` / `--kv-cache` axes described under
+  [Runtime backends and serving](#runtime-backends-and-serving-2026-12).
+- **Architecture and kernel work** — MLA and GHLAT attention, attention/value
+  residual, GTA hyper-connections, distilled gradients, Qwen4 MoE wiring, n-gram
+  speculative decoding, GGUF export and prefix caching.
+- **Corpus and tokenizer** — English/German metadata filters, NFC
+  normalisation, line unwrapping, MinHash near-dedupe and a code-aware
+  pre-tokenizer.
+- **Armor** — the L0–L3 safety stack integrated into the trainer and server.
+
 ## Security defaults
 
 - `serve`, `cluster controller` and `cluster node` **refuse to start** on a non-loopback
@@ -73,6 +98,7 @@ checkpoint; see [`docs/model-card-frs-s.md`](docs/model-card-frs-s.md) and
 ## What is not done
 
 - Real Mixtral 8x7B and Qwen3-30B-A3B checkpoints (still implemented-unverified).
+- The seq-4096 two-T4 pre-flight, and a ≤20-minute Kaggle run with a falling loss at the full looped/MoE shape.
 - MTP speculative decoding on the `serve` path (`infer --mtp` works; `serve --mtp` refuses).
 - Qwen4 `nextn`/MTP draft head and exact Qwen4 logits parity (currently 9/11 top-1).
 - A T4 (discrete-GPU) measurement of the Vulkan resident pipeline.
@@ -383,7 +409,7 @@ Add FerrisRes to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferrisres = { git = "https://github.com/shift/FerrisRes", tag = "v0.2.1" }
+ferrisres = { git = "https://github.com/shift/FerrisRes", tag = "v0.3.0-alpha.3" }
 ```
 
 ### Minimal inference example
