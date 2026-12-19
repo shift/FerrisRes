@@ -390,6 +390,11 @@ enum Commands {
         /// with the actual model config, including per-layer parameters.
         #[arg(long)]
         config_path: Option<String>,
+        /// Path to a declarative model definition JSON (FerrisRes schema): maps
+        /// this checkpoint's tensor names and dimensions. Alternative to
+        /// --config, GGUF only. See docs/model-definition.md.
+        #[arg(long, conflicts_with_all = ["config", "config_path"])]
+        model_definition: Option<String>,
         /// Model file format: safetensors or gguf. Only used with --model-path.
         #[arg(long, default_value = "safetensors")]
         model_format: String,
@@ -1430,6 +1435,7 @@ async fn main() -> anyhow::Result<()> {
             model_path,
             config,
             config_path,
+            model_definition,
             model_format,
             tokenizer,
             device,
@@ -1495,6 +1501,7 @@ async fn main() -> anyhow::Result<()> {
                 model_path,
                 config,
                 config_path,
+                model_definition,
                 model_format,
                 tokenizer,
                 device,
@@ -3372,6 +3379,7 @@ async fn cmd_infer(
     model_path: Option<String>,
     config_name: String,
     config_path: Option<String>,
+    model_definition: Option<String>,
     model_format: String,
     tokenizer_path: Option<String>,
     device: String,
@@ -3422,6 +3430,9 @@ async fn cmd_infer(
             "spec_sampling_unsupported: speculative decoding is greedy-only; pass --temperature 0 (got {})",
             temperature
         );
+    }
+    if model_definition.is_some() && model_path.is_none() {
+        anyhow::bail!("--model-definition requires --model-path");
     }
 
     let (agent, principal) = resolve_identities(principal.as_deref(), agent.as_deref())?;
@@ -3719,6 +3730,12 @@ async fn cmd_infer(
             );
         }
         if native_prefix.is_some() || native_gguf || native_checkpoint {
+            if model_definition.is_some() {
+                anyhow::bail!(
+                    "--model-definition is not supported for FerrisRes-native checkpoints: \
+                     their tensor names are already canonical"
+                );
+            }
             info!(
                 event = "native_checkpoint_inference_path",
                 path = %model_path.display(),
@@ -3959,7 +3976,36 @@ async fn cmd_infer(
             return Ok(());
         }
 
-        let gemma_config = if let Some(ref cp) = config_path {
+        let model_definition = if let Some(ref definition_path) = model_definition {
+            if model_format != "gguf" {
+                anyhow::bail!(
+                    "--model-definition is only supported with --model-format gguf (got '{}')",
+                    model_format
+                );
+            }
+            let definition = ferrisres::model::definition::ModelDefinition::load(
+                std::path::Path::new(definition_path),
+            )
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            definition.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
+            info!(
+                event = "model_definition_loaded",
+                path = %definition_path,
+                arch = ?definition.arch,
+                layers = definition.dims.layers,
+                hidden = definition.dims.hidden,
+                "Loaded declarative model definition"
+            );
+            Some(definition)
+        } else {
+            None
+        };
+
+        let gemma_config = if let Some(ref definition) = model_definition {
+            definition
+                .to_model_config()
+                .map_err(|e| anyhow::anyhow!("{}", e))?
+        } else if let Some(ref cp) = config_path {
             info!(event = "loading_config", "Loading config from {}", cp);
             model_mapper::ModelConfig::from_config_file(std::path::Path::new(cp))
                 .map_err(|e| anyhow::anyhow!("Config load failed: {}", e))?
@@ -3970,8 +4016,12 @@ async fn cmd_infer(
         let mut loaded_model = match model_format.as_str() {
             "gguf" => {
                 info!(event = "loading_gguf", path = %model_path.display(), "Loading GGUF model");
-                model_mapper::load_gguf_model(model_path, gemma_config)
-                    .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
+                model_mapper::load_gguf_model_with_definition(
+                    model_path,
+                    gemma_config,
+                    model_definition.as_ref(),
+                )
+                .map_err(|e| anyhow::anyhow!("GGUF load failed: {}", e))?
             }
             "safetensors" => {
                 info!(event = "loading_safetensors", path = %model_path.display(), "Loading safetensors model");
@@ -8962,6 +9012,43 @@ mod cli_tests {
                 assert_eq!(principal.as_deref(), Some("alice!admin@ferrisres"));
                 assert_eq!(agent.as_deref(), Some("ferrisres!service@ferrisres"));
             }
+            _ => panic!("expected infer"),
+        }
+    }
+
+    #[test]
+    fn model_definition_flag_conflicts_with_config() {
+        assert!(
+            Cli::try_parse_from(infer_args(&[
+                "--model-definition",
+                "definition.json",
+                "--config",
+                "qwen2-7b",
+            ]))
+            .is_err(),
+            "--model-definition and --config are mutually exclusive"
+        );
+        assert!(
+            Cli::try_parse_from(infer_args(&[
+                "--model-definition",
+                "definition.json",
+                "--config-path",
+                "config.json",
+            ]))
+            .is_err(),
+            "--model-definition and --config-path are mutually exclusive"
+        );
+        let cli = Cli::try_parse_from(infer_args(&[
+            "--model-definition",
+            "definition.json",
+            "--model-format",
+            "gguf",
+        ]))
+        .expect("model definition alone parses");
+        match cli.command {
+            Commands::Infer {
+                model_definition, ..
+            } => assert_eq!(model_definition.as_deref(), Some("definition.json")),
             _ => panic!("expected infer"),
         }
     }
