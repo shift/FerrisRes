@@ -73,6 +73,16 @@ restated. A magnitude/tensor axis with no measured result is not claimed.
 
 ## Evidence target 2 — Row B log accumulation
 
+**Intake mechanism (implemented):** `ferrisres edit ingest --log <file>
+--repro <script> [--runs N] [--timeout-secs S] --base-sha <sha256>
+[--signature <sig>] [--ledger <dir>]` — hashes the log and repro into the
+CAS, runs the repro N times (default 3, per-run timeout), and records the
+episode **only if every run fails with identical output**; refuses by name
+otherwise ("a passing or flaky repro is not a failure episode"). The repro
+script executes with the user's privileges — only ingest scripts you trust.
+Ingest records the *failure* (status accepted, candidate kind EditPlan);
+the fix is a separate episode with lineage — ingest never claims red→green.
+
 The cycle's real job for a capability claim: accumulate **real** failure
 logs with deterministic repros until ≥1 held-out cluster exists. Rules:
 

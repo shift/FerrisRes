@@ -1,4 +1,5 @@
-//! `ferrisres edit` CLI: record, show, verify, apply, remove, retrieve, ledger.
+//! `ferrisres edit` CLI: record, show, verify, apply, remove, retrieve, ledger,
+//! ingest (Row B intake: deterministic-failure gate before an episode exists).
 //!
 //! This extends the existing CLI surface (a new `edit` subcommand family on
 //! the same `Commands` enum); it does not grow a parallel binary or stack.
@@ -283,6 +284,90 @@ pub enum EditCommand {
         #[arg(long)]
         ledger: Option<PathBuf>,
     },
+    /// Ingest a REAL failure log into the ledger (Row B intake). Hashes the
+    /// log and the frozen repro script into the CAS, runs the repro N times,
+    /// and records the episode ONLY if every run fails with identical output
+    /// (deterministic). Refuses by name otherwise. The repro script is
+    /// executed with the user's privileges — only ingest scripts you trust.
+    Ingest {
+        /// Failure log file (raw bytes; hashed, CAS-stored, referenced).
+        #[arg(long)]
+        log: PathBuf,
+        /// Frozen repro script (executable file; hashed, CAS-stored).
+        #[arg(long)]
+        repro: PathBuf,
+        /// Runs required to demonstrate deterministic failure (default 3).
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// Per-run timeout in seconds (default 60).
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+        /// SHA-256 of the base artefact the episode pins to (required).
+        #[arg(long)]
+        base_sha: String,
+        /// Failure signature (error class + tool/stack + repo + commit).
+        /// Defaults to `ingested:<log file name>`.
+        #[arg(long)]
+        signature: Option<String>,
+        /// Ledger directory (default: $FERRISRES_EDIT_LEDGER or
+        /// $HOME/.local/share/ferrisres/edit-ledger).
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
+}
+
+/// Run the frozen repro script once, with a poll-based timeout (no libc
+/// dependency). Returns `(exit_code, combined_output)`; `exit_code` is None
+/// when the process was killed by a signal.
+fn run_repro(path: &Path, timeout: std::time::Duration) -> Result<(Option<i32>, String)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot spawn repro script {}", path.display()))?;
+    let (tx, rx) = mpsc::channel();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    for pipe in [
+        stdout.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        stderr.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    ] {
+        // Box<dyn Read> unifies ChildStdout/ChildStderr for the reader thread.
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            // Cap each stream at 1 MiB so a chatty repro cannot blow memory.
+            if let Some(mut r) = pipe {
+                let _ = (&mut *r).take(1 << 20).read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+    }
+    drop(tx);
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().context("repro wait failed")? {
+            break s;
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("repro timed out after {} s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut out = String::new();
+    while let Ok(buf) = rx.recv() {
+        out.push_str(&String::from_utf8_lossy(&buf));
+    }
+    Ok((status.code(), out))
 }
 
 fn parse_status(s: &str) -> Result<EpisodeStatus> {
@@ -433,6 +518,88 @@ pub async fn run(command: EditCommand) -> Result<()> {
                 bail!("harness cannot fail: no bad fixture was refused");
             }
         }
+        EditCommand::Ingest {
+            log,
+            repro,
+            runs,
+            timeout_secs,
+            base_sha,
+            signature,
+            ledger,
+        } => {
+            if runs == 0 {
+                bail!("ingest refused: --runs must be >= 1");
+            }
+            let dir = resolve_ledger(ledger)?;
+            let l = Ledger::open(&dir)?;
+
+            // 1. Hash the log and the repro; CAS-store both.
+            let log_bytes =
+                std::fs::read(&log).with_context(|| format!("cannot read log {}", log.display()))?;
+            let log_sha = super::episode::sha256_hex(&log_bytes);
+            l.put_object(&log_sha, &log_bytes)?;
+            let repro_bytes = std::fs::read(&repro)
+                .with_context(|| format!("cannot read repro {}", repro.display()))?;
+            let repro_sha = super::episode::sha256_hex(&repro_bytes);
+            l.put_object(&repro_sha, &repro_bytes)?;
+
+            // 2. Run the repro; require deterministic failure.
+            let timeout = std::time::Duration::from_secs(timeout_secs);
+            let mut codes = Vec::new();
+            let mut out_hashes = Vec::new();
+            for i in 0..runs {
+                let (code, out) = run_repro(&repro, timeout).with_context(|| {
+                    format!("repro run {}/{} failed to execute", i + 1, runs)
+                })?;
+                codes.push(code);
+                out_hashes.push(super::episode::sha256_hex(out.as_bytes()));
+            }
+            let all_failed = codes.iter().all(|c| c.map_or(true, |c| c != 0));
+            if !all_failed {
+                bail!(
+                    "ingest refused: repro did not fail on every run (exit codes: {codes:?}); \
+                     a passing or flaky repro is not a failure episode"
+                );
+            }
+            let deterministic = out_hashes.windows(2).all(|w| w[0] == w[1]);
+            if !deterministic {
+                bail!(
+                    "ingest refused: repro output differs across runs (hashes: {out_hashes:?}); \
+                     non-deterministic failure"
+                );
+            }
+
+            // 3. Record the episode (intake gate passed; the fix is a separate
+            // episode with lineage — ingest never claims red->green).
+            let sig = signature.unwrap_or_else(|| {
+                format!(
+                    "ingested:{}",
+                    log.file_name().and_then(|n| n.to_str()).unwrap_or("unknown")
+                )
+            });
+            let episode = EditEpisode {
+                base_sha,
+                tokenizer_sha: None,
+                parent_overlay_sha: None,
+                failure_signature: Some(sig),
+                repro_sha: Some(repro_sha.clone()),
+                session_log_hashes: vec![log_sha.clone()],
+                evidence_hashes: out_hashes.clone(),
+                candidate: super::episode::Candidate {
+                    kind: super::episode::CandidateKind::EditPlan,
+                    targets: vec![],
+                    nnz_or_rank: None,
+                    delta_sha: None,
+                },
+                controls: Default::default(),
+                oracle: Default::default(),
+                canary: Default::default(),
+                status: EpisodeStatus::Accepted,
+                cost: Default::default(),
+            };
+            let id = l.record(&episode)?;
+            println!("ingested episode {id} (log {log_sha}, repro {repro_sha}, {runs} deterministic failing run(s))");
+        }
         EditCommand::Ledger { status, ledger } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
@@ -458,4 +625,83 @@ pub async fn run(command: EditCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ferrisres_edit_cli_{}_{}_{}",
+                tag,
+                std::process::id(),
+                id
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
+        let path = dir.0.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn run_repro_reports_deterministic_failure() {
+        let dir = TempDir::new("repro_fail");
+        let script = write_script(&dir, "fail.sh", "#!/bin/sh\necho boom; exit 7\n");
+        let (code, out) = run_repro(&script, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(code, Some(7));
+        assert_eq!(out.trim(), "boom");
+    }
+
+    #[test]
+    fn run_repro_times_out_and_kills() {
+        let dir = TempDir::new("repro_hang");
+        let script = write_script(&dir, "hang.sh", "#!/bin/sh\nsleep 30\n");
+        let err = run_repro(&script, std::time::Duration::from_millis(200)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "error names the cause: {err}");
+    }
+
+    #[test]
+    fn run_repro_output_differs_when_nondeterministic() {
+        let dir = TempDir::new("repro_nondet");
+        // Each run prints a value derived from wall-clock nanos: two runs must
+        // differ, which is exactly what the ingest handler refuses on.
+        let script = write_script(
+            &dir,
+            "nondet.sh",
+            "#!/bin/sh\necho \"$(date +%s%N)\"; exit 1\n",
+        );
+        let (_, out1) = run_repro(&script, std::time::Duration::from_secs(10)).unwrap();
+        let (_, out2) = run_repro(&script, std::time::Duration::from_secs(10)).unwrap();
+        assert_ne!(out1, out2, "nondeterministic repro must produce differing output");
+    }
+
+    #[test]
+    fn run_repro_reports_success_exit_code() {
+        let dir = TempDir::new("repro_ok");
+        let script = write_script(&dir, "ok.sh", "#!/bin/sh\necho fine; exit 0\n");
+        let (code, out) = run_repro(&script, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(out.trim(), "fine");
+    }
 }
