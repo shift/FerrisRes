@@ -11877,6 +11877,11 @@ mod tests {
     /// as degradation). Signs come from a seeded splitmix64 (frozen seed
     /// below); coordinates spread by prime strides so entries land on
     /// distinct (row, col) pairs.
+    ///
+    /// Env knobs (defaults reproduce the frozen P6 run): `FERRISRES_SWEEP_DELTA`
+    /// (delta magnitude, default 0.25) and `FERRISRES_SWEEP_TENSOR` (semantic
+    /// tensor name, default `blk.0.q_proj`) extend the curve along the
+    /// magnitude/tensor axes.
     #[test]
     #[ignore]
     fn sparse_overlay_gw_nnz_quality_sweep() {
@@ -11885,6 +11890,16 @@ mod tests {
         use std::time::Instant;
 
         const SEED: u64 = 0x9E3779B97F4A7C15;
+        // Delta magnitude and target tensor are env-parameterised so the
+        // sleep cycle can extend the curve along the magnitude/tensor axes
+        // without code changes (pre-registration: docs/tasks/sleep-cycle-
+        // evidence.md). Defaults reproduce the frozen P6 run.
+        let delta_mag: f32 = std::env::var("FERRISRES_SWEEP_DELTA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.25);
+        let tensor: String =
+            std::env::var("FERRISRES_SWEEP_TENSOR").unwrap_or_else(|_| "blk.0.q_proj".into());
         fn splitmix64(x: u64) -> u64 {
             let mut z = x.wrapping_add(0x9E3779B97F4A7C15);
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -11922,9 +11937,10 @@ mod tests {
         eprintln!("running nnz-quality sweep on {} prompt(s)", prompts.len());
 
         let qw = model.quant_weights.as_ref().expect("quant weights");
-        let rows = qw.layers[0].q_proj.rows;
-        let cols = qw.layers[0].q_proj.cols;
-        eprintln!("blk.0.q_proj shape = {rows}x{cols}");
+        let qt = model.resolve_quant_tensor(&tensor).expect("tensor present");
+        let rows = qt.rows;
+        let cols = qt.cols;
+        eprintln!("{tensor} shape = {rows}x{cols}, delta = {delta_mag}");
         let vs = model.config.vocab_size;
 
         // Base last-position logits, once per prompt.
@@ -11943,13 +11959,13 @@ mod tests {
         for &nnz in &[1usize, 8, 64, 512, 4096] {
             let entries: Vec<SparseEntry> = (0..nnz)
                 .map(|i| SparseEntry {
-                    tensor: "blk.0.q_proj".into(),
+                    tensor: tensor.clone(),
                     row: ((i as u64 * 7919) % rows as u64) as usize,
                     col: ((i as u64 * 104729) % cols as u64) as usize,
                     delta: if splitmix64(SEED ^ i as u64) & 1 == 0 {
-                        0.25
+                        delta_mag
                     } else {
-                        -0.25
+                        -delta_mag
                     },
                     expected_old: None,
                     expected_old_hash: None,

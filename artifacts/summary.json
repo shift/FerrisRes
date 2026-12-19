@@ -87,6 +87,24 @@
       "doc": "docs/research/diffset-p6-nnz-quality.md",
       "tag": "[M]"
     },
+    "nnz_quality_curve_extension": {
+      "host": "gw",
+      "magnitude_axis": {
+        "tensor": "blk.0.q_proj",
+        "deltas": [0.05, 0.25, 1.0],
+        "flips_at_nnz4096": ["0/20", "1/20", "3/20"],
+        "max_abs_logit_delta_at_nnz4096": [0.4783, 2.5955, 9.7073],
+        "tag": "[M]"
+      },
+      "tensor_axis": {
+        "delta": 0.25,
+        "tensors": ["blk.0.q_proj (2048x1536)", "blk.1.k_proj (256x1536)"],
+        "flips_at_nnz4096": ["1/20", "1/20"],
+        "caveat": "k_proj has 256 rows, so nnz=4096 repeats coordinates ~2.7x and deltas accumulate; not comparable at equal nnz",
+        "tag": "[M]"
+      },
+      "doc": "docs/research/diffset-p7-curve-extension.md"
+    },
     "preregistration": "docs/tasks/sleep-cycle-evidence.md"
   },
   "cost_per_accepted_fix_sec": null,

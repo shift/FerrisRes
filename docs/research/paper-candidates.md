@@ -73,10 +73,12 @@ for lack of real failure logs, one CPU gateway only.
 1. Capability evidence — ≥1 real held-out failure cluster red→green (Row B;
    blocked on real logs, never fabricated).
 2. The nnz-quality curve — at what nnz does random-coordinate editing start
-   degrading greedy behaviour. **First data point exists** (gw, delta 0.25:
-   0/20 argmax flips to nnz=512, first flip 1/20 at nnz=4096; flat cost —
-   `docs/research/diffset-p6-nnz-quality.md`); the curve needs extension
-   (other deltas/tensors/models) before it is a paper figure.
+   degrading greedy behaviour. **Three axes measured on gw** (delta 0.05/0.25/
+   1.0 on `blk.0.q_proj`; tensor axis `blk.1.k_proj`; flat cost in both axes;
+   `docs/research/diffset-p6-nnz-quality.md`,
+   `docs/research/diffset-p7-curve-extension.md`). Still one model/one host/
+   20 prompts; a second model and more prompts are needed before it is a
+   paper figure.
 3. A baseline arm — sparse-vs-LoRA capability ablation (separate task) or
    re-quantized merge.
 4. Hardware breadth — GPU quant path and ≥1 second model/format; every number
