@@ -105,6 +105,20 @@
       },
       "doc": "docs/research/diffset-p7-curve-extension.md"
     },
+    "second_model": {
+      "model": "MiniCPM5-2B-Q4_K_M",
+      "gguf_sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+      "host": "gw",
+      "identity_gates": "(a)-(d) pass 20/20, worst parity 3.38e-4 <= 1e-3",
+      "nnz_quality_curve": {
+        "levels_nnz": [1, 8, 64, 512, 4096],
+        "argmax_flips": ["0/20", "0/20", "0/20", "0/20", "1/20"],
+        "max_abs_logit_delta": [0.004, 0.01, 0.0839, 0.3843, 1.4682],
+        "mean_forward_ms": [753.7, 770.3, 759.5, 764.3, 757.3]
+      },
+      "doc": "docs/research/diffset-p8-second-model.md",
+      "tag": "[M]"
+    },
     "preregistration": "docs/tasks/sleep-cycle-evidence.md"
   },
   "cost_per_accepted_fix_sec": null,

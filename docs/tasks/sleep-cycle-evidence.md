@@ -63,8 +63,9 @@ The frozen run above fixes delta magnitude 0.25 on `blk.0.q_proj`. The sweep
 test is env-parameterised so the cycle can extend the curve without code
 changes; each extension run must record, with its numbers:
 
-- `FERRISRES_SWEEP_DELTA` (magnitude) and `FERRISRES_SWEEP_TENSOR` (semantic
-  name), plus the seed (unchanged: `0x9E3779B97F4A7C15`);
+- `FERRISRES_SWEEP_DELTA` (magnitude), `FERRISRES_SWEEP_TENSOR` (semantic
+  name) and `FERRISRES_SWEEP_CONFIG` (model config name, default
+  `minicpm5-1b`), plus the seed (unchanged: `0x9E3779B97F4A7C15`);
 - host, commit, and the same disabled-control assertion at every level.
 
 Extension results go in their own results doc; the frozen P6 record is never

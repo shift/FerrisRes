@@ -9528,6 +9528,15 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
+    /// gw tests default to MiniCPM5-1B; `FERRISRES_SWEEP_CONFIG` selects any
+    /// other registered config (e.g. `minicpm5-2b`) so the sleep cycle can
+    /// extend gates/curves to a second model without code changes.
+    fn gw_model_config() -> ModelConfig {
+        let name = std::env::var("FERRISRES_SWEEP_CONFIG").unwrap_or_else(|_| "minicpm5-1b".into());
+        ModelConfig::from_name(&name)
+            .unwrap_or_else(|e| panic!("FERRISRES_SWEEP_CONFIG={name}: {e}"))
+    }
+
     #[test]
     fn test_cpu_moe_creation() {
         let moe = CpuMoELayer::new(256, 512, 8, 2);
@@ -11571,7 +11580,7 @@ mod tests {
             prompt.remove(0);
         }
         let model =
-            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), gw_model_config()).unwrap();
         // The GGUF loader must select interleaved (permuted) RoPE for `llama`.
         assert!(model.config.rope_interleaved);
 
@@ -11617,7 +11626,7 @@ mod tests {
             return;
         };
         let mut model =
-            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), gw_model_config()).unwrap();
 
         // Prompts: the frozen corpus if given, else the P0 baseline prompt
         // (verified identical to llama-tokenize on gw).
@@ -11754,7 +11763,7 @@ mod tests {
             return;
         };
         let mut model =
-            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), gw_model_config()).unwrap();
 
         let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
             Ok(path) => {
@@ -11912,7 +11921,7 @@ mod tests {
             return;
         };
         let mut model =
-            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), gw_model_config()).unwrap();
 
         let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
             Ok(path) => {
@@ -12033,7 +12042,7 @@ mod tests {
             return;
         };
         let mut model =
-            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), gw_model_config()).unwrap();
 
         // The P0 baseline prompt (verified identical to llama-tokenize on gw).
         let tokens = vec![608, 4894, 304, 6918, 357];
@@ -12087,7 +12096,7 @@ mod tests {
             return;
         };
         let mut model =
-            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+            load_gguf_model(std::path::Path::new(&gguf), gw_model_config()).unwrap();
 
         // Real shapes from the loaded base, so coordinates are always in range.
         let qw = model.quant_weights.as_ref().expect("quant weights");
