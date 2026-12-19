@@ -325,6 +325,7 @@ pub fn config_from_hf_json(path: &Path) -> Result<ModelConfig> {
         max_position_embeddings,
         sliding_window,
         moe_layers: Vec::new(),
+        block_boundaries: Vec::new(),
         hidden_size_per_layer_input: None,
         final_logit_softcapping: None,
         embedding_scale: 1.0,
