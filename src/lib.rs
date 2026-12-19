@@ -45,6 +45,6 @@ pub mod security;
 pub mod server;
 pub mod synthetic;
 pub use security::{
-    armor::ArmorConfig, armor::ArmorError, armor::ArmorLayer, armor::SecurityVerdict,
-    armor::ViolationRecord, armor::ViolationSource,
+    armor::ArmorConfig, armor::ArmorError, armor::ArmorFileConfig, armor::ArmorLayer,
+    armor::SecurityVerdict, armor::ViolationRecord, armor::ViolationSource,
 };

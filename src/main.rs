@@ -444,6 +444,9 @@ enum Commands {
         /// Enable FerrisRes Armor (security filtering).
         #[arg(long)]
         armor: bool,
+        /// Path to trained Armor L1 weights (FRAL). Overrides [armor] l1_weights.
+        #[arg(long)]
+        armor_weights: Option<String>,
         /// Enable cognitive pipeline (concept memory + self-evaluation + LLM-Computer).
         #[arg(long)]
         cognitive: bool,
@@ -881,6 +884,9 @@ enum Commands {
         /// Enable FerrisRes Armor (security filtering).
         #[arg(long)]
         armor: bool,
+        /// Path to trained Armor L1 weights (FRAL). Overrides [armor] l1_weights.
+        #[arg(long)]
+        armor_weights: Option<String>,
         /// Enable cognitive pipeline.
         #[arg(long)]
         cognitive: bool,
@@ -1371,6 +1377,7 @@ async fn main() -> anyhow::Result<()> {
             yarn_scale,
             image,
             armor,
+            armor_weights,
             cognitive,
             concepts_path,
             persist_kv,
@@ -1436,6 +1443,7 @@ async fn main() -> anyhow::Result<()> {
                 yarn_scale,
                 image,
                 armor,
+                armor_weights,
                 cognitive,
                 concepts_path,
                 persist_kv,
@@ -1641,6 +1649,7 @@ async fn main() -> anyhow::Result<()> {
             port,
             model_name,
             armor,
+            armor_weights,
             cognitive,
             concepts_path,
             stop_sequences,
@@ -1692,6 +1701,7 @@ async fn main() -> anyhow::Result<()> {
                 port,
                 model_name,
                 armor,
+                armor_weights,
                 cognitive,
                 concepts_path,
                 stop_sequences,
@@ -2983,6 +2993,47 @@ fn build_speculative_config(
             }))
         }
     }
+/// Resolve the Armor layer for a production start.
+///
+/// `--armor-weights` wins over `[armor] l1_weights` in `armor.toml`. L1 is
+/// enabled when a path is configured or when `[l1] enabled = true`. Enabled
+/// without a path is a startup error; no effective L1 path keeps L1 off and
+/// logs it.
+fn resolve_armor_layer(
+    armor: bool,
+    armor_weights: Option<String>,
+) -> anyhow::Result<Option<ferrisres::ArmorLayer>> {
+    if !armor {
+        return Ok(None);
+    }
+    info!(event = "armor_enabled", "FerrisRes Armor security enabled");
+    let file_cfg = ferrisres::ArmorFileConfig::load_if_exists(std::path::Path::new("armor.toml"))
+        .map_err(|e| anyhow::anyhow!("failed to read armor.toml: {e}"))?;
+    let weights = armor_weights
+        .map(std::path::PathBuf::from)
+        .or_else(|| file_cfg.l1_weights.clone().map(std::path::PathBuf::from));
+    let l1_enabled = file_cfg.l1_enabled.unwrap_or(false) || weights.is_some();
+    if l1_enabled && weights.is_none() {
+        anyhow::bail!(
+            "L1 is enabled in armor.toml but no weights path is configured; \
+             set --armor-weights or [armor] l1_weights \
+             (see docs/tasks/armor-l1-enablement.md)"
+        );
+    }
+    if !l1_enabled {
+        info!(
+            event = "armor_l1_disabled",
+            "Armor L1 disabled: no weights path configured; L0/L2/L3 only"
+        );
+    }
+    let config = ferrisres::ArmorConfig {
+        l1_enabled,
+        l1_threshold: file_cfg.l1_threshold.unwrap_or(0.7),
+        ..Default::default()
+    };
+    let layer = ferrisres::ArmorLayer::try_with_config(config, weights.as_deref())
+        .map_err(|e| anyhow::anyhow!("refusing to start Armor: {e}"))?;
+    Ok(Some(layer))
 }
 
 async fn cmd_infer(
@@ -3008,6 +3059,7 @@ async fn cmd_infer(
     yarn_scale: Option<f32>,
     image: Option<String>,
     armor: bool,
+    armor_weights: Option<String>,
     cognitive: bool,
     concepts_path: Option<String>,
     persist_kv: bool,
@@ -3052,14 +3104,9 @@ async fn cmd_infer(
 
     let engine_cfg = resolve_engine(engine, kv_cache)?;
 
-    // Initialize Armor if enabled
-    let mut armor_layer = if armor {
-        info!(event = "armor_enabled", "FerrisRes Armor security enabled");
-        Some(ferrisres::ArmorLayer::new())
-    } else {
-        None
-    };
-
+    // Initialize Armor if enabled. L1 is only loaded when a weights path is
+    // configured; an enabled L1 without weights refuses to start.
+    let mut armor_layer = resolve_armor_layer(armor, armor_weights)?;
     // Check prompt with Armor before generation
     if let Some(ref mut layer) = armor_layer {
         match layer.verify_input(&prompt) {
@@ -5772,6 +5819,7 @@ async fn cmd_serve(
     port: u16,
     model_name: String,
     armor: bool,
+    armor_weights: Option<String>,
     cognitive: bool,
     concepts_path: Option<String>,
     stop_sequences: Vec<String>,
@@ -5818,6 +5866,10 @@ async fn cmd_serve(
     let mut overlay_baseline_ppl: Option<f64> = None;
     let mut overlay_serving: Option<String> = None;
     let mut overlay_applied: Vec<ferrisres::overlay::AppliedTensor> = Vec::new();
+
+    // Resolve Armor before binding: an L1 configuration that cannot load
+    // refuses to start rather than falling back to a random scanner.
+    let armor_layer = resolve_armor_layer(armor, armor_weights)?;
 
     // Load real model if provided
     let loaded_model = if let Some(ref path) = model_path {
@@ -6216,7 +6268,7 @@ async fn cmd_serve(
         checkpoint: model_path.clone(),
         tokenizer,
         loaded_model,
-        _armor: armor,
+        _armor: armor_layer,
         stop_token_sequences,
         chat_template,
         default_persona: !no_default_persona,
@@ -6262,7 +6314,8 @@ struct FerrisResApiHandler {
     /// Used for BOTH prompt encoding and output decoding.
     tokenizer: ferrisres::server::PromptTokenizer,
     loaded_model: Option<ModelTeacher>,
-    _armor: bool,
+    /// Resolved but not yet invoked: the per-request hook is future work.
+    _armor: Option<ferrisres::ArmorLayer>,
     /// Stop sequences resolved from `--stop-sequences` at startup.
     stop_token_sequences: Vec<Vec<u32>>,
     /// Renderer for /v1/chat/completions.

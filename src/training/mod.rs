@@ -31,9 +31,9 @@ pub mod train_loop;
 pub mod validation;
 
 pub use armor_trainer::{
-    operating_point, score_items, AdamState, ArmorCache, ArmorEncoder, ArmorGrads,
-    ArmorLayerWeights, ArmorTrainerConfig, ArmorWeights, EpochReport, OperatingPoint,
-    SplitMix64, TrainReport,
+    operating_point, sample_length, score_items_at, AdamState, ArmorCache, ArmorEncoder,
+    ArmorGrads, ArmorLayerWeights, ArmorTrainerConfig, ArmorWeights, EpochReport,
+    OperatingPoint, SplitMix64, TrainReport,
 };
 pub use async_offload::AsyncGradientOffload;
 pub use checkpointing::CheckpointStore;
