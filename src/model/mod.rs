@@ -15,6 +15,7 @@ pub mod generation_head;
 pub mod gguf;
 pub mod gguf_tokenizer;
 pub mod gpu_forward;
+pub mod halting;
 pub mod hyper_connection;
 pub mod image_preprocessor;
 pub mod iq2_tables;

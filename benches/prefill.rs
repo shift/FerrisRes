@@ -137,6 +137,8 @@ fn small_model() -> CpuBlockAttnResModel {
         .collect();
 
     CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         layers,
         embed_tokens: (0..VOCAB * hd).map(|_| rng.unit() * 0.02).collect(),
         lm_head: (0..hd * VOCAB).map(|_| rng.unit() * 0.02).collect(),
