@@ -51,8 +51,8 @@
     "multi_entry_sweep_nnz": "no measurable overhead up to nnz=4096; all deltas within +/-2-3% run-to-run noise, several negative (noise signature) [M]",
     "note": "single-run wall clock on a production gateway; run-to-run noise +/-2-3% (35 W package limit swings clocks)"
   },
-  "reprefill_ms": null,
-  "reprefill_note": "NOT separately measured. The overlay is attached before the first prefill (src/main.rs:3126), so the KV cache is built under the corrected weights and no mid-session swap/flush path exists in the delivered surface. Recorded as a gap, not fabricated. [M: code inspection]",
+  "reprefill_ms": { "min": 194.2, "median": 242.6, "mean": 252.8, "max": 317.6 },
+  "reprefill_note": "flush + re-prefill wall time for a mid-session overlay swap on gw, 20/20 prompts; ModelTeacher::swap_sparse_overlay_and_reprefill enforces the KV contract (flush + re-prefill, preconditions checked, refuse-and-restore on mismatch). Swap output bit-identical to a fresh run with the overlay attached; no-flush negative control changes the decode logits. docs/research/diffset-p5-swap-reprefill.md [M]",
   "clusters_triaged": 0,
   "guard_firings_excluded": 0,
   "reproducible": true,
@@ -69,7 +69,7 @@
   "negatives_recorded": [
     "Row B BLOCKED — no real failure logs with deterministic repros; retrieval exercised on fixtures only (docs/research/diffset-p3-results.md)",
     "No decode tok/s improvement from the overlay; cost within noise (docs/research/diffset-p4-results.md)",
-    "reprefill_ms not measured — no mid-session swap/flush path exists (this file)",
+    "First version of the swap negative control compared 8-token greedy sequences and failed on prompt 9 (rank-1 correction can leave early tokens unchanged); rewritten to compare decode logits at the same input token. Identity assertions unaffected (docs/research/diffset-p5-swap-reprefill.md)",
     "Pre-existing dev-box test failure unrelated to this work: ternary_quantise_parity::device_and_host_quantise_agree_elementwise (1-ULP host/device float difference); re-observed on the new worktree at a4cd024 (2322 passed, 1 failed, 55 ignored) [M]",
     "Pre-existing multi_gpu::launcher timing flake under CPU contention (docs/research/diffset-p4-results.md)",
     "P1 test bug found and fixed en route: gate (d) left overlay A attached, corrupting gate (a) baseline for prompt 1; fixed in e88ee71 (docs/research/diffset-p1-results.md)"
@@ -78,6 +78,6 @@
   "cost_per_accepted_fix_note": "n/a: 0 accepted fixes (Row B BLOCKED)",
   "test_suite": {
     "dev_box_release_lib": "2197 passed, 0 failed, 14 ignored at cda8ff6/e88ee71 [M]",
-    "new_worktree_full_workspace": "2322 passed, 1 failed (pre-existing ternary 1-ULP), 55 ignored at a4cd024 [M]"
+    "new_worktree_full_workspace": "2322 passed, 1 failed (pre-existing ternary 1-ULP), 56 ignored at a4cd024 + swap/reprefill follow-up [M]"
   }
 }

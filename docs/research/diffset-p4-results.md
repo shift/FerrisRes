@@ -62,9 +62,10 @@ confirmed and extended to nnz=4096.
 
 `artifacts/summary.json` carries the structured record (host facts, SHA-256
 pins, identity gates, prefill/decode, retrieval/oracle counts, negatives).
-`reprefill_ms` is recorded as `null` with a note: the overlay is attached
-before the first prefill, so no mid-session KV flush/re-prefill path exists
-in the delivered surface — a recorded gap, not a fabricated number.
+`reprefill_ms` was initially a recorded gap (no mid-session swap path);
+the follow-up in `docs/research/diffset-p5-swap-reprefill.md` implements
+the KV-contract swap (`swap_sparse_overlay_and_reprefill`) and measures it
+on gw: min 194.2 / median 242.6 / mean 252.8 / max 317.6 ms [M].
 
 ## What this does NOT claim
 

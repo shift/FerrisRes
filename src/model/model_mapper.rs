@@ -3992,6 +3992,36 @@ impl ModelTeacher {
             .logits
     }
 
+    /// Mid-session sparse-overlay swap under the **KV contract**: any weight
+    /// change invalidates the KV cache (its K/V were computed under the
+    /// previous correction), so the cache is flushed and `prompt_ids`
+    /// re-prefilled under the new correction.
+    ///
+    /// Refusal behaviour: the new overlay's entry preconditions are validated
+    /// against the base *before* the re-prefill; on any mismatch the previous
+    /// overlay is restored (by Arc identity) and the error names the reason.
+    ///
+    /// Returns the last-position logits and the wall time of the
+    /// flush + re-prefill, so callers can record the contract's cost.
+    pub fn swap_sparse_overlay_and_reprefill(
+        &mut self,
+        sidecar: crate::edit::SparseOverlaySidecar,
+        cache: &mut DenseKvCache,
+        prompt_ids: &[u32],
+    ) -> Result<(Vec<f32>, std::time::Duration), String> {
+        let previous = self.model.sparse_overlay.take();
+        self.model.attach_sparse_overlay(sidecar);
+        if let Err(e) = self.model.check_sparse_preconditions(1e-6) {
+            // Refuse by name: restore the previous correction, no re-prefill.
+            self.model.sparse_overlay = previous;
+            return Err(e);
+        }
+        cache.clear();
+        let start = std::time::Instant::now();
+        let logits = self.forward_cached(prompt_ids, cache);
+        Ok((logits, start.elapsed()))
+    }
+
     /// Incremental forward with the quantised projections and LM head on the
     /// GPU. The CPU attention/norm/activation code is byte-identical to
     /// [`Self::forward_cached`]; only the seven projection matmuls per layer
@@ -11696,6 +11726,135 @@ mod tests {
         }
         println!(
             "all gw identity gates (a)-(d) passed on {} prompt(s); worst parity max|Δlogit| = {max_parity}",
+            prompts.len()
+        );
+    }
+
+    /// KV contract for mid-session overlay swaps (diffset follow-up): a
+    /// weight change flushes the KV cache and re-prefills. Run on gw:
+    /// `FERRISRES_MINICPM_GGUF=~/models/MiniCPM5-1B-Q4_K_M.gguf \
+    ///  [FERRISRES_PROMPT_CORPUS=docs/research/diffset-prompt-corpus.txt] \
+    ///  cargo test --release --ignored sparse_overlay_gw_swap_reprefill -- --nocapture`
+    ///
+    /// Per prompt:
+    /// 1. the cached prefill under the base equals the full-forward base;
+    /// 2. swapping to overlay A mid-session (flush + re-prefill) yields
+    ///    logits **bit-identical** to a fresh run that started with A attached;
+    /// 3. skipping the flush after the swap changes the decode — the negative
+    ///    control proving the flush is load-bearing, not ceremony;
+    /// 4. the flush + re-prefill wall time is recorded (reprefill cost).
+    #[test]
+    #[ignore]
+    fn sparse_overlay_gw_swap_reprefill() {
+        use crate::edit::{SparseDeltaOverlay, SparseEntry, SparseOverlaySidecar};
+        use crate::inference::sampling::sample_argmax;
+        use std::time::Instant;
+
+        let Ok(gguf) = std::env::var("FERRISRES_MINICPM_GGUF") else {
+            eprintln!("set FERRISRES_MINICPM_GGUF to run the gw swap/reprefill gate");
+            return;
+        };
+        let mut model =
+            load_gguf_model(std::path::Path::new(&gguf), ModelConfig::minicpm5_1b()).unwrap();
+
+        let prompts: Vec<Vec<u32>> = match std::env::var("FERRISRES_PROMPT_CORPUS") {
+            Ok(path) => {
+                let tok = crate::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(&gguf)).unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        let mut ids = tok.encode(line);
+                        if ids.first() == Some(&0) {
+                            ids.remove(0);
+                        }
+                        ids
+                    })
+                    .collect()
+            }
+            Err(_) => vec![vec![608, 4894, 304, 6918, 357]],
+        };
+        eprintln!("running swap/reprefill gate on {} prompt(s)", prompts.len());
+
+        // A delta large enough to change greedy output (the CLI demo uses
+        // 100.0), so the no-flush negative control is unambiguous.
+        let entry_a = SparseEntry {
+            tensor: "blk.0.q_proj".into(),
+            row: 0,
+            col: 0,
+            delta: 100.0,
+            expected_old: None,
+            expected_old_hash: None,
+        };
+        let overlay_a = SparseDeltaOverlay::new(vec![entry_a]);
+
+        let vs = model.config.vocab_size;
+        let capacity = prompts.iter().map(|p| p.len()).max().unwrap_or(8) + 16;
+        let mut reprefill_ms: Vec<f64> = Vec::new();
+
+        for (i, tokens) in prompts.iter().enumerate() {
+            // Reference: a fresh run that started with overlay A attached.
+            model.sparse_overlay = None;
+            let base_full = ModelTeacher::new(model.clone()).forward(tokens);
+            let base_last = &base_full[(base_full.len() - vs)..];
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let a_fresh = ModelTeacher::new(model.clone()).forward(tokens);
+            let a_fresh_last = &a_fresh[(a_fresh.len() - vs)..];
+            assert_ne!(
+                base_last, a_fresh_last,
+                "overlay A must change the forward (prompt {i})"
+            );
+
+            // Mid-session swap under the KV contract: one teacher, base first,
+            // then swap to A with flush + re-prefill.
+            model.sparse_overlay = None;
+            let mut teacher = ModelTeacher::new(model.clone());
+            let mut cache = teacher.new_kv_cache(capacity);
+            let base_cached = teacher.forward_cached(tokens, &mut cache);
+            assert_eq!(
+                base_last, &base_cached[..],
+                "cached prefill must equal the full forward's last position (prompt {i})"
+            );
+
+            let (a_swapped, elapsed) = teacher
+                .swap_sparse_overlay_and_reprefill(
+                    SparseOverlaySidecar::new(overlay_a.clone()),
+                    &mut cache,
+                    tokens,
+                )
+                .unwrap_or_else(|e| panic!("swap refused unexpectedly (prompt {i}): {e}"));
+            assert_eq!(
+                a_fresh_last, &a_swapped[..],
+                "prompt {i}: swap without flush must NOT be bit-identical; with flush it must equal the fresh A run"
+            );
+            reprefill_ms.push(elapsed.as_secs_f64() * 1e3);
+
+            // Negative control: swap WITHOUT flushing the KV cache. Feed the
+            // SAME token to both paths so the only difference is the KV state:
+            // stale (base) K/V must change the decode logits. (Comparing whole
+            // greedy sequences would not be deterministic: a rank-1 correction
+            // can leave the first tokens of some prompts unchanged.)
+            let tok0 = sample_argmax(&a_swapped) as u32;
+            let logits_flushed = teacher.forward_cached(&[tok0], &mut cache);
+            model.sparse_overlay = None;
+            let mut teacher_nf = ModelTeacher::new(model.clone());
+            let mut cache_nf = teacher_nf.new_kv_cache(capacity);
+            let _ = teacher_nf.forward_cached(tokens, &mut cache_nf);
+            teacher_nf.model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
+            let logits_stale = teacher_nf.forward_cached(&[tok0], &mut cache_nf);
+            assert_ne!(
+                logits_stale, logits_flushed,
+                "no-flush control: stale KV must change the decode logits (prompt {i})"
+            );
+        }
+
+        reprefill_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let min = reprefill_ms.first().copied().unwrap_or(f64::NAN);
+        let max = reprefill_ms.last().copied().unwrap_or(f64::NAN);
+        let mean = reprefill_ms.iter().sum::<f64>() / reprefill_ms.len() as f64;
+        let median = reprefill_ms[reprefill_ms.len() / 2];
+        println!(
+            "swap/reprefill gate passed on {} prompt(s); flush+re-prefill ms: min={min:.1} median={median:.1} mean={mean:.1} max={max:.1}",
             prompts.len()
         );
     }
