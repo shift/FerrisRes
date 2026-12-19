@@ -993,6 +993,14 @@ enum Commands {
         spec_ngram_mod_shared_pool: bool,
     },
 
+    /// Supervise a worker on an owned listening socket.
+    ///
+    /// The supervisor binds once, hands the socket to the worker
+    /// (`LISTEN_FDS`/`LISTEN_PID`), restarts it on crash with exponential
+    /// backoff, health-checks it, and performs gated upgrades with rollback on
+    /// SIGHUP. See docs/supervisor.md.
+    Supervise(ferrisres::supervisor::SuperviseArgs),
+
     /// Build, verify, inspect, or sample a reproducible token corpus.
     /// Inspect, apply, or evaluate a `ferrisres.overlay.v1` weights overlay.
     Overlay {
@@ -1725,6 +1733,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Commands::Supervise(args) => ferrisres::supervisor::run(args).await,
         Commands::Overlay { command } => ferrisres::overlay::run(command).await,
         Commands::Edit { command } => ferrisres::edit::run(command).await,
         Commands::Corpus { command } => ferrisres::corpus::run(command).await,

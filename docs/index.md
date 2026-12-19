@@ -52,7 +52,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | evaluation | `eval-plan.md`, `eval-runner.md`, `eval-results.md`, `native-eval.md`, `token-economics.md` |
 | release | `release-runbook.md`, `model-card-template.md`, `naming.md`, `model-licensing.md`, `provenance-register.md` |
 | safety | `model-safety-card.md`, `security.md`, `security-training.md` |
-| operations | `deployment.md`, `troubleshooting.md`, `kaggle-runbook.md`, `hardware-matrix.md` |
+| operations | `deployment.md`, `troubleshooting.md`, `kaggle-runbook.md`, `hardware-matrix.md`, `supervisor.md` |
 | harness fit | `harness-integration.md`, `tool-generalization.md`, `model-catalogue.md` |
 | reference | `glossary.md`, `cli-surface.md`, `api-reference.md`, `adr-index.md` |
 
@@ -130,6 +130,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `soul-training.md` | the soul corpus and behaviour |
 | `source-index.md` | per-source licence, revision, status |
 | `subagents.md` | delegation as a granted capability |
+| `supervisor.md` | `ferrisres supervise`: socket ownership, restarts, health, gated upgrade and rollback |
 | `tasks/` | one task spec per open piece of work |
 | `text-aligned-kd.md` | 151k teacher → 32k student |
 | `theory-corpus.md` | which theories are trained, with checks |
