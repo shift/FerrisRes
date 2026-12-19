@@ -10,6 +10,7 @@ pub mod cpu_moe;
 pub mod dispatcher;
 pub mod eda_router;
 pub mod embedding;
+pub mod expert_artifact;
 pub mod expert_loader;
 pub mod generation_head;
 pub mod gguf;
