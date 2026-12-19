@@ -347,3 +347,26 @@ compaction (`compact_messages`): the system prefix is pinned by role, a later
 tested CPU-side `ContextNotes` module (pinned facts with source and evidence,
 importance scoring, deterministic compaction under a token budget); milestone
 2 wires it into the agentic loop behind a flag.
+
+### More in-weights CPU candidates
+
+Following the AST/tooling work in the agentic loop (`.agentic-loop/`, the
+`fix/agentic-tools` line): the in-model counterpart of host-side AST tooling
+is a compiled type checker / validator that rejects ill-typed edits before
+they are emitted. Full candidate list, all queued:
+
+| candidate | what it does | why it fits |
+|---|---|---|
+| in-state memory manager | allocate/pin/evict rows of linear-attention state as a heap | expert residency, KV sharing |
+| compiled KV/context policy | eviction/compaction as an exact state machine | replaces heuristics in `circular_kv`, works with prefix cache |
+| in-weight index / database | insert, lookup, delete rows in state | Engram + RAG store inside the model |
+| in-weight filesystem | persistent files across sessions | multi-session memory without external storage |
+| in-weight type checker / validator | reject ill-typed AST edits or JSON pre-emission | certified output, pairs with the AST-edit path |
+| in-weight tool router | pick the tool by exact conditions, marshal args | complements tool calling |
+| in-weight tokenizer / detokenizer | exact BPE encode/decode in the forward pass | tokenizer-free interfaces |
+| in-weight crypto / provenance | hashes, signatures, checksums exactly | matches the provenance discipline |
+| in-weight scheduler | priority queue for the agentic loop | the workflow state machine, upgraded |
+| in-weight game VM | CHIP-8 or similar | cheap capability benchmark for the whole stack |
+
+First three after the WASM CPU spike proves the mechanism: memory manager,
+compiled KV policy, in-weight index (they feed long context and memory).
