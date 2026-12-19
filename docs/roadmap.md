@@ -336,3 +336,14 @@ Use cases this unlocks:
 | Sparse ternary dispatch | kernel exists, `gpu_forward` doesn't use it | GPU speedup on the ternary path |
 | GPU RoPE in `model_mapper` | TODO | GPU inference for that path |
 | CPU cached decode for hybrid attention | refuses `Hybrid3To1` | CPU parity |
+
+## Queued: context notes (`feat/context-notes`)
+
+The realtime conversation state designed in `docs/context-management.md`:
+a rolling summary, open jobs and pinned facts, with importance-weighted
+compaction (`compact_messages`): the system prefix is pinned by role, a later
+`System` rule stays pinned even when its score is low, the last
+`MIN_KEEP_TURNS` turns are kept, and the rest is summarised. Milestone 1 is a
+tested CPU-side `ContextNotes` module (pinned facts with source and evidence,
+importance scoring, deterministic compaction under a token budget); milestone
+2 wires it into the agentic loop behind a flag.
