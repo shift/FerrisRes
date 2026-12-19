@@ -140,6 +140,8 @@ fn make_model(moe_layers: Vec<CpuMoELayer>) -> CpuBlockAttnResModel {
         .collect();
 
     CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         layers,
         embed_tokens: pseudo(VOCAB * HIDDEN, 140.0, 0.5),
         lm_head: pseudo(HIDDEN * VOCAB, 150.0, 0.5),

@@ -74,6 +74,8 @@ fn model_with_layers(
 ) -> CpuBlockAttnResModel {
     let n = layers.len();
     CpuBlockAttnResModel {
+        halting: None,
+        halting_head: None,
         layers,
         embed_tokens: rng.vec(VOCAB * H, 0.5),
         lm_head: rng.vec(H * VOCAB, 0.5),
