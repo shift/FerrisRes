@@ -1,3 +1,6 @@
+pub mod armor_trainer;
+#[cfg(test)]
+pub mod armor_corpus;
 pub mod async_offload;
 pub mod backward;
 pub mod bit_moe;
@@ -27,6 +30,11 @@ pub mod tool_triggered_lora;
 pub mod train_loop;
 pub mod validation;
 
+pub use armor_trainer::{
+    operating_point, score_items, AdamState, ArmorCache, ArmorEncoder, ArmorGrads,
+    ArmorLayerWeights, ArmorTrainerConfig, ArmorWeights, EpochReport, OperatingPoint,
+    SplitMix64, TrainReport,
+};
 pub use async_offload::AsyncGradientOffload;
 pub use checkpointing::CheckpointStore;
 pub use cpu_offload::CpuGradientBuffer;
