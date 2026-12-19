@@ -370,3 +370,20 @@ they are emitted. Full candidate list, all queued:
 
 First three after the WASM CPU spike proves the mechanism: memory manager,
 compiled KV policy, in-weight index (they feed long context and memory).
+
+## Queued: supervisor for self-improving mode (`feat/supervisor`)
+
+When the self-improving loop rebuilds the process that is serving, the
+listener must survive. `ferrisres supervise` owns the listening socket and
+spawns the worker:
+
+- worker inherits the socket (systemd-style `LISTEN_FDS`), so a restart never
+  drops the port;
+- restart on crash/exit with exponential backoff;
+- upgrade protocol: build -> `frs/verify` gate -> drain in-flight -> atomic
+  swap -> restart -> health check -> rollback on failure;
+- audit trail per upgrade (binary hash, verify status, rollback reason).
+
+The validation step can reuse the tree-sitter WASM grammars from the
+agentic-loop AST engine through the `wasmi` sandbox, so edits are parsed by the
+same engine before a build.
