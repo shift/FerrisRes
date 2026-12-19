@@ -223,3 +223,22 @@ adapter sets keyed by the backend fingerprint).
 
 Open points: router-collapse regulariser (load balance / routing entropy),
 per-request caching of external calls, adapter provenance per backend.
+
+## Queued: in-weights CPU (`feat/in-weights-cpu`)
+
+Compile a tiny RISC-V core into a few transformer layers on top of the hybrid
+linear-attention model, using the linear-attention state as RAM (one-hot key
+writes a row, one-hot query reads it back), boot a small firmware and check
+execution against a reference interpreter. Weights are *compiled*, not
+learned, so the experiment is cheap: freeze the language model and validate
+the machine.
+
+Reference implementation: [Qwenputer](https://github.com/divagr18/qwenputer)
+(Qwen3.5-4B with an exact RV32IM CPU in its weights, Gated DeltaNet state as
+RAM, C/MicroPython firmware, riscv-tests passing; follow-ups QwenFX,
+QwenPU, in-weight filesystem). Our engine already has the ingredients:
+hybrid constant-state attention (`Hybrid3To1`), per-visit state and looped
+depth (`visits`).
+
+Entry gate: a compiled 4-bit ALU + register file in 1–2 layers executes a
+toy program and matches a reference interpreter on all instructions.
