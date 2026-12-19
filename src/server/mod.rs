@@ -918,9 +918,20 @@ impl ApiServer {
     }
 
     /// Run until Ctrl-C / SIGTERM.
+    ///
+    /// When a supervisor started this process it owns the listening socket
+    /// and hands it over systemd-style (`LISTEN_FDS=1`, fd 3). In that case the
+    /// server adopts the socket instead of binding `host:port`, so a restart
+    /// never drops the port. Without `LISTEN_FDS` the behaviour is unchanged.
     pub async fn serve(self) -> std::io::Result<()> {
         let addr = format!("{}:{}", self.config.host, self.config.port);
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        let listener = match crate::supervisor::inherited_listener() {
+            Some(listener) => {
+                println!("FerrisRes API server adopting the supervisor's socket on {}", addr);
+                tokio::net::TcpListener::from_std(listener)?
+            }
+            None => tokio::net::TcpListener::bind(&addr).await?,
+        };
         println!("FerrisRes API server listening on {}", addr);
 
         let state = AppState {

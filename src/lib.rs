@@ -44,6 +44,7 @@ pub use training::lora::{LoraConfig, LoraLayer, LoraManager};
 pub use training::{AdamOptimizer, CrossEntropyLoss, SgdOptimizer};
 pub mod security;
 pub mod server;
+pub mod supervisor;
 pub mod synthetic;
 pub use security::{
     armor::ArmorConfig, armor::ArmorError, armor::ArmorFileConfig, armor::ArmorLayer,
