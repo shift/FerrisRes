@@ -2993,6 +2993,8 @@ fn build_speculative_config(
             }))
         }
     }
+}
+
 /// Resolve the Armor layer for a production start.
 ///
 /// `--armor-weights` wins over `[armor] l1_weights` in `armor.toml`. L1 is

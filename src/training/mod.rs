@@ -1,4 +1,5 @@
 pub mod armor_trainer;
+pub mod armor_jsonl;
 #[cfg(test)]
 pub mod armor_corpus;
 pub mod async_offload;
