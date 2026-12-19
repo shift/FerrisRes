@@ -944,6 +944,8 @@ mod tests {
                 attn_res_norm: norm_pattern(HIDDEN, 4),
             },
             lora_manager: None,
+            halting: None,
+            halting_head: None,
             mtp: None,
         }
     }
