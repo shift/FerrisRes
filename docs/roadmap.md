@@ -27,6 +27,10 @@ ordered the way they are.
    verified, implemented, designed, measured, estimated.
 7. **Recurrence is compute allocation.** Loop visits buy thinking at a cost
    and converge to a fixed point; more passes stop helping.
+8. **Human scale, plastic by design.** A small model that learns and
+   consolidates what it needs beats a huge one that is mediocre at everything;
+   generality comes from the learning loop, not the parameter count. See
+   [`learning-at-human-scale.md`](learning-at-human-scale.md).
 
 ## Where we are (2026-11-29)
 
