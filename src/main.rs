@@ -6,6 +6,7 @@ use ferrisres::model::model_mapper::{
     self, load_gguf_model, load_mmap_model, DistillationCheckpoint, ModelConfig, ModelTeacher,
 };
 use ferrisres::model::tokenizer::HfTokenizer;
+use ferrisres::tokenizer::train::PreTokenizerKind;
 use ferrisres::training::dataset::{load_dataset_with, ChatTemplate, DataFormat, DatasetOptions};
 use ferrisres::{
     BlockAttnResConfig, BlockAttnResModel, DeviceProfile, SimpleTokenizer, WgpuCompute,
@@ -1142,6 +1143,15 @@ enum TokenizerCommand {
         /// `{"book/": "MIT OR Apache-2.0"}`. Longest prefix wins.
         #[arg(long)]
         licence_map: Option<std::path::PathBuf>,
+        /// Pre-tokenizer: the GPT-2 byte-level default or a code-aware regex.
+        #[arg(long, value_enum, default_value = "byte-level")]
+        pre_tokenizer: PreTokenizerKind,
+        /// With --pre-tokenizer code, split numbers into single digits.
+        #[arg(long)]
+        digits_split: bool,
+        /// Register multi-space indentation tokens as added tokens.
+        #[arg(long)]
+        indent_tokens: bool,
     },
     /// Print a tokenizer's vocabulary size and the SHA-256 of its bytes.
     Inspect {
@@ -1851,9 +1861,15 @@ fn cmd_tokenizer(command: TokenizerCommand) -> anyhow::Result<()> {
             out,
             licence,
             licence_map,
+            pre_tokenizer,
+            digits_split,
+            indent_tokens,
         } => {
             let mut config = TrainConfig::new(corpus, vocab, out);
             config.default_licence = licence;
+            config.pre_tokenizer = pre_tokenizer;
+            config.digits_split = digits_split;
+            config.indent_tokens = indent_tokens;
             if let Some(path) = licence_map {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| anyhow::anyhow!("read licence map {}: {e}", path.display()))?;

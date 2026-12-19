@@ -351,6 +351,67 @@ fn tokenizer_32k_cli_trains_inspects_and_measures_fertility() {
 }
 
 #[test]
+fn tokenizer_32k_code_mode_cli_registers_indent_tokens_and_round_trips() {
+    use std::process::Command;
+
+    let corpus = write_fixture("cli-code");
+    let root = corpus.parent().unwrap().to_path_buf();
+    let out = root.join("cli-code-out");
+    let bin = env!("CARGO_BIN_EXE_ferrisres");
+    let vocab = FIXTURE_VOCAB.to_string();
+
+    let trained = Command::new(bin)
+        .args(["tokenizer", "train", "--corpus"])
+        .arg(&corpus)
+        .args([
+            "--vocab",
+            &vocab,
+            "--out",
+            out.to_str().unwrap(),
+            "--pre-tokenizer",
+            "code",
+            "--digits-split",
+            "--indent-tokens",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trained.status.success(),
+        "train failed: {}",
+        String::from_utf8_lossy(&trained.stderr)
+    );
+
+    let tokenizer = tokenizers::Tokenizer::from_file(out.join("tokenizer.json")).unwrap();
+    let added_tokens = tokenizer.get_added_tokens_decoder();
+    for token in ["  ", "    ", "        ", "            "] {
+        let id = tokenizer
+            .token_to_id(token)
+            .unwrap_or_else(|| panic!("missing indent token {token:?}"));
+        let added = added_tokens
+            .get(&id)
+            .unwrap_or_else(|| panic!("{token:?} must be an added token"));
+        assert!(!added.special, "indent token {token:?} must not be special");
+    }
+
+    for text in [
+        "fn main() -> Result<()> { Ok(()) }\n",
+        "impl<'a> Parser<'a> { fn next(&mut self) -> Option<&'a str> { None } }\n",
+        "match v { Some(x) => x, None => return, }\n",
+        "#[derive(Debug)]\nstruct S { x: usize }\n",
+        "{\"a\": [1, 2], \"b\": {\"c\": true}}\n",
+        "        deep indentation\n",
+        "Die Größe ändert sich: äöüß.\n",
+    ] {
+        let encoding = tokenizer.encode(text, false).unwrap();
+        assert_eq!(
+            tokenizer.decode(encoding.get_ids(), false).unwrap(),
+            text,
+            "code-mode round trip failed for {text:?}"
+        );
+    }
+}
+
+#[test]
 fn tokenizer_32k_refuses_a_vocabulary_smaller_than_the_byte_alphabet() {
     let corpus = write_fixture("small-vocab");
     let root = corpus.parent().unwrap().to_path_buf();
