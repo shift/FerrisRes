@@ -345,6 +345,36 @@ enum Commands {
         tokenizer: Option<String>,
     },
 
+    /// Convert a model into a native FRTRAIN1 checkpoint with looped depth.
+    ///
+    /// Reads a FerrisRes-native GGUF or a `.safetensors` model, maps it into the
+    /// native f32 structure, sets the looped depth to `--visits` and writes an
+    /// FRTRAIN1 checkpoint. `train --resume` continues training it and `infer`
+    /// runs it; see docs/loop-conversion.md.
+    Convert {
+        /// Source model: a FerrisRes-native `.gguf` or a `.safetensors` file.
+        #[arg(long)]
+        input: String,
+        /// Output FRTRAIN1 checkpoint. Must not exist.
+        #[arg(long)]
+        output: String,
+        /// Applications of the stored layer stack (looped depth). `1` is a
+        /// plain transformer; the weights are shared, never copied.
+        #[arg(long, default_value_t = 1)]
+        visits: usize,
+        /// Model config preset for HuggingFace-format safetensors input
+        /// (ignored for native artefacts, which describe themselves).
+        #[arg(long, default_value = "e2b")]
+        config: String,
+        /// HuggingFace config.json; overrides --config for safetensors input.
+        #[arg(long)]
+        config_path: Option<String>,
+        /// Maximum sequence length recorded in the checkpoint. Defaults to the
+        /// source GGUF's context length when it records one, else 2048.
+        #[arg(long)]
+        max_seq: Option<usize>,
+    },
+
     /// Run inference on a prompt using a Block AttnRes model.
     ///
     /// Use --model-path to load a real model, or omit for a blank skeleton model.
@@ -1373,6 +1403,21 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Commands::Convert {
+            input,
+            output,
+            visits,
+            config,
+            config_path,
+            max_seq,
+        } => cmd_convert(
+            &input,
+            &output,
+            visits,
+            &config,
+            config_path.as_deref(),
+            max_seq,
+        ),
         Commands::Infer {
             model_path,
             config,
@@ -2687,6 +2732,189 @@ async fn cmd_export(
     }
 }
 
+/// Validate the `convert` request before any model is loaded.
+///
+/// Kept separate from the I/O so the CLI tests can cover the three named
+/// refusals (`--visits 0`, missing input, existing output) without building a
+/// model.
+fn validate_convert_request(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    visits: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(visits > 0, "--visits must be > 0 (got 0)");
+    anyhow::ensure!(input.exists(), "input {} does not exist", input.display());
+    anyhow::ensure!(
+        !output.exists(),
+        "output {} already exists; refusing to overwrite",
+        output.display()
+    );
+    Ok(())
+}
+
+/// First four bytes are the GGUF magic.
+fn has_gguf_magic(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+/// Context length to record in the converted checkpoint.
+///
+/// `--max-seq` wins; a source GGUF that records `ferrisres.context_length`
+/// supplies it next; everything else (a `.safetensors` export carries no
+/// context length) defaults to 2048.
+fn convert_max_seq(
+    input: &std::path::Path,
+    is_gguf: bool,
+    requested: Option<usize>,
+) -> anyhow::Result<usize> {
+    if let Some(value) = requested {
+        anyhow::ensure!(value > 0, "--max-seq must be > 0 (got 0)");
+        return Ok(value);
+    }
+    if is_gguf {
+        if let Ok(gguf) = ferrisres::model::gguf::load_gguf(input) {
+            if let Some(context) = gguf.metadata_u32("ferrisres.context_length") {
+                if context > 0 {
+                    return Ok(context as usize);
+                }
+            }
+        }
+    }
+    Ok(2048)
+}
+
+/// The exact `train --resume` invocation that reproduces a converted
+/// checkpoint's config. `--seq-len` must equal the recorded `max_seq` because
+/// the trainer builds `F32Config.max_seq` from it and refuses a mismatch.
+fn convert_resume_hint(
+    output: &std::path::Path,
+    cfg: &ferrisres::training::f32_trainer::F32Config,
+) -> String {
+    format!(
+        "ferrisres train --resume {} --data <corpus> --seq-len {} --visits {} \
+         --hidden-dim {} --num-blocks 1 --block-size {} --heads {} --kv-heads {} \
+         --head-dim {} --intermediate {} --vocab {}{}",
+        output.display(),
+        cfg.max_seq,
+        cfg.visits,
+        cfg.hidden,
+        cfg.num_layers,
+        cfg.num_heads,
+        cfg.num_kv_heads,
+        cfg.head_dim,
+        cfg.intermediate,
+        cfg.vocab,
+        if cfg.tie_embeddings {
+            " --tie-embeddings"
+        } else {
+            ""
+        }
+    )
+}
+
+/// `ferrisres convert`: map a loaded model into the native f32 structure and
+/// write it as an `FRTRAIN1` checkpoint with the requested looped depth.
+fn cmd_convert(
+    input: &str,
+    output: &str,
+    visits: usize,
+    config_name: &str,
+    config_path: Option<&str>,
+    max_seq: Option<usize>,
+) -> anyhow::Result<()> {
+    use ferrisres::training::loop_conversion;
+
+    let input_path = std::path::Path::new(input);
+    let output_path = std::path::Path::new(output);
+    validate_convert_request(input_path, output_path, visits)?;
+
+    let is_gguf = input_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+        || has_gguf_magic(input_path);
+
+    let model = if is_gguf {
+        info!(
+            event = "convert_loading_gguf",
+            path = %input_path.display(),
+            "Loading GGUF into the native structure"
+        );
+        ferrisres::training::export_gguf::load_gguf_model(input_path)
+            .map_err(|error| anyhow::anyhow!("convert: {}", error))?
+    } else if input_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        .unwrap_or(false)
+    {
+        if let Some(prefix) = native_checkpoint_prefix(input_path) {
+            info!(
+                event = "convert_loading_native_safetensors",
+                path = %input_path.display(),
+                "Loading native FerrisRes safetensors checkpoint"
+            );
+            ferrisres::model::checkpoint::load_model(&prefix.to_string_lossy())
+                .map_err(|error| anyhow::anyhow!("convert: {}", error))?
+        } else {
+            let gemma_config = if let Some(path) = config_path {
+                info!(event = "loading_config", "Loading config from {}", path);
+                ModelConfig::from_config_file(std::path::Path::new(path))
+                    .map_err(|error| anyhow::anyhow!("Config load failed: {}", error))?
+            } else {
+                resolve_model_config(config_name)?
+            };
+            info!(
+                event = "convert_loading_safetensors",
+                path = %input_path.display(),
+                "Loading safetensors into the native structure"
+            );
+            let mmaped = ferrisres::model::safetensors::MmapedSafetensors::open(input_path)
+                .map_err(|error| anyhow::anyhow!("mmap failed: {:?}", error))?;
+            let mapped = model_mapper::MappedModel::from_mmap(gemma_config, &mmaped)
+                .map_err(|error| anyhow::anyhow!("safetensors load failed: {}", error))?;
+            ferrisres::model::cpu_block_attn_res::mapped_model_to_block_attnres(&mapped)
+        }
+    } else {
+        anyhow::bail!(
+            "convert: input_format: --input must be a FerrisRes-native .gguf or a .safetensors model, got {}",
+            input
+        );
+    };
+
+    let max_seq = convert_max_seq(input_path, is_gguf, max_seq)?;
+    let written = loop_conversion::write_converted_checkpoint(&model, output_path, visits, max_seq)
+        .map_err(|error| anyhow::anyhow!("{}", error))?;
+
+    println!(
+        "wrote {} (visits={}, stored_layers={}, parameters={})",
+        output_path.display(),
+        written.visits,
+        written.num_layers,
+        written.param_count()
+    );
+    if model.block_config.boundary_layers.is_empty() {
+        println!(
+            "resume with: {}",
+            convert_resume_hint(output_path, &written)
+        );
+    } else {
+        println!(
+            "note: this checkpoint keeps {} Block AttnRes boundaries; `train --resume` \
+             currently refuses block-boundary checkpoints, so only `infer` can run it \
+             until that training path is fixed",
+            model.block_config.boundary_layers.len()
+        );
+    }
+    Ok(())
+}
+
 /// A FerrisRes-native checkpoint sits next to a JSON config in the
 /// `load_model` convention. Detect it from the path alone so
 /// `infer --model-path <path>.safetensors` works without `--config-path`.
@@ -3471,6 +3699,8 @@ async fn cmd_infer(
         let native_prefix = native_checkpoint_prefix(model_path);
         let native_gguf = model_format == "gguf"
             && ferrisres::training::export_gguf::is_native_gguf(model_path);
+        // A native FRTRAIN1 checkpoint written by `train` or `convert`.
+        let native_checkpoint = ferrisres::training::loop_conversion::is_checkpoint(model_path);
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
         if mtp && native_prefix.is_none() {
             anyhow::bail!(
@@ -3479,11 +3709,17 @@ async fn cmd_infer(
                  this model path has no MTP head"
             );
         }
-        if native_prefix.is_some() || native_gguf {
+        if native_prefix.is_some() || native_gguf || native_checkpoint {
             info!(
                 event = "native_checkpoint_inference_path",
                 path = %model_path.display(),
-                format = if native_gguf { "gguf" } else { "safetensors" },
+                format = if native_gguf {
+                    "gguf"
+                } else if native_checkpoint {
+                    "frtrain1"
+                } else {
+                    "safetensors"
+                },
                 "Loading FerrisRes-native checkpoint"
             );
             if engine_cfg.kv_cache != KvCacheKind::Dense {
@@ -3504,6 +3740,9 @@ async fn cmd_infer(
                     local_window,
                 )
                 .map_err(|e| anyhow::anyhow!("native checkpoint load failed: {}", e))?
+            } else if native_checkpoint {
+                ferrisres::training::loop_conversion::load_checkpoint_as_cpu_model(model_path)
+                    .map_err(|e| anyhow::anyhow!("native FRTRAIN1 load failed: {}", e))?
             } else {
                 ferrisres::training::export_gguf::load_gguf_model(model_path)
                     .map_err(|e| anyhow::anyhow!("native GGUF load failed: {}", e))?
@@ -8818,6 +9057,112 @@ mod cli_tests {
         assert!(explicit.kv_cache_from_flag);
     }
 
+    fn convert_args(extra: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "ferrisres".to_string(),
+            "convert".to_string(),
+            "--input".to_string(),
+            "model.gguf".to_string(),
+            "--output".to_string(),
+            "model.frs".to_string(),
+        ];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
+    }
+
+    fn convert_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "frs-convert-cli-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn convert_defaults_to_one_visit() {
+        match Cli::try_parse_from(convert_args(&[])).expect("parse").command {
+            Commands::Convert {
+                visits,
+                config,
+                config_path,
+                max_seq,
+                ..
+            } => {
+                assert_eq!(visits, 1);
+                assert_eq!(config, "e2b");
+                assert!(config_path.is_none());
+                assert!(max_seq.is_none());
+            }
+            _ => panic!("expected convert"),
+        }
+    }
+
+    #[test]
+    fn convert_parses_visits_config_path_and_max_seq() {
+        match Cli::try_parse_from(convert_args(&[
+            "--visits",
+            "4",
+            "--config",
+            "smollm2-135m",
+            "--config-path",
+            "config.json",
+            "--max-seq",
+            "4096",
+        ]))
+        .expect("parse")
+        .command
+        {
+            Commands::Convert {
+                visits,
+                config,
+                config_path,
+                max_seq,
+                ..
+            } => {
+                assert_eq!(visits, 4);
+                assert_eq!(config, "smollm2-135m");
+                assert_eq!(config_path.as_deref(), Some("config.json"));
+                assert_eq!(max_seq, Some(4096));
+            }
+            _ => panic!("expected convert"),
+        }
+    }
+
+    #[test]
+    fn convert_validation_names_zero_visits() {
+        let dir = convert_test_dir("zero-visits");
+        let input = dir.join("in.gguf");
+        std::fs::write(&input, b"GGUF").expect("seed input");
+        let error = validate_convert_request(&input, &dir.join("out.frs"), 0)
+            .expect_err("visits=0 must be refused");
+        assert!(error.to_string().contains("--visits"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn convert_validation_refuses_missing_input() {
+        let dir = convert_test_dir("missing-input");
+        let error = validate_convert_request(&dir.join("absent.gguf"), &dir.join("out.frs"), 1)
+            .expect_err("a missing input must be refused");
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn convert_validation_refuses_existing_output() {
+        let dir = convert_test_dir("existing-output");
+        let input = dir.join("in.gguf");
+        let output = dir.join("out.frs");
+        std::fs::write(&input, b"GGUF").expect("seed input");
+        std::fs::write(&output, b"keep").expect("seed output");
+        let error = validate_convert_request(&input, &output, 1)
+            .expect_err("an existing output must be refused");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
     use clap::Parser;
 
     /// `--config qwen3-1.7b` must parse and resolve to a dense teacher with
