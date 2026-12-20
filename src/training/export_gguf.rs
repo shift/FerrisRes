@@ -354,6 +354,14 @@ fn validate_gguf_checkpoint(checkpoint: &TrainedCheckpoint) -> Result<()> {
             ),
         ));
     }
+    if checkpoint.halting.is_some() || checkpoint.halting_head.is_some() {
+        return Err(export_error(
+            "halting_not_supported",
+            "checkpoint carries adaptive-halting configuration/head; GGUF metadata has no \
+             halting fields, so exporting would silently disable halting"
+                .into(),
+        ));
+    }
     if cfg.experts > 1 {
         return Err(export_error(
             "moe_not_supported",

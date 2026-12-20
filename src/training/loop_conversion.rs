@@ -49,7 +49,9 @@ use crate::model::cpu_block_attn_res::{
 };
 use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use crate::model::linear_attention::{AttentionKind, AttentionPattern};
-use crate::training::f32_trainer::{Adam, F32BlockConfig, F32Config, F32Model, LayerParams};
+use crate::training::f32_trainer::{
+    Adam, F32BlockConfig, F32Config, F32Model, HaltingTrainParams, LayerParams,
+};
 use crate::training::ternary::Precision;
 use crate::training::train_loop::{load_checkpoint, save_checkpoint};
 
@@ -258,6 +260,14 @@ pub fn f32_model_from_cpu(
         return Err(conversion_error(
             "mtp_not_mappable".into(),
             "the native MTP head is not carried into a converted checkpoint".into(),
+        ));
+    }
+    if model.halting.is_some() != model.halting_head.is_some() {
+        return Err(conversion_error(
+            "halting_incomplete".into(),
+            "adaptive halting needs both halting config and head; refusing to drop the \
+             partial pair"
+                .into(),
         ));
     }
 
@@ -556,6 +566,13 @@ pub fn f32_model_from_cpu(
         attn_res_norm: model.block_config.attn_res_norm.clone(),
         rope_reindex: None,
         mtp: None,
+        halting: match (&model.halting, &model.halting_head) {
+            (Some(config), Some(head)) => Some(HaltingTrainParams {
+                config: config.clone(),
+                head: head.clone(),
+            }),
+            _ => None,
+        },
     })
 }
 
@@ -782,8 +799,8 @@ pub fn cpu_model_from_f32(model: &F32Model) -> Result<CpuBlockAttnResModel> {
             attn_res_norm: model.attn_res_norm.clone(),
         },
         lora_manager: None,
-        halting: None,
-        halting_head: None,
+        halting: model.halting.as_ref().map(|h| h.config.clone()),
+        halting_head: model.halting.as_ref().map(|h| h.head.clone()),
         mtp: model.mtp.as_ref().map(|mtp| MtpHead {
             norm_w: mtp.norm_w.clone(),
             proj: mtp.proj.clone(),

@@ -464,15 +464,15 @@ pub fn ponder_loss(weights: &[f32], target_visits: Option<f32>) -> (f32, Vec<f32
 /// # Trainer wiring
 ///
 /// This is the gradient half of the ponder loss, tested against finite
-/// differences but not yet consumed by the f32 trainer: [`crate::training::f32_trainer::F32Model`]
-/// has no halting head parameter, its forward keeps no per-visit hidden states
-/// or ACT weights, and [`crate::training::f32_trainer::Gradients`] has no
-/// head fields for the optimizer. Wiring it in needs (a) halting fields on
-/// `F32Config`/`F32Model`/`Gradients`, (b) a forward that records the ACT
-/// weights per visit (the blend makes each visit's hidden state a separate
-/// input to the final loss), and (c) a backward that scatters `dL/dblend`
-/// through every visit's cached activations before this head gradient is
-/// applied. Until then the function is the tested unit the wiring will call.
+/// differences. [`crate::training::f32_trainer::F32Model`] carries the head as
+/// `halting_head.weight` / `halting_head.bias` (see
+/// [`crate::training::f32_trainer::F32Model::set_halting`]); its
+/// `backward_with_halting` scatters `dL/dblend` through every visit's output
+/// and applies the end-task plus ponder gradient to the head each token.
+///
+/// Oracle supervision is deliberately not implemented: RecurTrace's label
+/// ("visit v+1 still reduces the task loss") needs counterfactual depths and
+/// is not produced here, so callers pass `target_visits = None`.
 pub fn ponder_loss_and_head_grad(
     head: &HaltingHead,
     hidden: &[f32],

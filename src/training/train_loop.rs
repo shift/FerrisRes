@@ -27,6 +27,7 @@ use super::checkpoint::{
     ensure_finite_checkpoint, ensure_finite_loss, ensure_finite_state, ensure_step_finite,
 };
 use super::f32_trainer::{Adam, F32BlockConfig, F32Config, F32Model, Gradients};
+use crate::model::halting::HaltingConfig;
 use super::sampler::WindowSampler;
 use super::ternary::{self, Precision, TernaryConfig, TernaryTensor};
 use super::validation::{write_loss_csv, LossRow, ValidationData};
@@ -151,10 +152,13 @@ pub struct TrainReport {
 }
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-/// Version 6 is the single-rank format and stays byte-for-byte unchanged.
-/// Version 7 appends the world size after the sampler seed, and is written only
-/// by a run with more than one rank.
-const CHECKPOINT_VERSION: u32 = 7;
+/// Version 6 is the single-rank format and stays byte-for-byte unchanged for
+/// models without adaptive halting. Version 7 appends the world size after the
+/// sampler seed, and is written only by a run with more than one rank.
+/// Version 8 appends the adaptive-halting configuration after the RiRoPE spec
+/// (the head parameters ride in the normal tensor section); its header is only
+/// written when the model has halting enabled.
+const CHECKPOINT_VERSION: u32 = 8;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -861,6 +865,8 @@ fn ensure_mtp_precision(path: &Path, model: &F32Model, precision: Precision) -> 
 //       mtp_present u32; if present, loss_weight f32
 //       rirope_present u32; if present, kind u32, block_size u64,
 //           anchor_present u32; if present, anchor_stride u64
+//       halting_present u32 (version 8 onwards); if present,
+//           max_visits u64, threshold f32, ponder_weight f32, min_visits u64
 //   tensors: count u64, then name (len u64 + UTF-8), element count u64, f32s
 //   adam: t u32, m (len u64 + f32s), v (len u64 + f32s)
 //   sampler_seed u64 (version 5 onwards)
@@ -911,8 +917,10 @@ pub(crate) fn save_checkpoint(
         let mut w = BufWriter::new(file);
 
         w.write_all(CHECKPOINT_MAGIC)?;
-        let version = if world_size > 1 {
+        let version = if model.halting.is_some() {
             CHECKPOINT_VERSION
+        } else if world_size > 1 {
+            7
         } else {
             6
         };
@@ -961,6 +969,18 @@ pub(crate) fn save_checkpoint(
             }
             None => write_u32(&mut w, 0)?,
         }
+        if version >= 8 {
+            match &model.halting {
+                Some(halting) => {
+                    write_u32(&mut w, 1)?;
+                    write_u64(&mut w, halting.config.max_visits as u64)?;
+                    write_f32(&mut w, halting.config.threshold)?;
+                    write_f32(&mut w, halting.config.ponder_weight)?;
+                    write_u64(&mut w, halting.config.min_visits as u64)?;
+                }
+                None => write_u32(&mut w, 0)?,
+            }
+        }
 
         write_u64(&mut w, tensors.len() as u64)?;
         for (name, values) in &tensors {
@@ -973,7 +993,7 @@ pub(crate) fn save_checkpoint(
         write_f32_slice(&mut w, &adam.m)?;
         write_f32_slice(&mut w, &adam.v)?;
         write_u64(&mut w, sampler_seed)?;
-        if world_size > 1 {
+        if version >= 7 {
             write_u64(&mut w, world_size as u64)?;
         }
         w.flush()?;
@@ -1090,7 +1110,7 @@ pub(crate) fn load_checkpoint(
         },
     };
 
-    let (mtp_loss_weight, rirope) = if version >= 6 {
+    let (mtp_loss_weight, rirope, halting_config) = if version >= 6 {
         let mtp_loss_weight = match read_u32(&mut r)? {
             0 => None,
             1 => Some(read_f32(&mut r)?),
@@ -1140,18 +1160,47 @@ pub(crate) fn load_checkpoint(
                 )))
             }
         };
-        (mtp_loss_weight, rirope)
+        let halting = if version >= 8 {
+            match read_u32(&mut r)? {
+                0 => None,
+                1 => {
+                    let max_visits = read_u64(&mut r)? as usize;
+                    let threshold = read_f32(&mut r)?;
+                    let ponder_weight = read_f32(&mut r)?;
+                    let min_visits = read_u64(&mut r)? as usize;
+                    Some(HaltingConfig {
+                        max_visits,
+                        threshold,
+                        ponder_weight,
+                        min_visits,
+                    })
+                }
+                other => {
+                    return Err(FerrisResError::Shape(format!(
+                        "checkpoint {} records invalid halting presence {}",
+                        path.display(),
+                        other
+                    )))
+                }
+            }
+        } else {
+            None
+        };
+        (mtp_loss_weight, rirope, halting)
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let mut model = F32Model::new_random_with_blocks(config, block_config, 0);
     // Rebuild the optional modules before `tensors_mut()`, so the tensor
-    // layout includes `mtp.norm`/`mtp.proj` and their values can be read.
-    // The MTP seed is irrelevant here because every MTP parameter is
-    // overwritten from the checkpoint's tensor section below.
+    // layout includes `mtp.norm`/`mtp.proj` and `halting_head.*` and their
+    // values can be read. The seeds are irrelevant here because every module
+    // parameter is overwritten from the checkpoint's tensor section below.
     if let Some(weight) = mtp_loss_weight {
         model.set_mtp(weight, 0);
+    }
+    if let Some(config) = halting_config {
+        model.set_halting(config, 0);
     }
     model.set_rope_reindex(rirope);
     let tensor_count = read_u64(&mut r)? as usize;
@@ -1516,6 +1565,58 @@ mod schedule_tests {
         let original = model.mtp.as_ref().unwrap();
         assert_eq!(mtp.norm_w, original.norm_w);
         assert_eq!(mtp.proj, original.proj);
+        assert_eq!(loaded_adam.m.len(), model.param_count());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_halting_config_and_head() {
+        use crate::model::halting::HaltingConfig;
+
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 1,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 3,
+            experts: 1,
+            tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+        };
+        let mut model = F32Model::new_random(cfg, 7);
+        let halting = HaltingConfig {
+            max_visits: 2,
+            threshold: 0.75,
+            ponder_weight: 0.05,
+            min_visits: 2,
+        };
+        model.set_halting(halting, 0xA11_7E);
+        let adam = Adam::new(&model);
+        let path =
+            std::env::temp_dir().join(format!("frs-halting-checkpoint-{}.bin", std::process::id()));
+        save_checkpoint(&path, &model, &adam, 4, 1.0, Precision::F32, 0x5EED, 1)
+            .expect("halting checkpoint saves");
+        let bytes = std::fs::read(&path).unwrap();
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(version, 8, "halting checkpoints use the version 8 header");
+
+        let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
+        assert_eq!(step, 4);
+        assert_eq!(sampler_seed, Some(0x5EED));
+        let recovered = loaded.halting.as_ref().expect("halting config+head rebuilt");
+        assert_eq!(recovered.config.max_visits, 2);
+        assert_eq!(recovered.config.threshold, 0.75);
+        assert_eq!(recovered.config.ponder_weight, 0.05);
+        assert_eq!(recovered.config.min_visits, 2);
+        let original = model.halting.as_ref().unwrap();
+        assert_eq!(recovered.head.weight, original.head.weight);
+        assert_eq!(recovered.head.bias, original.head.bias);
         assert_eq!(loaded_adam.m.len(), model.param_count());
         let _ = std::fs::remove_file(&path);
     }
