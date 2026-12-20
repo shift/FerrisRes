@@ -102,6 +102,7 @@ impl ArchitectureDetector {
         match arch {
             "block-attn-res" | "block_attn_res" => DetectedArchitecture::BlockAttnRes,
             "qwen4exp" => DetectedArchitecture::Qwen4Exp,
+            "nemochonk" => DetectedArchitecture::NemoChonk,
             "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" | "mla" | "ghlat" => {
                 DetectedArchitecture::Standard
             }
@@ -142,6 +143,7 @@ pub enum DetectedArchitecture {
     BlockAttnRes,
     Standard,
     Qwen4Exp,
+    NemoChonk,
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +217,9 @@ impl AnyModel {
             DetectedArchitecture::Qwen4Exp => Err(FerrisResError::Unsupported(
                 "qwen4exp is a GGUF architecture; load it from GGUF".into(),
             )),
+            DetectedArchitecture::NemoChonk => Err(FerrisResError::Unsupported(
+                "nemochonk is a GGUF architecture; load it from GGUF".into(),
+            )),
         }
     }
 
@@ -245,6 +250,14 @@ impl AnyModel {
                 let _ = crate::model::qwen4_exp::Qwen4ExpConfig::from_gguf(&gguf)?;
                 Err(FerrisResError::Unsupported(
                     "qwen4exp model assembly is not implemented yet; use Qwen4ExpConfig".into(),
+                ))
+            }
+            DetectedArchitecture::NemoChonk => {
+                // Validate the metadata now so callers get a useful error rather
+                // than an opaque unsupported-architecture message.
+                let _ = crate::model::nemochonk::NemoChonkConfig::from_gguf(&gguf)?;
+                Err(FerrisResError::Unsupported(
+                    "nemochonk model assembly is not implemented yet; use NemoChonkConfig".into(),
                 ))
             }
         }
@@ -589,6 +602,34 @@ mod tests {
         assert_eq!(
             ArchitectureDetector::detect_from_gguf(&gguf, &ArchitectureHint::Auto),
             DetectedArchitecture::Qwen4Exp
+        );
+        // An explicit unrelated hint still overrides the GGUF string.
+        assert_eq!(
+            ArchitectureDetector::detect_from_gguf(&gguf, &ArchitectureHint::Standard),
+            DetectedArchitecture::Standard
+        );
+    }
+
+    #[test]
+    fn test_detect_nemochonk_arch() {
+        use crate::model::gguf::GgufValue;
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "general.architecture".into(),
+            GgufValue::String("nemochonk".into()),
+        );
+        let gguf = GgufFile {
+            version: 3,
+            tensor_count: 0,
+            metadata,
+            tensor_infos: std::collections::HashMap::new(),
+            data_offset: 0,
+            alignment: 32,
+            path: std::path::PathBuf::from("/nonexistent"),
+        };
+        assert_eq!(
+            ArchitectureDetector::detect_from_gguf(&gguf, &ArchitectureHint::Auto),
+            DetectedArchitecture::NemoChonk
         );
         // An explicit unrelated hint still overrides the GGUF string.
         assert_eq!(
