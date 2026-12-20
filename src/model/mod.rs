@@ -30,6 +30,7 @@ pub mod model_mapper;
 pub mod moe_linear;
 pub mod moe_packed;
 pub mod moe_routing;
+pub mod nemochonk;
 pub mod qa_tokenizer;
 pub mod quant_gemv;
 pub mod quant_gpu;
