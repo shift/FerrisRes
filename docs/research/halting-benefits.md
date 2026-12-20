@@ -128,12 +128,20 @@ Actions, in order of confidence:
    setting for a looped LM. `HaltingConfig` now defaults to 2 (serde default
    included, so old checkpoints load as 2), and `normalized` clamps it into
    `1..=max_visits`, so single-visit models are unaffected.
-2. **Half done: the blended fixed-depth arm exists on the uncached path.**
-   `CpuBlockAttnResModel::forward_uniform_blend(tokens, visits)` feeds the LM
-   head the equal mixture of the visit outputs, with the same visit clamp as
-   the halting path. The cached serving path has no such arm yet, so a cached
-   throughput comparison still needs one. Without it, do not report a halting
-   number at all.
+2. **Done: the blended fixed-depth arm exists on both paths.**
+   `CpuBlockAttnResModel::forward_uniform_blend(tokens, visits)` is the
+   uncached arm; `forward_prefill_uniform_blend(tokens, cache, visits)`
+   followed by `forward_decode` is the cached one, which reads the visit count
+   from `cache.blend_visits` so prefill and decode agree. Both refuse to run
+   under adaptive halting, clamp to the model's visits, and feed the LM head
+   the equal mixture of visit outputs. Building the arm exposed a real bug:
+   `begin_decode_block_state` validated `block_reps` against `self.visits`
+   instead of the visits the step would actually run, so any decode running
+   fewer visits than the model's `visits` (a capped halting config too, not
+   just the arm) silently reset the prefill's block state to zeros. Fixed and
+   pinned by `cached_halting_respects_effective_max_visits_for_block_state`.
+   Prefix-cache snapshots now refuse adaptive-depth caches
+   (`AdaptiveDepthNotSnapshotable`) rather than dropping their state.
 3. **Open: supervise the halt, do not only penalise it.** `ponder_loss_and_head_grad`
    is the tested gradient unit, but the f32 trainer does not consume it yet
    (no halting head on `F32Model`, no per-visit ACT weights in its forward).

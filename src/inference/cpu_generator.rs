@@ -828,6 +828,14 @@ impl CpuTokenGenerator {
         visits: usize,
     ) -> Result<()> {
         let max_seq = self.kv_cache.max_seq_len;
+        if cache.blend_visits.is_some() {
+            return Err(FerrisResError::Unsupported(
+                "CpuGenerator::restore_prefix_cache: the cached prefill ran the uniform-blend \
+                 readout, which the generator does not implement (it decodes with the \
+                 last-visit readout)"
+                    .to_string(),
+            ));
+        }
         let mut layers = Vec::with_capacity(cache.layers.len());
         for layer in &cache.layers {
             let restored =
@@ -906,6 +914,9 @@ impl CpuTokenGenerator {
             ple_prefix,
             cached_token_ids: prompt_tokens.to_vec(),
             halting: self.halting.clone(),
+            // The generator has no uniform-blend arm; its prefill always uses
+            // the last-visit readout.
+            blend_visits: None,
             hidden_dim: self.model.hidden_dim,
             num_layers: self.model.num_layers,
             ple_dim: self.model.hidden_size_per_layer_input,

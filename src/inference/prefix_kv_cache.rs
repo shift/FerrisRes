@@ -536,6 +536,9 @@ impl PrefixKvCache {
         if ids.is_empty() {
             return Ok(());
         }
+        if cache.blend_visits.is_some() || cache.halting.is_some() {
+            return Err(PrefixKvError::AdaptiveDepthNotSnapshotable);
+        }
         if cache.seq_len() != ids.len() || cache.cached_token_ids != ids {
             return Err(PrefixKvError::PrefixMismatch {
                 ids: ids.len(),
@@ -819,6 +822,10 @@ impl PrefixKvCache {
 pub enum PrefixKvError {
     /// The cache holds a different number of tokens than `ids`.
     PrefixMismatch { ids: usize, cached: usize },
+    /// The cache carries per-request adaptive-depth state (halting positions or
+    /// a uniform-blend readout) that a snapshot cannot represent; restoring it
+    /// would silently decode with the wrong readout.
+    AdaptiveDepthNotSnapshotable,
 }
 
 impl std::fmt::Display for PrefixKvError {
@@ -827,6 +834,11 @@ impl std::fmt::Display for PrefixKvError {
             Self::PrefixMismatch { ids, cached } => {
                 write!(f, "cache covers {cached} tokens but the prefix has {ids}")
             }
+            Self::AdaptiveDepthNotSnapshotable => write!(
+                f,
+                "cache carries adaptive-depth state (halting positions or a uniform-blend \
+                 readout) that a prefix snapshot cannot represent"
+            ),
         }
     }
 }
@@ -1270,6 +1282,38 @@ mod tests {
                 .covered_len,
             ab.len()
         );
+    }
+
+    #[test]
+    fn insert_refuses_uniform_blend_and_halting_caches() {
+        let model = tiny_model();
+        let ids = prompt(4, 5);
+        let mut c = empty_cache_for(&model);
+        model.forward_prefill(&ids, &mut c);
+        let mut store = cache(1024);
+
+        c.blend_visits = Some(2);
+        let err = store.insert(&ids, &c, None).unwrap_err();
+        assert!(
+            matches!(err, PrefixKvError::AdaptiveDepthNotSnapshotable),
+            "a blend-readout cache must not be snapshotted: {err}"
+        );
+        assert!(err.to_string().contains("uniform-blend"));
+        assert!(
+            store.lookup(&ids, None).is_none(),
+            "a refused insert must not store anything"
+        );
+
+        c.blend_visits = None;
+        c.halting = Some(crate::model::halting::CachedHaltingState::new(ids.len(), 2));
+        let err = store.insert(&ids, &c, None).unwrap_err();
+        assert!(
+            matches!(err, PrefixKvError::AdaptiveDepthNotSnapshotable),
+            "a halting cache must not be snapshotted: {err}"
+        );
+
+        c.halting = None;
+        store.insert(&ids, &c, None).expect("a plain cache still inserts");
     }
 
     #[test]

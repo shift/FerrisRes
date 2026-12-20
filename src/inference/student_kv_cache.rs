@@ -151,6 +151,12 @@ pub struct ModelKVCache {
     /// Per-position adaptive-depth state when the cached loop ran with
     /// halting enabled. `None` keeps the fixed-depth path unchanged.
     pub halting: Option<crate::model::halting::CachedHaltingState>,
+    /// Visit count a uniform-blend prefill ran, when the request asked for the
+    /// blended fixed-depth readout (`forward_prefill_uniform_blend`). Decode
+    /// must run the same number of visits or the cached KV layout and the
+    /// readout disagree, so it reads this rather than trusting its caller. A
+    /// plain or halting prefill sets it to `None`.
+    pub blend_visits: Option<usize>,
     /// Hidden dim.
     pub hidden_dim: usize,
     /// Number of layers.
@@ -182,6 +188,7 @@ impl ModelKVCache {
             ple_prefix: None,
             cached_token_ids: Vec::new(),
             halting: None,
+            blend_visits: None,
             hidden_dim,
             num_layers,
             ple_dim,
@@ -222,5 +229,6 @@ impl ModelKVCache {
         self.ple_prefix = None;
         self.cached_token_ids.clear();
         self.halting = None;
+        self.blend_visits = None;
     }
 }
