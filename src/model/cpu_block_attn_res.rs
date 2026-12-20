@@ -1347,8 +1347,28 @@ impl CpuBlockAttnResModel {
         token_ids: &[u32],
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
-        self.forward_prefill_impl(token_ids, cache, None)
+        self.forward_prefill_impl(token_ids, cache, None, None)
             .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Blended fixed-depth cached prefill: the LM head reads the equal mixture
+    /// of the `visits` visit outputs instead of the last visit's state.
+    ///
+    /// The control arm for adaptive halting on the serving path. Halting feeds
+    /// the head a mixture while plain fixed depth feeds one state, and that
+    /// readout difference alone can account for the whole apparent gain
+    /// (arXiv:2608.22347). Every visit still runs, so writing and reading KV is
+    /// unchanged and no KV mode is refused; this only changes the readout.
+    /// `visits` is clamped into `1..=self.visits` and stored in
+    /// `cache.blend_visits` so [`Self::forward_decode_uniform_blend`] runs the
+    /// same depth. Refused by name if adaptive halting is configured.
+    pub fn forward_prefill_uniform_blend(
+        &self,
+        token_ids: &[u32],
+        cache: &mut crate::inference::student_kv_cache::ModelKVCache,
+        visits: usize,
+    ) -> crate::error::Result<Vec<f32>> {
+        self.forward_prefill_impl(token_ids, cache, None, Some(visits))
     }
 
     /// Halting-aware cached prefill.
@@ -1363,7 +1383,7 @@ impl CpuBlockAttnResModel {
         token_ids: &[u32],
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> crate::error::Result<Vec<f32>> {
-        self.forward_prefill_impl(token_ids, cache, None)
+        self.forward_prefill_impl(token_ids, cache, None, None)
     }
 
     /// Same as [`Self::forward_prefill`], and reports where the time went.
@@ -1376,7 +1396,7 @@ impl CpuBlockAttnResModel {
     ) -> (Vec<f32>, PrefillProfile) {
         let mut profile = PrefillProfile::default();
         let logits = self
-            .forward_prefill_impl(token_ids, cache, Some(&mut profile))
+            .forward_prefill_impl(token_ids, cache, Some(&mut profile), None)
             .unwrap_or_else(|err| panic!("{err}"));
         (logits, profile)
     }
@@ -1386,6 +1406,7 @@ impl CpuBlockAttnResModel {
         token_ids: &[u32],
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
         mut profile: Option<&mut PrefillProfile>,
+        uniform_visits: Option<usize>,
     ) -> crate::error::Result<Vec<f32>> {
         macro_rules! timed {
             ($stage:ident, $body:block) => {{
@@ -1418,9 +1439,19 @@ impl CpuBlockAttnResModel {
                 "CpuBlockAttnResModel::forward_prefill",
             )?;
         }
+        if halting.is_some() && uniform_visits.is_some() {
+            return Err(crate::error::FerrisResError::Unsupported(
+                "CpuBlockAttnResModel::forward_prefill: the uniform-blend readout is the \
+                 fixed-depth control arm for adaptive halting and cannot be combined with it; \
+                 disable halting (or use forward_prefill_halting)"
+                    .to_string(),
+            ));
+        }
+        let blend_visits = uniform_visits.map(|k| k.clamp(1, self.visits.max(1)));
+        cache.blend_visits = blend_visits;
         let max_visits = match halting {
             Some((config, _)) => config.effective_max_visits(self.visits),
-            None => self.visits.max(1),
+            None => blend_visits.unwrap_or(self.visits.max(1)),
         };
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
@@ -1428,7 +1459,8 @@ impl CpuBlockAttnResModel {
         };
         let mut halting_state =
             halting.map(|_| crate::model::halting::CachedHaltingState::new(seq, max_visits));
-        let mut blend = if halting.is_some() {
+        let blending = halting.is_some() || blend_visits.is_some();
+        let mut blend = if blending {
             vec![0.0f32; seq * hd]
         } else {
             Vec::new()
@@ -1617,6 +1649,13 @@ impl CpuBlockAttnResModel {
                         blend[t * hd + d] += w * hidden[t * hd + d];
                     }
                 }
+            } else if blend_visits.is_some() {
+                // Uniform-blend control arm: equal weight over the visits
+                // that ran, no halting decision involved.
+                let w = 1.0 / max_visits as f32;
+                for i in 0..seq * hd {
+                    blend[i] += w * hidden[i];
+                }
             }
         }
 
@@ -1633,6 +1672,8 @@ impl CpuBlockAttnResModel {
         if let Some(state) = halting_state {
             hidden = blend;
             cache.halting = Some(state);
+        } else if blend_visits.is_some() {
+            hidden = blend;
         }
 
         // 4. Final norm + LM head
@@ -1698,15 +1739,27 @@ impl CpuBlockAttnResModel {
                 "CpuBlockAttnResModel::forward_decode",
             )?;
         }
-        let max_visits = match halting {
-            Some((config, _)) => config.effective_max_visits(self.visits),
-            None => self.visits.max(1),
+        // Set by a uniform-blend prefill; decode must run the same visits so
+        // the readout and the cached KV layout agree.
+        let blend_visits = cache.blend_visits;
+        if halting.is_some() && blend_visits.is_some() {
+            return Err(crate::error::FerrisResError::Unsupported(
+                "CpuBlockAttnResModel::forward_decode: the cache holds a uniform-blend \
+                 readout while adaptive halting is configured; the control arm is fixed \
+                 depth and cannot run under halting"
+                    .to_string(),
+            ));
+        }
+        let max_visits = match (halting, blend_visits) {
+            (Some((config, _)), _) => config.effective_max_visits(self.visits),
+            (None, Some(k)) => k.clamp(1, self.visits.max(1)),
+            (None, None) => self.visits.max(1),
         };
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
             None => (1.0, 1),
         };
-        let mut blend = if halting.is_some() {
+        let mut blend = if halting.is_some() || blend_visits.is_some() {
             vec![0.0f32; hd]
         } else {
             Vec::new()
@@ -1756,7 +1809,7 @@ impl CpuBlockAttnResModel {
         let has_blocks = !boundaries.is_empty();
         let lpb = self.block_config.layers_per_block.max(1);
         if has_blocks {
-            self.begin_decode_block_state(cache, &hidden);
+            self.begin_decode_block_state(cache, &hidden, max_visits);
             debug_assert_eq!(cache.block_token_count, pos + 1);
         }
 
@@ -2058,6 +2111,12 @@ impl CpuBlockAttnResModel {
                         blend[d] += w * hidden[d];
                     }
                 }
+            } else if blend_visits.is_some() {
+                // Uniform-blend control arm: equal weight per visit.
+                let w = 1.0 / max_visits as f32;
+                for d in 0..hd {
+                    blend[d] += w * hidden[d];
+                }
             }
         }
 
@@ -2073,7 +2132,7 @@ impl CpuBlockAttnResModel {
             cache.block_reps = new_snapshots;
         }
 
-        if halting.is_some() {
+        if halting.is_some() || blend_visits.is_some() {
             hidden = blend;
         }
 
@@ -3003,6 +3062,7 @@ impl CpuBlockAttnResModel {
         &self,
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
         embedding: &[f32],
+        num_visits: usize,
     ) {
         let boundaries = &self.block_config.boundary_layers;
         if boundaries.is_empty() {
@@ -3010,7 +3070,11 @@ impl CpuBlockAttnResModel {
         }
         let hd = self.hidden_dim;
         let num_entries = boundaries.len() + 1;
-        let num_visits = self.visits.max(1);
+        // The visits this decode step will actually run, not `self.visits`: a
+        // halting prefill may have used `effective_max_visits` and a blend
+        // prefill `visits`, and validating against `self.visits` would discard
+        // the prefill's block state and reset it to zeros.
+        let num_visits = num_visits.max(1);
         let valid = cache.block_reps.len() == num_visits
             && cache
                 .block_reps
@@ -3451,7 +3515,7 @@ impl CpuBlockAttnResModel {
             *h *= scale;
         }
 
-        self.begin_decode_block_state(cache, &hidden);
+        self.begin_decode_block_state(cache, &hidden, self.visits.max(1));
 
         let ple_dim = self.hidden_size_per_layer_input;
 
@@ -3781,7 +3845,7 @@ impl CpuBlockAttnResModel {
             *h *= scale;
         }
 
-        self.begin_decode_block_state(cache, &hidden);
+        self.begin_decode_block_state(cache, &hidden, self.visits.max(1));
 
         let ple_dim = self.hidden_size_per_layer_input;
 
@@ -4100,7 +4164,7 @@ impl CpuBlockAttnResModel {
             *h *= scale;
         }
 
-        self.begin_decode_block_state(cache, &hidden);
+        self.begin_decode_block_state(cache, &hidden, self.visits.max(1));
 
         let ple_dim = self.hidden_size_per_layer_input;
 
@@ -6048,6 +6112,120 @@ mod tests {
         );
     }
 
+    /// The cached blend arm reproduces the uncached control arm for prefill
+    /// and decode (per-visit KV, where each visit attends over its own slot).
+    #[test]
+    fn cached_uniform_blend_matches_uncached_control_arm() {
+        let model = tiny_model(KvSharing::PerVisit, 0, 3);
+        let mut cache = tiny_cache(&model);
+        let prefill = model
+            .forward_prefill_uniform_blend(&TINY_TOKENS, &mut cache, 2)
+            .expect("blend prefill");
+        let reference = model.forward_uniform_blend(&TINY_TOKENS, 2);
+        let vs = TINY_VOCAB;
+        let last = TINY_TOKENS.len() - 1;
+        assert!(
+            worst_diff(&prefill[last * vs..], &reference[last * vs..]) < 1e-4,
+            "cached blend prefill differs from the uncached arm by {}",
+            worst_diff(&prefill[last * vs..], &reference[last * vs..])
+        );
+
+        let mut extended = TINY_TOKENS.to_vec();
+        extended.push(5);
+        let decode = model.forward_decode(5, &mut cache);
+        let reference = model.forward_uniform_blend(&extended, 2);
+        assert!(
+            worst_diff(&decode, &reference[(last + 1) * vs..]) < 1e-4,
+            "cached blend decode differs from the uncached arm by {}",
+            worst_diff(&decode, &reference[(last + 1) * vs..])
+        );
+        assert_eq!(cache.blend_visits, Some(2));
+    }
+
+    /// A one-visit blend is the plain one-visit cached readout.
+    #[test]
+    fn cached_uniform_blend_one_visit_equals_plain_cached() {
+        let three = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let one = tiny_model(KvSharing::FirstVisitShared, 0, 1);
+        let mut c3 = tiny_cache(&three);
+        let mut c1 = tiny_cache(&one);
+        let a = three
+            .forward_prefill_uniform_blend(&TINY_TOKENS, &mut c3, 1)
+            .expect("blend prefill");
+        let b = one.forward_prefill(&TINY_TOKENS, &mut c1);
+        assert!(worst_diff(&a, &b) < 1e-5, "one-visit blend prefill differs");
+        let a = three.forward_decode(5, &mut c3);
+        let b = one.forward_decode(5, &mut c1);
+        assert!(worst_diff(&a, &b) < 1e-5, "one-visit blend decode differs");
+    }
+
+    /// The control arm and adaptive halting are refused together, on both the
+    /// prefill and the decode side.
+    #[test]
+    fn cached_uniform_blend_refuses_to_run_under_halting() {
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(constant_head(0.0));
+        let mut cache = tiny_cache(&model);
+        let err = model
+            .forward_prefill_uniform_blend(&TINY_TOKENS, &mut cache, 2)
+            .expect_err("halting and the control arm cannot share a prefill");
+        match err {
+            crate::error::FerrisResError::Unsupported(msg) => {
+                assert!(msg.contains("uniform-blend"), "must name the arm: {msg}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+
+        cache.blend_visits = Some(2);
+        let err = model
+            .forward_decode_halting(5, &mut cache)
+            .expect_err("halting and the control arm cannot share a decode");
+        match err {
+            crate::error::FerrisResError::Unsupported(msg) => {
+                assert!(msg.contains("uniform-blend"), "must name the arm: {msg}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    /// `effective_max_visits` below the model's `visits` must not make decode
+    /// reset the prefill's block state.
+    #[test]
+    fn cached_halting_respects_effective_max_visits_for_block_state() {
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 4);
+        model.halting = Some(HaltingConfig {
+            max_visits: 2,
+            ..halting_config()
+        });
+        model.halting_head = Some(constant_head(-30.0)); // never halts early
+        let mut cache = tiny_cache(&model);
+        model
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect("halting prefill");
+        assert_eq!(
+            cache.block_reps.len(),
+            2,
+            "prefill runs effective_max_visits, not self.visits"
+        );
+        let before = cache.block_reps[0][0].clone();
+        model
+            .forward_decode_halting(5, &mut cache)
+            .expect("halting decode");
+
+        let hd = model.hidden_dim;
+        let scale = (hd as f32).sqrt();
+        let id = 5usize;
+        let mut expected = before;
+        for d in 0..hd {
+            expected[d] += model.embed_tokens[id * hd + d] * scale;
+        }
+        assert!(
+            worst_diff(&cache.block_reps[0][0], &expected) < 1e-5,
+            "decode reset the prefill block state instead of extending it"
+        );
+    }
+
     // ---- Adaptive-depth halting on the cached path ----
 
     /// With halting disabled the halting-aware cached entry points are
@@ -6283,4 +6461,5 @@ mod tests {
         let _ = std::fs::remove_file(format!("{path}.safetensors"));
         let _ = std::fs::remove_file(format!("{path}.json"));
     }
+
 }
