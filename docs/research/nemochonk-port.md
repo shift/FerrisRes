@@ -14,7 +14,7 @@ Reference: llama.cpp commit `80ca635e13fe0baadbb82861e5937b0400ce7ba2`
   refuses with `Unsupported` after validating the header.
 - [ ] Trunk forward: 3-stream hyper-connections, GDP recurrent layers, sparse
   MQA + lightning indexer, latent MoE, dense squared-ReLU FFNs.
-- [ ] Tokenizer pre-tokenizer `tekken-num3`.
+- [x] Tokenizer pre-tokenizer `tekken-num3` (`src/model/gguf_tokenizer.rs`).
 - [ ] End-to-end inference on real weights.
 
 The released GGUF cannot be downloaded or run on the 15 GiB / 9.5 GiB free-disk
@@ -39,8 +39,11 @@ locally; real-weight validation has to run on a larger machine.
   (for example blocks 2, 6, 11, ...).
 - Indexer: 4 heads x 128, `top_k = 2048`; only used when the cache exceeds
   `top_k`.
-- Hyper-connections: 3 streams; RMS norm eps 1e-5, LayerNorm eps 1e-6;
-  squared-ReLU clamp 16. No RoPE.
+- Hyper-connections: 3 streams (stream `i` is updated by
+  `mix[i,j] * stream_j` plus `write[i] * update`); read is the
+  `hc_*_read` weighted stream sum followed by RMS norm eps 1e-5, LayerNorm eps
+  1e-6. Squared-ReLU activations use
+  `relu(16 * tanh(x / 16))` then square (soft clamp, not a hard clamp). No RoPE.
 
 ## Reference semantics to port
 
@@ -57,6 +60,7 @@ and the write weight is `[3]`.
 For each token: `q | k | v` projections produce `h*(d + r*(d + v)) = 16896`
 channels, pass the causal conv1d kernel 4 + SiLU, then split into per-head
 views. `q` is `[d]`, `k` is `[d, r]`, `v` is `[64, r]` padded to `d`.
+`q` and `k` are L2-normalised over `d` with eps `1e-6`.
 `beta = sigmoid(ssm_beta · x)` is `[h, r]`; `g = softplus(ssm_alpha · x +
 ssm_dt.bias) * ssm_a` per head, clamped by `ssm_decay_min` when negative.
 The delta-net state is `S[128, 128, h]`; decay applies on the first of three
@@ -84,19 +88,23 @@ RoPE, no gate, and scale `1/sqrt(256)`.
 
 ### MoE (`build_moe`)
 
-Router logits come from `ffn_gate_inp · routed`; latent input is
-`ffn_latent_down · routed` (768). The `exp_probs_b.bias` is added either to
-the probs (`router_bias_space = score`, default) or to logits (`logit`).
-Sigmoid gating selects top-10 of 512; selected probs are normalised (clamped
-minimum `6.103515625e-5`) and scaled by 3.16. Experts are
-`ffn_down_exps(ffn_up_exps(latent))` with squared-ReLU clamp 16. The result is
-RMS-normalised by `ffn_routed_norm` and projected by `ffn_latent_up`.
-The shared expert is `ffn_down_shexp(ffn_up_shexp(x))` with squared-ReLU and
-no gate; the layer output adds the up-projected routed latent to it.
+Router `routed` is the pre-attention stream read (`hc_moe_read` +
+`ffn_pre_exp_norm`); post-attention `ffn_norm` + `hc_ffn_read` feeds the shared
+expert. Router logits come from `ffn_gate_inp · routed`; latent input is
+`ffn_latent_down · routed` (768). Sigmoid gating produces `probs`; the
+`exp_probs_b.bias` is added to `probs` (`router_bias_space = score`, default)
+or to logits (`logit`) only for top-k selection. Unbiased `probs` of the
+selected experts are normalised (sum clamped min `6.103515625e-5`) and scaled
+by 3.16. Experts are `ffn_down_exps(sqrelu(ffn_up_exps(latent)))` with
+`sqrelu(x) = relu(16 * tanh(x / 16))^2`. The weighted sum is RMS-normalised
+over the latent width by `ffn_routed_norm` and projected by `ffn_latent_up`.
+The shared expert is `ffn_down_shexp(sqrelu(ffn_up_shexp(x)))` with no gate;
+the layer output adds the up-projected routed latent to it.
 
 ### Dense FFN
 
-`ffn_down(squared_relu(ffn_up(x)))` with clamp 16 at blocks 0, 1, 38, 39.
+`ffn_down(sqrelu(ffn_up(x)))` with the same soft-clamped squared ReLU at blocks
+0, 1, 38, 39.
 
 ## Quantisation
 

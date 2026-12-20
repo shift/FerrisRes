@@ -73,6 +73,35 @@ pub const QWEN4_PRE_TOKENIZER_REGEX_RUST: &str = concat!(
     r"|\s+",
 );
 
+/// The exact Tekken-num3 pre-tokenizer regex from llama.cpp's
+/// `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3`, including the lookahead that splits
+/// digit runs into right-aligned groups of three. Emitted in tokenizer.json.
+pub const TEKKEN_NUM3_PRE_TOKENIZER_REGEX: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+",
+    r"|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*",
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))",
+    r"|\p{N}{1,2}",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"|\s*[\r\n]+",
+    r"|\s+(?!\S)",
+    r"|\s+",
+);
+
+/// The same Tekken-num3 regex adapted for Rust's `regex` crate.
+///
+/// Rust's regex has no lookahead, so the letter/mark lookaheads are folded
+/// into character-class intersections and the right-aligned digit grouping is
+/// applied in `pre_tokenize` after matching a whole `\p{N}+` run. The
+/// `\s+(?!\S)` alternative is likewise handled in `pre_tokenize`.
+pub const TEKKEN_NUM3_PRE_TOKENIZER_REGEX_RUST: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?(?:[\p{L}\p{M}&&[^a-z]])*(?:[\p{L}\p{M}&&[^A-Z]])+",
+    r"|[^\r\n\p{L}\p{N}]?(?:[\p{L}\p{M}&&[^a-z]])+(?:[\p{L}\p{M}&&[^A-Z]])*",
+    r"|\p{N}+",
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"|\s*[\r\n]+",
+    r"|\s+",
+);
+
 /// The GPT-2-style pre-tokenizer regex used by
 /// `tokenizer.ggml.pre = "llama-bpe"` (llama.cpp's
 /// `LLAMA_VOCAB_PRE_TYPE_LLAMA_BPE`, the classic GPT-2 expression).
@@ -171,10 +200,11 @@ impl GgufTokenizer {
             && pre != "qwen35"
             && pre != "minicpm5"
             && pre != "llama-bpe"
+            && pre != "tekken-num3"
             && pre != "default"
         {
             bail!(
-                "unsupported GGUF pre-tokenizer '{}' (implemented: qwen4, qwen35, minicpm5, llama-bpe, default)",
+                "unsupported GGUF pre-tokenizer '{}' (implemented: qwen4, qwen35, minicpm5, llama-bpe, tekken-num3, default)",
                 pre
             );
         }
@@ -232,7 +262,7 @@ impl GgufTokenizer {
             intern_string(&mut intern, &mut intern_texts, &result);
         }
 
-        let ignore_merges = pre == "qwen4" || pre == "minicpm5";
+        let ignore_merges = pre == "qwen4" || pre == "minicpm5" || pre == "tekken-num3";
         let clean_spaces = match gguf.metadata.get("tokenizer.ggml.clean_spaces") {
             Some(GgufValue::Bool(v)) => *v,
             _ => false,
@@ -261,6 +291,9 @@ impl GgufTokenizer {
         } else if pre == "llama-bpe" {
             Regex::new(LLAMA_BPE_PRE_TOKENIZER_REGEX_RUST)
                 .expect("the built-in llama-bpe pre-tokenizer regex is valid")
+        } else if pre == "tekken-num3" {
+            Regex::new(TEKKEN_NUM3_PRE_TOKENIZER_REGEX_RUST)
+                .expect("the built-in Tekken-num3 pre-tokenizer regex is valid")
         } else {
             Regex::new(QWEN4_PRE_TOKENIZER_REGEX_RUST)
                 .expect("the built-in Qwen4 pre-tokenizer regex is valid")
@@ -376,6 +409,26 @@ impl GgufTokenizer {
                 pieces.push(text[start..m.start()].to_string());
             }
             let piece = m.as_str();
+            if self.pre == "tekken-num3"
+                && piece.chars().count() > 3
+                && piece.chars().all(|ch| ch.is_numeric())
+            {
+                // Tekken-num3 splits digit runs right-aligned into groups of
+                // three (`1234567` -> `1`, `234`, `567`).
+                let chars: Vec<char> = piece.chars().collect();
+                let first = match chars.len() % 3 {
+                    0 => 3,
+                    n => n,
+                };
+                let mut at = 0;
+                while at < chars.len() {
+                    let end = if at == 0 { first } else { at + 3 };
+                    pieces.push(chars[at..end].iter().collect());
+                    at = end;
+                }
+                start = m.end();
+                continue;
+            }
             let only_spaces = piece.chars().all(char::is_whitespace)
                 && !piece.contains('\n')
                 && !piece.contains('\r');
@@ -571,9 +624,15 @@ impl GgufTokenizer {
 
     /// Write a HuggingFace `tokenizer.json` equivalent to this GGUF tokenizer.
     ///
-    /// The file uses a `Split` + `ByteLevel` pre-tokenizer with the QWEN35
-    /// regex and BPE `ignore_merges`, so `HfTokenizer` produces the same ids.
+    /// The file uses a `Split` + `ByteLevel` pre-tokenizer with the active
+    /// pre-tokenizer regex and BPE `ignore_merges`, so `HfTokenizer` produces
+    /// the same ids.
     pub fn write_tokenizer_json(&self, path: &Path) -> Result<()> {
+        let pre_regex = if self.pre == "tekken-num3" {
+            TEKKEN_NUM3_PRE_TOKENIZER_REGEX
+        } else {
+            QWEN4_PRE_TOKENIZER_REGEX
+        };
         let mut vocab = Map::with_capacity(self.tokens.len());
         for (id, token) in self.tokens.iter().enumerate() {
             vocab.insert(token.clone(), json!(id));
@@ -619,7 +678,7 @@ impl GgufTokenizer {
                 "pretokenizers": [
                     {
                         "type": "Split",
-                        "pattern": {"Regex": QWEN4_PRE_TOKENIZER_REGEX},
+                        "pattern": {"Regex": pre_regex},
                         "behavior": "Isolated",
                         "invert": false
                     },
@@ -990,6 +1049,80 @@ mod tests {
         let tok = GgufTokenizer::from_gguf(&gguf(metadata)).unwrap();
         let ids = vec![tok.token_id("\u{0120}world").unwrap()];
         assert_eq!(tok.decode(&ids), "world");
+    }
+
+    #[test]
+    fn pretokenizer_tekken_num3_edges() {
+        let mut metadata = tiny_metadata();
+        metadata.insert(
+            "tokenizer.ggml.pre".into(),
+            GgufValue::String("tekken-num3".into()),
+        );
+        let tok = GgufTokenizer::from_gguf(&gguf(metadata)).unwrap();
+        assert_eq!(tok.pre, "tekken-num3");
+        assert!(tok.ignore_merges);
+        assert!(!tok.clean_spaces);
+
+        // Numbers split into right-aligned groups of three digits.
+        assert_eq!(tok.pre_tokenize("1"), vec!["1"]);
+        assert_eq!(tok.pre_tokenize("12"), vec!["12"]);
+        assert_eq!(tok.pre_tokenize("123"), vec!["123"]);
+        assert_eq!(tok.pre_tokenize("1234"), vec!["1", "234"]);
+        assert_eq!(tok.pre_tokenize("12345"), vec!["12", "345"]);
+        assert_eq!(tok.pre_tokenize("1234567"), vec!["1", "234", "567"]);
+        assert_eq!(
+            tok.pre_tokenize("abc 12345 def"),
+            vec!["abc", " ", "12", "345", " def"]
+        );
+        // Letter/mark case runs split camel case, as in the reference.
+        assert_eq!(tok.pre_tokenize("HelloWorld"), vec!["Hello", "World"]);
+        // A non-letter prefix is absorbed into the following word by the
+        // optional prefix of the letter alternatives (as in the reference).
+        assert_eq!(tok.pre_tokenize("a/b!\r\n"), vec!["a", "/b", "!\r\n"]);
+        // The "\\s+(?!\\S)" split stays the same as the other pre-tokenizers.
+        assert_eq!(tok.pre_tokenize("a   b"), vec!["a", "  ", " b"]);
+        // Unicode marks stay attached to their base letter.
+        assert_eq!(tok.pre_tokenize("e\u{301}"), vec!["e\u{301}"]);
+
+        // The converted tokenizer.json carries the exact lookahead regex.
+        let json_path = std::env::temp_dir().join(format!(
+            "ferrisres-tekken-num3-tokenizer-{}.json",
+            std::process::id()
+        ));
+        tok.write_tokenizer_json(&json_path).unwrap();
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(
+            doc["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"],
+            Value::String(TEKKEN_NUM3_PRE_TOKENIZER_REGEX.into())
+        );
+        let _ = std::fs::remove_file(json_path);
+    }
+
+    #[test]
+    fn tekken_num3_header_when_present() {
+        let Ok(path) = std::env::var("FERRISRES_NEMOCHONK_HEADER") else {
+            return;
+        };
+        let path = Path::new(&path);
+        if !path.exists() {
+            return;
+        }
+        let tok = GgufTokenizer::from_path(path).unwrap();
+        assert_eq!(tok.model, "gpt2");
+        assert_eq!(tok.pre, "tekken-num3");
+        assert!(tok.ignore_merges);
+        assert!(!tok.clean_spaces);
+        assert!(tok.add_bos_token);
+        assert_eq!(tok.vocab_size(), 262_144);
+        assert_eq!(tok.bos_id, Some(1));
+        assert_eq!(tok.eos_id, Some(2));
+        assert_eq!(tok.unknown_id, Some(0));
+        assert_eq!(tok.padding_id, Some(11));
+        assert_eq!(
+            tok.pre_tokenize("abc 12345 def"),
+            vec!["abc", " ", "12", "345", " def"]
+        );
     }
 
     #[test]
