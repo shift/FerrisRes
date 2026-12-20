@@ -261,7 +261,6 @@ jobs:
           | Platform | File | Notes |
           |:---------|:-----|:------|
           | Linux x86_64 (glibc) | `ferrisres-x86_64-linux.tar.gz` | Most common Linux |
-          | Linux x86_64 (musl) | `ferrisres-x86_64-linux-musl.tar.gz` | Fully static, Alpine-compatible |
           | Linux ARM64 | `ferrisres-aarch64-linux.tar.gz` | ARM servers, Raspberry Pi 5 |
           | macOS Apple Silicon | `ferrisres-aarch64-macos.tar.gz` | M1/M2/M3/M4 Macs |
           | macOS Intel | `ferrisres-x86_64-macos.tar.gz` | Older Intel Macs |
@@ -289,8 +288,8 @@ jobs:
 
           ### Supported Models
 
-          Gemma 4 (E2B/E4B/12B/27B), LLaMA 3.1, Mistral 7B, Mixtral 8x7B,
-          Phi-3 Mini, Qwen 2.5 — via safetensors or GGUF format.
+          See the verified model table in the README:
+          https://github.com/shift/FerrisRes#verified-today
 
           ---
 
@@ -313,6 +312,7 @@ jobs:
             release-artifacts/**/*.tar.gz
             release-artifacts/**/*.sha256
             release-artifacts/**/*.zip
+            release-artifacts/**/*.deb
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
