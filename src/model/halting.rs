@@ -73,6 +73,17 @@ pub struct HaltingConfig {
     #[serde(default = "default_ponder_weight")]
     pub ponder_weight: f32,
     /// Never halt before this many visits have run.
+    ///
+    /// Two, not one, by default. On a looped language model a halting head
+    /// trained only with a ponder penalty and the end-task loss collapses to a
+    /// single visit (ACT and PonderNet both do in RecurTrace, arXiv:2609.03379,
+    /// which has to fall back on oracle supervision). `min_visits = 1` is that
+    /// failure mode; `2` is the blunt floor that stops a head from learning it
+    /// before any supervision exists. Models with `visits == 1` are unaffected
+    /// because [`Self::normalized`] clamps this into `1..=max_visits`.
+    ///
+    /// Serde uses this as the default too, so a checkpoint written before the
+    /// field existed loads as `2` as well.
     #[serde(default = "default_min_visits")]
     pub min_visits: usize,
 }
@@ -85,8 +96,10 @@ fn default_ponder_weight() -> f32 {
     0.01
 }
 
+/// Default floor on visits before a position may halt. Two: see
+/// [`HaltingConfig::min_visits`] for why one is the collapse setting.
 fn default_min_visits() -> usize {
-    1
+    2
 }
 
 impl Default for HaltingConfig {
@@ -675,7 +688,7 @@ mod tests {
         assert_eq!(config.max_visits, 0);
         assert!(close(config.threshold, 0.9, 1e-6));
         assert!(close(config.ponder_weight, 0.01, 1e-9));
-        assert_eq!(config.min_visits, 1);
+        assert_eq!(config.min_visits, 2);
     }
 
     /// The ponder-loss gradient for the head matches finite differences, for

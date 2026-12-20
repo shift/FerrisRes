@@ -835,6 +835,19 @@ pub enum KvSharing {
     FirstVisitShared,
 }
 
+/// How the uncached forward turns per-visit outputs into the state the LM head
+/// reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisitPolicy {
+    /// Fixed depth: the last visit's output.
+    Fixed,
+    /// Adaptive depth: ACT-weighted mixture driven by the configured head.
+    Halting,
+    /// Fixed depth, equal mixture over `visits` visit outputs (the control arm
+    /// for the readout confound; see [`CpuBlockAttnResModel::forward_uniform_blend`]).
+    UniformBlend(usize),
+}
+
 /// Full BlockAttnRes model that runs on CPU with all Gemma 4 features.
 /// Manages layers, PLE pre-computation, KV sharing, embedding, and LM head.
 pub struct CpuBlockAttnResModel {
@@ -1081,6 +1094,31 @@ impl CpuBlockAttnResModel {
         &self,
         token_ids: &[u32],
     ) -> (Vec<f32>, Option<crate::model::halting::HaltingOutput>) {
+        self.forward_policy(token_ids, VisitPolicy::Halting)
+    }
+
+    /// Fixed-depth forward whose LM-head input is the *equal mixture* of the
+    /// visit outputs instead of the last visit's output.
+    ///
+    /// This is the control arm for adaptive halting. The halting path feeds
+    /// the LM head a weighted mixture of visit states, while the plain
+    /// fixed-depth path feeds a single state; that difference alone can
+    /// account for the whole apparent gain of halting (equalising the readout
+    /// removes it, arXiv:2608.22347). Any claim that halting beats fixed depth
+    /// must therefore beat both [`Self::forward`] and this arm at the same
+    /// visit count. `visits` is clamped into `1..=self.visits`, matching the
+    /// cap the halting path uses. Without a halting head this still blends:
+    /// the arm is about the readout, not about the head.
+    pub fn forward_uniform_blend(&self, token_ids: &[u32], visits: usize) -> Vec<f32> {
+        self.forward_policy(token_ids, VisitPolicy::UniformBlend(visits))
+            .0
+    }
+
+    fn forward_policy(
+        &self,
+        token_ids: &[u32],
+        policy: VisitPolicy,
+    ) -> (Vec<f32>, Option<crate::model::halting::HaltingOutput>) {
         self.assert_full_attention("CpuBlockAttnResModel::forward");
         let seq = token_ids.len();
         let hd = self.hidden_dim;
@@ -1128,13 +1166,21 @@ impl CpuBlockAttnResModel {
 
         // Adaptive-depth state. With halting disabled none of this runs and
         // the loop below is the fixed-depth loop unchanged.
-        let halting = match (&self.halting, &self.halting_head) {
-            (Some(config), Some(head)) => Some((config, head)),
+        let halting = match policy {
+            VisitPolicy::Halting => match (&self.halting, &self.halting_head) {
+                (Some(config), Some(head)) => Some((config, head)),
+                _ => None,
+            },
             _ => None,
         };
-        let max_visits = match halting {
-            Some((config, _)) => config.effective_max_visits(self.visits),
-            None => self.visits.max(1),
+        let uniform = match policy {
+            VisitPolicy::UniformBlend(visits) => Some(visits.clamp(1, self.visits.max(1))),
+            _ => None,
+        };
+        let max_visits = match (halting, uniform) {
+            (Some((config, _)), _) => config.effective_max_visits(self.visits),
+            (None, Some(visits)) => visits,
+            (None, None) => self.visits.max(1),
         };
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
@@ -1142,7 +1188,8 @@ impl CpuBlockAttnResModel {
         };
         // Per-position ACT state: accumulated blend, unassigned mass and the
         // per-visit weights reported back to the caller.
-        let mut blend = if halting.is_some() {
+        let blending = halting.is_some() || uniform.is_some();
+        let mut blend = if blending {
             vec![0.0f32; seq * hd]
         } else {
             Vec::new()
@@ -1251,10 +1298,17 @@ impl CpuBlockAttnResModel {
                     remaining[t] = left;
                     halted[t] = halt_now;
                 }
+            } else if uniform.is_some() {
+                // Equal mixture over the visits that actually ran: the
+                // fixed-depth control arm for the readout confound.
+                let w = 1.0 / max_visits as f32;
+                for i in 0..seq * hd {
+                    blend[i] += w * hidden[i];
+                }
             }
         }
 
-        if halting.is_some() {
+        if blending {
             hidden = blend;
         }
 
@@ -5939,6 +5993,59 @@ mod tests {
         assert!(stats.is_none());
         assert_eq!(logits, model.forward(&TINY_TOKENS));
         let _: Option<HaltingOutput> = None;
+    }
+
+    // ---- Readout control arm ----
+
+    /// The blended control arm with one visit is the plain one-visit readout.
+    #[test]
+    fn uniform_blend_one_visit_matches_forward() {
+        let three = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let one = tiny_model(KvSharing::FirstVisitShared, 0, 1);
+        let blended = three.forward_uniform_blend(&TINY_TOKENS, 1);
+        let reference = one.forward(&TINY_TOKENS);
+        assert!(
+            worst_diff(&blended, &reference) < 1e-5,
+            "one-visit blend differs from a one-visit forward by {}",
+            worst_diff(&blended, &reference)
+        );
+    }
+
+    /// With several visits the arm is an equal mixture, not the last visit's
+    /// state, and it clamps to the model's visit budget.
+    #[test]
+    fn uniform_blend_mixes_visits_and_clamps() {
+        let two = tiny_model(KvSharing::FirstVisitShared, 0, 2);
+        let last = two.forward(&TINY_TOKENS);
+        let blended = two.forward_uniform_blend(&TINY_TOKENS, 2);
+        assert!(blended.iter().all(|v| v.is_finite()));
+        assert!(
+            worst_diff(&blended, &last) > 1e-4,
+            "a two-visit blend must not collapse to the last visit's readout"
+        );
+        assert_eq!(
+            blended,
+            two.forward_uniform_blend(&TINY_TOKENS, 2),
+            "the control arm must be deterministic"
+        );
+        assert_eq!(
+            blended,
+            two.forward_uniform_blend(&TINY_TOKENS, 99),
+            "visits clamp to the model's visit budget"
+        );
+    }
+
+    /// The arm ignores a configured halting head: it is about the readout.
+    #[test]
+    fn uniform_blend_ignores_the_halting_head() {
+        let plain = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let mut halting = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        halting.halting = Some(halting_config());
+        halting.halting_head = Some(constant_head(30.0));
+        assert_eq!(
+            plain.forward_uniform_blend(&TINY_TOKENS, 2),
+            halting.forward_uniform_blend(&TINY_TOKENS, 2)
+        );
     }
 
     // ---- Adaptive-depth halting on the cached path ----
