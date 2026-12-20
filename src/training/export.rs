@@ -789,6 +789,10 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         tokenizer_version: None,
         tokenizer_sha256: None,
         special_tokens: Default::default(),
+        // The f32 trainer does not carry a halting head yet, so nothing to
+        // export; the fields stay at their serde defaults.
+        halting: None,
+        halting_head: None,
         layer_configs,
     })
 }

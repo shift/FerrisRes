@@ -45,6 +45,17 @@
 //! `D_m`. The expression is evaluated as written (never `C_m / q_m`), so it
 //! stays finite when a probability reaches 1. The gradient with respect to the
 //! remainder visit is zero: its weight does not depend on its probability.
+//!
+//! # Cached inference
+//!
+//! Cached prefill and decode run one visit across the whole sequence at a
+//! time, so they carry a [`CachedHaltingState`] per position: unassigned
+//! halting mass, a halted flag, the ACT weights and the expected visits. A
+//! visit is skipped only when every position (prefill) or the new position
+//! (decode) has halted, and only when later visits reuse the first visit's KV
+//! slots (`KvSharing::FirstVisitShared`) with no local window: a skipped visit
+//! then writes nothing a later decode step reads, and a halted position's KV
+//! already exists in the first visit's slot.
 
 use serde::{Deserialize, Serialize};
 
@@ -233,6 +244,144 @@ pub fn expected_visits(weights: &[f32]) -> f32 {
         .sum()
 }
 
+/// One ACT step for a position that may halt at this visit.
+///
+/// `remaining` is the unassigned halting mass before the visit, `visit` is the
+/// zero-based visit index and `last_visit` says this is the final allowed one.
+/// A position halts once `min_visits` have run and the mass completed by this
+/// visit (`1 - remaining * (1 - p)`) reaches `threshold`; the last visit always
+/// halts so the weights sum to one. Returns `(weight, remaining_after,
+/// halted)`, exactly the state the cached paths persist per position.
+pub fn halt_visit(
+    p: f32,
+    remaining: f32,
+    visit: usize,
+    last_visit: bool,
+    min_visits: usize,
+    threshold: f32,
+) -> (f32, f32, bool) {
+    let p = p.clamp(0.0, 1.0);
+    let cumulative = 1.0 - remaining * (1.0 - p);
+    let halt_now = last_visit || (visit + 1 >= min_visits && cumulative >= threshold);
+    let (w, left) = halt_step(p, remaining, halt_now);
+    (w, left, halt_now)
+}
+
+/// Refuse a cached adaptive-depth configuration whose skipped visits would
+/// leave KV state that later decode steps read.
+///
+/// Skipping a visit is KV-consistent only when every visit reads the first
+/// visit's KV slots (`first_visit_shared`) and no visit keeps a private ring
+/// (`local_window == 0`): a skipped visit then writes nothing that a later
+/// step could read. Both cached paths call this before running.
+pub fn validate_cached_halting(
+    first_visit_shared: bool,
+    local_window: usize,
+    path: &str,
+) -> crate::error::Result<()> {
+    if !first_visit_shared {
+        return Err(crate::error::FerrisResError::Unsupported(format!(
+            "{path}: adaptive halting in the cached path requires kv_sharing=first_visit_shared \
+             (with per_visit sharing a skipped visit would leave KV slots that later decode \
+             steps read)"
+        )));
+    }
+    if local_window != 0 {
+        return Err(crate::error::FerrisResError::Unsupported(format!(
+            "{path}: adaptive halting in the cached path requires local_window=0 (a skipped \
+             visit's ring slots are read by later decode steps); got local_window={local_window}"
+        )));
+    }
+    Ok(())
+}
+
+/// Per-position ACT state carried across cached prefill and decode steps.
+///
+/// The cached paths run one visit across the whole sequence at a time, so a
+/// token's halting decision has to be remembered between visits and between
+/// decode steps. `weights[t]` is padded to the visit budget; a position that
+/// has halted keeps its row and takes no further visits. Its KV already exists
+/// in the first visit's shared slot, so later tokens attending to it are
+/// unaffected.
+#[derive(Clone, Debug, Default)]
+pub struct CachedHaltingState {
+    /// Unassigned halting mass per position.
+    pub remaining: Vec<f32>,
+    /// Whether each position has taken its final visit.
+    pub halted: Vec<bool>,
+    /// ACT weight per position and visit (`weights[t][v]`).
+    pub weights: Vec<Vec<f32>>,
+    /// Expected number of visits per position.
+    pub expected_visits: Vec<f32>,
+}
+
+impl CachedHaltingState {
+    /// State for `seq` fresh positions with a visit budget of `max_visits`.
+    pub fn new(seq: usize, max_visits: usize) -> Self {
+        Self {
+            remaining: vec![1.0; seq],
+            halted: vec![false; seq],
+            weights: vec![vec![0.0; max_visits]; seq],
+            expected_visits: vec![0.0; seq],
+        }
+    }
+
+    /// Append one fresh position and return its index.
+    pub fn push_position(&mut self, max_visits: usize) -> usize {
+        self.remaining.push(1.0);
+        self.halted.push(false);
+        self.weights.push(vec![0.0; max_visits]);
+        self.expected_visits.push(0.0);
+        self.remaining.len() - 1
+    }
+
+    /// Drop positions past `len` (speculative rollback).
+    pub fn truncate(&mut self, len: usize) {
+        self.remaining.truncate(len);
+        self.halted.truncate(len);
+        self.weights.truncate(len);
+        self.expected_visits.truncate(len);
+    }
+
+    /// True when there is at least one position and every one has halted.
+    pub fn all_halted(&self) -> bool {
+        !self.halted.is_empty() && self.halted.iter().all(|&done| done)
+    }
+
+    /// Record one visit for position `t`, returning `(weight, halted)`.
+    ///
+    /// A position that already halted is left untouched and returns
+    /// `(0.0, true)`.
+    pub fn record_visit(
+        &mut self,
+        t: usize,
+        p: f32,
+        visit: usize,
+        last_visit: bool,
+        min_visits: usize,
+        threshold: f32,
+    ) -> (f32, bool) {
+        if self.halted[t] {
+            return (0.0, true);
+        }
+        let (w, left, halt_now) =
+            halt_visit(p, self.remaining[t], visit, last_visit, min_visits, threshold);
+        self.weights[t][visit] = w;
+        self.expected_visits[t] += (visit + 1) as f32 * w;
+        self.remaining[t] = left;
+        self.halted[t] = halt_now;
+        (w, halt_now)
+    }
+
+    /// Statistics in the shape [`HaltingOutput`] reports.
+    pub fn output(&self) -> HaltingOutput {
+        HaltingOutput {
+            weights: self.weights.clone(),
+            expected_visits: self.expected_visits.clone(),
+        }
+    }
+}
+
 /// Ponder loss and its gradient with respect to each visit probability.
 ///
 /// `weights` must be ACT weights as produced by [`cumulative_halt`] (they are
@@ -285,6 +434,62 @@ pub fn ponder_loss(weights: &[f32], target_visits: Option<f32>) -> (f32, Vec<f32
             (loss, d_e.into_iter().map(|g| diff * g).collect())
         }
     }
+}
+
+/// Ponder loss over a batch of ACT weight rows, and the gradient it gives the
+/// halting head.
+///
+/// `hidden` is `[seq, hidden_dim]` (the hidden state each token's halting
+/// probability was read from), `weights[t]` is token `t`'s ACT weight row.
+/// The returned loss is `ponder_weight * sum_t ponder_loss(weights[t],
+/// target_visits).0`. The head gradient sums [`HaltingHead::backward`] over
+/// every token and visit with `dL/dp = ponder_weight * d ponder_loss / d p_v`;
+/// the remainder visit contributes nothing because its gradient is zero by
+/// construction. The caller applies the optimizer step to the returned
+/// `(loss, d_weight, d_bias)`.
+///
+/// # Trainer wiring
+///
+/// This is the gradient half of the ponder loss, tested against finite
+/// differences but not yet consumed by the f32 trainer: [`crate::training::f32_trainer::F32Model`]
+/// has no halting head parameter, its forward keeps no per-visit hidden states
+/// or ACT weights, and [`crate::training::f32_trainer::Gradients`] has no
+/// head fields for the optimizer. Wiring it in needs (a) halting fields on
+/// `F32Config`/`F32Model`/`Gradients`, (b) a forward that records the ACT
+/// weights per visit (the blend makes each visit's hidden state a separate
+/// input to the final loss), and (c) a backward that scatters `dL/dblend`
+/// through every visit's cached activations before this head gradient is
+/// applied. Until then the function is the tested unit the wiring will call.
+pub fn ponder_loss_and_head_grad(
+    head: &HaltingHead,
+    hidden: &[f32],
+    seq: usize,
+    hidden_dim: usize,
+    weights: &[Vec<f32>],
+    ponder_weight: f32,
+    target_visits: Option<f32>,
+) -> (f32, Vec<f32>, f32) {
+    let mut d_weight = vec![0.0f32; head.weight.len()];
+    let mut d_bias = 0.0f32;
+    let mut loss = 0.0f32;
+    for t in 0..seq.min(weights.len()) {
+        let Some(h) = hidden.get(t * hidden_dim..(t + 1) * hidden_dim) else {
+            break;
+        };
+        let (token_loss, d_probs) = ponder_loss(&weights[t], target_visits);
+        loss += ponder_weight * token_loss;
+        for &dp in &d_probs {
+            if dp == 0.0 {
+                continue;
+            }
+            let (dw, db) = head.backward(h, ponder_weight * dp);
+            for (acc, g) in d_weight.iter_mut().zip(dw) {
+                *acc += g;
+            }
+            d_bias += db;
+        }
+    }
+    (loss, d_weight, d_bias)
 }
 
 #[cfg(test)]
@@ -471,5 +676,117 @@ mod tests {
         assert!(close(config.threshold, 0.9, 1e-6));
         assert!(close(config.ponder_weight, 0.01, 1e-9));
         assert_eq!(config.min_visits, 1);
+    }
+
+    /// The ponder-loss gradient for the head matches finite differences, for
+    /// both the expected-visits and the target-squared loss.
+    #[test]
+    fn ponder_head_gradient_matches_numeric() {
+        let hidden_dim = 3;
+        let seq = 2;
+        let hidden = [0.5f32, -1.0, 2.0, -0.3, 0.8, 0.1];
+        let head = HaltingHead {
+            weight: vec![0.3, -0.7, 0.2],
+            bias: 0.1,
+        };
+        let ponder_weight = 0.02f32;
+
+        for target in [None, Some(1.0f32), Some(2.5)] {
+            let weights: Vec<Vec<f32>> = (0..seq)
+                .map(|t| {
+                    let p = head.probability(&hidden[t * hidden_dim..(t + 1) * hidden_dim]);
+                    cumulative_halt(&[p, p, p])
+                })
+                .collect();
+            let (_, d_weight, d_bias) = ponder_loss_and_head_grad(
+                &head,
+                &hidden,
+                seq,
+                hidden_dim,
+                &weights,
+                ponder_weight,
+                target,
+            );
+
+            let loss_with = |head: &HaltingHead| {
+                (0..seq)
+                    .map(|t| {
+                        let p = head.probability(&hidden[t * hidden_dim..(t + 1) * hidden_dim]);
+                        ponder_loss(&cumulative_halt(&[p; 3]), target).0
+                    })
+                    .sum::<f32>()
+                    * ponder_weight
+            };
+
+            let h = 1e-4;
+            for i in 0..head.weight.len() {
+                let mut plus = head.weight.clone();
+                let mut minus = head.weight.clone();
+                plus[i] += h;
+                minus[i] -= h;
+                let numeric = (loss_with(&HaltingHead {
+                    weight: plus,
+                    bias: head.bias,
+                }) - loss_with(&HaltingHead {
+                    weight: minus,
+                    bias: head.bias,
+                })) / (2.0 * h);
+                assert!(
+                    close(d_weight[i], numeric, 1e-3),
+                    "d_weight[{i}] {} vs numeric {numeric} (target {target:?})",
+                    d_weight[i]
+                );
+            }
+            let numeric_bias = (loss_with(&HaltingHead {
+                weight: head.weight.clone(),
+                bias: head.bias + h,
+            }) - loss_with(&HaltingHead {
+                weight: head.weight.clone(),
+                bias: head.bias - h,
+            })) / (2.0 * h);
+            assert!(
+                close(d_bias, numeric_bias, 1e-3),
+                "d_bias {} vs numeric {numeric_bias} (target {target:?})",
+                d_bias
+            );
+        }
+    }
+
+    /// A cached state's rows are the ACT weights of the same probabilities,
+    /// and a halted position ignores later visits.
+    #[test]
+    fn cached_state_matches_cumulative_halt_and_stops_after_halt() {
+        let probs = [0.4f32, 0.6, 0.5];
+        let expected = cumulative_halt(&probs);
+        let mut state = CachedHaltingState::new(1, probs.len());
+        for (visit, &p) in probs.iter().enumerate() {
+            let last = visit + 1 == probs.len();
+            state.record_visit(0, p, visit, last, 1, 0.9);
+        }
+        for (got, want) in state.weights[0].iter().zip(&expected) {
+            assert!(close(*got, *want, 1e-6));
+        }
+        assert!(state.halted[0]);
+        let (w, halted) = state.record_visit(0, 0.9, probs.len(), true, 1, 0.9);
+        assert_eq!(w, 0.0);
+        assert!(halted, "a halted position takes no further visits");
+    }
+
+    /// `halt_visit` halts at the threshold, honours `min_visits`, and always
+    /// halts on the last visit.
+    #[test]
+    fn halt_visit_rules() {
+        // Below the threshold: keep going, carry the remainder.
+        let (w, left, halted) = halt_visit(0.5, 1.0, 0, false, 1, 0.9);
+        assert!(close(w, 0.5, 1e-6) && close(left, 0.5, 1e-6) && !halted);
+        // Crossing the threshold: halt and take everything left.
+        let (w, left, halted) = halt_visit(0.5, 0.1, 1, false, 1, 0.9);
+        assert!(close(w, 0.1, 1e-6) && left == 0.0 && halted);
+        // min_visits forbids halting even above the threshold.
+        let (_, left, halted) = halt_visit(0.99, 1.0, 0, false, 2, 0.5);
+        assert!(!halted && left > 0.0);
+        // The last visit always halts.
+        let (w, left, halted) = halt_visit(0.0, 0.5, 2, true, 1, 0.9);
+        assert!(close(w, 0.5, 1e-6) && left == 0.0 && halted);
     }
 }

@@ -150,6 +150,15 @@ pub struct BlockMoeResConfig {
     /// Optional expected special-token ids (`token -> id`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub special_tokens: BTreeMap<String, u32>,
+    /// Adaptive-depth halting configuration. `None` (the serde default) keeps
+    /// the fixed-depth model, so every pre-halting checkpoint loads unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halting: Option<crate::model::halting::HaltingConfig>,
+    /// Learned halting head stored next to its configuration. Weights live in
+    /// the JSON config because the head is a single `[hidden]` vector and a
+    /// bias, and it is runtime-optional rather than part of the layer stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halting_head: Option<crate::model::halting::HaltingHead>,
     // Per-layer config (compressed — only stores deviations from defaults)
     pub layer_configs: Vec<LayerConfig>,
 }
@@ -877,8 +886,8 @@ fn load_model_impl(
     };
 
     let model = CpuBlockAttnResModel {
-        halting: None,
-        halting_head: None,
+        halting: config.halting.clone(),
+        halting_head: config.halting_head.clone(),
         embed_tokens,
         lm_head,
         final_norm,
@@ -1024,6 +1033,8 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         tokenizer_version: None,
         tokenizer_sha256: None,
         special_tokens: BTreeMap::new(),
+        halting: model.halting.clone(),
+        halting_head: model.halting_head.clone(),
         layer_configs,
     }
 }
@@ -1064,11 +1075,64 @@ mod tests {
             tokenizer_version: None,
             tokenizer_sha256: None,
             special_tokens: Default::default(),
+            halting: None,
+            halting_head: None,
             layer_configs: vec![],
         };
         let json = serde_json::to_string(&config).unwrap();
         let recovered: BlockMoeResConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(recovered.hidden_dim, 1536);
         assert_eq!(recovered.boundary_layers.len(), 7);
+    }
+
+    /// Halting config and head survive a config round trip, and a config
+    /// written before the fields existed still loads with halting disabled.
+    #[test]
+    fn test_halting_config_roundtrip_and_serde_defaults() {
+        use super::*;
+        use crate::model::halting::{HaltingConfig, HaltingHead};
+
+        let mut config: BlockMoeResConfig = serde_json::from_str(
+            &serde_json::json!({
+                "hidden_dim": 8,
+                "vocab_size": 16,
+                "num_layers": 1,
+                "num_heads": 2,
+                "num_kv_heads": 1,
+                "head_dim": 4,
+                "final_logit_softcapping": null,
+                "hidden_size_per_layer_input": 0,
+                "num_kv_shared_layers": 0,
+                "num_blocks": 1,
+                "layers_per_block": 1,
+                "boundary_layers": [],
+                "layer_configs": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // No fields: defaults are "halting disabled".
+        assert!(config.halting.is_none());
+        assert!(config.halting_head.is_none());
+
+        config.halting = Some(HaltingConfig {
+            max_visits: 3,
+            threshold: 0.75,
+            ponder_weight: 0.02,
+            min_visits: 2,
+        });
+        config.halting_head = Some(HaltingHead {
+            weight: vec![0.1, -0.2, 0.3, 0.0],
+            bias: 0.5,
+        });
+        let json = serde_json::to_string(&config).unwrap();
+        let recovered: BlockMoeResConfig = serde_json::from_str(&json).unwrap();
+        let halting = recovered.halting.expect("halting config survives");
+        assert_eq!(halting.max_visits, 3);
+        assert_eq!(halting.threshold, 0.75);
+        assert_eq!(halting.min_visits, 2);
+        let head = recovered.halting_head.expect("halting head survives");
+        assert_eq!(head.weight, vec![0.1, -0.2, 0.3, 0.0]);
+        assert_eq!(head.bias, 0.5);
     }
 }

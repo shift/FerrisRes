@@ -148,6 +148,9 @@ pub struct ModelKVCache {
     pub ple_prefix: Option<Vec<f32>>,
     /// Token IDs that have been processed (for PLE computation).
     pub cached_token_ids: Vec<u32>,
+    /// Per-position adaptive-depth state when the cached loop ran with
+    /// halting enabled. `None` keeps the fixed-depth path unchanged.
+    pub halting: Option<crate::model::halting::CachedHaltingState>,
     /// Hidden dim.
     pub hidden_dim: usize,
     /// Number of layers.
@@ -178,6 +181,7 @@ impl ModelKVCache {
             shared_kv_sources: std::collections::HashMap::new(),
             ple_prefix: None,
             cached_token_ids: Vec::new(),
+            halting: None,
             hidden_dim,
             num_layers,
             ple_dim,
@@ -194,7 +198,13 @@ impl ModelKVCache {
             .map(|visit| visit.iter().map(|b| b.len() * 4).sum::<usize>())
             .sum();
         let ple_mem = self.ple_prefix.as_ref().map_or(0, |p| p.len() * 4);
-        kv_mem + block_mem + ple_mem
+        let halting_mem = self.halting.as_ref().map_or(0, |state| {
+            state.remaining.len() * 4
+                + state.halted.len()
+                + state.expected_visits.len() * 4
+                + state.weights.iter().map(|row| row.len() * 4).sum::<usize>()
+        });
+        kv_mem + block_mem + ple_mem + halting_mem
     }
 
     /// Total cached sequence length (from layer 0).
@@ -211,5 +221,6 @@ impl ModelKVCache {
         self.block_token_count = 0;
         self.ple_prefix = None;
         self.cached_token_ids.clear();
+        self.halting = None;
     }
 }
