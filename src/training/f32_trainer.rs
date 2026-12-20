@@ -78,6 +78,7 @@
 use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means,
 };
+use crate::model::halting::{halt_visit, ponder_loss, HaltingConfig, HaltingHead};
 use crate::model::linear_attention::{self, AttentionKind, AttentionPattern, LinearAttentionCache};
 
 /// Shape and numerical settings of the reference model.
@@ -333,6 +334,21 @@ pub struct F32Model {
     /// trained alongside the target model, and inference-time speculation
     /// over an untrained head degrades acceptance.
     pub mtp: Option<MtpParams>,
+    /// Adaptive-depth halting (ACT + ponder penalty). `None` keeps the
+    /// historical fixed-depth forward/backward bit-identical to before. Must
+    /// be enabled before training starts; see [`F32Model::set_halting`].
+    pub halting: Option<HaltingTrainParams>,
+}
+
+/// Trainer-owned adaptive-depth halting: the halting rule and its linear head.
+///
+/// Kept out of [`F32Config`] because that struct is `Copy` and shared with
+/// non-halting callers; the optimizer sees the head through
+/// [`F32Model::tensors`] as `halting_head.weight` / `halting_head.bias`.
+#[derive(Debug, Clone)]
+pub struct HaltingTrainParams {
+    pub config: HaltingConfig,
+    pub head: HaltingHead,
 }
 
 /// Parameters of the native MTP module.
@@ -381,6 +397,42 @@ impl F32Model {
             norm_w: vec![1.0; 2 * h],
             proj,
             loss_weight,
+        });
+    }
+
+    /// Enable adaptive-depth halting (ACT + ponder loss) with a deterministic
+    /// random halting head.
+    ///
+    /// The head is `HaltingHead { weight: [hidden], bias: 0 }`, initialised
+    /// from the same `SplitMix64` stream other random init uses at
+    /// `0.1 / sqrt(hidden)` scale. Training must use
+    /// [`F32Model::backward_with_halting`]; [`F32Model::backward`] refuses a
+    /// halting-enabled model by name because it cannot scatter the blend
+    /// gradient through visits or apply the ponder head gradient.
+    ///
+    /// Configuration (`HaltingConfig`) is consulted on every forward:
+    /// `max_visits` caps the visit loop (`0` means the model's `visits`),
+    /// `threshold`/`min_visits` drive [`halt_visit`], and `ponder_weight`
+    /// scales the expected-visits penalty added in backward.
+    ///
+    /// # Oracle supervision (deliberately not implemented)
+    ///
+    /// RecurTrace (arXiv:2609.03379) also supervises the head with an oracle
+    /// label: "visit v+1 still reduces the task loss". This trainer computes
+    /// only the ACT end-task gradient plus the ponder penalty; it does not
+    /// evaluate counterfactual depths, so it produces no oracle target and
+    /// `ponder_loss` / `ponder_loss_and_head_grad` are called with
+    /// `target_visits = None`. A head trained through this path can still
+    /// collapse toward the `min_visits` floor; the oracle signal remains the
+    /// documented missing piece.
+    pub fn set_halting(&mut self, config: HaltingConfig, seed: u64) {
+        let h = self.config.hidden;
+        let mut rng = SplitMix64::new(seed);
+        let mut weight = vec![0.0f32; h];
+        fill_uniform(&mut weight, init_scale(h) * 0.1, &mut rng);
+        self.halting = Some(HaltingTrainParams {
+            config,
+            head: HaltingHead { weight, bias: 0.0 },
         });
     }
 }
@@ -552,6 +604,7 @@ impl F32Model {
             attn_res_norm: vec![1.0; h],
             rope_reindex: None,
             mtp: None,
+            halting: None,
         }
     }
 
@@ -606,6 +659,16 @@ impl F32Model {
             out.push(("mtp.norm".to_string(), mtp.norm_w.as_slice()));
             out.push(("mtp.proj".to_string(), mtp.proj.as_slice()));
         }
+        if let Some(halting) = &self.halting {
+            out.push((
+                "halting_head.weight".to_string(),
+                halting.head.weight.as_slice(),
+            ));
+            out.push((
+                "halting_head.bias".to_string(),
+                std::slice::from_ref(&halting.head.bias),
+            ));
+        }
         out
     }
 
@@ -657,6 +720,16 @@ impl F32Model {
         if let Some(mtp) = &mut self.mtp {
             out.push(("mtp.norm".to_string(), mtp.norm_w.as_mut_slice()));
             out.push(("mtp.proj".to_string(), mtp.proj.as_mut_slice()));
+        }
+        if let Some(halting) = &mut self.halting {
+            out.push((
+                "halting_head.weight".to_string(),
+                halting.head.weight.as_mut_slice(),
+            ));
+            out.push((
+                "halting_head.bias".to_string(),
+                std::slice::from_mut(&mut halting.head.bias),
+            ));
         }
         out
     }
@@ -783,9 +856,51 @@ impl F32Model {
         let mut layer_caches = Vec::with_capacity(cfg.visits * cfg.num_layers);
         let experts = cfg.experts;
 
+        // Adaptive-depth halting state. With `halting` disabled every
+        // allocation below is empty and the loop is the historical fixed-depth
+        // loop unchanged.
+        let halting_active = self.halting.is_some();
+        let visits = match &self.halting {
+            Some(halting) => halting.config.effective_max_visits(cfg.visits),
+            None => cfg.visits,
+        };
+        let (halt_threshold, halt_min_visits) = match &self.halting {
+            Some(halting) => halting.config.normalized(visits),
+            None => (1.0, 1),
+        };
+        let mut blend = if halting_active {
+            vec![0.0f32; seq * h]
+        } else {
+            Vec::new()
+        };
+        let mut halt_remaining = if halting_active {
+            vec![1.0f32; seq]
+        } else {
+            Vec::new()
+        };
+        let mut halt_at: Vec<Option<usize>> = if halting_active {
+            vec![None; seq]
+        } else {
+            Vec::new()
+        };
+        let mut halt_weights: Vec<Vec<f32>> = if halting_active {
+            vec![vec![0.0f32; visits]; seq]
+        } else {
+            Vec::new()
+        };
+        // Hidden state each visit's halting probability was read from:
+        // `[visits, seq, hidden]`. Bounded by `visits * seq * hidden` f32s
+        // (and zero when halting is off); backward needs it for the ponder
+        // head gradient.
+        let mut halt_hidden = if halting_active {
+            vec![0.0f32; visits * seq * h]
+        } else {
+            Vec::new()
+        };
+
         // Looped depth: the same stored layers are applied `visits` times.
         // Nothing is copied; `lp` is borrowed from `self.layers` on every visit.
-        for step in 0..cfg.visits * cfg.num_layers {
+        for step in 0..visits * cfg.num_layers {
             let layer_index = step % cfg.num_layers;
             let lp = &self.layers[layer_index];
             let x_in = x.clone();
@@ -1056,6 +1171,52 @@ impl F32Model {
                     }
                 }
             }
+
+            // --- adaptive halting after each complete visit ---------------------
+            // Mirrors `CpuBlockAttnResModel::forward_with_halting`: a position
+            // weighs this visit's output by its ACT weight and halts once the
+            // rule says so; the blend feeds the final norm/LM head.
+            if let Some(halting) = &self.halting {
+                if layer_index + 1 == cfg.num_layers {
+                    let visit = step / cfg.num_layers;
+                    let last_visit = visit + 1 == visits;
+                    for t in 0..seq {
+                        if halt_at[t].is_some() {
+                            continue;
+                        }
+                        let row_start = t * h;
+                        let p = halting
+                            .head
+                            .probability(&x[row_start..row_start + h]);
+                        let (w, left, halted_now) = halt_visit(
+                            p,
+                            halt_remaining[t],
+                            visit,
+                            last_visit,
+                            halt_min_visits,
+                            halt_threshold,
+                        );
+                        for d in 0..h {
+                            blend[row_start + d] += w * x[row_start + d];
+                        }
+                        halt_weights[t][visit] = w;
+                        let h_off = (visit * seq + t) * h;
+                        halt_hidden[h_off..h_off + h]
+                            .copy_from_slice(&x[row_start..row_start + h]);
+                        halt_remaining[t] = left;
+                        if halted_now {
+                            halt_at[t] = Some(visit);
+                        }
+                    }
+                    if halt_at.iter().all(|at| at.is_some()) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if halting_active {
+            x = blend;
         }
 
         let x_final_in = x.clone();
@@ -1133,6 +1294,9 @@ impl F32Model {
             mtp_concat,
             mtp_hidden,
             mtp_logits,
+            halting_weights: halt_weights,
+            halting_hidden: halt_hidden,
+            halting_halt_visit: halt_at,
         };
         (logits, cache)
     }
@@ -1297,7 +1461,28 @@ impl F32Model {
     /// (the gradient of the loss with respect to the logits), returns the
     /// gradient of every parameter.
     pub fn backward(&self, cache: &ForwardCache, d_logits: &[f32]) -> Gradients {
-        self.backward_inner(cache, d_logits, None)
+        assert!(
+            self.halting.is_none(),
+            "F32Model::backward cannot train a halting-enabled model; use F32Model::backward_with_halting"
+        );
+        self.backward_inner(cache, d_logits, None, false)
+    }
+
+    /// Backward pass with adaptive-depth halting active.
+    ///
+    /// Scatters the LM-head gradient `dL/dblend` through every visit's output
+    /// with that token's ACT weight (from [`ForwardCache::halting_weights`])
+    /// and adds the ponder-loss gradient into `halting_head_weight` /
+    /// `halting_head_bias` from the cached halting hidden states: the end-task
+    /// gradient through the blend weights plus `ponder_weight * d(ponder)/dp`
+    /// from [`ponder_loss`]. `target_visits` is `None` (plain expected-visits
+    /// penalty); oracle supervision is not implemented.
+    pub fn backward_with_halting(&self, cache: &ForwardCache, d_logits: &[f32]) -> Gradients {
+        assert!(
+            self.halting.is_some(),
+            "F32Model::backward_with_halting requires halting to be enabled"
+        );
+        self.backward_inner(cache, d_logits, None, true)
     }
 
     /// Backward pass with the DMTP auxiliary head active.
@@ -1316,7 +1501,11 @@ impl F32Model {
             self.mtp.is_some(),
             "backward_with_mtp requires an MTP module"
         );
-        self.backward_inner(cache, d_logits, Some(d_mtp))
+        assert!(
+            self.halting.is_none(),
+            "backward_with_mtp does not combine with adaptive halting; halting and MTP are trained separately"
+        );
+        self.backward_inner(cache, d_logits, Some(d_mtp), false)
     }
 
     fn backward_inner(
@@ -1324,6 +1513,7 @@ impl F32Model {
         cache: &ForwardCache,
         d_logits: &[f32],
         d_mtp: Option<&[f32]>,
+        with_halting: bool,
     ) -> Gradients {
         let cfg = &self.config;
         let seq = cache.seq;
@@ -1337,7 +1527,22 @@ impl F32Model {
         let eps = cfg.eps;
         let vocab = cfg.vocab;
         let experts = cfg.experts;
-        assert_eq!(cache.layers.len(), cfg.num_layers * cfg.visits);
+        let steps = cache.layers.len();
+        if with_halting {
+            assert_eq!(
+                steps % cfg.num_layers,
+                0,
+                "halting cache must contain a whole number of visits"
+            );
+            assert!(
+                steps / cfg.num_layers <= cfg.visits.max(1),
+                "halting cache has {} visits, more than config visits {}",
+                steps / cfg.num_layers,
+                cfg.visits
+            );
+        } else {
+            assert_eq!(steps, cfg.num_layers * cfg.visits);
+        }
         assert_eq!(d_logits.len(), seq * vocab);
 
         let mut grads = Gradients::zeros(cfg);
@@ -1431,6 +1636,111 @@ impl F32Model {
             eps,
         );
 
+        // --- adaptive halting --------------------------------------------------
+        // `dx` is `dL/dblend`. Scatter it through every visit's output with
+        // the token's ACT weight during the layer loop below, and compute the
+        // halting-head gradient (end-task path through the blend weights plus
+        // the ponder expected-visits penalty).
+        let actual_visits = steps / cfg.num_layers;
+        let mut d_blend = if with_halting {
+            dx.clone()
+        } else {
+            Vec::new()
+        };
+        let mut d_hidden_from_head = if with_halting {
+            vec![0.0f32; actual_visits * seq * h]
+        } else {
+            Vec::new()
+        };
+        if with_halting {
+            let halting = match &self.halting {
+                Some(hp) => hp,
+                None => {
+                    // Guarded by `backward_with_halting`; keeps the library
+                    // path free of `unwrap`/`expect`.
+                    return grads;
+                }
+            };
+            let ponder_weight = halting.config.ponder_weight;
+            grads.halting_head_weight = vec![0.0; halting.head.weight.len()];
+            grads.halting_head_bias = vec![0.0; 1];
+            let planned_visits = cache
+                .halting_weights
+                .first()
+                .map(|row| row.len())
+                .unwrap_or(0);
+            assert!(
+                planned_visits >= actual_visits && actual_visits > 0,
+                "halting cache has {actual_visits} visits but weight rows have {planned_visits}"
+            );
+            assert_eq!(cache.halting_weights.len(), seq);
+            for t in 0..seq {
+                assert_eq!(
+                    cache.halting_weights[t].len(),
+                    planned_visits,
+                    "halting weight row length mismatch at token {t}"
+                );
+                let halted_v = match cache.halting_halt_visit.get(t).copied().flatten() {
+                    Some(v) => v.min(actual_visits - 1),
+                    None => actual_visits - 1,
+                };
+                let n = halted_v + 1;
+                let mut r_before = vec![0.0f32; n];
+                let mut p_visit = vec![0.0f32; n];
+                let mut g_visit = vec![0.0f32; n];
+                let mut r = 1.0f32;
+                for v in 0..n {
+                    r_before[v] = r;
+                    let w = cache.halting_weights[t][v];
+                    if v < halted_v && r > 0.0 {
+                        p_visit[v] = (w / r).clamp(0.0, 1.0);
+                    }
+                    let h_off = (v * seq + t) * h;
+                    let mut g = 0.0f32;
+                    for i in 0..h {
+                        g += d_blend[t * h + i] * cache.halting_hidden[h_off + i];
+                    }
+                    g_visit[v] = g;
+                    r = (r - w).max(0.0);
+                }
+                let (_, d_ponder) = ponder_loss(&cache.halting_weights[t][..n], None);
+                let mut d_p = vec![0.0f32; n];
+                let mut dr_next = 0.0f32;
+                for v in (0..n).rev() {
+                    if v == halted_v {
+                        // The halting visit takes the remainder, so its
+                        // weight has zero derivative w.r.t. p_v.
+                        d_p[v] = ponder_weight * d_ponder[v];
+                        dr_next = g_visit[v];
+                    } else {
+                        let r_b = r_before[v];
+                        d_p[v] = r_b * (g_visit[v] - dr_next) + ponder_weight * d_ponder[v];
+                        dr_next =
+                            g_visit[v] * p_visit[v] + dr_next * (1.0 - p_visit[v]);
+                    }
+                }
+                for v in 0..n {
+                    let dp = d_p[v];
+                    if dp == 0.0 {
+                        continue;
+                    }
+                    let h_off = (v * seq + t) * h;
+                    let hidden_v = &cache.halting_hidden[h_off..h_off + h];
+                    let (dw, d_logit) = halting.head.backward(hidden_v, dp);
+                    for (acc, g) in grads.halting_head_weight.iter_mut().zip(dw) {
+                        *acc += g;
+                    }
+                    grads.halting_head_bias[0] += d_logit;
+                    // The halting probability is read from x_v: carry the
+                    // dL/dp * dp/dx_v term back into the visit output.
+                    let out_off = (v * seq + t) * h;
+                    for i in 0..h {
+                        d_hidden_from_head[out_off + i] += d_logit * halting.head.weight[i];
+                    }
+                }
+            }
+        }
+
         // --- causal block summaries and inter-block attention ------------------
         //
         // Entry e's mean at position t is the prefix mean over 0..=t, so its
@@ -1440,8 +1750,7 @@ impl F32Model {
         // the suffix-summed result and is added to `dx` at layer `l`.
         let num_entries = cache.block_prefix.len();
         let mut d_block_means: Vec<Vec<f32>> = vec![vec![0.0f32; seq * h]; num_entries];
-        let mut d_layer_extra: Vec<Vec<f32>> =
-            vec![vec![0.0f32; seq * h]; cfg.num_layers * cfg.visits];
+        let mut d_layer_extra: Vec<Vec<f32>> = vec![vec![0.0f32; seq * h]; steps];
         let lpb = self.block_config.layers_per_block.max(1);
 
         // --- layer applications, last to first ---------------------------------
@@ -1450,8 +1759,23 @@ impl F32Model {
         // into the *same* `grads.layers[l]`, so a parameter used ten times
         // accumulates ten contributions instead of the last one overwriting
         // the previous.
-        for step in (0..cfg.num_layers * cfg.visits).rev() {
+        for step in (0..steps).rev() {
             let l = step % cfg.num_layers;
+            // Adaptive halting: at each visit's last layer, the visit output
+            // contributes to the blend with that token's ACT weight, and the
+            // halting probability read from it contributes through the head.
+            if with_halting && l + 1 == cfg.num_layers {
+                let visit = step / cfg.num_layers;
+                for t in 0..seq {
+                    let w = cache.halting_weights[t][visit];
+                    let blend_base = t * h;
+                    let head_base = (visit * seq + t) * h;
+                    for i in 0..h {
+                        dx[blend_base + i] += w * d_blend[blend_base + i]
+                            + d_hidden_from_head[head_base + i];
+                    }
+                }
+            }
             // The boundary attention is processed *before* this block's layers,
             // because it consumes the gradient of the boundary layer's output.
             if let Some(bj) = cache.boundaries.iter().position(|b| b.step_idx == step) {
@@ -1979,6 +2303,16 @@ pub struct ForwardCache {
     pub mtp_concat: Vec<f32>,
     pub mtp_hidden: Vec<f32>,
     pub mtp_logits: Vec<f32>,
+    /// Adaptive-halting ACT weights per token and visit: `weights[t][v]`.
+    /// Empty when [`F32Model::halting`] is `None`.
+    pub halting_weights: Vec<Vec<f32>>,
+    /// Hidden state each visit's halting probability was read from:
+    /// `[visits, seq, hidden]`. Empty when halting is off. Bounded by
+    /// `visits * seq * hidden` f32s.
+    pub halting_hidden: Vec<f32>,
+    /// First visit index at which each token halted (`Some(v)`), or `None` if
+    /// it never ran a halting step. Empty when halting is off.
+    pub halting_halt_visit: Vec<Option<usize>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2107,6 +2441,11 @@ pub struct Gradients {
     /// otherwise `mtp_norm_w` is `[2h]` and `mtp_proj` is `[2h, h]`.
     pub mtp_norm_w: Vec<f32>,
     pub mtp_proj: Vec<f32>,
+    /// Adaptive-halting head gradients. Empty when the model has no halting
+    /// module: `halting_head_weight` is `[hidden]` and `halting_head_bias` is
+    /// the scalar bias (a one-element tensor).
+    pub halting_head_weight: Vec<f32>,
+    pub halting_head_bias: Vec<f32>,
 }
 
 impl Gradients {
@@ -2166,6 +2505,8 @@ impl Gradients {
             attn_res_norm: vec![0.0; h],
             mtp_norm_w: Vec::new(),
             mtp_proj: Vec::new(),
+            halting_head_weight: Vec::new(),
+            halting_head_bias: Vec::new(),
         }
     }
 
@@ -2183,6 +2524,14 @@ impl Gradients {
         if self.mtp_norm_w.is_empty() {
             self.mtp_norm_w = vec![0.0; 2 * hidden];
             self.mtp_proj = vec![0.0; 2 * hidden * hidden];
+        }
+    }
+
+    /// Allocate the halting-head gradient buffers (see [`Self::init_mtp`]).
+    pub fn init_halting(&mut self, hidden: usize) {
+        if self.halting_head_weight.is_empty() {
+            self.halting_head_weight = vec![0.0; hidden];
+            self.halting_head_bias = vec![0.0; 1];
         }
     }
 
@@ -2239,6 +2588,24 @@ impl Gradients {
             add(&mut self.mtp_norm_w, &other.mtp_norm_w, scale);
             add(&mut self.mtp_proj, &other.mtp_proj, scale);
         }
+        // Halting gradients are allocated lazily (the accumulator may have
+        // started from `zeros(cfg)`, which knows no halting module).
+        if !other.halting_head_weight.is_empty() {
+            if self.halting_head_weight.is_empty() {
+                self.halting_head_weight = vec![0.0; other.halting_head_weight.len()];
+                self.halting_head_bias = vec![0.0; other.halting_head_bias.len()];
+            }
+            add(
+                &mut self.halting_head_weight,
+                &other.halting_head_weight,
+                scale,
+            );
+            add(
+                &mut self.halting_head_bias,
+                &other.halting_head_bias,
+                scale,
+            );
+        }
     }
 
     /// Same order as [`F32Model::tensors`].
@@ -2282,6 +2649,16 @@ impl Gradients {
         if !self.mtp_norm_w.is_empty() {
             out.push(("mtp.norm".to_string(), self.mtp_norm_w.as_slice()));
             out.push(("mtp.proj".to_string(), self.mtp_proj.as_slice()));
+        }
+        if !self.halting_head_weight.is_empty() {
+            out.push((
+                "halting_head.weight".to_string(),
+                self.halting_head_weight.as_slice(),
+            ));
+            out.push((
+                "halting_head.bias".to_string(),
+                self.halting_head_bias.as_slice(),
+            ));
         }
         out
     }
@@ -4622,5 +4999,229 @@ mod tests {
             proj_before != proj_after,
             "MTP projection did not move during training"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Adaptive-depth halting (ACT + ponder loss)
+    // -----------------------------------------------------------------------
+
+    fn digest_f32(h: &mut u64, x: f32) {
+        *h ^= x.to_bits() as u64;
+        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+
+    /// With `halting` absent the forward/backward path must remain exactly the
+    /// historic fixed-depth path: the logits and every gradient tensor hash to
+    /// the same 64-bit digest. The digest was recorded on `main`.
+    #[test]
+    fn halting_absent_forward_and_backward_are_bit_identical() {
+        let mut cfg = tiny_config(2, 1);
+        cfg.visits = 2;
+        let model = F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x5EED_00A1);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+        let (logits, cache) = model.forward(&tokens);
+        let (_, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        let grads = model.backward(&cache, &d_logits);
+
+        assert!(cache.halting_weights.is_empty());
+        assert!(cache.halting_hidden.is_empty());
+        assert!(cache.halting_halt_visit.is_empty());
+        assert!(grads.halting_head_weight.is_empty());
+        assert!(grads.halting_head_bias.is_empty());
+
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &z in &logits {
+            digest_f32(&mut h, z);
+        }
+        for (_, g) in grads.tensors() {
+            for &z in g {
+                digest_f32(&mut h, z);
+            }
+        }
+        // Recorded from the pre-halting trainer on the same seed/tokens.
+        assert_eq!(
+            h, 0x9AC3_65C9_333D_D3FA,
+            "fixed-depth logits/gradients changed; digest {:#018x}",
+            h
+        );
+    }
+
+    fn total_loss_with_halting(model: &F32Model, tokens: &[u32]) -> f64 {
+        let vocab = model.config.vocab;
+        let (logits, cache) = model.forward(tokens);
+        let (main, _) = F32Model::cross_entropy(&logits, tokens, vocab);
+        let ponder_weight = model
+            .halting
+            .as_ref()
+            .map(|h| h.config.ponder_weight as f64)
+            .unwrap_or(0.0);
+        let mut ponder = 0.0f64;
+        if model.halting.is_some() {
+            for t in 0..cache.seq {
+                let row = &cache.halting_weights[t];
+                let halted_v = cache.halting_halt_visit[t]
+                    .unwrap_or_else(|| row.len().saturating_sub(1));
+                let (loss, _) = ponder_loss(&row[..=halted_v], None);
+                ponder += loss as f64;
+            }
+        }
+        main as f64 + ponder_weight * ponder
+    }
+
+    /// Finite-difference check of `halting_head.weight` and
+    /// `halting_head.bias` through the full halting forward/backward, with
+    /// the end-task blend path and the ponder penalty both active.
+    #[test]
+    fn gradient_check_halting_head() {
+        let mut cfg = tiny_config(1, 1);
+        cfg.visits = 3;
+        let mut model = F32Model::new_random_with_blocks(
+            cfg.clone(),
+            F32BlockConfig::plain(),
+            0x5EED_00A2,
+        );
+        let config = HaltingConfig {
+            max_visits: 0,
+            threshold: 0.9,
+            ponder_weight: 0.25,
+            min_visits: 2,
+        };
+        model.set_halting(config, 0xAA11);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+
+        let (logits, cache) = model.forward(&tokens);
+        let (main, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        assert!(main.is_finite());
+        let grads = model.backward_with_halting(&cache, &d_logits);
+        assert_eq!(grads.halting_head_weight.len(), cfg.hidden);
+        assert_eq!(grads.halting_head_bias.len(), 1);
+
+        let names: Vec<String> = model.tensors().into_iter().map(|(n, _)| n).collect();
+        let weight_idx = names
+            .iter()
+            .position(|n| n == "halting_head.weight")
+            .expect("halting_head.weight tensor");
+        let bias_idx = names
+            .iter()
+            .position(|n| n == "halting_head.bias")
+            .expect("halting_head.bias tensor");
+
+        let eps = 1e-3f64;
+        for i in 0..cfg.hidden {
+            let orig = model.get_tensor_elem(weight_idx, i);
+            model.set_tensor_elem(weight_idx, i, (orig as f64 + eps) as f32);
+            let plus = total_loss_with_halting(&model, &tokens);
+            model.set_tensor_elem(weight_idx, i, (orig as f64 - eps) as f32);
+            let minus = total_loss_with_halting(&model, &tokens);
+            model.set_tensor_elem(weight_idx, i, orig);
+            let numeric = (plus - minus) / (2.0 * eps);
+            let analytic = grads.halting_head_weight[i] as f64;
+            println!(
+                "halting_head.weight[{i}]: analytic={analytic:.6} numeric={numeric:.6}"
+            );
+            let limit = 1e-3 + 1e-3 * numeric.abs();
+            assert!(
+                (analytic - numeric).abs() <= limit,
+                "halting_head.weight[{i}]: analytic {analytic} vs numeric {numeric}"
+            );
+        }
+
+        let orig_bias = model.get_tensor_elem(bias_idx, 0);
+        model.set_tensor_elem(bias_idx, 0, (orig_bias as f64 + eps) as f32);
+        let plus = total_loss_with_halting(&model, &tokens);
+        model.set_tensor_elem(bias_idx, 0, (orig_bias as f64 - eps) as f32);
+        let minus = total_loss_with_halting(&model, &tokens);
+        model.set_tensor_elem(bias_idx, 0, orig_bias);
+        let numeric = (plus - minus) / (2.0 * eps);
+        let analytic = grads.halting_head_bias[0] as f64;
+        println!("halting_head.bias: analytic={analytic:.6} numeric={numeric:.6}");
+        let limit = 1e-3 + 1e-3 * numeric.abs();
+        assert!(
+            (analytic - numeric).abs() <= limit,
+            "halting_head.bias: analytic {analytic} vs numeric {numeric}"
+        );
+    }
+
+    /// One optimizer step on a ponder-weighted halting model must move the
+    /// halting head parameters through `tensors()` / `Gradients::tensors()`.
+    #[test]
+    fn halting_head_receives_optimizer_step() {
+        let mut cfg = tiny_config(2, 1);
+        cfg.visits = 2;
+        let mut model = F32Model::new_random_with_blocks(
+            cfg.clone(),
+            F32BlockConfig::plain(),
+            0x5EED_00A3,
+        );
+        let config = HaltingConfig {
+            max_visits: 0,
+            threshold: 0.5,
+            ponder_weight: 0.5,
+            min_visits: 2,
+        };
+        model.set_halting(config, 0xAA12);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 5 + 2) % cfg.vocab) as u32)
+            .collect();
+        let mut adam = Adam::new(&model);
+        let before_weight = model.halting.as_ref().expect("halting").head.weight.clone();
+        let before_bias = model.halting.as_ref().expect("halting").head.bias;
+
+        let (logits, cache) = model.forward(&tokens);
+        let (_, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        let grads = model.backward_with_halting(&cache, &d_logits);
+        assert!(
+            grads.halting_head_weight.iter().any(|&g| g != 0.0),
+            "halting head weight gradient must be non-zero"
+        );
+        assert_ne!(
+            grads.halting_head_bias[0], 0.0,
+            "halting head bias gradient must be non-zero"
+        );
+
+        adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+        let after = model.halting.as_ref().expect("halting");
+        assert_ne!(before_weight, after.head.weight, "head weight did not move");
+        assert_ne!(before_bias, after.head.bias, "head bias did not move");
+    }
+
+    /// A token that halts on the first visit with a larger planned visit budget
+    /// stops the whole loop once every position has halted; backward still
+    /// handles the shorter cache against the full-width weight rows.
+    #[test]
+    fn halting_early_stop_backward_handles_shorter_cache() {
+        let mut cfg = tiny_config(2, 1);
+        cfg.visits = 3;
+        let mut model = F32Model::new_random_with_blocks(
+            cfg.clone(),
+            F32BlockConfig::plain(),
+            0x5EED_00A4,
+        );
+        let config = HaltingConfig {
+            max_visits: 0,
+            threshold: 0.0,
+            ponder_weight: 0.1,
+            min_visits: 1,
+        };
+        model.set_halting(config, 0xAA13);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+        let (logits, cache) = model.forward(&tokens);
+        assert_eq!(
+            cache.layers.len(),
+            cfg.num_layers,
+            "every position halts at visit 0"
+        );
+        assert_eq!(cache.halting_weights[0].len(), 3);
+        assert!(cache.halting_halt_visit.iter().all(|v| *v == Some(0)));
+        let (_, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        let grads = model.backward_with_halting(&cache, &d_logits);
+        assert!(grads.tensors().iter().all(|(_, g)| g.iter().all(|v| v.is_finite())));
+        assert_eq!(grads.halting_head_weight.len(), cfg.hidden);
     }
 }

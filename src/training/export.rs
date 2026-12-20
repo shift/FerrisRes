@@ -56,13 +56,14 @@ use serde::Serialize;
 
 use crate::error::{FerrisResError, Result};
 use crate::model::checkpoint::{BlockMoeResConfig, LayerConfig, RiRopeConfig, RiRopeKind};
+use crate::model::halting::{HaltingConfig, HaltingHead};
 use crate::model::safetensors::{write_safetensors, SafeDtype, TensorToWrite};
 use crate::training::f32_trainer::{F32BlockConfig, F32Config};
 use crate::training::rirope::{ReindexKind, RopeReindexSpec};
 use crate::training::ternary::Precision;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 6;
+const CHECKPOINT_VERSION: u32 = 8;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -81,6 +82,11 @@ pub struct TrainedCheckpoint {
     /// RiRoPE reindexing spec recorded in a version 6 checkpoint. `None` means
     /// the model was trained with standard absolute-position RoPE.
     pub rirope: Option<RopeReindexSpec>,
+    /// Adaptive-halting configuration recorded in a version 8 checkpoint.
+    pub halting: Option<HaltingConfig>,
+    /// Adaptive-halting head rebuilt from the checkpoint's `halting_head.*`
+    /// tensors when [`Self::halting`] is set.
+    pub halting_head: Option<HaltingHead>,
     /// Tensors in the checkpoint's declared order, with flat f32 data.
     pub tensors: Vec<(String, Vec<f32>)>,
 }
@@ -262,11 +268,34 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
             }
         }
     }
+    let halting = if version >= 8 {
+        match read_u32(&mut r)? {
+            0 => None,
+            1 => Some(HaltingConfig {
+                max_visits: read_u64(&mut r)? as usize,
+                threshold: read_f32(&mut r)?,
+                ponder_weight: read_f32(&mut r)?,
+                min_visits: read_u64(&mut r)? as usize,
+            }),
+            other => {
+                return Err(export_error(
+                    "checkpoint_halting_presence",
+                    format!("invalid halting presence {other}"),
+                ))
+            }
+        }
+    } else {
+        None
+    };
 
     let mut layout = tensor_layout(&config);
     if mtp_loss_weight.is_some() {
         layout.push(("mtp.norm".to_string(), 2 * config.hidden));
         layout.push(("mtp.proj".to_string(), 2 * config.hidden * config.hidden));
+    }
+    if halting.is_some() {
+        layout.push(("halting_head.weight".to_string(), config.hidden));
+        layout.push(("halting_head.bias".to_string(), 1));
     }
     let tensor_count = read_u64(&mut r)? as usize;
     if tensor_count != layout.len() {
@@ -280,6 +309,8 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         ));
     }
 
+    let mut halting_weight: Option<Vec<f32>> = None;
+    let mut halting_bias: Option<f32> = None;
     let mut tensors = Vec::with_capacity(tensor_count);
     for (expected_name, expected_len) in layout {
         let name_len = read_u64(&mut r)? as usize;
@@ -307,8 +338,30 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         for value in values.iter_mut() {
             *value = read_f32(&mut r)?;
         }
+        if name == "halting_head.weight" {
+            halting_weight = Some(values.clone());
+        } else if name == "halting_head.bias" {
+            halting_bias = values.first().copied();
+            if halting_bias.is_none() {
+                return Err(export_error(
+                    "checkpoint_halting_bias",
+                    "halting_head.bias must have one element".into(),
+                ));
+            }
+        }
         tensors.push((name, values));
     }
+
+    let halting_head = match (&halting, halting_weight, halting_bias) {
+        (Some(_), Some(weight), Some(bias)) => Some(HaltingHead { weight, bias }),
+        (Some(_), _, _) => {
+            return Err(export_error(
+                "checkpoint_halting_head",
+                "halting checkpoint is missing its halting_head tensors".into(),
+            ))
+        }
+        _ => None,
+    };
 
     Ok(TrainedCheckpoint {
         step,
@@ -317,6 +370,8 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         block_config,
         mtp_loss_weight,
         rirope,
+        halting,
+        halting_head,
         tensors,
     })
 }
@@ -424,6 +479,15 @@ pub(crate) fn build_export_tensors(
             vec![2 * cfg.hidden, cfg.hidden],
             take("mtp.proj")?,
         )?;
+    }
+
+    // Adaptive-halting head. The inference loader carries the head in the
+    // config JSON next to the halting configuration, so these trainer
+    // tensors are consumed here and written by `build_config` rather than
+    // into the safetensors file.
+    if checkpoint.halting_head.is_some() {
+        consumed.insert("halting_head.weight".to_string());
+        consumed.insert("halting_head.bias".to_string());
     }
 
     // Per-layer weights. Every linear weight is `[in_features, out_features]`
@@ -789,10 +853,8 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         tokenizer_version: None,
         tokenizer_sha256: None,
         special_tokens: Default::default(),
-        // The f32 trainer does not carry a halting head yet, so nothing to
-        // export; the fields stay at their serde defaults.
-        halting: None,
-        halting_head: None,
+        halting: checkpoint.halting.clone(),
+        halting_head: checkpoint.halting_head.clone(),
         layer_configs,
     })
 }
