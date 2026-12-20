@@ -11,8 +11,9 @@ use crate::inference::speculative::{
 };
 use crate::model::cpu_block_attn_res::{
     add_layer_prefix, block_index_of_layer, embedding_prefix, prefix_means, running_means,
-    CpuBlockAttnResModel,
+    CpuBlockAttnResModel, KvSharing,
 };
+use crate::model::halting::CachedHaltingState;
 use crate::model::model_mapper::{
     apply_rope, apply_rope_gqa, gelu_tanh, per_head_rms_norm, per_head_rms_norm_no_scale, rms_norm,
 };
@@ -196,6 +197,16 @@ impl CpuModelKVCache {
     pub fn num_layers(&self) -> usize {
         self.layers.len()
     }
+
+    /// Drop or grow the cache to exactly `total_layers` slots.
+    ///
+    /// `reset_state` calls this so a request that halts on the shared-KV path
+    /// does not keep the `layers × visits` slots a previous per-visit request
+    /// allocated (every layer is reset anyway).
+    pub fn resize_layers(&mut self, total_layers: usize) {
+        self.layers.truncate(total_layers);
+        self.ensure_layers(total_layers);
+    }
 }
 
 /// Configuration for CPU token generation.
@@ -341,6 +352,9 @@ pub struct CpuTokenGenerator {
     mtp_stats: Option<MtpStats>,
     /// Stats from the most recent speculative generation, if enabled.
     last_speculative_stats: Option<SpeculativeStats>,
+    /// Per-position adaptive-depth state when the model carries a halting
+    /// head; `None` keeps the fixed-depth path unchanged.
+    halting: Option<CachedHaltingState>,
 }
 
 /// Metrics for one MTP speculative decode run.
@@ -413,6 +427,7 @@ impl CpuTokenGenerator {
             shared_kv: HashMap::new(),
             mtp_stats: None,
             last_speculative_stats: None,
+            halting: None,
         }
     }
 
@@ -443,14 +458,58 @@ impl CpuTokenGenerator {
     }
 
     /// Reset the decode state and size the KV cache for `visits`.
+    ///
+    /// Adaptive halting runs only on the shared-KV path, where one slot per
+    /// layer is enough: every visit reads the first visit's slots. Without
+    /// halting (or with per-visit sharing) the cache keeps `layers × visits`.
     fn reset_state(&mut self, visits: usize) {
-        let total = self.model.num_layers * visits.max(1);
-        self.kv_cache.ensure_layers(total);
+        self.visits = visits.max(1);
+        let shared_halting =
+            self.halting_active() && self.model.kv_sharing == KvSharing::FirstVisitShared;
+        let total = if shared_halting {
+            self.model.num_layers * (1 + self.model.local_window)
+        } else {
+            self.model.num_layers * self.visits
+        };
+        self.kv_cache.resize_layers(total);
         self.kv_cache.reset_all();
         self.block_reps.clear();
         self.shared_kv.clear();
         self.partial_count = 0;
-        self.visits = visits.max(1);
+        self.halting = None;
+    }
+
+    /// Whether both a halting configuration and a head are present.
+    fn halting_active(&self) -> bool {
+        self.model.halting.is_some() && self.model.halting_head.is_some()
+    }
+
+    /// Visit budget and ACT thresholds when adaptive halting is active.
+    ///
+    /// `None` means the fixed-depth loop runs unchanged. A halting request on
+    /// a KV-inconsistent loop mode is refused by name: with per-visit sharing
+    /// (or a local window) a skipped visit leaves slots that later decode
+    /// steps read, so the cached answer would silently differ.
+    fn halting_plan(&self, visits: usize) -> Result<Option<(usize, f32, usize)>> {
+        let Some(config) = &self.model.halting else {
+            return Ok(None);
+        };
+        if self.model.halting_head.is_none() {
+            return Ok(None);
+        }
+        crate::model::halting::validate_cached_halting(
+            self.model.kv_sharing == KvSharing::FirstVisitShared,
+            self.model.local_window,
+            "CpuTokenGenerator",
+        )?;
+        let max_visits = config.effective_max_visits(visits);
+        let (threshold, min_visits) = config.normalized(max_visits);
+        Ok(Some((max_visits, threshold, min_visits)))
+    }
+
+    /// Access the per-position halting state of the last request, if any.
+    pub fn halting_state(&self) -> Option<&CachedHaltingState> {
+        self.halting.as_ref()
     }
 
     /// Generate tokens from a prompt.
@@ -461,6 +520,13 @@ impl CpuTokenGenerator {
     ) -> Result<Vec<u32>> {
         if let Some(err) = self.model.attention_refusal("CpuTokenGenerator::generate") {
             return Err(err);
+        }
+        if self.halting_active() && (config.mtp_draft_tokens > 0 || config.speculative.is_some()) {
+            return Err(FerrisResError::Unsupported(
+                "adaptive halting is not supported with --mtp or speculative decoding: draft \
+                 verification would have to roll back the per-position halting state"
+                    .to_string(),
+            ));
         }
         if config.speculative.is_some() {
             return self.generate_speculative(prompt_tokens, config);
@@ -556,12 +622,14 @@ impl CpuTokenGenerator {
                 .iter()
                 .map(|(&k, (ks, vs))| (k, (ks.len(), vs.len())))
                 .collect(),
+            halting: self.halting.clone(),
         }
     }
 
     fn restore_rollback_state(&mut self, state: &CpuRollbackState) {
         self.block_reps = state.block_reps.clone();
         self.partial_count = state.partial_count;
+        self.halting = state.halting.clone();
         let mut remove = Vec::new();
         for (&k, (ks, vs)) in self.shared_kv.iter_mut() {
             if let Some(&(kl, vl)) = state.shared_kv_lens.get(&k) {
@@ -776,10 +844,16 @@ impl CpuTokenGenerator {
             layers.push(restored);
         }
         self.kv_cache.layers = layers;
-        self.kv_cache.ensure_layers(self.model.num_layers * visits);
+        let slots = if self.halting_active() && self.model.kv_sharing == KvSharing::FirstVisitShared {
+            self.model.num_layers * (1 + self.model.local_window)
+        } else {
+            self.model.num_layers * visits
+        };
+        self.kv_cache.resize_layers(slots);
         self.block_reps = cache.block_reps.clone();
         self.partial_count = cache.block_token_count;
         self.visits = visits.max(1);
+        self.halting = cache.halting.clone();
 
         // Rebuild the shared-KV source map from the restored source slots.
         self.shared_kv.clear();
@@ -831,6 +905,7 @@ impl CpuTokenGenerator {
             shared_kv_sources: HashMap::new(),
             ple_prefix,
             cached_token_ids: prompt_tokens.to_vec(),
+            halting: self.halting.clone(),
             hidden_dim: self.model.hidden_dim,
             num_layers: self.model.num_layers,
             ple_dim: self.model.hidden_size_per_layer_input,
@@ -865,6 +940,13 @@ impl CpuTokenGenerator {
             return Ok((Vec::new(), 0, 0));
         }
         let visits = validate_visits(config.visits)?;
+        if self.halting_active() {
+            return Err(FerrisResError::Unsupported(
+                "adaptive halting is not supported with the prefix KV cache: the stored prefix \
+                 snapshot does not carry the per-position halting state"
+                    .to_string(),
+            ));
+        }
         if visits != self.model.visits.max(1) {
             tracing::warn!(
                 event = "cpu_generator_visits_mismatch",
@@ -954,7 +1036,21 @@ impl CpuTokenGenerator {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let seq = token_ids.len();
         let hd = self.model.hidden_dim;
-        self.kv_cache.ensure_layers(self.model.num_layers * visits);
+        let halting_plan = self.halting_plan(visits)?;
+        let shared_mode = halting_plan.is_some();
+        let max_visits = halting_plan.map_or(visits, |(max, _, _)| max);
+        self.kv_cache.ensure_layers(if shared_mode {
+            self.model.num_layers * (1 + self.model.local_window)
+        } else {
+            self.model.num_layers * visits
+        });
+        let mut halting =
+            halting_plan.map(|(max_visits, _, _)| CachedHaltingState::new(seq, max_visits));
+        let mut blend = if shared_mode {
+            vec![0.0f32; seq * hd]
+        } else {
+            Vec::new()
+        };
 
         // 1. Embedding with Gemma scaling
         let mut hidden = self.embed_tokens(token_ids);
@@ -987,9 +1083,13 @@ impl CpuTokenGenerator {
             .saturating_sub(self.model.num_kv_shared_layers);
         let num_layers = self.model.num_layers;
 
-        for visit in 0..visits {
+        for visit in 0..max_visits {
             for layer_idx in 0..num_layers {
-                let cache_idx = visit * num_layers + layer_idx;
+                let cache_idx = if shared_mode {
+                    layer_idx
+                } else {
+                    visit * num_layers + layer_idx
+                };
                 // Get PLE slice for this layer (the same per-layer PLE input on
                 // every visit, as in the reference forward).
                 let ple_slice = ple_precomputed.as_ref().map(|pre| {
@@ -1029,8 +1129,22 @@ impl CpuTokenGenerator {
                 );
 
                 // Cache K/V. A shared layer appends its source's K/V so its
-                // own attention reads the same history.
-                if let Some((sk, sv)) = shared {
+                // own attention reads the same history. In shared mode only the
+                // first visit writes: later visits read those slots, so
+                // skipping one cannot lose KV that decode reads.
+                if shared_mode {
+                    if visit == 0 {
+                        if let Some((sk, sv)) = shared {
+                            self.kv_cache.layer(cache_idx).append(sk, sv, seq);
+                        } else if !k.is_empty() {
+                            self.kv_cache.layer(cache_idx).append(&k, &v, seq);
+                        }
+                    }
+                    if !k.is_empty() && first_shared_layer > 0 {
+                        self.shared_kv
+                            .insert(visit * num_layers + layer_idx, (k, v));
+                    }
+                } else if let Some((sk, sv)) = shared {
                     self.kv_cache.layer(cache_idx).append(sk, sv, seq);
                 } else if !k.is_empty() {
                     self.kv_cache.layer(cache_idx).append(&k, &v, seq);
@@ -1065,6 +1179,48 @@ impl CpuTokenGenerator {
                         .collect(),
                 );
             }
+
+            // Adaptive-depth ACT step: every position weighs this visit's
+            // output and halts once its cumulative mass crosses the threshold.
+            if let (Some((_, threshold, min_visits)), Some(state)) =
+                (halting_plan, halting.as_mut())
+            {
+                let last_visit = visit + 1 == max_visits;
+                let head = self
+                    .model
+                    .halting_head
+                    .as_ref()
+                    .expect("halting_plan requires a head");
+                for t in 0..seq {
+                    if state.halted[t] {
+                        continue;
+                    }
+                    let p = head.probability(&hidden[t * hd..(t + 1) * hd]);
+                    let (w, _) =
+                        state.record_visit(t, p, visit, last_visit, min_visits, threshold);
+                    for d in 0..hd {
+                        blend[t * hd + d] += w * hidden[t * hd + d];
+                    }
+                }
+                if state.all_halted() {
+                    break;
+                }
+            }
+        }
+
+        // A visit that never ran leaves no block snapshot; decode extends the
+        // last one, so pad instead of truncating the visit-major view.
+        if shared_mode && has_blocks {
+            if let Some(last) = self.block_reps.last().cloned() {
+                while self.block_reps.len() < max_visits {
+                    self.block_reps.push(last.clone());
+                }
+            }
+        }
+
+        if let Some(state) = halting.take() {
+            hidden = blend;
+            self.halting = Some(state);
         }
 
         // 5. Final norm + LM head
@@ -1083,11 +1239,45 @@ impl CpuTokenGenerator {
     fn decode_impl(&mut self, token_id: u32, visits: usize) -> Result<Vec<f32>> {
         let hd = self.model.hidden_dim;
         let num_layers = self.model.num_layers;
-        self.kv_cache.ensure_layers(num_layers * visits);
+        let halting_plan = self.halting_plan(visits)?;
+        let shared_mode = halting_plan.is_some();
+        let max_visits = halting_plan.map_or(visits, |(max, _, _)| max);
+        self.kv_cache.ensure_layers(if shared_mode {
+            self.model.num_layers * (1 + self.model.local_window)
+        } else {
+            num_layers * visits
+        });
         let pos = self.kv_cache.layer_ref(0).len();
 
         // 1. Embed single token
         let mut hidden = self.embed_tokens(&[token_id]);
+
+        // Per-position ACT state: this decode step appends one fresh position;
+        // positions that halted earlier keep their row and are not revisited.
+        let halting_pos = match halting_plan {
+            Some(_) => {
+                let state = self.halting.as_mut().ok_or_else(|| {
+                    FerrisResError::Unsupported(format!(
+                        "CpuTokenGenerator::decode: adaptive halting needs the per-position \
+                         state from the prefill, but the cache at position {pos} has none"
+                    ))
+                })?;
+                if state.remaining.len() != pos {
+                    return Err(FerrisResError::Shape(format!(
+                        "CpuTokenGenerator::decode: halting state covers {} positions but the \
+                         KV cache covers {pos}",
+                        state.remaining.len()
+                    )));
+                }
+                Some(state.push_position(max_visits))
+            }
+            None => None,
+        };
+        let mut blend = if shared_mode {
+            vec![0.0f32; hd]
+        } else {
+            Vec::new()
+        };
 
         // Causal block state. `block_reps[v]` is the prompt prefix sum after
         // visits `0..=v`. For this token, `token_contrib[e]` accumulates the
@@ -1139,7 +1329,14 @@ impl CpuTokenGenerator {
 
         let mut new_snapshots: Vec<Vec<Vec<f32>>> = Vec::new();
 
-        for visit in 0..visits {
+        for visit in 0..max_visits {
+            if halting_pos.is_some_and(|t| {
+                self.halting
+                    .as_ref()
+                    .is_some_and(|state| state.halted[t])
+            }) {
+                break;
+            }
             let mut cur: Vec<Vec<f32>> = Vec::new();
             if has_blocks {
                 let snapshot = self
@@ -1200,11 +1397,42 @@ impl CpuTokenGenerator {
             if has_blocks {
                 new_snapshots.push(cur);
             }
+
+            // ACT step for the new position.
+            if let (Some((_, threshold, min_visits)), Some(t), Some(state)) =
+                (halting_plan, halting_pos, self.halting.as_mut())
+            {
+                if !state.halted[t] {
+                    let last_visit = visit + 1 == max_visits;
+                    let head = self
+                        .model
+                        .halting_head
+                        .as_ref()
+                        .expect("halting_plan requires a head");
+                    let p = head.probability(&hidden);
+                    let (w, _) =
+                        state.record_visit(t, p, visit, last_visit, min_visits, threshold);
+                    for d in 0..hd {
+                        blend[d] += w * hidden[d];
+                    }
+                }
+            }
         }
 
         if has_blocks {
+            // A skipped visit leaves no snapshot; decode extends the last one,
+            // so pad rather than truncate the visit-major view.
+            if let Some(last) = new_snapshots.last().cloned() {
+                while new_snapshots.len() < max_visits {
+                    new_snapshots.push(last.clone());
+                }
+            }
             // Advance the prompt state by this token for every visit.
             self.block_reps = new_snapshots;
+        }
+
+        if shared_mode {
+            hidden = blend;
         }
 
         // 4. Final norm + LM head
@@ -1581,7 +1809,18 @@ impl CpuTokenGenerator {
         kv_shared: bool,
     ) -> Vec<f32> {
         let num_layers = self.model.num_layers;
-        let cache_idx = visit * num_layers + layer_idx;
+        // Shared-KV halting is the only mode where a visit may be skipped;
+        // `decode_impl` validated it before any layer ran.
+        let shared_mode =
+            self.halting_active() && self.model.kv_sharing == KvSharing::FirstVisitShared;
+        let cache_idx = if shared_mode {
+            layer_idx
+        } else {
+            visit * num_layers + layer_idx
+        };
+        // In shared mode only the first visit writes KV; later visits read the
+        // same slots, so a skipped visit loses nothing decode could read.
+        let write_kv = !shared_mode || visit == 0;
         let hd = self.model.layers[layer_idx].hidden_dim;
         let nh = self.model.layers[layer_idx].num_heads;
         let nkv = self.model.layers[layer_idx].num_kv_heads;
@@ -1617,8 +1856,12 @@ impl CpuTokenGenerator {
             partial_rotary_factor,
         );
 
-        // K/V: compute new K/V for this token
-        let (new_k, new_v) = if kv_shared {
+        // K/V: compute new K/V for this token. A later visit in shared mode
+        // writes nothing, so its K/V (and the shared-KV scratch it would read)
+        // is not needed at all.
+        let (new_k, new_v) = if !write_kv {
+            (Vec::new(), Vec::new())
+        } else if kv_shared {
             // Shared layer: get K/V from the same visit's shared source.
             let first_shared = self
                 .model
@@ -1660,21 +1903,26 @@ impl CpuTokenGenerator {
         };
 
         // Append new K/V to cache
-        self.kv_cache.layer(cache_idx).append(&new_k, &new_v, 1);
+        if write_kv {
+            self.kv_cache.layer(cache_idx).append(&new_k, &new_v, 1);
+        }
 
-        // Store non-shared K/V for future KV sharing within this visit
-        if !kv_shared {
+        // Store non-shared K/V for future KV sharing within this visit. The
+        // key is visit-scoped even in shared mode: the scratch map is not the
+        // KV cache, and a later visit needs its own source K/V.
+        if write_kv && !kv_shared {
             let first_shared = self
                 .model
                 .num_layers
                 .saturating_sub(self.model.num_kv_shared_layers);
             if first_shared > 0 {
-                if let Some((existing_k, existing_v)) = self.shared_kv.get_mut(&cache_idx) {
+                let key = visit * num_layers + layer_idx;
+                if let Some((existing_k, existing_v)) = self.shared_kv.get_mut(&key) {
                     existing_k.extend_from_slice(&new_k);
                     existing_v.extend_from_slice(&new_v);
                 } else {
                     self.shared_kv
-                        .insert(cache_idx, (new_k.clone(), new_v.clone()));
+                        .insert(key, (new_k.clone(), new_v.clone()));
                 }
             }
         }
@@ -1800,6 +2048,7 @@ struct CpuRollbackState {
     block_reps: Vec<Vec<Vec<f32>>>,
     partial_count: usize,
     shared_kv_lens: HashMap<usize, (usize, usize)>,
+    halting: Option<CachedHaltingState>,
 }
 
 /// Push one generated token and report whether generation must stop (EOS or
@@ -3055,4 +3304,152 @@ mod tests {
         assert!(base_secs.is_finite() && spec_secs.is_finite());
     }
 
+    // -----------------------------------------------------------------
+    // Adaptive-depth halting on the cached generator path
+    // -----------------------------------------------------------------
+
+    use crate::model::halting::{HaltingConfig, HaltingHead};
+
+    fn halting_config() -> HaltingConfig {
+        HaltingConfig {
+            max_visits: 0,
+            threshold: 0.9,
+            ponder_weight: 0.01,
+            min_visits: 1,
+        }
+    }
+
+    /// A shared-KV model with a constant-bias halting head, so a test can pin
+    /// the halting probability to ~0 (never halt) or ~1 (halt immediately).
+    fn halting_model(seed: u64, visits: usize, bias: f32) -> CpuBlockAttnResModel {
+        let mut model = tiny_model(seed, visits, false);
+        model.kv_sharing = KvSharing::FirstVisitShared;
+        model.halting = Some(halting_config());
+        model.halting_head = Some(HaltingHead {
+            weight: vec![0.0; model.hidden_dim],
+            bias,
+        });
+        model
+    }
+
+    /// p ~ 0 keeps every visit, so the halting generator must agree with the
+    /// model's own shared-KV cached path (same architecture, same depth).
+    #[test]
+    fn generator_halting_zero_probability_matches_model_cached() {
+        use crate::inference::student_kv_cache::ModelKVCache;
+
+        let seed = 0xC0FF_EE31;
+        let visits = 3;
+        let prefix: Vec<u32> = vec![1, 5, 2, 7, 0];
+        let decoded: [u32; 3] = [3, 11, 8];
+
+        // Model cached shared-KV reference.
+        let model = halting_model(seed, visits, -30.0);
+        let kv_dim = model.layers[0].num_kv_heads * model.layers[0].head_dim;
+        let kv_dims = vec![kv_dim; model.num_layers];
+        let mut cache = ModelKVCache::new(
+            model.num_layers,
+            model.hidden_dim,
+            &kv_dims,
+            model.block_config.layers_per_block.max(1),
+            0,
+        );
+        let all = model
+            .forward_prefill_halting(&prefix, &mut cache)
+            .expect("shared KV supports cached halting");
+        let vs = model.vocab_size;
+        let model_prefill = all[(prefix.len() - 1) * vs..].to_vec();
+        let mut model_decodes = Vec::new();
+        for &token in &decoded {
+            model_decodes.push(
+                model
+                    .forward_decode_halting(token, &mut cache)
+                    .expect("decode stays on the shared-KV path"),
+            );
+        }
+
+        // Generator with the same checkpoint.
+        let mut gen = CpuTokenGenerator::new(halting_model(seed, visits, -30.0), 64);
+        let cfg = decode_config(visits, 8);
+        let got_prefill = gen.prefill_logits(&prefix, &cfg).expect("prefill");
+        let d = max_abs_diff(&got_prefill, &model_prefill);
+        assert!(d <= 1e-4, "generator/model halting prefill differ by {d}");
+        assert_eq!(gen.kv_cache().num_layers(), gen.model().num_layers);
+        for (i, &token) in decoded.iter().enumerate() {
+            let got = gen.decode_logits(token, &cfg).expect("decode");
+            let d = max_abs_diff(&got, &model_decodes[i]);
+            assert!(d <= 1e-4, "generator/model halting decode differ by {d} at {i}");
+        }
+    }
+
+    /// p ~ 1 halts after the first visit, so the generator must equal a
+    /// one-visit generator (and must not allocate visit-major KV slots).
+    #[test]
+    fn generator_halting_early_exit_matches_single_visit() {
+        let seed = 0xC0FF_EE32;
+        let prefix: Vec<u32> = vec![1, 5, 2, 7, 0];
+        let decoded: [u32; 3] = [3, 11, 8];
+
+        let mut halted = CpuTokenGenerator::new(halting_model(seed, 3, 30.0), 64);
+        let mut one = CpuTokenGenerator::new(tiny_model(seed, 1, false), 64);
+        let cfg = decode_config(3, 8);
+        let one_cfg = decode_config(1, 8);
+
+        let got_prefill = halted.prefill_logits(&prefix, &cfg).expect("prefill");
+        let expected_prefill = one.prefill_logits(&prefix, &one_cfg).expect("prefill");
+        let d = max_abs_diff(&got_prefill, &expected_prefill);
+        assert!(d <= 1e-5, "early-exit prefill differs from one visit by {d}");
+        assert_eq!(
+            halted.kv_cache().num_layers(),
+            halted.model().num_layers,
+            "shared halting keeps one slot per layer"
+        );
+
+        for &token in &decoded {
+            let got = halted.decode_logits(token, &cfg).expect("decode");
+            let expected = one.decode_logits(token, &one_cfg).expect("decode");
+            let d = max_abs_diff(&got, &expected);
+            assert!(d <= 1e-5, "early-exit decode differs from one visit by {d}");
+        }
+    }
+
+    /// Per-visit sharing is refused by name before any KV is written.
+    #[test]
+    fn generator_halting_refuses_per_visit_by_name() {
+        let mut model = tiny_model(0xC0FF_EE33, 3, false);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(HaltingHead {
+            weight: vec![0.0; model.hidden_dim],
+            bias: 0.0,
+        });
+        let mut gen = CpuTokenGenerator::new(model, 64);
+        let err = gen
+            .prefill_logits(&[1, 5, 2, 7], &decode_config(3, 4))
+            .expect_err("per-visit sharing is refused");
+        let msg = err.to_string();
+        assert!(msg.contains("first_visit_shared"), "{msg}");
+        assert!(msg.contains("per_visit"), "{msg}");
+    }
+
+    /// The per-position state persists across prefill and decode and every
+    /// row is a distribution.
+    #[test]
+    fn generator_halting_state_persists_across_decode() {
+        let prompt: Vec<u32> = vec![1, 5, 2, 7, 0];
+        let mut gen = CpuTokenGenerator::new(halting_model(0xC0FF_EE34, 4, 0.0), 64);
+        let cfg = decode_config(4, 8);
+        gen.prefill_logits(&prompt, &cfg).expect("prefill");
+        let state = gen.halting_state().expect("prefill stores state");
+        assert_eq!(state.weights.len(), prompt.len());
+        for row in &state.weights {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "weights sum to {sum}");
+        }
+
+        gen.decode_logits(3, &cfg).expect("decode");
+        let state = gen.halting_state().expect("state persists");
+        assert_eq!(state.weights.len(), prompt.len() + 1);
+        let sum: f32 = state.weights.last().unwrap().iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "new position weights sum to {sum}");
+    }
 }

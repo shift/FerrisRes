@@ -835,6 +835,19 @@ pub enum KvSharing {
     FirstVisitShared,
 }
 
+/// How the uncached forward turns per-visit outputs into the state the LM head
+/// reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisitPolicy {
+    /// Fixed depth: the last visit's output.
+    Fixed,
+    /// Adaptive depth: ACT-weighted mixture driven by the configured head.
+    Halting,
+    /// Fixed depth, equal mixture over `visits` visit outputs (the control arm
+    /// for the readout confound; see [`CpuBlockAttnResModel::forward_uniform_blend`]).
+    UniformBlend(usize),
+}
+
 /// Full BlockAttnRes model that runs on CPU with all Gemma 4 features.
 /// Manages layers, PLE pre-computation, KV sharing, embedding, and LM head.
 pub struct CpuBlockAttnResModel {
@@ -1081,6 +1094,31 @@ impl CpuBlockAttnResModel {
         &self,
         token_ids: &[u32],
     ) -> (Vec<f32>, Option<crate::model::halting::HaltingOutput>) {
+        self.forward_policy(token_ids, VisitPolicy::Halting)
+    }
+
+    /// Fixed-depth forward whose LM-head input is the *equal mixture* of the
+    /// visit outputs instead of the last visit's output.
+    ///
+    /// This is the control arm for adaptive halting. The halting path feeds
+    /// the LM head a weighted mixture of visit states, while the plain
+    /// fixed-depth path feeds a single state; that difference alone can
+    /// account for the whole apparent gain of halting (equalising the readout
+    /// removes it, arXiv:2608.22347). Any claim that halting beats fixed depth
+    /// must therefore beat both [`Self::forward`] and this arm at the same
+    /// visit count. `visits` is clamped into `1..=self.visits`, matching the
+    /// cap the halting path uses. Without a halting head this still blends:
+    /// the arm is about the readout, not about the head.
+    pub fn forward_uniform_blend(&self, token_ids: &[u32], visits: usize) -> Vec<f32> {
+        self.forward_policy(token_ids, VisitPolicy::UniformBlend(visits))
+            .0
+    }
+
+    fn forward_policy(
+        &self,
+        token_ids: &[u32],
+        policy: VisitPolicy,
+    ) -> (Vec<f32>, Option<crate::model::halting::HaltingOutput>) {
         self.assert_full_attention("CpuBlockAttnResModel::forward");
         let seq = token_ids.len();
         let hd = self.hidden_dim;
@@ -1128,13 +1166,21 @@ impl CpuBlockAttnResModel {
 
         // Adaptive-depth state. With halting disabled none of this runs and
         // the loop below is the fixed-depth loop unchanged.
-        let halting = match (&self.halting, &self.halting_head) {
-            (Some(config), Some(head)) => Some((config, head)),
+        let halting = match policy {
+            VisitPolicy::Halting => match (&self.halting, &self.halting_head) {
+                (Some(config), Some(head)) => Some((config, head)),
+                _ => None,
+            },
             _ => None,
         };
-        let max_visits = match halting {
-            Some((config, _)) => config.effective_max_visits(self.visits),
-            None => self.visits.max(1),
+        let uniform = match policy {
+            VisitPolicy::UniformBlend(visits) => Some(visits.clamp(1, self.visits.max(1))),
+            _ => None,
+        };
+        let max_visits = match (halting, uniform) {
+            (Some((config, _)), _) => config.effective_max_visits(self.visits),
+            (None, Some(visits)) => visits,
+            (None, None) => self.visits.max(1),
         };
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
@@ -1142,7 +1188,8 @@ impl CpuBlockAttnResModel {
         };
         // Per-position ACT state: accumulated blend, unassigned mass and the
         // per-visit weights reported back to the caller.
-        let mut blend = if halting.is_some() {
+        let blending = halting.is_some() || uniform.is_some();
+        let mut blend = if blending {
             vec![0.0f32; seq * hd]
         } else {
             Vec::new()
@@ -1235,11 +1282,14 @@ impl CpuBlockAttnResModel {
                         continue;
                     }
                     let p = head.probability(&hidden[t * hd..(t + 1) * hd]);
-                    // Halting mass this visit would complete.
-                    let cumulative = 1.0 - remaining[t] * (1.0 - p);
-                    let halt_now =
-                        last_visit || (visit + 1 >= min_visits && cumulative >= halt_threshold);
-                    let (w, left) = crate::model::halting::halt_step(p, remaining[t], halt_now);
+                    let (w, left, halt_now) = crate::model::halting::halt_visit(
+                        p,
+                        remaining[t],
+                        visit,
+                        last_visit,
+                        min_visits,
+                        halt_threshold,
+                    );
                     for d in 0..hd {
                         blend[t * hd + d] += w * hidden[t * hd + d];
                     }
@@ -1248,10 +1298,17 @@ impl CpuBlockAttnResModel {
                     remaining[t] = left;
                     halted[t] = halt_now;
                 }
+            } else if uniform.is_some() {
+                // Equal mixture over the visits that actually ran: the
+                // fixed-depth control arm for the readout confound.
+                let w = 1.0 / max_visits as f32;
+                for i in 0..seq * hd {
+                    blend[i] += w * hidden[i];
+                }
             }
         }
 
-        if halting.is_some() {
+        if blending {
             hidden = blend;
         }
 
@@ -1280,12 +1337,32 @@ impl CpuBlockAttnResModel {
     /// Returns logits for the last position.
     ///
     /// After this call, use `forward_decode()` for each subsequent token.
+    ///
+    /// When adaptive halting is configured this runs the adaptive loop and
+    /// panics on a configuration the cached path refuses; use
+    /// [`Self::forward_prefill_halting`] to receive that refusal as a
+    /// [`Result`] instead.
     pub fn forward_prefill(
         &self,
         token_ids: &[u32],
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
-        self.assert_full_attention("CpuBlockAttnResModel::forward_prefill");
+        self.forward_prefill_impl(token_ids, cache, None)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Halting-aware cached prefill.
+    ///
+    /// With halting disabled this is exactly [`Self::forward_prefill`]. With
+    /// halting enabled it requires [`KvSharing::FirstVisitShared`] and
+    /// `local_window == 0`: a skipped visit must not leave KV (or ring) slots
+    /// that later decode steps read. The per-position halting state is kept in
+    /// `cache.halting` for [`Self::forward_decode_halting`].
+    pub fn forward_prefill_halting(
+        &self,
+        token_ids: &[u32],
+        cache: &mut crate::inference::student_kv_cache::ModelKVCache,
+    ) -> crate::error::Result<Vec<f32>> {
         self.forward_prefill_impl(token_ids, cache, None)
     }
 
@@ -1298,7 +1375,9 @@ impl CpuBlockAttnResModel {
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> (Vec<f32>, PrefillProfile) {
         let mut profile = PrefillProfile::default();
-        let logits = self.forward_prefill_impl(token_ids, cache, Some(&mut profile));
+        let logits = self
+            .forward_prefill_impl(token_ids, cache, Some(&mut profile))
+            .unwrap_or_else(|err| panic!("{err}"));
         (logits, profile)
     }
 
@@ -1307,7 +1386,7 @@ impl CpuBlockAttnResModel {
         token_ids: &[u32],
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
         mut profile: Option<&mut PrefillProfile>,
-    ) -> Vec<f32> {
+    ) -> crate::error::Result<Vec<f32>> {
         macro_rules! timed {
             ($stage:ident, $body:block) => {{
                 let started = std::time::Instant::now();
@@ -1321,6 +1400,39 @@ impl CpuBlockAttnResModel {
 
         let seq = token_ids.len();
         let hd = self.hidden_dim;
+
+        if let Some(err) = self.attention_refusal("CpuBlockAttnResModel::forward_prefill") {
+            return Err(err);
+        }
+
+        // Adaptive-depth state. With halting disabled none of this runs and
+        // the loop below is the fixed-depth loop unchanged.
+        let halting = match (&self.halting, &self.halting_head) {
+            (Some(config), Some(head)) => Some((config, head)),
+            _ => None,
+        };
+        if halting.is_some() {
+            crate::model::halting::validate_cached_halting(
+                self.kv_sharing == KvSharing::FirstVisitShared,
+                self.local_window,
+                "CpuBlockAttnResModel::forward_prefill",
+            )?;
+        }
+        let max_visits = match halting {
+            Some((config, _)) => config.effective_max_visits(self.visits),
+            None => self.visits.max(1),
+        };
+        let (halt_threshold, min_visits) = match halting {
+            Some((config, _)) => config.normalized(max_visits),
+            None => (1.0, 1),
+        };
+        let mut halting_state =
+            halting.map(|_| crate::model::halting::CachedHaltingState::new(seq, max_visits));
+        let mut blend = if halting.is_some() {
+            vec![0.0f32; seq * hd]
+        } else {
+            Vec::new()
+        };
 
         // Store token IDs for PLE recomputation during decode
         cache.cached_token_ids = token_ids.to_vec();
@@ -1375,7 +1487,10 @@ impl CpuBlockAttnResModel {
         self.ensure_visit_cache(cache);
         cache.block_reps.clear();
 
-        for visit in 0..self.visits.max(1) {
+        for visit in 0..max_visits {
+            if halting.is_some() && halting_state.as_ref().is_some_and(|s| s.all_halted()) {
+                break;
+            }
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let cache_idx = self.visit_cache_index(visit, layer_idx);
                 let ple_slice = ple_precomputed.as_ref().map(|pre| {
@@ -1479,6 +1594,45 @@ impl CpuBlockAttnResModel {
                         .collect(),
                 );
             }
+
+            // Adaptive-depth halting: every position weighs this visit's
+            // output by its own halting weight and halts once its cumulative
+            // mass crosses the threshold (or the visit budget runs out).
+            if let (Some((_, head)), Some(state)) = (halting, halting_state.as_mut()) {
+                let last_visit = visit + 1 == max_visits;
+                for t in 0..seq {
+                    if state.halted[t] {
+                        continue;
+                    }
+                    let p = head.probability(&hidden[t * hd..(t + 1) * hd]);
+                    let (w, _) = state.record_visit(
+                        t,
+                        p,
+                        visit,
+                        last_visit,
+                        min_visits,
+                        halt_threshold,
+                    );
+                    for d in 0..hd {
+                        blend[t * hd + d] += w * hidden[t * hd + d];
+                    }
+                }
+            }
+        }
+
+        // A visit that never ran leaves no block snapshot; decode extends the
+        // last one it has, so pad instead of truncating the visit-major view.
+        if halting.is_some() && has_blocks && seq > 0 {
+            if let Some(last) = cache.block_reps.last().cloned() {
+                while cache.block_reps.len() < max_visits {
+                    cache.block_reps.push(last.clone());
+                }
+            }
+        }
+
+        if let Some(state) = halting_state {
+            hidden = blend;
+            cache.halting = Some(state);
         }
 
         // 4. Final norm + LM head
@@ -1492,7 +1646,7 @@ impl CpuBlockAttnResModel {
             }
             logits
         });
-        logits
+        Ok(logits)
     }
 
     /// Decode forward: processes a single new token using cached K/V.
@@ -1501,16 +1655,87 @@ impl CpuBlockAttnResModel {
     /// Only computes Q/K/V for the new token, attends against cached K/V.
     ///
     /// Must call `forward_prefill()` first to populate the cache.
+    ///
+    /// When adaptive halting is configured this runs the adaptive loop and
+    /// panics on a configuration the cached path refuses; use
+    /// [`Self::forward_decode_halting`] to receive that refusal as a
+    /// [`Result`] instead.
     pub fn forward_decode(
         &self,
         new_token_id: u32,
         cache: &mut crate::inference::student_kv_cache::ModelKVCache,
     ) -> Vec<f32> {
-        self.assert_full_attention("CpuBlockAttnResModel::forward_decode");
+        self.forward_decode_halting(new_token_id, cache)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Halting-aware cached decode.
+    ///
+    /// With halting disabled this is exactly [`Self::forward_decode`]. With
+    /// halting enabled the new position starts with a fresh budget and stops
+    /// taking visits once it halts; its KV was written by the first visit, so
+    /// later positions attending to it are unaffected. Requires the same
+    /// KV-consistent configuration as [`Self::forward_prefill_halting`].
+    pub fn forward_decode_halting(
+        &self,
+        new_token_id: u32,
+        cache: &mut crate::inference::student_kv_cache::ModelKVCache,
+    ) -> crate::error::Result<Vec<f32>> {
+        if let Some(err) = self.attention_refusal("CpuBlockAttnResModel::forward_decode") {
+            return Err(err);
+        }
         let hd = self.hidden_dim;
         let pos = cache.seq_len(); // Current position before appending
 
+        let halting = match (&self.halting, &self.halting_head) {
+            (Some(config), Some(head)) => Some((config, head)),
+            _ => None,
+        };
+        if halting.is_some() {
+            crate::model::halting::validate_cached_halting(
+                self.kv_sharing == KvSharing::FirstVisitShared,
+                self.local_window,
+                "CpuBlockAttnResModel::forward_decode",
+            )?;
+        }
+        let max_visits = match halting {
+            Some((config, _)) => config.effective_max_visits(self.visits),
+            None => self.visits.max(1),
+        };
+        let (halt_threshold, min_visits) = match halting {
+            Some((config, _)) => config.normalized(max_visits),
+            None => (1.0, 1),
+        };
+        let mut blend = if halting.is_some() {
+            vec![0.0f32; hd]
+        } else {
+            Vec::new()
+        };
+
         cache.cached_token_ids.push(new_token_id);
+
+        // Per-position ACT state: this decode step appends one fresh position.
+        // Positions that halted earlier keep their row and are not revisited.
+        let halting_pos = match halting {
+            Some(_) => {
+                let state = cache.halting.as_mut().ok_or_else(|| {
+                    crate::error::FerrisResError::Unsupported(format!(
+                        "CpuBlockAttnResModel::forward_decode: adaptive halting needs the \
+                         per-position state from the prefill, but the cache at position {pos} \
+                         has none"
+                    ))
+                })?;
+                if state.remaining.len() != pos {
+                    return Err(crate::error::FerrisResError::Shape(format!(
+                        "CpuBlockAttnResModel::forward_decode: halting state covers {} \
+                         positions but the KV cache covers {pos}",
+                        state.remaining.len()
+                    )));
+                }
+                Some(state.push_position(max_visits))
+            }
+            None => None,
+        };
 
         // 1. Embedding for new token only
         let mut hidden = vec![0.0f32; hd];
@@ -1554,7 +1779,12 @@ impl CpuBlockAttnResModel {
         };
         let mut new_snapshots: Vec<Vec<Vec<f32>>> = Vec::new();
 
-        for visit in 0..self.visits.max(1) {
+        for visit in 0..max_visits {
+            if halting.is_some()
+                && halting_pos.is_some_and(|t| cache.halting.as_ref().is_some_and(|s| s.halted[t]))
+            {
+                break;
+            }
             let mut cur: Vec<Vec<f32>> = if has_blocks {
                 cache
                     .block_reps
@@ -1813,11 +2043,38 @@ impl CpuBlockAttnResModel {
             if has_blocks {
                 new_snapshots.push(cur);
             }
+
+            // ACT step for the new position: blend this visit's output and
+            // halt once the cumulative mass crosses the threshold.
+            if let (Some((_, head)), Some(t), Some(state)) =
+                (halting, halting_pos, cache.halting.as_mut())
+            {
+                if !state.halted[t] {
+                    let last_visit = visit + 1 == max_visits;
+                    let p = head.probability(&hidden);
+                    let (w, _) =
+                        state.record_visit(t, p, visit, last_visit, min_visits, halt_threshold);
+                    for d in 0..hd {
+                        blend[d] += w * hidden[d];
+                    }
+                }
+            }
         }
 
         if has_blocks {
+            // A skipped visit leaves no snapshot; decode extends the last one,
+            // so pad rather than truncate the visit-major view.
+            if let Some(last) = new_snapshots.last().cloned() {
+                while new_snapshots.len() < max_visits {
+                    new_snapshots.push(last.clone());
+                }
+            }
             // Advance every visit's prefix snapshot by this token.
             cache.block_reps = new_snapshots;
+        }
+
+        if halting.is_some() {
+            hidden = blend;
         }
 
         // 4. Final norm + LM head
@@ -1828,7 +2085,7 @@ impl CpuBlockAttnResModel {
                 *l = (*l / cap).tanh() * cap;
             }
         }
-        logits
+        Ok(logits)
     }
     /// Embedding, norms, attention scores, RoPE stay on CPU (cheap ops).
     /// Q/K/V/O projections, FFN gate/up/down, MoE experts, LM head go to GPU.
@@ -5447,6 +5704,27 @@ mod tests {
         );
     }
 
+    /// Golden digest of the fixed-depth cached path (shared KV, three visits,
+    /// prefill + three decodes), captured before adaptive halting was wired
+    /// in. With halting `None` the digest must not change.
+    const CACHED_FIXED_GOLDEN_SHA256: &str =
+        "749b5a33ca5370f336888a3717c6d3d686e9dda301fe265a6551870a26c6e1e9";
+
+    #[test]
+    fn cached_fixed_depth_logits_are_bit_identical_to_base() {
+        let model = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let mut cache = tiny_cache(&model);
+        let mut logits = model.forward_prefill(&TINY_TOKENS, &mut cache);
+        for token in [5u32, 2, 9] {
+            logits = model.forward_decode(token, &mut cache);
+        }
+        assert_eq!(
+            logits_sha256(&logits),
+            CACHED_FIXED_GOLDEN_SHA256,
+            "fixed-depth cached logits changed; halting must not alter the disabled path"
+        );
+    }
+
     /// Criterion 2: shared mode allocates one slot per layer, not
     /// `layers × visits`.
     #[test]
@@ -5715,5 +5993,294 @@ mod tests {
         assert!(stats.is_none());
         assert_eq!(logits, model.forward(&TINY_TOKENS));
         let _: Option<HaltingOutput> = None;
+    }
+
+    // ---- Readout control arm ----
+
+    /// The blended control arm with one visit is the plain one-visit readout.
+    #[test]
+    fn uniform_blend_one_visit_matches_forward() {
+        let three = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let one = tiny_model(KvSharing::FirstVisitShared, 0, 1);
+        let blended = three.forward_uniform_blend(&TINY_TOKENS, 1);
+        let reference = one.forward(&TINY_TOKENS);
+        assert!(
+            worst_diff(&blended, &reference) < 1e-5,
+            "one-visit blend differs from a one-visit forward by {}",
+            worst_diff(&blended, &reference)
+        );
+    }
+
+    /// With several visits the arm is an equal mixture, not the last visit's
+    /// state, and it clamps to the model's visit budget.
+    #[test]
+    fn uniform_blend_mixes_visits_and_clamps() {
+        let two = tiny_model(KvSharing::FirstVisitShared, 0, 2);
+        let last = two.forward(&TINY_TOKENS);
+        let blended = two.forward_uniform_blend(&TINY_TOKENS, 2);
+        assert!(blended.iter().all(|v| v.is_finite()));
+        assert!(
+            worst_diff(&blended, &last) > 1e-4,
+            "a two-visit blend must not collapse to the last visit's readout"
+        );
+        assert_eq!(
+            blended,
+            two.forward_uniform_blend(&TINY_TOKENS, 2),
+            "the control arm must be deterministic"
+        );
+        assert_eq!(
+            blended,
+            two.forward_uniform_blend(&TINY_TOKENS, 99),
+            "visits clamp to the model's visit budget"
+        );
+    }
+
+    /// The arm ignores a configured halting head: it is about the readout.
+    #[test]
+    fn uniform_blend_ignores_the_halting_head() {
+        let plain = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let mut halting = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        halting.halting = Some(halting_config());
+        halting.halting_head = Some(constant_head(30.0));
+        assert_eq!(
+            plain.forward_uniform_blend(&TINY_TOKENS, 2),
+            halting.forward_uniform_blend(&TINY_TOKENS, 2)
+        );
+    }
+
+    // ---- Adaptive-depth halting on the cached path ----
+
+    /// With halting disabled the halting-aware cached entry points are
+    /// bit-identical to the fixed-depth ones (and keep no halting state).
+    #[test]
+    fn cached_halting_disabled_is_bit_identical() {
+        let model = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        let mut fixed = tiny_cache(&model);
+        let mut aware = tiny_cache(&model);
+
+        let fixed_prefill = model.forward_prefill(&TINY_TOKENS, &mut fixed);
+        let aware_prefill = model
+            .forward_prefill_halting(&TINY_TOKENS, &mut aware)
+            .expect("halting is disabled");
+        assert_eq!(fixed_prefill, aware_prefill);
+        assert!(fixed.halting.is_none());
+        assert!(aware.halting.is_none());
+
+        let fixed_decode = model.forward_decode(5, &mut fixed);
+        let aware_decode = model
+            .forward_decode_halting(5, &mut aware)
+            .expect("halting is disabled");
+        assert_eq!(fixed_decode, aware_decode);
+    }
+
+    /// A head that always says "keep going" (p ~ 0) gives the cached path the
+    /// same answer as the fixed-depth cached path, for prefill and decode.
+    /// (With shared KV the uncached forward is a different architecture, so
+    /// the fixed-depth cached loop is the right reference.)
+    #[test]
+    fn cached_halting_zero_probability_matches_fixed_depth_cached() {
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(constant_head(-30.0));
+        let plain = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+
+        let mut cache = tiny_cache(&model);
+        let prefill = model
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect("shared KV supports cached halting");
+        let mut plain_cache = tiny_cache(&plain);
+        let reference = plain.forward_prefill(&TINY_TOKENS, &mut plain_cache);
+        assert!(
+            worst_diff(&prefill, &reference) < 1e-4,
+            "cached halting prefill differs from fixed depth by {}",
+            worst_diff(&prefill, &reference)
+        );
+
+        for token in [5u32, 2] {
+            let decode = model
+                .forward_decode_halting(token, &mut cache)
+                .expect("decode stays on the shared-KV path");
+            let reference = plain.forward_decode(token, &mut plain_cache);
+            assert!(
+                worst_diff(&decode, &reference) < 1e-4,
+                "cached halting decode differs from fixed depth by {}",
+                worst_diff(&decode, &reference)
+            );
+        }
+    }
+
+    /// With one visit the cached path is exactly the uncached forward, so the
+    /// halting-aware entry points must agree with it when nothing halts.
+    #[test]
+    fn cached_halting_single_visit_matches_uncached() {
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 1);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(constant_head(-30.0));
+
+        let mut cache = tiny_cache(&model);
+        let prefill = model
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect("shared KV supports cached halting");
+        let (reference, _) = model.forward_with_halting(&TINY_TOKENS);
+        let vs = TINY_VOCAB;
+        let last = TINY_TOKENS.len() - 1;
+        assert!(
+            worst_diff(&prefill[last * vs..], &reference[last * vs..]) < 1e-4,
+            "cached prefill differs from the uncached forward"
+        );
+
+        let decode = model
+            .forward_decode_halting(5, &mut cache)
+            .expect("decode stays on the shared-KV path");
+        let mut extended = TINY_TOKENS.to_vec();
+        extended.push(5);
+        let (reference, _) = model.forward_with_halting(&extended);
+        assert!(
+            worst_diff(&decode, &reference[last * vs + vs..]) < 1e-4,
+            "cached decode differs from the uncached forward"
+        );
+    }
+
+    /// A head that always halts (p ~ 1) stops after the first visit, so the
+    /// cached prefill/decode must equal a one-visit model's.
+    #[test]
+    fn cached_halting_unit_probability_matches_single_visit() {
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 3);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(constant_head(30.0));
+        let one = tiny_model(KvSharing::FirstVisitShared, 0, 1);
+
+        let mut cache = tiny_cache(&model);
+        let mut one_cache = tiny_cache(&one);
+        let prefill = model
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect("shared KV supports cached halting");
+        let one_prefill = one.forward_prefill(&TINY_TOKENS, &mut one_cache);
+        assert!(
+            worst_diff(&prefill, &one_prefill) < 1e-5,
+            "early exit differs from a one-visit prefill by {}",
+            worst_diff(&prefill, &one_prefill)
+        );
+
+        for token in [5u32, 2] {
+            let decode = model
+                .forward_decode_halting(token, &mut cache)
+                .expect("decode stays on the shared-KV path");
+            let one_decode = one.forward_decode(token, &mut one_cache);
+            assert!(
+                worst_diff(&decode, &one_decode) < 1e-5,
+                "decode after early exit differs from a one-visit decode by {}",
+                worst_diff(&decode, &one_decode)
+            );
+        }
+
+        let state = cache.halting.as_ref().expect("halting state is stored");
+        for row in &state.weights {
+            assert_eq!(row[0], 1.0);
+            assert!(row[1..].iter().all(|&w| w == 0.0));
+        }
+    }
+
+    /// Per-visit sharing and a local window are refused by name: a skipped
+    /// visit would leave KV/ring slots that later decode steps read.
+    #[test]
+    fn cached_halting_refuses_per_visit_and_window_by_name() {
+        let mut per_visit = tiny_model(KvSharing::PerVisit, 0, 3);
+        per_visit.halting = Some(halting_config());
+        per_visit.halting_head = Some(constant_head(0.0));
+        let mut cache = tiny_cache(&per_visit);
+        let err = per_visit
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect_err("per-visit sharing is refused");
+        match err {
+            crate::error::FerrisResError::Unsupported(msg) => {
+                assert!(msg.contains("first_visit_shared"), "must name the mode: {msg}");
+                assert!(msg.contains("per_visit"), "must name the mode: {msg}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+
+        let mut window = tiny_model(KvSharing::FirstVisitShared, 2, 3);
+        window.halting = Some(halting_config());
+        window.halting_head = Some(constant_head(0.0));
+        let mut cache = tiny_cache(&window);
+        let err = window
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect_err("a local window is refused");
+        match err {
+            crate::error::FerrisResError::Unsupported(msg) => {
+                assert!(msg.contains("local_window=0"), "must name the setting: {msg}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    /// Whatever the head does, the cached weights form a distribution per
+    /// position and the state survives prefill into decode.
+    #[test]
+    fn cached_halting_weights_sum_to_one_per_position() {
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 4);
+        model.halting = Some(HaltingConfig {
+            threshold: 0.7,
+            ..halting_config()
+        });
+        model.halting_head = Some(HaltingHead::new_random(TINY_HIDDEN, 0xCAFE));
+
+        let mut cache = tiny_cache(&model);
+        let logits = model
+            .forward_prefill_halting(&TINY_TOKENS, &mut cache)
+            .expect("shared KV supports cached halting");
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let state = cache.halting.as_ref().expect("halting state is stored");
+        assert_eq!(state.weights.len(), TINY_TOKENS.len());
+        for row in &state.weights {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "weights sum to {sum}");
+        }
+        for &visits in &state.expected_visits {
+            assert!(visits >= 1.0 - 1e-5 && visits <= 4.0 + 1e-5);
+        }
+
+        let covered = state.weights.len();
+        let logits = model
+            .forward_decode_halting(5, &mut cache)
+            .expect("decode stays on the shared-KV path");
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let state = cache.halting.as_ref().expect("state persists");
+        assert_eq!(state.weights.len(), covered + 1, "decode appends one position");
+    }
+
+    /// The halting configuration and head survive a full checkpoint save/load,
+    /// and a checkpoint saved without them loads with halting disabled.
+    #[test]
+    fn halting_head_survives_checkpoint_roundtrip() {
+        use crate::model::checkpoint::{load_model, save_model};
+
+        let mut model = tiny_model(KvSharing::FirstVisitShared, 0, 2);
+        model.halting = Some(halting_config());
+        model.halting_head = Some(HaltingHead::new_random(TINY_HIDDEN, 0xA11_7E));
+
+        let base = std::env::temp_dir().join(format!(
+            "frs-halting-{}-roundtrip",
+            std::process::id()
+        ));
+        let path = base.to_string_lossy().to_string();
+        save_model(&model, &path).expect("save halting checkpoint");
+        let loaded = load_model(&path).expect("load halting checkpoint");
+        let halting = loaded.halting.as_ref().expect("halting config survives");
+        assert_eq!(halting.max_visits, 0);
+        assert_eq!(halting.min_visits, 1);
+        let head = loaded.halting_head.as_ref().expect("halting head survives");
+        assert_eq!(head.weight, model.halting_head.as_ref().unwrap().weight);
+        assert_eq!(head.bias, 0.0);
+
+        let plain = tiny_model(KvSharing::FirstVisitShared, 0, 2);
+        save_model(&plain, &path).expect("save plain checkpoint");
+        let loaded = load_model(&path).expect("load plain checkpoint");
+        assert!(loaded.halting.is_none());
+        assert!(loaded.halting_head.is_none());
+
+        let _ = std::fs::remove_file(format!("{path}.safetensors"));
+        let _ = std::fs::remove_file(format!("{path}.json"));
     }
 }

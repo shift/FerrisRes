@@ -124,18 +124,25 @@ prefill early exit first, decode halting second.
 
 Actions, in order of confidence:
 
-1. **Fix the default.** `min_visits: 1` is the collapse setting for a looped LM.
-   Default it to 2 for looped models, and record why in the doc comment so the
-   next reader does not "simplify" it back to 1.
-2. **Match the readout in every comparison.** The bench harness needs a
-   `fixed-depth-blended` arm. Without it, do not report a halting number at all.
-3. **Supervise the halt, do not only penalise it.** Record the per-visit loss
-   trajectory during training; derive the oracle label "visit `v+1` still
-   reduced loss" and train the head on it. The pure `ponder_loss` gradient is
-   necessary but demonstrably insufficient on looped LMs.
+1. **Fixed: default `min_visits` is 2.** `min_visits: 1` was the collapse
+   setting for a looped LM. `HaltingConfig` now defaults to 2 (serde default
+   included, so old checkpoints load as 2), and `normalized` clamps it into
+   `1..=max_visits`, so single-visit models are unaffected.
+2. **Half done: the blended fixed-depth arm exists on the uncached path.**
+   `CpuBlockAttnResModel::forward_uniform_blend(tokens, visits)` feeds the LM
+   head the equal mixture of the visit outputs, with the same visit clamp as
+   the halting path. The cached serving path has no such arm yet, so a cached
+   throughput comparison still needs one. Without it, do not report a halting
+   number at all.
+3. **Open: supervise the halt, do not only penalise it.** `ponder_loss_and_head_grad`
+   is the tested gradient unit, but the f32 trainer does not consume it yet
+   (no halting head on `F32Model`, no per-visit ACT weights in its forward).
+   Record the per-visit loss trajectory during training; derive the oracle
+   label "visit `v+1` still reduced loss" and train the head on it. A pure
+   ponder gradient is necessary but demonstrably insufficient on looped LMs.
 4. **Report prefill and decode separately.** Expect a win on TTFT/long-prefill
    and a win on batch-1 decode; expect ~nothing on batched decode until
-   cross-iteration batching exists.
+   cross-iteration batching exists. See `docs/research/prefill-early-exit.md`.
 5. **Keep the confidence signal even if the speed story fails.** The halt
    probability is a calibrated "how hard is this token" number; it is useful for
    routing, retrieval decisions and uncertainty reporting regardless of tok/s.

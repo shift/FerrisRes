@@ -1297,6 +1297,10 @@ pub fn gguf_config_from_metadata(gguf: &GgufFile) -> Result<BlockMoeResConfig> {
         tokenizer_version: None,
         tokenizer_sha256: None,
         special_tokens: Default::default(),
+        // GGUF metadata has no halting fields; a converted model loads with
+        // halting disabled.
+        halting: None,
+        halting_head: None,
         layer_configs,
     })
 }
