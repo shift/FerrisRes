@@ -48,7 +48,7 @@ echo them.
 1. **Verify the GPU before anything else.**
    ```
    !nvidia-smi
-   !dpkg -i /kaggle/input/ferrisres-deb/ferrisres_0.2.3_amd64.deb
+   !dpkg -i /kaggle/input/ferrisres-deb/ferrisres_<version>_amd64.deb  # from the release assets
    !ferrisres info
    ```
    If `info` does not show a T4, stop. Do not start a run on an unverified
@@ -111,6 +111,19 @@ Each rank gets its own `WGPU_ADAPTER_INDEX`, `--rank i` and `--world-size 2`.
 Do not use `/dev/shm` for the exchange unless it has at least 1.4 GB free; use
 `/kaggle/working/exchange`. Expect 1.6–1.9× tokens per quota-hour, not a clean
 2×.
+
+### Pre-flight order (do not skip)
+
+1. **Two-rank smoke** at `--seq-len 1024`, 20 steps: both ranks start, both
+   write, and a two-rank checkpoint resumes at rank 2.
+2. **Seq-4096 pre-flight**: the same command with `--seq-len 4096` and a short
+   budget (`--tokens 200000`). Two-rank is verified only to seq 2048, so this
+   is the gate before any production run. Acceptance: both ranks complete,
+   loss finite and falling, no OOM (visit checkpointing engages from seq 2048).
+3. **The real shape** (`--hidden-dim 768 --num-blocks 8 --experts 2 --visits 2`)
+   for the ≤20-minute falling-loss gate in `docs/roadmap.md` M0. Until that
+   passes, the real-shape GPU gate stays open; a completed session is not a
+   milestone by itself.
 
 ## Failure modes
 
