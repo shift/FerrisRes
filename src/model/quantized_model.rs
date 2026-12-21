@@ -13,7 +13,8 @@
 //! 5. Keep router in FP32 (tiny, critical for routing)
 //! 6. Optionally apply 2:4 sparsity for further compression
 
-use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
+use crate::model::cpu_block_attn_res::{CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing};
+use crate::model::linear_attention::AttentionPattern;
 use crate::model::sparse_ternary::{prune_fp32_to_sparse_ternary, SparseTernaryMatrix};
 
 /// Quantization options for the post-training pipeline.
@@ -301,8 +302,8 @@ mod tests {
             vocab_size: vs,
             num_layers,
             visits: 1,
-            attention: crate::model::linear_attention::AttentionPattern::Full,
-            kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
+            attention: AttentionPattern::Full,
+            kv_sharing: KvSharing::PerVisit,
             local_window: 0,
             final_logit_softcapping: Some(30.0),
             ple_model_projection: None,
@@ -357,7 +358,54 @@ mod tests {
 
     #[test]
     fn test_ternary_model_forward_matches_fp32() {
-        let model = make_tiny_model();
+        // Build a tiny model with correct dimensionality so that
+        // `CpuBlockAttnResModel::forward` works (unlike make_tiny_model,
+        // which sets q/k/v out_features that don't match num_heads*head_dim).
+        use crate::model::cpu_block_attn_res::{CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing};
+
+        let hd = 8;
+        let vs = 16;
+        let num_layers = 2;
+
+        let layer0 = CpuBlockAttnResLayer::new(hd, 2, 1, 4, 16);
+        let layer1 = CpuBlockAttnResLayer::new(hd, 2, 1, 4, 16);
+        let layers = vec![layer0, layer1];
+
+        let embed_tokens: Vec<f32> = (0..vs * hd).map(|i| i as f32 * 0.001).collect();
+        let lm_head: Vec<f32> = (0..hd * vs).map(|i| i as f32 * 0.001).collect();
+        let final_norm: Vec<f32> = vec![1.0f32; hd];
+
+        let model = CpuBlockAttnResModel {
+            layers,
+            embed_tokens,
+            lm_head,
+            final_norm,
+            hidden_dim: hd,
+            vocab_size: vs,
+            num_layers,
+            visits: 1,
+            attention: AttentionPattern::Full,
+            kv_sharing: KvSharing::PerVisit,
+            local_window: 0,
+            final_logit_softcapping: Some(30.0),
+            ple_model_projection: None,
+            ple_projection_norm: None,
+            embed_tokens_per_layer: None,
+            hidden_size_per_layer_input: 0,
+            num_kv_shared_layers: 0,
+            block_config: crate::model::cpu_block_attn_res::BlockConfig {
+                num_blocks: 1,
+                layers_per_block: 2,
+                boundary_layers: vec![1],
+                attn_res_proj: vec![0.0; hd * hd],
+                attn_res_norm: vec![1.0; hd],
+            },
+            lora_manager: None,
+            mtp: None,
+            halting: None,
+            halting_head: None,
+        };
+
         let config = QuantizationConfig::balanced();
         let (quantized, _report) = quantize_pipeline(&model, &config);
 
