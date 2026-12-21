@@ -356,6 +356,30 @@ mod tests {
     }
 
     #[test]
+    fn test_ternary_model_forward_matches_fp32() {
+        let model = make_tiny_model();
+        let config = QuantizationConfig::balanced();
+        let (quantized, _report) = quantize_pipeline(&model, &config);
+
+        // A fixed token sequence; both paths must produce the same length.
+        let tokens: Vec<u32> = vec![1, 2, 3];
+        let fp32_logits = model.forward(&tokens);
+        let ternary_logits = quantized.forward(&tokens);
+        assert_eq!(fp32_logits.len(), ternary_logits.len());
+
+        // Ternary quantization is lossy, but logits should stay close.
+        for (i, (a, b)) in fp32_logits.iter().zip(ternary_logits.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-2,
+                "logit {} differs: fp32={}, ternary={}",
+                i,
+                a,
+                b
+            );
+        }
+    }
+
+    #[test]
     fn test_config_default() {
         let config = QuantizationConfig::default();
         assert!(!config.apply_sparse);
