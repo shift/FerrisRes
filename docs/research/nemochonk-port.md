@@ -21,8 +21,18 @@ Reference: llama.cpp commit `80ca635e13fe0baadbb82861e5937b0400ce7ba2`
 - [x] End-to-end host-only inference on real weights on gw (see
   `NEMOCHONK_GW_TEST_STATUS.md`), plus synthetic tiny-model tests covering the
   dense/sparse indexer boundary, cache equivalence and nested swap.
-- [ ] Nested projection/alpha are randomly initialised host weights; nested
-  blending changes output as designed but is untrained.
+- [x] Nested host bridge can be calibrated (`calibrate_nested`): ridge-fit
+  projection from nested hidden states to layer-averaged host HC stream-0
+  targets, then alpha selection by host next-token NLL; adapters save/load.
+  Nested text prefixes are re-encoded with the nested tokenizer (different
+  vocab from host). The initial direct-to-host-hidden bridge was a verified
+  negative on gw (every positive alpha worse, gate chose alpha=0.0); the
+  stream-0 target variant gave a small positive on one 8-token set.
+- [x] Foreign model is an attachable side expert under the host-owned bridge,
+  not a native MoE expert slot; no unified MoE dispatch exists.
+- [ ] Host-side distillation, measured-subsumption drop, and reversible
+  removal are acceptance criteria, not implemented; calibration has only been
+  measured on short gw runs.
 - [ ] Real-context (>2048 token) sparse indexer behaviour has unit coverage only
   (synthetic `top_k=2`), not yet a real long-context comparison.
 - [ ] Reference logits comparison against upstream llama.cpp is still blocked:

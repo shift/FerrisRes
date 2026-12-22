@@ -48,8 +48,70 @@ was a"`):
   run was ~1.5–1.9s/step). Output quality remains coherent across all 10
   cached decode steps.
 
+## RAG + host-owned nested learning (gw)
+- Added `--rag-file/--rag-top-k` for paragraph retrieval via `RagStore` sparse
+  TF-IDF search, prepended as a RAG prompt before inference.
+- Host-only RAG check (`"What is the FerrisRes validation codename?"`,
+  `--rag-top-k 1`, 8 tokens): retrieved `doc-0` (score=1.0524, 50 chars) and
+  generated ` BLUE-LANTERN` (then extra text), prompt=52 tokens,
+  prefill=128.84s, decode=145.29s, peak RSS=12099 MiB.
+- Added `--nested-learn-file/--nested-learn-tokens/--nested-alpha-candidates`
+  and `--nested-adapter-in/--nested-adapter-out`. Calibration runs a host-only
+  pass to collect layer-averaged HC stream-0 targets, a nested pass for the
+  corresponding text prefixes, fits a ridge-regression projection (dual kernel
+  form, `N x N` solve) from nested to host stream-0 space, then scores alpha
+  candidates by host next-token NLL.
+- Calibration on 8 tokens (ridge projection to layer-averaged HC stream-0,
+  small alpha candidates) took 143.10s:
+  `host_only_nll=8.3131`, candidates
+  `[(0.001,8.4004),(0.0025,8.3254),(0.005,8.2290),(0.01,8.2002),(0.02,8.1906),(0.05,8.2684)]`.
+  Learned `alpha=0.020` (lower NLL than host-only on this set) and saved adapter
+  (4,718,592 projection values, 3072x1536).
+- Nested + RAG generation with the learned adapter (8-token run): prompt=52
+  tokens, prefill=127.93s, decode=149.73s (0.05 tok/s including prefill),
+  peak RSS=12505 MiB, nested rate ~0.2s/token. Output:
+  `The FerrisRes validation codename is` (coherent, changed from host-only
+  ` BLUE-LANTERN`; the 8-token cap ended before the codename).
+- Adapter reload check (`--nested-adapter-in`, 14 tokens): logged
+  `loaded nested adapter=... alpha=0.020 projection=3072x1536`; generated
+  `The FerrisRes validation codename is BLUE-LANTERN. Retrie`
+  (14 tokens, decode=159.10s, peak RSS=11138 MiB). Adapter save/load round-trip
+  is verified on real weights.
+- **Verified negative (initial bridge):** calibration that projected nested
+  hidden states directly to final host hidden (candidates 0.05..1.0, with the
+  nested-tokenizer re-encoding fix already in place) scored every positive alpha
+  worse than host-only NLL (`8.3131`) and drove alpha to `0.0`. Because host
+  token IDs are not valid in the nested 130560 vocab and re-encoding was active,
+  this is a fair negative for that bridge rather than a token-ID artifact: on
+  that calibration set, under projection+alpha into stream 0, the nested
+  contribution did not help that bridge and the gate rejected the blend. It does
+  not verify absorption, usefulness, or that the nested direction is dead; it
+  localizes the open problem to the bridge/injection.
+- Switching the projection target to layer-averaged HC stream-0 and testing
+  smaller alphas produced the small positive NLL delta above (one 8-token set).
+  This is promising but not evidence of absorption or distillation, and it is
+  not yet validated across a broader set.
+- **Implemented-and-ran:** foreign MiniCPM5-1B is an attachable side branch;
+  host-owned projection (1536→3072) + alpha into HC stream 0 per block;
+  nested-tokenizer re-encoding; calibration scores host NLL and gates alpha.
+- **Acceptance criteria / not implemented:** host-side distillation;
+  subsumption-drop test; reversible removal. These are targets, not facts.
+- **Hypotheses (not claims):** whether a projected linear blend is expressive
+  enough for cross-architecture hidden-state alignment or needs cross-attention
+  (CALM); whether per-block stream-0 injection is the right locus or the signal
+  is washed out by the host residual stream; whether nested hidden states on
+  re-encoded host text carry transferable signal for this host objective.
+- Honest present-tense claim: a pluggable side expert under a stable host-owned
+  bridge, with calibration that can reject a harmful blend. The foreign model
+  is an attachable side expert under the host bridge, not a native MoE expert
+  slot.
+- Nested tokenizer fix: host tokens (Tekken vocab 262144) are no longer passed
+  directly to MiniCPM5 (vocab 130560). The host decodes the token prefix to text
+  and the nested model re-encodes it with its own tokenizer before cached
+  forward; `NestedModel::forward_text` is the new hook.
+
 ## Synthetic tiny-model tests
-`cargo test --lib tiny_synthetic -- --nocapture` — 3 passed:
+`cargo test --lib tiny_synthetic -- --nocapture` — 4 passed:
 1. `tiny_synthetic_host_forward_and_cache_incremental_equivalence`: finite
    deterministic logits; chunked `forward_logits_cached` matches full prefill
    bit-for-bit; `cache.reset()` restores fresh behaviour.
@@ -57,7 +119,10 @@ was a"`):
    equality/no nested calls, alpha 0.5/1 differ and call nested on growing
    prefixes, alpha clamping, projection mutation, `swap_nested` projection
    resize, `clear_nested` host-only restore.
-3. `tiny_synthetic_indexer_dense_and_sparse_paths`: with synthetic
+3. `tiny_synthetic_nested_calibration_learns_adapter`: calibration returns a
+   finite NLL report, fits the projection, selects an alpha in range, and the
+   saved adapter round-trips through `apply_nested_adapter`.
+4. `tiny_synthetic_indexer_dense_and_sparse_paths`: with synthetic
    `indexer.top_k=2`, prefixes <= top_k match dense top_k=2048 logits exactly;
    longer prefixes differ; sparse path deterministic and incremental-cache
    equivalent.
@@ -68,8 +133,12 @@ was a"`):
    build/GPU environment not available on gw.
 2. Real long-context (>2048 tokens) sparse indexer path only covered by
    synthetic tests so far.
-3. Nested host projection/alpha untrained; needs training/initialisation
-   strategy before coherent nested output.
+3. Nested calibration learns only host projection/alpha from short text;
+   there is no host distillation, measured-subsumption drop, or reversible
+   removal test yet. The stream-0 target variant reduced calibration NLL on one
+   8-token set (8.313 -> 8.191) and stayed coherent through 14 tokens on adapter
+   reload, but broad multi-example evaluation is pending, and the initial
+   direct-to-host-hidden bridge was a verified negative (alpha 0.0).
 4. `"Hi"` host prompt earlier produced odd Turkish-like repetition; likely
    prompt/chat-template or base-model behaviour, not reproduced with
    `"The capital of France is"`; unresolved.
