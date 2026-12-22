@@ -216,10 +216,11 @@ VAL_EVERY = int(os.environ.get("VAL_EVERY", "90"))
 VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "32"))
 PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "600"))
 CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
-# ~18 GPU-hours remained after session 2 (~2.98 GPU-hours spent of the ~21 h
-# quota). At two ranks that is ~9 h of wall clock; stop at 31200 s (8 h 40 m) so
-# the final checkpoint, its ~1.3 GB upload and the summary keep a 20 m margin.
-TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "31200"))
+# The weekly GPU quota is fresh again (45 h), so a session can go back to the
+# 11 h that fits a 12 h session: stop at 39600 s (11 h) and leave the 900 s
+# export reserve for the final checkpoint, its ~1.3 GB upload and the summary.
+# Two such sessions at two ranks spend ~44 of the 45 GPU-hours.
+TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", "39600"))
 EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "900"))
 # Periodic checkpoint upload. A crashed session can lose at most this much.
 # Session 1's 2 h default uploaded at 05:59Z and 08:06Z but those uploads
