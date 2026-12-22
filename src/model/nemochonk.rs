@@ -583,35 +583,35 @@ impl NemoChonkConfig {
     }
 }
 
-fn missing(key: &str) -> FerrisResError {
+pub(crate) fn missing(key: &str) -> FerrisResError {
     FerrisResError::Shape(format!("missing GGUF metadata key '{}'", key))
 }
 
-fn scalar_u64(gguf: &GgufFile, key: &str) -> Result<u64> {
+pub(crate) fn scalar_u64(gguf: &GgufFile, key: &str) -> Result<u64> {
     let v = gguf.metadata.get(key).ok_or_else(|| missing(key))?;
     scalar_u64_value(v, key)
 }
 
-fn optional_scalar_u64(gguf: &GgufFile, key: &str) -> Result<Option<u64>> {
+pub(crate) fn optional_scalar_u64(gguf: &GgufFile, key: &str) -> Result<Option<u64>> {
     gguf.metadata
         .get(key)
         .map(|v| scalar_u64_value(v, key))
         .transpose()
 }
 
-fn scalar_f64(gguf: &GgufFile, key: &str) -> Result<f64> {
+pub(crate) fn scalar_f64(gguf: &GgufFile, key: &str) -> Result<f64> {
     let v = gguf.metadata.get(key).ok_or_else(|| missing(key))?;
     scalar_f64_value(v, key)
 }
 
-fn optional_scalar_f64(gguf: &GgufFile, key: &str) -> Result<Option<f64>> {
+pub(crate) fn optional_scalar_f64(gguf: &GgufFile, key: &str) -> Result<Option<f64>> {
     gguf.metadata
         .get(key)
         .map(|v| scalar_f64_value(v, key))
         .transpose()
 }
 
-fn scalar_bool(gguf: &GgufFile, key: &str) -> Result<bool> {
+pub(crate) fn scalar_bool(gguf: &GgufFile, key: &str) -> Result<bool> {
     let v = gguf.metadata.get(key).ok_or_else(|| missing(key))?;
     match v {
         GgufValue::Bool(b) => Ok(*b),
@@ -668,7 +668,7 @@ fn scalar_f64_value(v: &GgufValue, key: &str) -> Result<f64> {
 
 /// Read a scalar or a per-layer array. A scalar repeats for every block; an
 /// array must have exactly `n_layer` entries, matching `ml.get_key_or_arr`.
-fn per_layer_u64(
+pub(crate) fn per_layer_u64(
     gguf: &GgufFile,
     key: &str,
     n_layer: usize,

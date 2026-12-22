@@ -329,6 +329,28 @@ impl QuantTensor {
         Ok(t)
     }
 
+    /// Wrap owned f32 data (used when tensors are already dequantized to f32,
+    /// as from [`gguf::GgufFile::load_tensor`]).
+    pub fn from_owned_f32(
+        data: Vec<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        // Convert f32 data to bytes (row-major, contiguous).
+        let bytes: Vec<u8> = data.iter()
+            .flat_map(|&v| v.to_le_bytes())
+            .collect();
+        let t = Self {
+            storage: Storage::Owned(Arc::new(bytes)),
+            offset: 0,
+            ggml_type: GgmlType::F32,
+            rows,
+            cols,
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
     /// View a contiguous range of rows as an independent tensor.
     ///
     /// GGUF stacks experts along the outer dimension, so expert `e` of a
@@ -1475,7 +1497,6 @@ unsafe fn dot_q4_k_avx2(raw: &[u8], x: &[f32], cols: usize) -> f32 {
     use std::arch::x86_64::*;
     const BS: usize = 256;
     let nblocks = cols / BS;
-    let mut sum = 0.0f32;
     let mask = _mm256_set1_epi32(0x0F);
     let mut acc = _mm256_setzero_ps();
     for b in 0..nblocks {

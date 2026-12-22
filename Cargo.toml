@@ -50,7 +50,12 @@ tower = { version = "0.5", features = ["util"] }
 # The Armor bootstrap end-to-end test trains the full L1 encoder (3 layers,
 # hidden 192) on CPU. At the default dev opt-level that is hours; optimised
 # tests bring it to minutes. Dependencies stay unoptimised so the build does
-# not pay for wgpu/naga at -O3. `cargo build` keeps the dev profile.
+# not pay for wgpu/naga at -O3. Keep the binary package itself optimised in the
+# dev profile so `cargo build` produces a usable CPU inference binary (needed
+# for the 95B NemoChonk run on gw).
+[profile.dev.package.ferrisres]
+opt-level = 3
+
 [profile.test]
 opt-level = 3
 # Keep file/line information for backtraces but drop full DWARF: test binaries
