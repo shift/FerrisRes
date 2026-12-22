@@ -4933,6 +4933,29 @@ impl ModelTeacher {
             .logits
     }
 
+    /// Incremental forward that returns the last token's final-layer hidden
+    /// state (before the final norm / LM head) instead of logits.
+    ///
+    /// Used by cached nested-model decode. Requires the dense-LLaMA KV-cached
+    /// stack; callers check [`Self::supports_kv_cache`].
+    pub fn forward_hidden_cached(
+        &self,
+        token_ids: &[u32],
+        cache: &mut DenseKvCache,
+    ) -> Vec<f32> {
+        if token_ids.is_empty() {
+            return Vec::new();
+        }
+        let hd = self.model.config.hidden_dim;
+        let res = self.run_llama_tokens(token_ids, cache, true, false, None);
+        let last = res.layer_states.last().map(Vec::as_slice).unwrap_or(&[]);
+        if last.len() >= hd {
+            last[last.len() - hd..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Incremental forward with the quantised projections and LM head on the
     /// GPU. The CPU attention/norm/activation code is byte-identical to
     /// [`Self::forward_cached`]; only the seven projection matmuls per layer

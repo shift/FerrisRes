@@ -10,17 +10,29 @@ Reference: llama.cpp commit `80ca635e13fe0baadbb82861e5937b0400ce7ba2`
 
 - [x] GGUF metadata parser and validation (`src/model/nemochonk.rs`).
 - [x] Tensor name map and header-only tensor-map validation.
-- [x] Dispatcher detection (`general.architecture = nemochonk`); model assembly still
-  refuses with `Unsupported` after validating the header.
-- [ ] Trunk forward: 3-stream hyper-connections, GDP recurrent layers, sparse
-  MQA + lightning indexer, latent MoE, dense squared-ReLU FFNs.
+- [x] Dispatcher detection (`general.architecture = nemochonk`).
+- [x] Trunk forward (`src/model/nemochonk_model.rs`): 3-stream hyper-connections,
+  GDP recurrent layers, dense MQA + lightning indexer masking, latent MoE, dense
+  squared-ReLU FFNs, mmap-backed quantized weights (no f32 materialisation).
+- [x] Incremental cached decode (`NemoChonkCache`/`LayerCache`) + nested model
+  hook (`src/model/nested.rs`): swappable nested model blended into HC stream 0
+  via host-owned projection/alpha (0 = host-only, 1 = nested-only).
 - [x] Tokenizer pre-tokenizer `tekken-num3` (`src/model/gguf_tokenizer.rs`).
-- [ ] End-to-end inference on real weights.
+- [x] End-to-end host-only inference on real weights on gw (see
+  `NEMOCHONK_GW_TEST_STATUS.md`), plus synthetic tiny-model tests covering the
+  dense/sparse indexer boundary, cache equivalence and nested swap.
+- [ ] Nested projection/alpha are randomly initialised host weights; nested
+  blending changes output as designed but is untrained.
+- [ ] Real-context (>2048 token) sparse indexer behaviour has unit coverage only
+  (synthetic `top_k=2`), not yet a real long-context comparison.
+- [ ] Reference logits comparison against upstream llama.cpp is still blocked:
+  installed `llama-cli` does not know the `nemochonk` architecture and the
+  reference sources cannot be built/run on gw.
 
-The released GGUF cannot be downloaded or run on the 15 GiB / 9.5 GiB free-disk
-development machine: IQ2_XXS is about 28.95 GB and IQ1_S about 23.5 GB. Header
-metadata/tensor-map validation and synthetic tiny-model tests are feasible
-locally; real-weight validation has to run on a larger machine.
+The released GGUF is about 28.95 GB (IQ2_XXS) and lives on gw
+(`192.168.1.148`); locally only a truncated header copy is used for `gguf
+inspect`. Synthetic tiny-model tests run locally with `cargo test --lib
+tiny_synthetic`.
 
 ## Metadata facts (measured from the captured header)
 
@@ -113,3 +125,23 @@ mix matrices), Q8_0 (most projections), IQ2_XXS (`ffn_up_exps`), and Q2_K
 (`ffn_down_exps`). FerrisRes' GGUF dequantiser already covers all of these;
 the expert tensors are 3-D (`[width, latent, experts]`) and need the expert
 matrix path rather than a single 2-D `QuantTensor`.
+
+## Implementation notes
+
+- `src/model/nemochonk_model.rs` mmaps the GGUF and keeps quantized
+  `QuantTensor` views; expert weights are collapsed from the 4-D stacked layout
+  and read per-expert via zero-copy `gemv_rows_into`.
+- `forward_logits` (fresh) and `forward_logits_cached` (incremental) agree
+  bit-for-bit in the synthetic tests; `NemoChonkCache::reset()` restores fresh
+  behaviour.
+- `mqa_forward_step` always stores the LayerNormed indexer key per token
+  (`indexer.attn_k`, `indexer.k_norm`). While `seq_len <= indexer.top_k`
+  attention is dense causal; beyond that it computes the lightning-indexer
+  scores (`indexer.q_norm` LayerNorm -> `indexer.attn_q_b`, weights
+  `indexer.proj / sqrt(idx_dim * idx_heads)`, `sum_h ReLU(q_h·k) * w_h`) and
+  keeps the top-k keys in ascending cache order before the main MQA softmax.
+- Nested blend occurs at every block after attention output and before
+  `hc_attn_write` in stream 0; skipped when alpha == 0 or no nested model.
+- `Cargo.toml` keeps `[profile.dev.package.ferrisres] opt-level = 3` so the
+  debug binary is fast enough for gw inference; profiling is gated by
+  `FERRISRES_PROFILE=1`.

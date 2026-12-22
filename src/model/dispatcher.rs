@@ -17,6 +17,7 @@ use crate::inference::kv_cache::ModelKVCache;
 use crate::model::config::BlockAttnResConfig;
 use crate::model::gguf::{load_gguf, GgufFile};
 use crate::model::model::BlockAttnResModel;
+use crate::model::nemochonk_model::NemoChonkModel;
 use crate::model::safetensors::{load_safetensors, LoadedWeights, ModelArchitecture};
 use crate::model::standard_transformer::{StandardTransformerConfig, StandardTransformerModel};
 
@@ -157,6 +158,7 @@ pub enum DetectedArchitecture {
 pub enum AnyModel {
     BlockAttnRes(BlockAttnResModel),
     Standard(StandardTransformerModel),
+    NemoChonk(NemoChonkModel),
 }
 
 /// Configuration for model creation (architecture-agnostic).
@@ -253,12 +255,8 @@ impl AnyModel {
                 ))
             }
             DetectedArchitecture::NemoChonk => {
-                // Validate the metadata now so callers get a useful error rather
-                // than an opaque unsupported-architecture message.
-                let _ = crate::model::nemochonk::NemoChonkConfig::from_gguf(&gguf)?;
-                Err(FerrisResError::Unsupported(
-                    "nemochonk model assembly is not implemented yet; use NemoChonkConfig".into(),
-                ))
+                let model = NemoChonkModel::load(path)?;
+                Ok(Self::NemoChonk(model))
             }
         }
     }
@@ -290,6 +288,7 @@ impl AnyModel {
         match self {
             Self::BlockAttnRes(m) => m.layers().len(),
             Self::Standard(m) => m.num_layers(),
+            Self::NemoChonk(m) => m.cfg.n_layer_all,
         }
     }
 
@@ -298,6 +297,7 @@ impl AnyModel {
         match self {
             Self::BlockAttnRes(m) => m.config().hidden_dim,
             Self::Standard(m) => m.config().hidden_dim,
+            Self::NemoChonk(m) => m.cfg.n_embd,
         }
     }
 
@@ -306,6 +306,7 @@ impl AnyModel {
         match self {
             Self::BlockAttnRes(m) => m.config().attention_heads,
             Self::Standard(m) => m.config().num_heads,
+            Self::NemoChonk(m) => m.cfg.n_head(),
         }
     }
 
@@ -326,6 +327,7 @@ impl AnyModel {
                     _ => c.hidden_dim / num_heads,
                 }
             }
+            Self::NemoChonk(m) => m.cfg.n_embd_head_v,
         } as u32;
         ModelKVCache::new(
             device,
@@ -342,6 +344,7 @@ impl AnyModel {
         match self {
             Self::BlockAttnRes(_) => DetectedArchitecture::BlockAttnRes,
             Self::Standard(_) => DetectedArchitecture::Standard,
+            Self::NemoChonk(_) => DetectedArchitecture::NemoChonk,
         }
     }
 
@@ -372,6 +375,17 @@ impl AnyModel {
                     vocab_size: c.vocab_size,
                 }
             }
+            Self::NemoChonk(m) => {
+                AnyModelConfig {
+                    hidden_dim: m.cfg.n_embd,
+                    num_heads: m.cfg.n_head(),
+                    num_layers: m.cfg.n_layer_all,
+                    intermediate_dim: 0,
+                    head_dim: m.cfg.n_embd_head_v,
+                    latent_dim: None,
+                    vocab_size: m.cfg.vocab_size.unwrap_or(0),
+                }
+            }
         }
     }
 
@@ -398,6 +412,11 @@ impl AnyModel {
                 let cache = kv_cache.layer(layer_idx);
                 layer.forward_decode_token_direct(encoder, hidden_states, cache, effective_pos)
             }
+            Self::NemoChonk(_) => {
+                Err(FerrisResError::Unsupported(
+                    "nemochonk does not support per-layer decode; use forward_tokens".into(),
+                ))
+            }
         }
     }
 
@@ -420,6 +439,11 @@ impl AnyModel {
                 let layer = &m.layers()[layer_idx];
                 let cache = kv_cache.layer(layer_idx);
                 layer.forward_prefill(encoder, hidden_states, cache, seq_len)
+            }
+            Self::NemoChonk(_) => {
+                Err(FerrisResError::Unsupported(
+                    "nemochonk does not support per-layer prefill; use forward_tokens".into(),
+                ))
             }
         }
     }

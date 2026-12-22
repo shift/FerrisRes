@@ -382,7 +382,7 @@ enum Commands {
         /// Path to a distilled/GGUF model file to load. Omit to use a blank skeleton model.
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b, nemochonk.
         /// Required when using --model-path. Ignored for skeleton models.
         #[arg(long, default_value = "e2b")]
         config: String,
@@ -401,6 +401,19 @@ enum Commands {
         /// Path to tokenizer.json (HuggingFace format). Recommended when using --model-path.
         #[arg(long)]
         tokenizer: Option<String>,
+        /// Path to a nested (swappable) model file to run inside the host
+        /// (GGUF). Its last-token hidden state is blended into HC stream 0
+        /// at every block. Currently honoured on the NemoChonk path.
+        #[arg(long, requires = "model_path")]
+        nested_model_path: Option<String>,
+        /// Config preset for the nested model (e.g. minicpm5-1b, qwen4-35b-a3b).
+        /// Required with --nested-model-path.
+        #[arg(long, requires = "nested_model_path")]
+        nested_config: Option<String>,
+        /// Mixing weight for the nested model hidden state: 0.0 = host-only,
+        /// 1.0 = nested-only. Defaults to 0.5.
+        #[arg(long, default_value_t = 0.5)]
+        nested_alpha: f32,
         /// Inference device: `cpu` (the audited f32/quant reference) or `gpu`
         /// (Vulkan GGUF projections). `gpu` falls back to CPU, naming the
         /// reason, when the model or adapter is unsupported.
@@ -653,7 +666,7 @@ enum Commands {
         /// Path to model weights (safetensors or GGUF).
         #[arg(long)]
         model_path: String,
-        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b.
+        /// Model config: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b, nemochonk.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Sequence length for training.
@@ -909,7 +922,7 @@ enum Commands {
         /// Path to model file (safetensors or GGUF).
         #[arg(long)]
         model_path: Option<String>,
-        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b.
+        /// Model config preset: e2b, e4b, 12b, 27b, 27b-mm, 26b-a4b, llama3-8b, llama3-70b, mistral-7b, mixtral-8x7b, phi3-mini, qwen2-7b, qwen3-30b-a3b, qwen4-35b-a3b, qwen2-5-0.5b, qwen2-5-1.5b, qwen2-5-3b, qwen2-5-7b, qwen2-5-14b, qwen2-5-32b, minicpm5-1b, minicpm5-2b, minicpm5-15b-a2.5b, llama3-2-1b, llama3-2-3b, mistral-7b-v03, mistral-nemo-12b, ministral-8b, smollm2-135m, smollm2-360m, smollm2-1.7b, olmo2-1b, olmo2-7b, qwen3-1.7b, qwen3-0.6b, nemochonk.
         #[arg(long, default_value = "e2b")]
         config: String,
         /// Model file format: safetensors or gguf.
@@ -1438,6 +1451,9 @@ async fn main() -> anyhow::Result<()> {
             model_definition,
             model_format,
             tokenizer,
+            nested_model_path,
+            nested_config,
+            nested_alpha,
             device,
             hidden_dim,
             num_blocks,
@@ -1504,6 +1520,9 @@ async fn main() -> anyhow::Result<()> {
                 model_definition,
                 model_format,
                 tokenizer,
+                nested_model_path,
+                nested_config,
+                nested_alpha,
                 device,
                 hidden_dim,
                 num_blocks,
@@ -3165,6 +3184,208 @@ async fn run_qwen4_infer(
     Ok(())
 }
 
+/// Dedicated NemoChonk inference path (GGUF).
+///
+/// Loads the nemochonk model from GGUF, embeds + runs forward through all blocks,
+/// projects the final hidden state through `output.weight` to get logits, and
+/// decodes greedily or with temperature sampling.
+async fn run_nemochonk_infer(
+    model_path: &str,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f64,
+    sampling: &SamplingArgs,
+    stop_sequences: &[String],
+    threads: usize,
+    nested_model_path: Option<&str>,
+    nested_config: Option<&str>,
+    nested_alpha: f32,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::time::Instant;
+
+    let n_threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .expect("rayon pool");
+
+    let load_start = Instant::now();
+    let mut model = ferrisres::model::nemochonk_model::NemoChonkModel::load(
+        std::path::Path::new(model_path),
+    )?;
+
+    // Optional nested (swappable) model, blended into HC stream 0 via alpha.
+    if let Some(nested_path) = nested_model_path {
+        let preset = nested_config.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--nested-config is required with --nested-model-path (e.g. minicpm5-1b)"
+            )
+        })?;
+        let nested_start = Instant::now();
+        let nested = ferrisres::model::nested::MappedNestedModel::from_gguf(nested_path, preset)?;
+        let nested_dim = ferrisres::model::nested::NestedModel::dim(&nested);
+        model = model.with_nested(Box::new(nested), nested_alpha)?;
+        tracing::info!(
+            event = "nemochonk_nested_loaded",
+            path = nested_path,
+            config = preset,
+            nested_dim = nested_dim,
+            host_embd = model.cfg.n_embd,
+            alpha = model.nested_alpha(),
+            load_s = nested_start.elapsed().as_secs_f64(),
+            "Nested model loaded and attached"
+        );
+        eprintln!(
+            "nemochonk: nested={} cfg={} dim={} host_embd={} alpha={:.2} load={:.2}s",
+            nested_path,
+            preset,
+            nested_dim,
+            model.cfg.n_embd,
+            model.nested_alpha(),
+            nested_start.elapsed().as_secs_f64()
+        );
+    }
+    let vocab_size = model.cfg.vocab_size.unwrap_or(0);
+    tracing::info!(
+        event = "nemochonk_loaded",
+        path = model_path,
+        n_embd = model.cfg.n_embd,
+        n_layer_all = model.cfg.n_layer_all,
+        vocab_size = vocab_size,
+        load_s = load_start.elapsed().as_secs_f64(),
+        "NemoChonk model loaded"
+    );
+
+    // Tokenizer: nemochonk GGUF files carry standard GGUF tokenizer metadata
+    // (tekken-num3 BPE). GgufTokenizer implements it from the GGUF header.
+    let tokenizer =
+        ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(
+            model_path,
+        ))?;
+    eprintln!(
+        "nemochonk: prompt_tokens={} load={:.2}s vocab={}",
+        0,
+        load_start.elapsed().as_secs_f64(),
+        tokenizer.vocab_size()
+    );
+
+    let prompt_ids = tokenizer.encode(prompt);
+    if prompt_ids.is_empty() {
+        anyhow::bail!("tokenizer produced no tokens for the prompt");
+    }
+    eprintln!(
+        "nemochonk: prompt_tokens={} load={:.2}s",
+        prompt_ids.len(),
+        load_start.elapsed().as_secs_f64()
+    );
+
+    let mut generated: Vec<u32> = Vec::new();
+    let mut all_ids = prompt_ids.clone();
+    let mut stop_hit = false;
+    let mut decoded_text = String::new();
+    let mut cache = model.new_cache()?;
+
+    let gen_start = Instant::now();
+    for step in 0..max_tokens {
+        let prefill_start = Instant::now();
+        // Prefill the prompt once, then feed only the newly sampled token on
+        // subsequent steps. The cache carries GDP recurrent state and MQA K/V
+        // (plus the nested model's own KV cache).
+        let new_ids: &[u32] = if step == 0 {
+            &prompt_ids
+        } else {
+            &all_ids[all_ids.len() - 1..]
+        };
+        let logits = model.forward_logits_cached(new_ids, &mut cache)?;
+        let prefill_s = prefill_start.elapsed().as_secs_f64();
+
+        let next = if temperature <= 0.0 || sampling.preset.as_deref() == Some("greedy") {
+            (ferrisres::inference::sampling::sample_argmax(&logits) as u32)
+        } else {
+            let mut l = logits.clone();
+            for v in &mut l {
+                *v /= temperature as f32;
+            }
+            if sampling.top_k > 0 {
+                (ferrisres::inference::sampling::sample_top_k(&mut l, sampling.top_k) as u32)
+            } else if sampling.top_p > 0.0 && sampling.top_p < 1.0 {
+                (ferrisres::inference::sampling::sample_top_p(&mut l, sampling.top_p) as u32)
+            } else {
+                (ferrisres::inference::sampling::sample_argmax(&l) as u32)
+            }
+        };
+
+        if tokenizer.eos_id == Some(next) {
+            break;
+        }
+        generated.push(next);
+        all_ids.push(next);
+        decoded_text = tokenizer.decode(&generated);
+
+        if stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .any(|s| decoded_text.contains(s.as_str()))
+        {
+            stop_hit = true;
+            break;
+        }
+
+        eprint!(
+            "\rnemochonk: step {} tok={} prefill={:.2}s",
+            step + 1,
+            next,
+            prefill_s.max(1e-9)
+        );
+    }
+    let gen_s = gen_start.elapsed().as_secs_f64();
+    eprintln!();
+
+    let text = decoded_text;
+    let mut trimmed = text.as_str();
+    for stop in stop_sequences {
+        if !stop.is_empty() {
+            if let Some(pos) = text.find(stop) {
+                trimmed = &text[..pos];
+                stop_hit = true;
+            }
+        }
+    }
+    print!("{}", trimmed);
+    let _ = std::io::stdout().flush();
+    if !trimmed.ends_with('\n') {
+        println!();
+    }
+
+    let rss_kb = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|v| v.to_string()))
+        })
+        .unwrap_or_else(|| "?".into());
+    eprintln!(
+        "nemochonk: generated={} decode={:.2}s ({:.2} tok/s) peak_rss={} MiB stop={}",
+        generated.len(),
+        gen_s,
+        generated.len() as f64 / gen_s.max(1e-9),
+        rss_kb
+            .parse::<f64>()
+            .map(|kb| (kb / 1024.0).round())
+            .unwrap_or(0.0),
+        stop_hit
+    );
+    Ok(())
+}
+
 /// Build the text `infer` sends to the tokenizer.
 ///
 /// An explicit system prompt replaces the default British English persona. The
@@ -3382,6 +3603,9 @@ async fn cmd_infer(
     model_definition: Option<String>,
     model_format: String,
     tokenizer_path: Option<String>,
+    nested_model_path: Option<String>,
+    nested_config: Option<String>,
+    nested_alpha: f32,
     device: String,
     hidden_dim: usize,
     num_blocks: usize,
@@ -3490,6 +3714,33 @@ async fn cmd_infer(
                 &sampling,
                 &stop_sequences,
                 threads,
+            )
+            .await;
+        }
+
+        if config_name.eq_ignore_ascii_case("nemochonk") {
+            // NemoChonk dedicated CPU path: model dims come from the GGUF
+            // header, so no config preset is needed beyond routing.
+            let persona_prompt = build_infer_prompt(
+                &prompt,
+                None,
+                None,
+                system_prompt.as_deref(),
+                no_default_persona,
+                agent.as_ref(),
+                principal.as_ref(),
+            );
+            return run_nemochonk_infer(
+                path,
+                &persona_prompt,
+                max_tokens,
+                temperature,
+                &sampling,
+                &stop_sequences,
+                threads,
+                nested_model_path.as_deref(),
+                nested_config.as_deref(),
+                nested_alpha,
             )
             .await;
         }
