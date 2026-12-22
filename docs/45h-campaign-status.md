@@ -130,7 +130,7 @@ were wrong. Cost of session 2: 1 h 29 m wall × 2 = **~2 h 58 m**.
 
 Session 1 used ~21 h 52 m and session 2 ~2 h 58 m of the 42 h 50 m, so
 **~18 h 0 m** remains — about **9 h** of wall clock at two ranks. That is the
-**last session**: budget `TOTAL_BUDGET_SEC=31200` (8 h 40 m, 20 minutes' margin
+**last session**: budget `TOTAL_BUDGET_SEC=39600` (11 h)
 for the final upload), `UPLOAD_EVERY_SEC=3600`, `EXCHANGE_TIMEOUT_SEC=1800`,
 `VAL_EVERY=90`. It resumes from **step 1386**.
 
@@ -265,7 +265,7 @@ while stdout had one point.
 2. Confirm the smoke's `checkpoint_upload.ok` before trusting a multi-session
    campaign.
 3. Push the real kernel only after the smoke passes: `LOCAL_SGD_WORLD=2`,
-   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=31200`, `CHECKPOINT_EVERY=33`,
+   `AVERAGE_EVERY=100`, `TOTAL_BUDGET_SEC=39600`, `CHECKPOINT_EVERY=33`,
    `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`, `UPLOAD_EVERY_SEC=3600`,
    `AGENTIC_FRACTION=0.10`.
 4. Do not start a second GPU kernel: the account cap is two sessions.

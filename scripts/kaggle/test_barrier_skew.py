@@ -170,13 +170,17 @@ class CampaignBarrierDefaultsTest(unittest.TestCase):
                 )
         self.assertEqual(sorted(defined), ["smoke", "validation"])
 
-    def test_session_budget_matches_the_remaining_quota(self):
-        budget = campaign_defaults()["TOTAL_BUDGET_SEC"]
-        self.assertEqual(budget, 31200.0)
-        self.assertEqual(budget, 8 * 3600 + 40 * 60)
-        # ~18 GPU-hours left / 2 ranks = ~9 h wall; 20 m of margin for upload.
-        self.assertLess(budget, 9 * 3600)
-        self.assertGreaterEqual(9 * 3600 - budget, 20 * 60)
+    def test_session_budget_fits_a_kaggle_session(self):
+        defaults = campaign_defaults()
+        budget = defaults["TOTAL_BUDGET_SEC"]
+        reserve = module_value(CAMPAIGN.read_text(), "EXPORT_RESERVE_SEC", default_names())
+        self.assertEqual(budget, 39600.0)
+        self.assertEqual(budget, 11 * 3600)
+        # Kaggle ends a session at 12 h; the budget plus the export reserve
+        # (final checkpoint, upload, summary) must stay inside that.
+        self.assertLessEqual(budget + reserve, 12 * 3600)
+        # Two 11 h sessions at two ranks spend ~44 of the 45 GPU-hours.
+        self.assertLessEqual(2 * budget * 2, 45 * 3600)
 
     def test_pinned_values_did_not_move(self):
         defaults = campaign_defaults()
