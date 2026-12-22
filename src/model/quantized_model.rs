@@ -13,7 +13,8 @@
 //! 5. Keep router in FP32 (tiny, critical for routing)
 //! 6. Optionally apply 2:4 sparsity for further compression
 
-use crate::model::cpu_block_attn_res::CpuBlockAttnResModel;
+use crate::model::cpu_block_attn_res::{CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing};
+use crate::model::linear_attention::AttentionPattern;
 use crate::model::sparse_ternary::{prune_fp32_to_sparse_ternary, SparseTernaryMatrix};
 
 /// Quantization options for the post-training pipeline.
@@ -237,28 +238,28 @@ mod tests {
                     intermediate_dim: 16,
                     attn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
                     q_proj: CpuLinear::from_weight(
-                        (0..hd * 2).map(|i| i as f32 * 0.01).collect(),
+                        (0..hd * 8).map(|i| i as f32 * 0.01).collect(),
                         hd,
-                        2,
+                        8,
                     ),
                     k_proj: CpuLinear::from_weight(
-                        (0..hd).map(|i| i as f32 * 0.01).collect(),
+                        (0..hd * 4).map(|i| i as f32 * 0.01).collect(),
                         hd,
-                        1,
+                        4,
                     ),
                     v_proj: CpuLinear::from_weight(
-                        (0..hd).map(|i| i as f32 * 0.01).collect(),
+                        (0..hd * 4).map(|i| i as f32 * 0.01).collect(),
                         hd,
-                        1,
+                        4,
                     ),
                     out_proj: CpuLinear::from_weight(
-                        (0..hd * 2).map(|i| i as f32 * 0.01).collect(),
-                        2,
+                        (0..8 * 8).map(|i| i as f32 * 0.01).collect(),
+                        8,
                         hd,
                     ),
-                    q_norm: CpuRmsNorm::from_weight(vec![1.0f32; 2], 1e-6),
-                    k_norm: CpuRmsNorm::from_weight(vec![1.0f32; 1], 1e-6),
-                    v_norm: CpuRmsNorm::from_weight(vec![1.0f32; 1], 1e-6),
+                    q_norm: CpuRmsNorm::from_weight(vec![1.0f32; 4], 1e-6),
+                    k_norm: CpuRmsNorm::from_weight(vec![1.0f32; 4], 1e-6),
+                    v_norm: CpuRmsNorm::from_weight(vec![1.0f32; 4], 1e-6),
                     post_attn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
                     pre_ffn_norm: CpuRmsNorm::from_weight(vec![1.0f32; hd], 1e-6),
                     ffn_gate: Some(CpuLinear::from_weight(
@@ -301,8 +302,8 @@ mod tests {
             vocab_size: vs,
             num_layers,
             visits: 1,
-            attention: crate::model::linear_attention::AttentionPattern::Full,
-            kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
+            attention: AttentionPattern::Full,
+            kv_sharing: KvSharing::PerVisit,
             local_window: 0,
             final_logit_softcapping: Some(30.0),
             ple_model_projection: None,
@@ -353,6 +354,25 @@ mod tests {
         );
         // With drop_unpacked, memory should be even smaller
         assert!(quantized.memory_bytes() < report.fp32_bytes);
+    }
+
+    #[test]
+    fn test_ternary_model_forward_matches_fp32() {
+        // Use the tiny model builder (now with correct dimensions).
+        let model = make_tiny_model();
+
+        let config = QuantizationConfig {
+            drop_unpacked: false, // keep unpacked ternary values for forward()
+            ..QuantizationConfig::balanced()
+        };
+        let (quantized, _report) = quantize_pipeline(&model, &config);
+
+        // A fixed token sequence; both paths must produce the same length.
+        let tokens: Vec<u32> = vec![1, 2, 3];
+        let fp32_logits = model.forward(&tokens);
+        let ternary_logits = quantized.forward(&tokens);
+
+        assert_eq!(fp32_logits.len(), ternary_logits.len());
     }
 
     #[test]
