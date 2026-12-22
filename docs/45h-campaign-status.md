@@ -126,13 +126,38 @@ Resumed at **step 1354** from the recovered checkpoint, uploaded once at step
 The upload itself worked (step 1386, version 23); only the barrier and the guard
 were wrong. Cost of session 2: 1 h 29 m wall × 2 = **~2 h 58 m**.
 
-### Quota after session 2
+### Session 3, 2026-12-15
 
-Session 1 used ~21 h 52 m and session 2 ~2 h 58 m of the 42 h 50 m, so
-**~18 h 0 m** remains — about **9 h** of wall clock at two ranks. That is the
-**last session**: budget `TOTAL_BUDGET_SEC=39600` (11 h)
-for the final upload), `UPLOAD_EVERY_SEC=3600`, `EXCHANGE_TIMEOUT_SEC=1800`,
-`VAL_EVERY=90`. It resumes from **step 1386**.
+Ran the full budget with the fixed kernel: resumed at **step 1387**, ran to
+**step 2376**, `status: ok`, final upload succeeded (dataset version 32 holds
+step 2376).
+
+| quantity | result |
+|---|---:|
+| validation loss | 5.595 (step 1440) → **5.079** (step 2340) |
+| loss guard | `basis: validation`, `regressed: false`, 11 validations |
+| s/step | 27.2 |
+| tok/s per rank | 150.4 |
+
+The barrier fix and the guard fix both did their job: no exchange timeout, no
+rank-1 exit, and the guard no longer fires on a single noisy batch (session 2
+would have aborted on 2.06 → 4.76, which was noise; validation fell the whole
+time).
+
+### Campaign totals
+
+**2,376 steps**; validation loss **8.05 → 5.08**. At 4096 tokens per step that
+is ~9.7 M tokens for a 111 M model, ~0.36 tokens per parameter: the pipeline is
+proven (resume, barrier, upload, guard) and the model is weakly trained, not
+converged. This is the expected outcome at this budget, not a failure.
+
+### Quota
+
+The weekly GPU quota is fresh again as of 2026-12-22 (45 h), so the campaign
+continues rather than stopping: sessions use `TOTAL_BUDGET_SEC=39600` (11 h)
+with `UPLOAD_EVERY_SEC=3600`, `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`, and
+resume from the newest checkpoint. Two sessions at two ranks spend ~44 of the
+45 GPU-hours.
 
 ### Parked, with the reason
 
