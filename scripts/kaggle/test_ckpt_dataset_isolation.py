@@ -384,7 +384,7 @@ class CheckpointDatasetIsolationTest(unittest.TestCase):
         # two ranks with 20 m of margin. The barrier and validation defaults are
         # covered by test_barrier_skew.py.
         self.assertEqual(
-            module_value(source, "TOTAL_BUDGET_SEC", names), 31200.0)
+            module_value(source, "TOTAL_BUDGET_SEC", names), 39600.0)
 
 
 if __name__ == "__main__":
