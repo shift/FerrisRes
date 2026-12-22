@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crate::error::{FerrisResError, Result};
 use crate::model::gguf::load_gguf;
 use crate::model::nested::{
-    blend_nested_into_stream, init_nested_projection, project_nested_hidden, NestedModel,
+    blend_nested_into_stream, fit_nested_projection, init_nested_projection,
+    project_nested_hidden, NestedAdapter, NestedModel,
 };
 use crate::model::quant_gemv::QuantTensor;
 use crate::model::nemochonk::{NemoChonkConfig, validate_tensor_names};
@@ -23,6 +24,23 @@ pub struct NemoChonkModel {
     /// Host-owned projection `[n_embd x nested_dim]` when the nested model's
     /// hidden dimension differs from `n_embd`. Learnable over time.
     nested_proj: Option<Vec<f32>>,
+    /// Host tokenizer loaded from the GGUF metadata, used to decode host token
+    /// prefixes to text before handing them to a nested model with a different
+    /// tokenizer.
+    tokenizer: Option<crate::model::gguf_tokenizer::GgufTokenizer>,
+}
+
+/// Result of host-owned nested calibration.
+#[derive(Debug, Clone)]
+pub struct NestedCalibrationReport {
+    pub alpha: f32,
+    pub host_only_nll: f32,
+    /// `(alpha, mean next-token NLL)` for each evaluated candidate.
+    pub candidate_nlls: Vec<(f32, f32)>,
+    pub projection_len: usize,
+    pub host_embd: usize,
+    pub nested_dim: usize,
+    pub tokens: usize,
 }
 
 /// Per-layer recurrent/KV state for incremental NemoChonk decode.
@@ -130,6 +148,7 @@ impl NemoChonkModel {
             }
             Err(e) => return Err(e),
         };
+        let tokenizer = crate::model::gguf_tokenizer::GgufTokenizer::from_gguf(&gguf).ok();
         let names: Vec<&str> = gguf.tensor_infos.keys().map(|s| s.as_str()).collect();
         validate_tensor_names(&cfg, &names)?;
 
@@ -183,6 +202,7 @@ impl NemoChonkModel {
             nested_model: None,
             nested_alpha: 0.5,
             nested_proj: None,
+            tokenizer,
         })
     }
 
@@ -251,12 +271,76 @@ impl NemoChonkModel {
         self.nested_model.as_deref()
     }
 
-    /// Compute the nested model's hidden state projected into host space.
-    fn nested_hidden_for(&self, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
+    /// Apply a learned host-owned adapter (projection + alpha). The adapter
+    /// dimensions must match the currently attached nested model and host.
+    pub fn apply_nested_adapter(&mut self, adapter: &NestedAdapter) -> Result<()> {
+        if adapter.host_embd != self.cfg.n_embd {
+            return Err(FerrisResError::Shape(format!(
+                "nested adapter host dim {} does not match host n_embd {}",
+                adapter.host_embd, self.cfg.n_embd
+            )));
+        }
+        let nested_dim = self
+            .nested_model
+            .as_ref()
+            .map(|m| m.dim())
+            .ok_or_else(|| FerrisResError::Shape("no nested model attached".into()))?;
+        if adapter.nested_dim != nested_dim {
+            return Err(FerrisResError::Shape(format!(
+                "nested adapter dim {} does not match nested model dim {}",
+                adapter.nested_dim, nested_dim
+            )));
+        }
+        self.nested_proj = if nested_dim == self.cfg.n_embd {
+            None
+        } else {
+            Some(adapter.projection.clone())
+        };
+        self.nested_alpha = adapter.alpha.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    /// Snapshot the current host-owned adapter (projection + alpha).
+    pub fn nested_adapter(&self) -> Result<NestedAdapter> {
+        let nested_dim = self
+            .nested_model
+            .as_ref()
+            .map(|m| m.dim())
+            .ok_or_else(|| FerrisResError::Shape("no nested model attached".into()))?;
+        let projection = match &self.nested_proj {
+            Some(p) => p.clone(),
+            None => vec![0.0f32; self.cfg.n_embd * nested_dim],
+        };
+        NestedAdapter::new(
+            self.cfg.n_embd,
+            nested_dim,
+            self.nested_alpha,
+            projection,
+        )
+    }
+
+    /// Raw nested hidden state for a host token prefix. The host token prefix
+    /// is decoded back to text and re-encoded by the nested model's own
+    /// tokenizer (host and nested vocabularies are usually different).
+    fn nested_raw_hidden_for(&self, host_tokens: &[u32]) -> Result<Option<Vec<f32>>> {
         let Some(ref nested) = self.nested_model else {
             return Ok(None);
         };
-        let hidden = nested.forward(tokens)?;
+        let hidden = match &self.tokenizer {
+            Some(tok) => {
+                let text = tok.decode(host_tokens);
+                nested.forward_text(&text, host_tokens)?
+            }
+            None => nested.forward(host_tokens)?,
+        };
+        Ok(Some(hidden))
+    }
+
+    /// Compute the nested model's hidden state projected into host space.
+    fn nested_hidden_for(&self, tokens: &[u32]) -> Result<Option<Vec<f32>>> {
+        let Some(hidden) = self.nested_raw_hidden_for(tokens)? else {
+            return Ok(None);
+        };
         let projected = project_nested_hidden(&hidden, self.nested_proj.as_deref(), self.cfg.n_embd)?;
         Ok(Some(projected))
     }
@@ -306,6 +390,19 @@ impl NemoChonkModel {
         tokens: &[u32],
         cache: &mut NemoChonkCache,
     ) -> Result<Vec<f32>> {
+        Ok(self.forward_cached_inner(tokens, cache, false)?.0)
+    }
+
+    /// Core cached forward. When `collect_hidden` is true it also returns, for
+    /// each token, the final readout hidden state and the layer-averaged HC
+    /// stream-0 vector (used to align the nested projection with the stream
+    /// that nested blending actually perturbs).
+    fn forward_cached_inner(
+        &self,
+        tokens: &[u32],
+        cache: &mut NemoChonkCache,
+        collect_hidden: bool,
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>, Vec<Vec<f32>>)> {
         let n_embd = self.cfg.n_embd;
         let n_layer_all = self.cfg.n_layer_all;
         let hc = self.cfg.hc_mult;
@@ -338,6 +435,16 @@ impl NemoChonkModel {
         let mut t_dense = 0.0f64;
         let mut t_head = 0.0f64;
         let mut last_hidden = vec![0.0f32; n_embd];
+        let mut all_hidden = if collect_hidden {
+            Vec::with_capacity(tokens.len())
+        } else {
+            Vec::new()
+        };
+        let mut all_stream0 = if collect_hidden {
+            Vec::with_capacity(tokens.len())
+        } else {
+            Vec::new()
+        };
 
         for &tok in tokens {
             if tok as usize >= emb.rows {
@@ -348,6 +455,11 @@ impl NemoChonkModel {
             }
             let mut x = vec![0.0f32; n_embd];
             emb.row_f32_into(tok as usize, &mut x);
+            let mut stream0_sum = if collect_hidden {
+                vec![0.0f32; n_embd]
+            } else {
+                Vec::new()
+            };
 
             // Single-token HC streams: streams[s * n_embd + c] = x[c].
             let mut streams = vec![0.0f32; hc * n_embd];
@@ -430,6 +542,12 @@ impl NemoChonkModel {
                     t_mqa += tb.elapsed().as_secs_f64();
                     out
                 };
+
+                if collect_hidden {
+                    for (acc, v) in stream0_sum.iter_mut().zip(streams[..n_embd].iter()) {
+                        *acc += *v;
+                    }
+                }
 
                 // Blend the projected nested hidden state into HC stream 0.
                 if let Some(ref nh) = nested_hidden {
@@ -523,6 +641,14 @@ impl NemoChonkModel {
                 self.cfg.norm_rms_eps,
             )?;
             last_hidden.copy_from_slice(&head[..n_embd]);
+            if collect_hidden {
+                all_hidden.push(last_hidden.clone());
+                let inv = 1.0 / self.cfg.n_layer_all.max(1) as f32;
+                for v in &mut stream0_sum {
+                    *v *= inv;
+                }
+                all_stream0.push(stream0_sum);
+            }
             t_head += th.elapsed().as_secs_f64();
         }
 
@@ -538,7 +664,145 @@ impl NemoChonkModel {
                 t_head
             );
         }
-        Ok(last_hidden)
+        Ok((last_hidden, all_hidden, all_stream0))
+    }
+
+    /// Learn the host-owned nested projection and mixing weight on calibration
+    /// tokens.
+    ///
+    /// The nested model stays frozen. First a host-only forward pass collects
+    /// the host final hidden state at each token, and the nested model's raw
+    /// hidden states are collected for the corresponding text prefixes. A
+    /// ridge-regression projection maps nested hidden space to host hidden
+    /// space. Then each candidate alpha is scored by the host next-token NLL
+    /// on the calibration sequence, and the lowest-NLL alpha is kept.
+    pub fn calibrate_nested(
+        &mut self,
+        tokens: &[u32],
+        candidate_alphas: &[f32],
+    ) -> Result<NestedCalibrationReport> {
+        if self.nested_model.is_none() {
+            return Err(FerrisResError::Shape(
+                "calibrate_nested requires an attached nested model".into(),
+            ));
+        }
+        if tokens.len() < 2 {
+            return Err(FerrisResError::Shape(
+                "calibrate_nested requires at least two tokens".into(),
+            ));
+        }
+        let nested_dim = self.nested_model.as_ref().unwrap().dim();
+        let host_embd = self.cfg.n_embd;
+
+        // 1. Host-only hidden states (alpha=0 skips the nested model).
+        let saved_alpha = self.nested_alpha;
+        self.nested_alpha = 0.0;
+        let mut host_cache = self.new_cache()?;
+        let (_last, _host_hiddens, host_stream0) =
+            self.forward_cached_inner(tokens, &mut host_cache, true)?;
+
+        // 2. Raw nested hidden states for the growing prefixes, using the same
+        // text-prefix path as generation.
+        let mut nested_states = Vec::with_capacity(tokens.len());
+        for t in 0..tokens.len() {
+            let raw = self
+                .nested_raw_hidden_for(&tokens[..=t])?
+                .ok_or_else(|| FerrisResError::Shape("no nested model attached".into()))?;
+            if raw.len() != nested_dim {
+                return Err(FerrisResError::Shape(format!(
+                    "nested hidden state has {} values, expected {}",
+                    raw.len(),
+                    nested_dim
+                )));
+            }
+            nested_states.push(raw);
+        }
+
+        // 3. Fit the host-owned projection.
+        let projection =
+            fit_nested_projection(&nested_states, &host_stream0, host_embd, nested_dim, 1e-2)?;
+        if nested_dim != host_embd {
+            self.nested_proj = Some(projection.clone());
+        } else {
+            self.nested_proj = None;
+        }
+
+        // 4. Score alpha candidates by calibration NLL.
+        let mut scored: Vec<(f32, f32)> = Vec::new();
+        let eval_alphas = {
+            let mut v = vec![0.0f32];
+            for &a in candidate_alphas {
+                if a.is_finite() && !v.iter().any(|&x| (x - a).abs() < 1e-7) {
+                    v.push(a.clamp(0.0, 1.0));
+                }
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v
+        };
+        for alpha in eval_alphas {
+            self.nested_alpha = alpha;
+            let mut cache = self.new_cache()?;
+            let (_last, hiddens, _stream0) = self.forward_cached_inner(tokens, &mut cache, true)?;
+            let mut nll = 0.0f64;
+            for t in 0..hiddens.len().saturating_sub(1) {
+                let logits = self.logits_from_hidden(&hiddens[t])?;
+                let target = tokens[t + 1] as usize;
+                if target >= logits.len() {
+                    return Err(FerrisResError::Shape(format!(
+                        "calibration target token {} out of vocabulary {}",
+                        target,
+                        logits.len()
+                    )));
+                }
+                let mut max = f32::NEG_INFINITY;
+                for &l in &logits {
+                    if l > max {
+                        max = l;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for &l in &logits {
+                    sum_exp += ((l - max) as f64).exp();
+                }
+                let log_prob = logits[target] as f64 - max as f64 - sum_exp.ln();
+                nll -= log_prob;
+            }
+            let mean_nll = nll / hiddens.len().saturating_sub(1).max(1) as f64;
+            scored.push((alpha, mean_nll as f32));
+        }
+
+        let (best_alpha, best_nll) = scored
+            .iter()
+            .filter(|(a, _)| *a > 0.0)
+            .min_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .copied()
+            .unwrap_or((saved_alpha.clamp(0.0, 1.0), f32::NAN));
+        let host_only_nll = scored
+            .iter()
+            .find(|(a, _)| *a == 0.0)
+            .map(|(_, n)| *n)
+            .unwrap_or(f32::NAN);
+        // If the learned projection made every nested candidate worse than
+        // host-only, keep alpha at zero rather than degrading generation.
+        let chosen_alpha = if best_nll.is_finite() && best_nll <= host_only_nll {
+            best_alpha
+        } else {
+            0.0
+        };
+        self.nested_alpha = chosen_alpha;
+        Ok(NestedCalibrationReport {
+            alpha: chosen_alpha,
+            host_only_nll,
+            candidate_nlls: scored,
+            projection_len: projection.len(),
+            host_embd,
+            nested_dim,
+            tokens: tokens.len(),
+        })
     }
 
     /// Get logits for the last token by projecting the final hidden state
@@ -2065,6 +2329,37 @@ mod tests {
         assert!(model.nested_projection().is_none());
         assert_eq!(model.forward_logits(&tokens).unwrap(), host_logits);
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tiny_synthetic_nested_calibration_learns_adapter() {
+        let (mut model, path) = load_tiny_model();
+        let (nested, _calls) = PatternNestedModel::new(4, 1.0);
+        model = model.with_nested(Box::new(nested), 0.5).unwrap();
+        let tokens = [1u32, 5, 9, 3, 7];
+        let report = model
+            .calibrate_nested(&tokens, &[0.1, 0.25, 0.5])
+            .expect("calibration succeeds");
+        assert_eq!(report.tokens, tokens.len());
+        assert_eq!(report.host_embd, 8);
+        assert_eq!(report.nested_dim, 4);
+        assert_eq!(report.projection_len, 8 * 4);
+        assert!(report.host_only_nll.is_finite());
+        assert!((report.alpha - model.nested_alpha()).abs() < 1e-7);
+        assert!(report.candidate_nlls.iter().any(|(a, _)| *a == 0.0));
+        for candidate in [0.1f32, 0.25, 0.5] {
+            assert!(report.candidate_nlls.iter().any(|(a, _)| *a == candidate));
+        }
+        // The learned adapter round-trips into a fresh copy of the host model.
+        let adapter = model.nested_adapter().unwrap();
+        let (mut model2, path2) = load_tiny_model();
+        let (nested2, _calls2) = PatternNestedModel::new(4, 1.0);
+        model2 = model2.with_nested(Box::new(nested2), 0.0).unwrap();
+        model2.apply_nested_adapter(&adapter).unwrap();
+        assert_eq!(model2.nested_alpha(), model.nested_alpha());
+        assert_eq!(model2.nested_projection(), model.nested_projection());
+        let _ = std::fs::remove_file(path2);
         let _ = std::fs::remove_file(path);
     }
 

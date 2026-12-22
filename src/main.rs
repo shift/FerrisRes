@@ -414,6 +414,31 @@ enum Commands {
         /// 1.0 = nested-only. Defaults to 0.5.
         #[arg(long, default_value_t = 0.5)]
         nested_alpha: f32,
+        /// Optional text file of paragraphs to retrieve as RAG context. The
+        /// prompt is used as a sparse query and matching paragraphs are
+        /// prepended to the model prompt.
+        #[arg(long)]
+        rag_file: Option<String>,
+        /// Number of RAG paragraphs to retrieve (default 3).
+        #[arg(long, default_value_t = 3)]
+        rag_top_k: usize,
+        /// Calibration text file for learning the host-owned nested projection
+        /// and alpha before decoding. Requires --nested-model-path.
+        #[arg(long, requires = "nested_model_path")]
+        nested_learn_file: Option<String>,
+        /// Maximum calibration tokens taken from --nested-learn-file.
+        #[arg(long, default_value_t = 12, requires = "nested_learn_file")]
+        nested_learn_tokens: usize,
+        /// Save the learned nested adapter (projection + alpha) to this path.
+        #[arg(long, requires = "nested_learn_file")]
+        nested_adapter_out: Option<String>,
+        /// Load a previously learned nested adapter before decoding.
+        #[arg(long, requires = "nested_model_path")]
+        nested_adapter_in: Option<String>,
+        /// Comma-separated alpha candidates for nested calibration
+        /// (default: 0.005,0.01,0.02,0.05,0.1,0.2).
+        #[arg(long, requires = "nested_learn_file")]
+        nested_alpha_candidates: Option<String>,
         /// Inference device: `cpu` (the audited f32/quant reference) or `gpu`
         /// (Vulkan GGUF projections). `gpu` falls back to CPU, naming the
         /// reason, when the model or adapter is unsupported.
@@ -1454,6 +1479,13 @@ async fn main() -> anyhow::Result<()> {
             nested_model_path,
             nested_config,
             nested_alpha,
+            rag_file,
+            rag_top_k,
+            nested_learn_file,
+            nested_learn_tokens,
+            nested_adapter_out,
+            nested_adapter_in,
+            nested_alpha_candidates,
             device,
             hidden_dim,
             num_blocks,
@@ -1523,6 +1555,13 @@ async fn main() -> anyhow::Result<()> {
                 nested_model_path,
                 nested_config,
                 nested_alpha,
+                rag_file,
+                rag_top_k,
+                nested_learn_file,
+                nested_learn_tokens,
+                nested_adapter_out,
+                nested_adapter_in,
+                nested_alpha_candidates,
                 device,
                 hidden_dim,
                 num_blocks,
@@ -3184,6 +3223,58 @@ async fn run_qwen4_infer(
     Ok(())
 }
 
+/// Load paragraphs from `rag_file` into a `RagStore`, retrieve the top matches
+/// for `prompt` via sparse TF-IDF search, and return the formatted RAG prompt.
+/// No file means the prompt is returned unchanged.
+fn apply_rag_context(
+    prompt: &str,
+    rag_file: Option<&str>,
+    top_k: usize,
+) -> anyhow::Result<String> {
+    let Some(path) = rag_file else {
+        return Ok(prompt.to_string());
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("failed to read --rag-file '{}': {}", path, e))?;
+    let k = top_k.max(1);
+    let mut store = ferrisres::inference::rag::RagStore::new(
+        ferrisres::inference::rag::RagConfig {
+            top_k: k,
+            min_score: 0.0,
+            ..Default::default()
+        },
+    );
+    let mut count = 0usize;
+    for paragraph in text.split("\n\n") {
+        let content = paragraph.trim();
+        if content.is_empty() {
+            continue;
+        }
+        store.add_document(ferrisres::inference::rag::Document::new(
+            format!("doc-{}", count),
+            content,
+        ));
+        count += 1;
+    }
+    let retrieved = store.sparse_search(prompt, k);
+    if retrieved.is_empty() {
+        eprintln!(
+            "rag: no matching documents in {} ({} paragraphs)",
+            path, count
+        );
+        return Ok(prompt.to_string());
+    }
+    for r in &retrieved {
+        eprintln!(
+            "rag: retrieved {} score={:.4} ({} chars)",
+            r.document.id,
+            r.score,
+            r.document.content.len()
+        );
+    }
+    Ok(store.build_rag_prompt(prompt, &retrieved))
+}
+
 /// Dedicated NemoChonk inference path (GGUF).
 ///
 /// Loads the nemochonk model from GGUF, embeds + runs forward through all blocks,
@@ -3200,6 +3291,11 @@ async fn run_nemochonk_infer(
     nested_model_path: Option<&str>,
     nested_config: Option<&str>,
     nested_alpha: f32,
+    nested_learn_file: Option<&str>,
+    nested_learn_tokens: usize,
+    nested_adapter_out: Option<&str>,
+    nested_adapter_in: Option<&str>,
+    nested_alpha_candidates: Option<&str>,
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::time::Instant;
@@ -3220,6 +3316,13 @@ async fn run_nemochonk_infer(
     let mut model = ferrisres::model::nemochonk_model::NemoChonkModel::load(
         std::path::Path::new(model_path),
     )?;
+
+    // Tokenizer: nemochonk GGUF files carry standard GGUF tokenizer metadata
+    // (tekken-num3 BPE). GgufTokenizer implements it from the GGUF header.
+    let tokenizer =
+        ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(
+            model_path,
+        ))?;
 
     // Optional nested (swappable) model, blended into HC stream 0 via alpha.
     if let Some(nested_path) = nested_model_path {
@@ -3251,6 +3354,83 @@ async fn run_nemochonk_infer(
             model.nested_alpha(),
             nested_start.elapsed().as_secs_f64()
         );
+
+        if let Some(adapter_in) = nested_adapter_in {
+            let adapter = ferrisres::model::nested::NestedAdapter::read_from(
+                std::path::Path::new(adapter_in),
+            )?;
+            model.apply_nested_adapter(&adapter)?;
+            eprintln!(
+                "nemochonk: loaded nested adapter={} alpha={:.3} projection={}x{}",
+                adapter_in,
+                model.nested_alpha(),
+                adapter.host_embd,
+                adapter.nested_dim
+            );
+        }
+
+        if let Some(learn_file) = nested_learn_file {
+            let learn_text = std::fs::read_to_string(learn_file).map_err(|e| {
+                anyhow::anyhow!("failed to read --nested-learn-file '{}': {}", learn_file, e)
+            })?;
+            let mut learn_ids = tokenizer.encode(&learn_text);
+            if learn_ids.len() > nested_learn_tokens {
+                learn_ids.truncate(nested_learn_tokens);
+            }
+            if learn_ids.len() < 2 {
+                anyhow::bail!(
+                    "--nested-learn-file produced {} host tokens (need at least 2)",
+                    learn_ids.len()
+                );
+            }
+            eprintln!(
+                "nemochonk: calibrating nested projection/alpha on {} tokens from {}",
+                learn_ids.len(),
+                learn_file
+            );
+            let alphas: Vec<f32> = match nested_alpha_candidates {
+                Some(raw) => {
+                    let mut parsed = Vec::new();
+                    for part in raw.split(',') {
+                        let part = part.trim();
+                        if part.is_empty() {
+                            continue;
+                        }
+                        parsed.push(part.parse::<f32>().map_err(|e| {
+                            anyhow::anyhow!(
+                                "invalid --nested-alpha-candidates value '{}': {}",
+                                part,
+                                e
+                            )
+                        })?);
+                    }
+                    parsed
+                }
+                None => vec![0.005, 0.01, 0.02, 0.05, 0.1, 0.2],
+            };
+            if alphas.is_empty() {
+                anyhow::bail!("--nested-alpha-candidates produced no candidates");
+            }
+            let cal_start = Instant::now();
+            let report = model.calibrate_nested(&learn_ids, &alphas)?;
+            eprintln!(
+                "nemochonk: calibrated in {:.2}s alpha={:.3} host_only_nll={:.4} candidates={:?}",
+                cal_start.elapsed().as_secs_f64(),
+                report.alpha,
+                report.host_only_nll,
+                report.candidate_nlls
+            );
+            if let Some(out) = nested_adapter_out {
+                let adapter = model.nested_adapter()?;
+                adapter.write_to(std::path::Path::new(out))?;
+                eprintln!(
+                    "nemochonk: saved nested adapter to {} (alpha={:.3}, {} values)",
+                    out,
+                    adapter.alpha,
+                    adapter.projection.len()
+                );
+            }
+        }
     }
     let vocab_size = model.cfg.vocab_size.unwrap_or(0);
     tracing::info!(
@@ -3262,13 +3442,6 @@ async fn run_nemochonk_infer(
         load_s = load_start.elapsed().as_secs_f64(),
         "NemoChonk model loaded"
     );
-
-    // Tokenizer: nemochonk GGUF files carry standard GGUF tokenizer metadata
-    // (tekken-num3 BPE). GgufTokenizer implements it from the GGUF header.
-    let tokenizer =
-        ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(
-            model_path,
-        ))?;
     eprintln!(
         "nemochonk: prompt_tokens={} load={:.2}s vocab={}",
         0,
@@ -3606,6 +3779,13 @@ async fn cmd_infer(
     nested_model_path: Option<String>,
     nested_config: Option<String>,
     nested_alpha: f32,
+    rag_file: Option<String>,
+    rag_top_k: usize,
+    nested_learn_file: Option<String>,
+    nested_learn_tokens: usize,
+    nested_adapter_out: Option<String>,
+    nested_adapter_in: Option<String>,
+    nested_alpha_candidates: Option<String>,
     device: String,
     hidden_dim: usize,
     num_blocks: usize,
@@ -3687,6 +3867,10 @@ async fn cmd_infer(
         }
     }
 
+    // Optional RAG context: retrieve matching paragraphs with the existing
+    // RagStore sparse index and prepend them before persona/template rendering.
+    let prompt = apply_rag_context(&prompt, rag_file.as_deref(), rag_top_k)?;
+
     // Qwen4-Exp dedicated CPU path (GGUF). Kept separate from MiniCPM5 and
     // the generic teacher path so those stay untouched.
     if let Some(ref path) = model_path {
@@ -3741,6 +3925,11 @@ async fn cmd_infer(
                 nested_model_path.as_deref(),
                 nested_config.as_deref(),
                 nested_alpha,
+                nested_learn_file.as_deref(),
+                nested_learn_tokens,
+                nested_adapter_out.as_deref(),
+                nested_adapter_in.as_deref(),
+                nested_alpha_candidates.as_deref(),
             )
             .await;
         }

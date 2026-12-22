@@ -20,7 +20,9 @@
 
 use std::sync::Mutex;
 
-use crate::error::Result;
+use rayon::prelude::*;
+
+use crate::error::{FerrisResError, Result};
 use crate::inference::cached_kv::CachedKv;
 use crate::model::gguf_tokenizer::GgufTokenizer;
 use crate::model::model_mapper::{
@@ -36,6 +38,16 @@ use crate::model::tokenizer::SimpleTokenizer;
 pub trait NestedModel: Send + Sync + 'static {
     /// Run the model on the given token IDs and return the last-token hidden state.
     fn forward(&self, tokens: &[u32]) -> Result<Vec<f32>>;
+
+    /// Run the model on a text prefix. The host and nested models may use
+    /// different tokenizers, so adapters should override this to encode `text`
+    /// with the nested tokenizer instead of reusing the host's token IDs.
+    ///
+    /// The default passes the host tokens through unchanged for lightweight
+    /// test doubles that do not own a real tokenizer.
+    fn forward_text(&self, _text: &str, host_tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward(host_tokens)
+    }
 
     /// Return the model's hidden dimension (output vector length).
     fn dim(&self) -> usize;
@@ -299,6 +311,17 @@ impl NestedModel for MappedNestedModel {
         self.forward_cached_hidden(tokens)
     }
 
+    fn forward_text(&self, text: &str, host_tokens: &[u32]) -> Result<Vec<f32>> {
+        let ids = self.tokenizer.encode(text)?;
+        if ids.is_empty() {
+            // An empty nested tokenization (e.g. whitespace-only prefix) still
+            // has a meaningful host prefix; keep the nested cache stable by
+            // falling back to the host sequence.
+            return self.forward(host_tokens);
+        }
+        self.forward(&ids)
+    }
+
     fn dim(&self) -> usize {
         self.dim
     }
@@ -460,6 +483,258 @@ pub fn init_nested_projection(host_embd: usize, nested_dim: usize) -> Vec<f32> {
     w
 }
 
+/// Host-owned nested adapter learned on calibration data.
+///
+/// The nested model stays frozen and swappable; only the host's projection
+/// `[host_embd x nested_dim]` and mixing weight `alpha` are learned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NestedAdapter {
+    pub host_embd: usize,
+    pub nested_dim: usize,
+    pub alpha: f32,
+    /// Row-major `[host_embd x nested_dim]` projection.
+    pub projection: Vec<f32>,
+}
+
+impl NestedAdapter {
+    pub fn new(
+        host_embd: usize,
+        nested_dim: usize,
+        alpha: f32,
+        projection: Vec<f32>,
+    ) -> Result<Self> {
+        if host_embd == 0 || nested_dim == 0 {
+            return Err(FerrisResError::Shape(
+                "nested adapter dimensions must be non-zero".into(),
+            ));
+        }
+        if projection.len() != host_embd * nested_dim {
+            return Err(FerrisResError::Shape(format!(
+                "nested adapter projection has {} values, expected {}x{}",
+                projection.len(),
+                host_embd,
+                nested_dim
+            )));
+        }
+        if !alpha.is_finite() {
+            return Err(FerrisResError::Shape(
+                "nested adapter alpha must be finite".into(),
+            ));
+        }
+        Ok(Self {
+            host_embd,
+            nested_dim,
+            alpha: alpha.clamp(0.0, 1.0),
+            projection,
+        })
+    }
+
+    /// Binary format: magic `FRSNAD01`, three little-endian u32 dims/alpha
+    /// (alpha stored as f32 bits), then the row-major f32 projection.
+    const MAGIC: &'static [u8; 8] = b"FRSNAD01";
+
+    pub fn write_to(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let file = std::fs::File::create(path)?;
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(Self::MAGIC)?;
+        w.write_all(&(self.host_embd as u32).to_le_bytes())?;
+        w.write_all(&(self.nested_dim as u32).to_le_bytes())?;
+        w.write_all(&self.alpha.to_le_bytes())?;
+        let mut bytes = Vec::with_capacity(self.projection.len() * 4);
+        for &v in &self.projection {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    pub fn read_from(path: &std::path::Path) -> Result<Self> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut header = [0u8; 20];
+        file.read_exact(&mut header)?;
+        if &header[..8] != Self::MAGIC {
+            return Err(FerrisResError::Shape(
+                "nested adapter file has an invalid header".into(),
+            ));
+        }
+        let host_embd = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        let nested_dim = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        let alpha = f32::from_le_bytes(header[16..20].try_into().unwrap());
+        let n = host_embd
+            .checked_mul(nested_dim)
+            .ok_or_else(|| FerrisResError::Shape("nested adapter size overflow".into()))?;
+        let mut raw = vec![0u8; n * 4];
+        file.read_exact(&mut raw)?;
+        let projection = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        Self::new(host_embd, nested_dim, alpha, projection)
+    }
+}
+
+/// Fit a ridge-regression projection from nested hidden states to host hidden
+/// states.
+///
+/// Both slices contain one vector per calibration token: `nested_states[t]`
+/// has length `nested_dim`, `host_states[t]` has length `host_embd`. The
+/// solution uses the dual (kernel) form, so the linear system is only
+/// `N x N` regardless of the hidden dimensions:
+///
+/// ```text
+/// K = H H^T + lambda I          (N x N)
+/// C = K^-1 T                    (N x host_embd)
+/// W = C^T H                     (host_embd x nested_dim)
+/// ```
+///
+/// `ridge` is relative to the mean diagonal of `H H^T`; values <= 0 use 0.01.
+pub fn fit_nested_projection(
+    nested_states: &[Vec<f32>],
+    host_states: &[Vec<f32>],
+    host_embd: usize,
+    nested_dim: usize,
+    ridge: f32,
+) -> Result<Vec<f32>> {
+    let n = nested_states.len();
+    if n == 0 || host_states.len() != n {
+        return Err(FerrisResError::Shape(format!(
+            "nested projection fit needs matching non-empty state lists (nested={}, host={})",
+            n,
+            host_states.len()
+        )));
+    }
+    if host_embd == 0 || nested_dim == 0 {
+        return Err(FerrisResError::Shape(
+            "nested projection fit dimensions must be non-zero".into(),
+        ));
+    }
+    for (t, h) in nested_states.iter().enumerate() {
+        if h.len() != nested_dim {
+            return Err(FerrisResError::Shape(format!(
+                "nested state {} has {} values, expected {}",
+                t,
+                h.len(),
+                nested_dim
+            )));
+        }
+    }
+    for (t, h) in host_states.iter().enumerate() {
+        if h.len() != host_embd {
+            return Err(FerrisResError::Shape(format!(
+                "host state {} has {} values, expected {}",
+                t,
+                h.len(),
+                host_embd
+            )));
+        }
+    }
+
+    // K = H H^T, an N x N Gram matrix over the nested hidden states.
+    let mut k_mat = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut dot = 0.0f64;
+            for d in 0..nested_dim {
+                dot += nested_states[i][d] as f64 * nested_states[j][d] as f64;
+            }
+            k_mat[i * n + j] = dot;
+            k_mat[j * n + i] = dot;
+        }
+    }
+    let mean_diag = (0..n).map(|i| k_mat[i * n + i]).sum::<f64>() / n as f64;
+    let rel = if ridge.is_finite() && ridge > 0.0 {
+        ridge as f64
+    } else {
+        0.01
+    };
+    let lambda = rel * mean_diag.max(1e-12);
+    for i in 0..n {
+        k_mat[i * n + i] += lambda;
+    }
+
+    // Cholesky K = L L^T (with tiny jitter fallback for rank-deficient sets).
+    let mut l = vec![0.0f64; n * n];
+    let mut ok = false;
+    for attempt in 0..4 {
+        l.fill(0.0);
+        let mut good = true;
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = k_mat[i * n + j];
+                if attempt > 0 && i == j {
+                    sum += lambda * 1e-3 * (1u64 << attempt) as f64;
+                }
+                for p in 0..j {
+                    sum -= l[i * n + p] * l[j * n + p];
+                }
+                if i == j {
+                    if sum <= 0.0 || !sum.is_finite() {
+                        good = false;
+                        break;
+                    }
+                    l[i * n + j] = sum.sqrt();
+                } else {
+                    l[i * n + j] = sum / l[j * n + j];
+                }
+            }
+            if !good {
+                break;
+            }
+        }
+        if good {
+            ok = true;
+            break;
+        }
+    }
+    if !ok {
+        return Err(FerrisResError::Shape(
+            "nested projection fit: Gram matrix is not positive definite".into(),
+        ));
+    }
+
+    // Solve K C = T for all host dimensions RHS at once (unit lower L).
+    let mut c = vec![0.0f64; n * host_embd];
+    for i in 0..n {
+        for e in 0..host_embd {
+            let mut sum = host_states[i][e] as f64;
+            for p in 0..i {
+                sum -= l[i * n + p] * c[p * host_embd + e];
+            }
+            c[i * host_embd + e] = sum / l[i * n + i];
+        }
+    }
+    for i in (0..n).rev() {
+        for e in 0..host_embd {
+            let mut sum = c[i * host_embd + e];
+            for p in (i + 1)..n {
+                sum -= l[p * n + i] * c[p * host_embd + e];
+            }
+            c[i * host_embd + e] = sum / l[i * n + i];
+        }
+    }
+
+    // W = C^T H: row e of W is sum_t C[t, e] * nested_states[t].
+    let mut w = vec![0.0f32; host_embd * nested_dim];
+    w.par_chunks_mut(nested_dim)
+        .enumerate()
+        .for_each(|(e, row)| {
+            let mut acc = vec![0.0f64; nested_dim];
+            for t in 0..n {
+                let coeff = c[t * host_embd + e];
+                for d in 0..nested_dim {
+                    acc[d] += coeff * nested_states[t][d] as f64;
+                }
+            }
+            for d in 0..nested_dim {
+                row[d] = acc[d] as f32;
+            }
+        });
+    Ok(w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +781,50 @@ mod tests {
         let m = SimpleNestedModel::new(4);
         assert_eq!(m.dim(), 4);
         assert_eq!(m.forward(&[1, 2]).unwrap(), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn ridge_projection_recovers_a_known_linear_map() {
+        let host_dim = 5;
+        let nested_dim = 3;
+        let w_true = vec![
+            1.0, 0.0, -1.0, 0.5, 2.0, 0.0, -0.25, 1.0, 1.5, 0.0, 0.0, 3.0, 2.0, 1.0, -1.0,
+        ];
+        let nested = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 1.0],
+            vec![1.0, 1.0, 0.0],
+            vec![0.5, -0.5, 2.0],
+        ];
+        let host: Vec<Vec<f32>> = nested
+            .iter()
+            .map(|h| {
+                (0..host_dim)
+                    .map(|i| {
+                        (0..nested_dim)
+                            .map(|d| w_true[i * nested_dim + d] * h[d])
+                            .sum::<f32>()
+                    })
+                    .collect()
+            })
+            .collect();
+        let fit = fit_nested_projection(&nested, &host, host_dim, nested_dim, 1e-6).unwrap();
+        for (a, b) in fit.iter().zip(w_true.iter()) {
+            assert!((a - b).abs() < 1e-3, "fit {a} vs true {b}");
+        }
+    }
+
+    #[test]
+    fn nested_adapter_round_trips() {
+        let adapter = NestedAdapter::new(3, 2, 0.25, vec![1.0; 6]).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "ferrisres_nested_adapter_{}.bin",
+            std::process::id()
+        ));
+        adapter.write_to(&path).unwrap();
+        let loaded = NestedAdapter::read_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, adapter);
     }
 }
