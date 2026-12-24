@@ -126,6 +126,14 @@ both memory and per-token attention cost. `long-document RAG inside the full
 NemoChonk nested path` was not timed here (host load/prefill cost); these rows
 measure the nested model itself standalone.
 
+**Budget enforcement (new):** the CLI now exposes `--rag-max-context-tokens`
+(default 2048 tokens ≈ 8192 chars). Retrieved context is capped at that
+character budget: documents are added in score order until adding the next
+block would overflow; blocks are never partially truncated. On gw, the
+1,250-char `long300` doc with `--rag-max-context-tokens 50` (≈200 chars)
+dropped the prompt from 268 to 28 tokens (prefill 23.4s → 1.9s, decode
+~5.6 tok/s). Default (8192 chars) keeps the full prompt for these docs.
+
 **Bug exposed and fixed:** the 9-token no-RAG prompt entered tiled matmul
 (`m > 8`) and sent its 1-token tail tile into the 2..=8-token multi-row
 kernels, panicking at `quant_gemv.rs:868`. `QuantTensor::matmul` now routes a
