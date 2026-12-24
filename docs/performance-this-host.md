@@ -103,9 +103,8 @@ Top-1 was the best of these runs: exact codename and a non-repetitive answer.
 
 Same prompt, checkpoint, and flags, but built with
 `cargo build --release --bin ferrisres` and deployed as
-`/home/shift/ferrisres-release` (branch `docs/hi-prompt-finding`, main at
-`a0bf4250`). All benchmark numbers in this repository must use release
-binaries; the dev-profile rows above are kept for comparison only.
+`/home/shift/ferrisres-release`. All benchmark numbers in this repository must
+use release binaries; the dev-profile rows above are kept for comparison only.
 
 | run | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS | dev→release speedup |
 |---|---:|---:|---:|---:|---:|---|
@@ -119,6 +118,13 @@ wall 2,867 ms, peak RSS ~4.8 MiB above baseline — matches the dev-profile
 behavior (prompt_len 28) at ~2× the throughput. Release decode (~8.7–11.5
 tok/s) matches the documented release-binary context-curve row (9.89 tok/s
 at 116 tokens).
+
+Budget enforcement on release with the 74,549-char single-paragraph file
+(`/tmp/nemochonk_long_ctx.txt`, 120 paragraphs, top-1 retrieval): retrieved
+doc-0 score=0.1078 (74,549 chars); with `--rag-max-context-tokens 50`
+(≈200 chars) the prompt is capped to prompt_len 28 tokens, prefill 1,153 ms
+(24.3 tok/s), decode 1,593 ms (10.0 tok/s), wall ~2.9 s — the full doc would
+have added ~18k prompt tokens and dominated prefill.
 
 ### Document/context size effect (measured, `gw`, 2026-12-24)
 
