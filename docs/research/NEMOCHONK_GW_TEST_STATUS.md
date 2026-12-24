@@ -110,6 +110,33 @@ was a"`):
   and the nested model re-encodes it with its own tokenizer before cached
   forward; `NestedModel::forward_text` is the new hook.
 
+## Merged-main gw re-verification (2026-12-24)
+Fresh binary built from `main` (`ff423d32`) deployed to gw
+(`sha256 0579ad5571a87ea16d94fe1f2c61f4f019a74cb4eb54b0aeb3936bcf7b7afc76`);
+all runs serial, deterministic (`--temperature 0.0`):
+- Host-only + RAG (`--rag-file /home/shift/nemochonk_rag.txt --rag-top-k 1`,
+  10 tokens): retrieved `doc-0` score=1.0524; output
+  ` BLUE-LANTERN\n\nRetrieved context:\n\n[`, prefill=79.87s, decode=99.65s,
+  peak RSS=12165 MiB.
+- Fresh nested calibration (8 tokens, `--nested-alpha-candidates
+  0.001,0.0025,0.005,0.01,0.02,0.05`, `--nested-adapter-out
+  /home/shift/nemochonk_adapter_verify.bin`): reproduced earlier numbers
+  exactly — `alpha=0.020`, `host_only_nll=8.3131`, candidate NLLs
+  `0.0→8.3131, 0.001→8.4004, 0.0025→8.3254, 0.005→8.2290, 0.01→8.2002,
+  0.02→8.1906, 0.05→8.2684` (144.06s), saved 4,718,592 values.
+- Nested + RAG generation reloading that saved adapter
+  (`--nested-adapter-in`, 14 tokens): logged
+  `alpha=0.020 projection=3072x1536`; output
+  `The FerrisRes validation codename is BLUE-LANTERN.\n\nRetrie`
+  (prefill=123.84s, decode=159.84s, peak RSS=11138 MiB).
+- Gate rejection check (same 8-token calibration with
+  `--nested-alpha-candidates 0.5,1.0`): `alpha=0.000`,
+  `host_only_nll=8.3131`, candidate NLLs `0.5→8.9191, 1.0→8.9601` (78.61s);
+  saved adapter has `alpha=0.000`.
+This re-verifies the merged host bridge, calibration, adapter save/load, RAG
+path, and alpha NLL gate on real weights; the scope caveats above still apply
+(single short calibration set, no distillation or subsumption-drop evidence).
+
 ## Synthetic tiny-model tests
 `cargo test --lib tiny_synthetic -- --nocapture` — 4 passed:
 1. `tiny_synthetic_host_forward_and_cache_incremental_equivalence`: finite
