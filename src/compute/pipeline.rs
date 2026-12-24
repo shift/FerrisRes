@@ -364,13 +364,17 @@ impl WgpuCompute {
             event = "device_limits",
             adapter_max_buffer = adapter_limits.max_buffer_size,
             adapter_max_binding = adapter_limits.max_storage_buffer_binding_size,
+            adapter_max_workgroup_storage = adapter_limits.max_compute_workgroup_storage_size,
             device_max_buffer = granted.max_buffer_size,
             device_max_binding = granted.max_storage_buffer_binding_size,
-            "GPU limits: adapter max_buffer={} binding={} -> device max_buffer={} binding={}",
+            device_max_workgroup_storage = granted.max_compute_workgroup_storage_size,
+            "GPU limits: adapter max_buffer={} binding={} workgroup_storage={} -> device max_buffer={} binding={} workgroup_storage={}",
             adapter_limits.max_buffer_size,
             adapter_limits.max_storage_buffer_binding_size,
+            adapter_limits.max_compute_workgroup_storage_size,
             granted.max_buffer_size,
             granted.max_storage_buffer_binding_size,
+            granted.max_compute_workgroup_storage_size,
         );
 
         Ok(Self {

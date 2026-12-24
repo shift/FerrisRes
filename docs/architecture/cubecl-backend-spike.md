@@ -1,7 +1,7 @@
 # CubeCL as a FerrisRes compute backend — spike and effort estimate
 
-**Status**: spike complete; all numbers below measured on a Kaggle Tesla T4
-**Date**: 2026-12-11
+**Status**: spike complete; rerun 2026-12-24 confirms the negative attention gate
+**Date**: 2026-12-11 (rerun 2026-12-24)
 **Scope**: is `tracel-ai/cubecl` a viable *compute backend for FerrisRes*, not a
 separate training stack. No backend was implemented, nothing merged.
 
@@ -22,10 +22,13 @@ What this spike produced:
   "what a mature kernel library gives you" number, never as a dependency
   assumption.
 - A CPU-reference parity check for each ported kernel.
-- **Measured T4 results**: f16 matmul 6.3 TFLOP/s with `mma.sync` on `sm_75`,
-  ported f32 SGEMM 0.5–1.0 TFLOP/s, RMSNorm at 80 % of bandwidth, Adam 12.1 ms
-  for 111 M params, and a CubeK attention that does *not* use tensor cores
-  (0.42 TFLOP/s f16) — the finding that moves the project gate.
+- **Measured T4 results**: f16 matmul ~6.35 TFLOP/s with `mma.sync` on `sm_75`,
+  ported f32 SGEMM 0.5–1.0 TFLOP/s on the first run and 1.25–1.30 TFLOP/s on
+  the 2026-12-24 rerun (tuned wgpu `sgemm4` is 1.26–2.90 TFLOP/s on the same
+  shapes), RMSNorm at ~80 % of bandwidth, Adam ~12.1 ms for 111 M params, and
+  a CubeK attention that does *not* use tensor cores (0.42 TFLOP/s f16 SIMT;
+  best rerun hand/framework path 1.2–1.4 TFLOP/s, still under the 3 TFLOP/s
+  gate and with no backward) — the finding that moves the project gate.
 - This estimate, with the kernel inventory counted from source.
 
 ## 1. Measured evidence
@@ -157,26 +160,36 @@ Why the rewrite did not help (measured and inferred, separated):
   kernel 0.43. So a `load_matrix` rewrite alone would not reach the gate.
 - A reuse redesign (two 16-row blocks per warp, so one K fragment feeds two MMA
   and one V fragment feeds two: 1.5 mma per load) is implemented in
-  `src/bin/attn_reuse.rs` and **compiles**, but has **not been measured**: the
-  Kaggle push path is wedged (see below). The 1.109 TFLOP/s result stands, and
-  a compile is not a result.
+  `src/bin/attn_reuse.rs` and compiles, but had not been measured at the time
+  of the first run because the Kaggle push path was wedged (see below). It was
+  measured in the 2026-12-24 rerun: 1.234 TFLOP/s, still below the gate.
 - The remaining gap to 3 TFLOP/s is instruction-level: with `ldmatrix` never
   emitted, every fragment load is a set of per-lane shared loads, and there are
   as many fragment loads as `mma` instructions in the inner loop (14 loads per
   12 mma at kv=32). A fragment-reuse redesign (S in registers, larger tiles,
   double-buffered K/V) is a multi-day job, not a tuning pass.
 
-How to read this: CubeCL on T4 is **real and numerically sound**, and it beats
-the current wgpu f32 baseline by ~2× in the *same* f32 precision (the ported
-kernel) and by ~7–13× when it can use f16 tensor cores. It does **not** reach
-cuBLAS: 9.8 % of the 65 TFLOP/s tensor peak means the tensor cores are engaged
-but the tiling/autotune is far from tuned. Attention is the weak point: CubeK's
-attention is 15× slower than its own matmul on the same card and does not emit
-tensor-core instructions at this shape.
+How to read this, corrected with the 2026-12-24 rerun and the later T4 wgpu
+f32 SGEMM sweep (`docs/gpu-sgemm-t4.md`): CubeCL on T4 is **real and
+numerically sound**, but the original "0.5 TFLOP/s wgpu f32 baseline" was
+stale and the comparison it implied does not hold. On the same T4, tuned wgpu
+`sgemm4` measures **1.26–2.90 TFLOP/s f32** across the training shapes
+(`4096×768×2048`: 2.905; `4096×2048×768`: 2.425; `4096×768×768`: 1.260),
+while CubeCL's ported f32 SGEMM measured 1.25–1.30 TFLOP/s in the rerun: wgpu
+is faster on the large f32 shapes and tied on the smallest. CubeCL's real win
+is f16 tensor cores (CubeK f16 GEMM ~6.35 TFLOP/s vs the wgpu cooperative-matrix
+prototype 1.59–2.64 TFLOP/s). It does **not** reach cuBLAS: 9.8 % of the
+65 TFLOP/s tensor peak means the tensor cores are engaged but the tiling and
+autotune are far from tuned. Attention is the weak point: CubeK's attention is
+15× slower than its own matmul on the same card, does not emit tensor-core
+instructions at this shape on sm_75, and the rerun's best hand/framework
+attention result was 1.2–1.4 TFLOP/s (still below the 3 TFLOP/s gate, with the
+model's ~287 ms/call wgpu forward as only a f32 SIMT reference).
 
-Caveat: the same shape varied by up to 1.9× between two runs on this shared
-T4 (526 vs 1008 GFLOP/s for 4096×768×2048), with no clock lock available. Treat
-matmul numbers as "~0.5–1.0 TFLOP/s f32, ~6 TFLOP/s f16" rather than exact.
+Caveat: the same shape varied by up to 1.9× between two runs on this shared T4
+(526 vs 1008 GFLOP/s for 4096×768×2048 on the first run; 1251–1300 GFLOP/s on
+the rerun), with no clock lock available. Treat the first-run f32 numbers as
+noisy and use the rerun/wgpu sweep where they exist.
 
 ### 1.4 What the ported kernels cost to write (measured here)
 
@@ -237,6 +250,44 @@ full attention the backward (`attention_bwd_a` ~10.8 s) dominates the step.
 
 The remaining attention lever is algorithmic (a larger sliding window or a
 block-sparse pattern with a real long-context policy), not a framework swap.
+
+### 1.7 Independent rerun (2026-12-24): verdict unchanged
+
+Kernel: `sectionme/ferrisres-cubecl-cubek-rerun-2026-12-22` (version 2, COMPLETE),
+branch `spike/cubek-rerun-20261222` at commit `dda6898a`, Kaggle Tesla T4,
+`ptx_sm75`, 40 SMs, six f16 CMMA shapes. The standalone crate carries a
+`Cargo.lock` pinning `llvm-sys 231.0.4` (newer `231.0.6` breaks
+`pliron-llvm 0.19.0`). Build: 598 s cold, all four binaries rc=0; kernel wall
+time 679.8 s.
+
+| Measurement | 2026-12-11 | 2026-12-24 rerun |
+|---|---:|---:|
+| CubeK `BlackboxAccelerated` p4 (best) | 1.300 TFLOP/s | **1.405 TFLOP/s** (18.350 ms) |
+| CubeK `BlackboxAccelerated` p2 | 0.873 | 1.266 TFLOP/s (20.352 ms) |
+| Hand-written gate best (`attn_gate` v2, w4/kv64) | 0.682 | **1.199 TFLOP/s** (21.496 ms) |
+| Reuse redesign w2/kv16 (first measurement) | not measured | **1.234 TFLOP/s** (20.887 ms) |
+| Ported f32 SGEMM (3 shapes) | 526–1008 GFLOP/s | **1250.7–1300.0 GFLOP/s** |
+| Ported RMSNorm 512x768 | 254–267 GB/s | 272.1 GB/s |
+| Ported Adam 111 M f32 | 12.1 ms | 12.131 ms, 256.2 GB/s |
+| CubeK f16 attention (SIMT) | 123 ms / 0.42 TFLOP/s | 124.066 ms / 0.42 TFLOP/s |
+| CubeK f32 attention | 520 ms / 0.10 TFLOP/s | 522.598 ms / 0.10 TFLOP/s |
+
+Parity is unchanged and inside tolerance: f32 SGEMM max abs 2.61e-8 (rel
+2.40e-7), RMSNorm 1.04e-7, Adam 7.45e-9, CubeK f16 GEMM rel 3.25e-4, CubeK
+attention 1.02e-8; both hand attention kernels report causal rel L2 2.25e-4 and
+max abs 2.79e-5. The reuse redesign is numerically correct and modestly faster
+than the hand-written gate configuration (1.234 vs 1.199 TFLOP/s), but remains
+well below the 2 TFLOP/s retry bar and 3 TFLOP/s go gate. The CubeK framework
+path improved to 1.405 TFLOP/s and its backward is still `todo!()`.
+
+Corrected against T4 wgpu (`docs/gpu-sgemm-t4.md`): wgpu `sgemm4` f32 measures
+1.260–2.905 TFLOP/s on the same shapes, so CubeCL's f32 SGEMM does not beat it;
+CubeCL wins clearly only on f16 GEMM (~6.35 TFLOP/s vs wgpu coop prototype
+1.59–2.64 TFLOP/s). The attention win is kernel-only, f16-vs-f32, and lacks a
+backward, so it is not a training backend.
+
+**Rerun verdict: NEGATIVE, unchanged — do not fund a CubeCL/CubeK attention
+backend.** Keep the portable wgpu path.
 
 ## 2. Kernel inventory and mapping
 
@@ -366,7 +417,7 @@ the port:
 | Milestone | Contents | Estimate | Gate |
 |---|---|---|---|
 | M0 (this spike) | build + capability table + 3 ported kernels + parity on CPU refs | **done** (measured) | does CubeCL even build and run on T4 — **yes** |
-| M1 | `ComputeBackend` boundary + wgpu façade + SGEMM/RMSNorm/Adam on CUDA behind a flag | 3–4 wk | T4 SGEMM ≥ 4× the current wgpu f32 0.5 TFLOP/s at full-model shapes, parity ≤ 1e-4 rel |
+| M1 | `ComputeBackend` boundary + wgpu façade + SGEMM/RMSNorm/Adam on CUDA behind a flag | 3–4 wk | T4 f32 SGEMM ≥ 4× the tuned wgpu `sgemm4` (1.26–2.91 TFLOP/s on the same shapes) at full-model shapes, parity ≤ 1e-4 rel; the stale 0.5 TFLOP/s baseline is not a valid gate |
 | M2 | f16 tensor-core matmul (`mma.sync` m16n16k16 works today), attention fwd (19 entries), softmax, rope, loss | 5–7 wk | forward pass matches WGSL; **attention must beat the measured 0.42 TFLOP/s** — CubeK's attention emits no tensor-core instructions on sm_75, so this is hand-written work, not a library call |
 | M3 | port the 42 existing backward kernels + optimizer + checkpoint I/O, single-GPU training step at parity | 4–5 wk | 100-step loss curve matches within noise |
 | M4 | MoE (6), ternary/quant (13), media extras; Vulkan + CPU backends for the same sources | 8–11 wk | per-class parity matrix green |
@@ -429,9 +480,11 @@ bit-exactness (it needs a tolerance decision — f16 accumulation order differs)
 
 **Attention gate: NEGATIVE — stop before the MVP.** The hand-written f16 CMMA
 attention reached **1.109 TFLOP/s** (parity 2.25e-4 rel, real `mma.sync` on
-`sm_75`), against a 3 TFLOP/s gate. One optimisation pass (MQA head batching,
-kv-tile 64, hoisted Q fragments) regressed to 0.68–0.73 TFLOP/s. Recommendation:
-do **not** fund the 13–18 week MVP; the backends case rests on matmul alone.
+`sm_75`), against a 3 TFLOP/s gate; the 2026-12-24 rerun measured 1.199–1.405
+TFLOP/s across the hand/framework paths and 1.234 TFLOP/s for the reuse
+redesign, still below the gate. Recommendation: do **not** fund the 13–18 week
+MVP; the backends case rests on matmul alone, and on f32 even that loses to
+tuned wgpu `sgemm4`.
 
 **Everything below is the pre-gate analysis, kept for the record.**
 
@@ -441,22 +494,25 @@ The measured numbers decide three separate questions:
    `sm_75`, loads through the driver, uses `mma.sync.m16n16k16` for f16 matmul,
    and every kernel matched its CPU reference (≤1e-7 for f32, 3.2e-4 relative
    for f16 GEMM). This is no longer an inference.
-2. **Is it faster than what FerrisRes has?** For matmul yes, decisively: **6.3
-   TFLOP/s f16 vs the 0.5 TFLOP/s wgpu f32 baseline (≈12.7×)**, and even the
-   hand-written f32 port is 0.5–1.0 TFLOP/s (1–2×). RMSNorm and Adam port in
-   hours and hit 80 % of memory bandwidth on the first try.
+2. **Is it faster than what FerrisRes has?** Only for f16 tensor-core matmul:
+   **~6.3 TFLOP/s f16 vs the wgpu cooperative-matrix prototype's 1.59–2.64
+   TFLOP/s**. In f32 it does **not** beat tuned wgpu: the rerun's ported f32
+   SGEMM is 1.25–1.30 TFLOP/s while wgpu `sgemm4` measures 1.26–2.90 TFLOP/s on
+   the same T4 shapes (`docs/gpu-sgemm-t4.md`). RMSNorm and Adam port in hours
+   and hit ~80 % of memory bandwidth on the first try.
 3. **Is it a training backend yet?** No. **Attention is the blocker**: CubeK's
    attention emits no tensor-core instructions on sm_75, runs at 0.42 TFLOP/s
-   f16 (0.10 f32), and takes 6.4 s to compile. FerrisRes's training step is
-   attention-heavy, so a backend without a fast attention kernel is not usable,
-   regardless of matmul speed.
+   f16 (0.10 f32) in the SIMT path (best rerun hand/framework result
+   1.2–1.4 TFLOP/s, below the 3 TFLOP/s gate), has `todo!()` backward, and
+   takes 6.4 s to compile. FerrisRes's training step is attention-heavy, so a
+   backend without a fast attention kernel is not usable, regardless of matmul
+   speed.
 
-Against the **WGSL cooperative-matrix prototype**: CubeCL wins on CUDA (the
-prototype's wgpu/Vulkan path measured 0.5 TFLOP/s f32, and wgpu cannot reach
-sm_75 tensor cores the way `mma.sync` does here), and it wins on tooling
-(capability table, JIT cache, one kernel source). But the prototype already
-runs on Vulkan/Metal/WebGPU today and CubeCL's advantage is CUDA-only, so the
-prototype should not be deleted — it remains the portable path until a CubeCL
+Against the **WGSL path**: CubeCL wins on f16 CUDA tensor-core matmul, and it
+wins on tooling (capability table, JIT cache, one kernel source), but it does
+not beat tuned wgpu `sgemm4` in f32 (1.25–1.30 vs 1.26–2.90 TFLOP/s on the T4),
+and wgpu already runs on Vulkan/Metal/WebGPU today. CubeCL's advantage is
+CUDA-only, so the portable wgpu path should not be replaced until a CubeCL
 Vulkan backend is measured.
 
 Against **PyTorch/cuBLAS on the same T4**: CubeCL at 9.8 % of the f16 tensor
@@ -484,6 +540,10 @@ uncomfortable) → re-measure before committing.
 ## 7. Artefacts
 
 - Spike crate (ported kernels + reference kernels): `/tmp/opencode/cubecl-spike`
+- Rerun (2026-12-24): Kaggle kernel
+  **`sectionme/ferrisres-cubecl-cubek-rerun-2026-12-22`** (version 2,
+  COMPLETE), branch `spike/cubek-rerun-20261222`,
+  `scripts/kaggle/cubek_rerun/`.
 - Kaggle kernel: **`sectionme/cubecl-ferrisres-t4-spike`** (version 3,
   COMPLETE, 2026-12-11 12:27), code in `/tmp/opencode/kag-cubecl/`.
   Per-run output (log, summary JSON, dumped PTX) is downloaded with
