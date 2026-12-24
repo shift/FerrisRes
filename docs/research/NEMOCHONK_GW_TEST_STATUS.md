@@ -133,6 +133,18 @@ all runs serial, deterministic (`--temperature 0.0`):
   `--nested-alpha-candidates 0.5,1.0`): `alpha=0.000`,
   `host_only_nll=8.3131`, candidate NLLs `0.5→8.9191, 1.0→8.9601` (78.61s);
   saved adapter has `alpha=0.000`.
+- Broader 16-token calibration on the 4-paragraph
+  `/home/shift/nemochonk_calib_broad.txt` (candidates
+  `0.001,0.0025,0.005,0.01,0.02,0.05`; 288.27 s): selected `alpha=0.050`,
+  `host_only_nll=8.0805`, candidates `0.0→8.0805, 0.001→8.1346,
+  0.0025→8.1344, 0.005→8.0129, 0.01→8.0141, 0.02→8.1335, 0.05→8.0086`;
+  saved `/home/shift/nemochonk_adapter_broad16.bin`. The NLL gain on this
+  single broader set is small (~0.072) and several candidates were still worse
+  than host-only; this remains short-set evidence, not distillation or
+  absorption.
+- Standalone MiniCPM5-1B + RAG (no NemoChonk) was measured separately on gw;
+  see `docs/performance-this-host.md` for the no-RAG/top-1/top-2 table and the
+  single-token matmul tail-tile fix it exposed.
 This re-verifies the merged host bridge, calibration, adapter save/load, RAG
 path, and alpha NLL gate on real weights; the scope caveats above still apply
 (single short calibration set, no distillation or subsumption-drop evidence).
