@@ -422,6 +422,9 @@ enum Commands {
         /// Number of RAG paragraphs to retrieve (default 3).
         #[arg(long, default_value_t = 3)]
         rag_top_k: usize,
+        /// Maximum context tokens for RAG context (default 2048).
+        #[arg(long, default_value_t = 2048)]
+        rag_max_context_tokens: usize,
         /// Calibration text file for learning the host-owned nested projection
         /// and alpha before decoding. Requires --nested-model-path.
         #[arg(long, requires = "nested_model_path")]
@@ -1481,6 +1484,7 @@ async fn main() -> anyhow::Result<()> {
             nested_alpha,
             rag_file,
             rag_top_k,
+            rag_max_context_tokens,
             nested_learn_file,
             nested_learn_tokens,
             nested_adapter_out,
@@ -1557,6 +1561,7 @@ async fn main() -> anyhow::Result<()> {
                 nested_alpha,
                 rag_file,
                 rag_top_k,
+                rag_max_context_tokens,
                 nested_learn_file,
                 nested_learn_tokens,
                 nested_adapter_out,
@@ -3230,6 +3235,7 @@ fn apply_rag_context(
     prompt: &str,
     rag_file: Option<&str>,
     top_k: usize,
+    max_context_tokens: Option<usize>,
 ) -> anyhow::Result<String> {
     let Some(path) = rag_file else {
         return Ok(prompt.to_string());
@@ -3272,7 +3278,13 @@ fn apply_rag_context(
             r.document.content.len()
         );
     }
-    Ok(store.build_rag_prompt(prompt, &retrieved))
+    // Enforce context budget: truncate retrieved context so total tokens stay
+    // within max_context_tokens (using char-based token estimate ~4 chars/token).
+    let max_chars = match max_context_tokens {
+        Some(n) => n.saturating_mul(4),
+        None => 2048_usize.saturating_mul(4),
+    };
+    Ok(store.build_rag_prompt_limited(prompt, &retrieved, max_chars))
 }
 
 /// Dedicated NemoChonk inference path (GGUF).
@@ -3781,6 +3793,7 @@ async fn cmd_infer(
     nested_alpha: f32,
     rag_file: Option<String>,
     rag_top_k: usize,
+    rag_max_context_tokens: usize,
     nested_learn_file: Option<String>,
     nested_learn_tokens: usize,
     nested_adapter_out: Option<String>,
@@ -3869,7 +3882,7 @@ async fn cmd_infer(
 
     // Optional RAG context: retrieve matching paragraphs with the existing
     // RagStore sparse index and prepend them before persona/template rendering.
-    let prompt = apply_rag_context(&prompt, rag_file.as_deref(), rag_top_k)?;
+    let prompt = apply_rag_context(&prompt, rag_file.as_deref(), rag_top_k, Some(rag_max_context_tokens))?;
 
     // Qwen4-Exp dedicated CPU path (GGUF). Kept separate from MiniCPM5 and
     // the generic teacher path so those stay untouched.

@@ -348,6 +348,41 @@ impl RagStore {
         )
     }
 
+    /// Build a RAG prompt whose retrieved context is capped at a character
+    /// budget (`max_chars`), a proxy for the model's token budget at roughly
+    /// 4 chars/token for English BPE tokenizers.
+    ///
+    /// Documents are added in retrieval-score order until the next document
+    /// would overflow the budget; remaining documents are skipped, never
+    /// partially truncated, so no citation is silently cut mid-sentence.
+    pub fn build_rag_prompt_limited(
+        &self,
+        query: &str,
+        retrieved: &[RetrievedDocument],
+        max_chars: usize,
+    ) -> String {
+        let mut context = String::from("Retrieved context:\n\n");
+        let mut chars_used = context.len();
+        let mut included = 0usize;
+        for r in retrieved {
+            let block = format!(
+                "[{}] (score: {:.3}) {}\n\n",
+                included + 1,
+                r.score,
+                r.document.content
+            );
+            if chars_used + block.len() > max_chars {
+                break;
+            }
+            context.push_str(&block);
+            chars_used += block.len();
+            included += 1;
+        }
+        format!(
+            "{context}Based on the above context, answer the following question:\n{query}\n\nAnswer:"
+        )
+    }
+
     /// Chunk a document into smaller pieces.
     pub fn chunk_document(&self, doc: &Document) -> Vec<Document> {
         let content = &doc.content;
@@ -799,6 +834,30 @@ mod tests {
         let prompt = store.build_rag_prompt("What is the answer?", &retrieved);
         assert!(prompt.contains("The answer is 42."));
         assert!(prompt.contains("What is the answer?"));
+    }
+
+    #[test]
+    fn test_build_rag_prompt_limited() {
+        let store = RagStore::default_store();
+        let retrieved = vec![
+            RetrievedDocument {
+                document: Document::new("1", "Short answer context"),
+                score: 0.9,
+                retrieval_method: RetrievalMethod::Sparse,
+            },
+            RetrievedDocument {
+                document: Document::new("2", "This is a much longer second document with more text"),
+                score: 0.8,
+                retrieval_method: RetrievalMethod::Sparse,
+            },
+        ];
+        // Budget big enough for the first document but not both.
+        let prompt = store.build_rag_prompt_limited("What is the answer?", &retrieved, 70);
+        assert!(prompt.contains("Short answer context"));
+        assert!(!prompt.contains("This is a much longer second document"));
+        // Full prompt (no limit) includes both.
+        let full = store.build_rag_prompt("What is the answer?", &retrieved);
+        assert!(full.contains("This is a much longer second document"));
     }
 
     #[test]
