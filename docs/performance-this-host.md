@@ -99,6 +99,33 @@ RAG increases prompt length (9 → 52 → 96 tokens) and therefore prefill/wall
 time, while decode stays ~5–6 tok/s and peak RSS is unchanged at ~645 MiB.
 Top-1 was the best of these runs: exact codename and a non-repetitive answer.
 
+### Document/context size effect (measured, `gw`, 2026-12-24)
+
+Same binary and flags, 16 generated tokens, `--rag-top-k 1`, single prompt.
+`corpus500` is a 49 KB file with 501 blank-line paragraphs (short relevant
+`doc-0` + 500 unrelated notes); `long300`/`long1000` are one unbroken relevant
+paragraph of 1,250 / 4,050 chars (the CLI splits only on blank lines and does
+not enforce `RagConfig::max_context_tokens`).
+
+| case | retrieved | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| corpus500 | `doc-0` 4.6610 (50 chars) | 52 | 4,099 (12.69) | 3,097 (5.16) | 7,698 | 645 MiB |
+| long300 | `doc-0` 0.1271 (1,250 chars) | 268 | 23,438 (11.43) | 2,845 (5.62) | 26,695 | 663 MiB |
+| long1000 | `doc-0` 0.1107 (4,050 chars) | 772 | 109,006 (7.08) | 8,973 (1.78) | 118,400 | 726 MiB |
+
+Corpus file size alone (49 KB / 501 paragraphs) left the prompt at 52 tokens
+and inference cost near the one-doc run; only an index-time/retrieval difference
+was not separately isolated. Paragraph length drove the cost: 52 → 268 → 772
+tokens raised prefill 4.1 → 23.4 → 109.0 s, increased peak RSS 645 → 663 →
+726 MiB, and at 772 tokens cut decode from ~5.2 to 1.78 tok/s (the 16-token
+output still began ` BLUE-LANTERN` but then began echoing context formatting).
+The nested model sees the same prompt after re-tokenization; MiniCPM5-1B's
+nested KV cache is calculated at ~48 KiB/token (24 layers × 2 KV heads × 128
+head dim × K+V × 4 bytes), plus host cache, so long retrieved paragraphs grow
+both memory and per-token attention cost. `long-document RAG inside the full
+NemoChonk nested path` was not timed here (host load/prefill cost); these rows
+measure the nested model itself standalone.
+
 **Bug exposed and fixed:** the 9-token no-RAG prompt entered tiled matmul
 (`m > 8`) and sent its 1-token tail tile into the 2..=8-token multi-row
 kernels, panicking at `quant_gemv.rs:868`. `QuantTensor::matmul` now routes a
