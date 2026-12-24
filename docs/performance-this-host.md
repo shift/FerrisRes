@@ -99,6 +99,27 @@ RAG increases prompt length (9 → 52 → 96 tokens) and therefore prefill/wall
 time, while decode stays ~5–6 tok/s and peak RSS is unchanged at ~645 MiB.
 Top-1 was the best of these runs: exact codename and a non-repetitive answer.
 
+### Release-profile comparison (measured, `gw`, 2026-12-24)
+
+Same prompt, checkpoint, and flags, but built with
+`cargo build --release --bin ferrisres` and deployed as
+`/home/shift/ferrisres-release` (branch `docs/hi-prompt-finding`, main at
+`a0bf4250`). All benchmark numbers in this repository must use release
+binaries; the dev-profile rows above are kept for comparison only.
+
+| run | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS | dev→release speedup |
+|---|---:|---:|---:|---:|---:|---|
+| no RAG | 9 | 451 (19.93) | 3,505 (9.13) | 4,356 | 636 MiB | decode 1.7×, prefill 1.7× |
+| RAG top-1 | 52 | 2,293 (22.67) | 3,660 (8.74) | 6,368 | 637 MiB | decode 1.8×, prefill 1.7× |
+| RAG top-2 | 96 | 4,780 (20.08) | 2,789 (11.47) | 8,009 | 638 MiB | decode 2.2×, prefill 1.6× |
+
+Budget enforcement on release (`--rag-max-context-tokens 50`, `long300` doc):
+prompt_len 28, prefill 895 ms (31.3 tok/s), decode 1,631 ms (9.8 tok/s),
+wall 2,867 ms, peak RSS ~4.8 MiB above baseline — matches the dev-profile
+behavior (prompt_len 28) at ~2× the throughput. Release decode (~8.7–11.5
+tok/s) matches the documented release-binary context-curve row (9.89 tok/s
+at 116 tokens).
+
 ### Document/context size effect (measured, `gw`, 2026-12-24)
 
 Same binary and flags, 16 generated tokens, `--rag-top-k 1`, single prompt.
