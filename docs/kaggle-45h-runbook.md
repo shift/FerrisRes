@@ -141,15 +141,19 @@ If two-rank at 4096 fails or is slower, set `LOCAL_SGD_WORLD=1` and run one rank
 
 1. Kernel settings: `FERRISRES_COMMIT=<pinned hash>`, `LOCAL_SGD_WORLD=2|1`,
    `TOTAL_BUDGET_SEC=39600`, `UPLOAD_EVERY_SEC=3600`, `CHECKPOINT_EVERY=33`,
-   `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`. 33 does not divide the 100-step
-   exchange, so a checkpoint never shares the step that averages weights;
-   1800 s so one inline upload on rank 0 does not trip rank 1's barrier.
+   `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=180`, `VAL_WINDOWS=16`. 33 does not
+   divide the 100-step exchange, so a checkpoint never shares the step that
+   averages weights; 1800 s covers rank-0-only work (validation and any inline
+   upload) and keeps the barrier bounded. Periodic uploads are staged and run
+   in the background by default; `BACKGROUND_UPLOAD=0` restores inline uploads.
 2. Attach `ferrisres-pile-60k` and the checkpoint dataset. The kernel discovers
    the newest `frs-s-pretrain*.ckpt` under `/kaggle/input`.
 3. Start. The kernel stops itself at 11 h, waits for the next checkpoint, uploads,
    and writes `frs-s-pretrain-summary.json`.
 4. Record from the summary: `resumed_from`, `stop_reason`, `tokens_per_s`,
-   `checkpoint_header.step`, `checkpoint_upload.ok`.
+   `checkpoint_header.step`, `checkpoint_upload.ok`, and the `wall_timers`
+   split (setup, build, dataload, training, validation, checkpoint, exchange,
+   upload, other) so the next session measures overhead instead of subtracting.
 5. Do not start session N+1 until session N's dataset version is readable and its
    `checkpoint_header.step` is greater than the previous session's.
 

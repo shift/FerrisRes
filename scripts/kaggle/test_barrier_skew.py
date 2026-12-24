@@ -73,6 +73,9 @@ def campaign_defaults():
         for name in (
             "EXCHANGE_TIMEOUT_SEC",
             "VAL_EVERY",
+            "VAL_WINDOWS",
+            "BACKGROUND_UPLOAD",
+            "UPLOAD_TIMEOUT_SEC",
             "AVERAGE_EVERY",
             "CHECKPOINT_EVERY",
             "TOTAL_BUDGET_SEC",
@@ -132,7 +135,10 @@ class CampaignBarrierDefaultsTest(unittest.TestCase):
         defaults = campaign_defaults()
         val_every = defaults["VAL_EVERY"]
         average_every = defaults["AVERAGE_EVERY"]
-        self.assertEqual(val_every, 90)
+        # Halved frequency from 90 to 180 to cut the rank-0-only stall while
+        # keeping the first validation/exchange collision at lcm(180, 100)=900.
+        self.assertEqual(val_every, 180)
+        self.assertEqual(defaults["VAL_WINDOWS"], 16)
         self.assertEqual(average_every, 100)
         self.assertNotEqual(val_every % average_every, 0)
         self.assertNotEqual(average_every % val_every, 0)
@@ -142,6 +148,13 @@ class CampaignBarrierDefaultsTest(unittest.TestCase):
             // __import__("math").gcd(val_every, average_every),
             900,
         )
+
+    def test_wall_overhead_defaults_are_opt_out_safe(self):
+        defaults = campaign_defaults()
+        self.assertEqual(defaults["BACKGROUND_UPLOAD"], 1)
+        self.assertEqual(defaults["UPLOAD_TIMEOUT_SEC"], 1200.0)
+        # New knobs remain explicit env overrides with old behaviour available.
+        self.assertEqual(defaults["VAL_WINDOWS"], 16)
 
     def test_checkpoints_still_miss_the_exchange_steps(self):
         defaults = campaign_defaults()
