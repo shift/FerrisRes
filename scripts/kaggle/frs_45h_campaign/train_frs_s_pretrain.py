@@ -217,7 +217,7 @@ CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "33"))
 # first and last held-out val estimates. The live divergence check remains the
 # trainer's per-step `ensure_step_finite` loss guard; validation is the
 # post-run regression evidence, not a per-step safety stop.
-VAL_EVERY = int(os.environ.get("VAL_EVERY", "180"))
+VAL_EVERY = int(os.environ.get("VAL_EVERY", "90"))
 # 16 windows (65,536 held-out tokens at seq 4096) halves each pass to roughly
 # 70-75 s by linear window scaling (32 windows measured 140-150 s). The guard
 # still uses the mean over fixed held-out windows with the same 10 % tolerance;
