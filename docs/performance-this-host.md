@@ -70,6 +70,41 @@ Notes:
   correctness record and a recorded throughput row. No Qwen2.5-7B throughput
   number is recorded, so none is quoted.
 
+## MiniCPM5-1B standalone + RAG (measured, `gw`, 2026-12-24)
+
+Verification build: branch `fix/quant-matmul-tail-tile`, deployed as
+`/home/shift/ferrisres-tailfix`; built with `cargo build --bin ferrisres`
+(the workspace dev profile sets `opt-level = 3` for the binary package, but this
+is not the release profile). Checkpoint
+`/home/shift/models/MiniCPM5-1B-Q4_K_M.gguf`, `--config minicpm5-1b
+--model-format gguf --no-default-persona`, greedy (`--temperature 0.0`), 32
+generated tokens, serial runs, `--threads 5`.
+
+Prompt: `"What is the FerrisRes validation codename?"`. RAG top-k uses
+`--rag-file`: top-1 is `/home/shift/nemochonk_rag.txt` (1 doc); top-2 is
+`/home/shift/nemochonk_calib_broad.txt` (4 docs).
+
+| run | retrieved | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS | output |
+|---|---|---:|---:|---:|---:|---:|---|
+| no RAG | — | 9 | 767 (11.72) | 5,871 (5.45) | 7,084 | 645 MiB | degenerate multilingual text, no codename |
+| RAG top-1 | `doc-0` 1.0524 (50 chars) | 52 | 3,973 (13.09) | 6,514 (4.91) | 10,993 | 645 MiB | ` BLUE-LANTERN` + correct explanation |
+| RAG top-2 | `doc-1` 1.0230 (50 chars), `doc-0` 0.2914 (113 chars) | 96 | 7,755 (12.38) | 6,137 (5.21) | 14,285 | 646 MiB | ` BLUE-LANTERN`, then repetitive but correct |
+
+Default `--threads 0` (all 6 cores) gave the same prefill/wall within ~1% and
+decode 5.22–5.82 tok/s; the spread is the 35 W package window. These are
+dev-profile numbers from the verification build; compare within this section,
+not with the release-binary rows above.
+
+RAG increases prompt length (9 → 52 → 96 tokens) and therefore prefill/wall
+time, while decode stays ~5–6 tok/s and peak RSS is unchanged at ~645 MiB.
+Top-1 was the best of these runs: exact codename and a non-repetitive answer.
+
+**Bug exposed and fixed:** the 9-token no-RAG prompt entered tiled matmul
+(`m > 8`) and sent its 1-token tail tile into the 2..=8-token multi-row
+kernels, panicking at `quant_gemv.rs:868`. `QuantTensor::matmul` now routes a
+`t == 1` tile to `gemv_into`; regression test
+`tiled_matmul_handles_single_token_tail_tile` covers `m=9`/`17` for Q4K/Q6K.
+
 ## Vulkan vs CPU (measured, local dev host — noisy)
 
 Intel HD 530, release binary, MiniCPM5-1B Q4_K_M, `temperature=0`. Other agents
