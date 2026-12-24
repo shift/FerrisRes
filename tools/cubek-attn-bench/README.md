@@ -39,6 +39,9 @@ as an upper bound for this head layout.
 cargo run --release --bin cubek_attn_bench
 ```
 
+`Cargo.lock` is checked in and pins `llvm-sys 231.0.4`; the newer `231.0.6`
+that cargo would resolve today does not compile `pliron-llvm 0.19.0`.
+
 On Kaggle, `scripts/kaggle/cubek_attn_bench/` clones this branch and runs the
 same binary; no Vulkan userspace is needed because `cubecl-cuda` talks to the
 driver directly.

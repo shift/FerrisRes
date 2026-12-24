@@ -1,7 +1,7 @@
 # CubeCL as a FerrisRes compute backend — spike and effort estimate
 
-**Status**: spike complete; all numbers below measured on a Kaggle Tesla T4
-**Date**: 2026-12-11
+**Status**: spike complete; rerun 2026-12-24 confirms the negative gate
+**Date**: 2026-12-11 (rerun 2026-12-24)
 **Scope**: is `tracel-ai/cubecl` a viable *compute backend for FerrisRes*, not a
 separate training stack. No backend was implemented, nothing merged.
 
@@ -157,9 +157,10 @@ Why the rewrite did not help (measured and inferred, separated):
   kernel 0.43. So a `load_matrix` rewrite alone would not reach the gate.
 - A reuse redesign (two 16-row blocks per warp, so one K fragment feeds two MMA
   and one V fragment feeds two: 1.5 mma per load) is implemented in
-  `src/bin/attn_reuse.rs` and **compiles**, but has **not been measured**: the
-  Kaggle push path is wedged (see below). The 1.109 TFLOP/s result stands, and
-  a compile is not a result.
+  `src/bin/attn_reuse.rs` and **compiles**, but had **not been measured** at
+  the time of the first run: the Kaggle push path was wedged (see below). It
+  was measured in the 2026-12-24 rerun (section 1.7): **1.234 TFLOP/s** at
+  w2/kv16, so the 1.109 TFLOP/s gate verdict stands.
 - The remaining gap to 3 TFLOP/s is instruction-level: with `ldmatrix` never
   emitted, every fragment load is a set of per-lane shared loads, and there are
   as many fragment loads as `mma` instructions in the inner loop (14 loads per
@@ -237,6 +238,55 @@ full attention the backward (`attention_bwd_a` ~10.8 s) dominates the step.
 
 The remaining attention lever is algorithmic (a larger sliding window or a
 block-sparse pattern with a real long-context policy), not a framework swap.
+
+### 1.7 Independent rerun (2026-12-24): verdict unchanged
+
+Kernel: `sectionme/ferrisres-cubecl-cubek-rerun-2026-12-22` (version 2, COMPLETE),
+branch `spike/cubek-rerun-20261222` at commit `dda6898a`, Kaggle Tesla T4,
+`ptx_sm75`, 40 SMs, six f16 CMMA shapes. The standalone crate now carries a
+`Cargo.lock`: without it, current crates.io resolution picks `llvm-sys 231.0.6`,
+which fails to compile `pliron-llvm 0.19.0`; the lock keeps `llvm-sys 231.0.4`
+(the 2026-12-11 resolution). Build: 598 s cold, all four binaries rc=0; kernel
+wall time 679.8 s.
+
+| Measurement | 2026-12-11 | 2026-12-24 rerun |
+|---|---:|---:|
+| CubeK `BlackboxAccelerated` p4 (best) | 1.300 TFLOP/s | **1.405 TFLOP/s** (18.350 ms) |
+| CubeK `BlackboxAccelerated` p2 | 0.873 | 1.266 TFLOP/s (20.352 ms) |
+| CubeK `BlackboxAccelerated` p1 | 0.668 | 0.659 TFLOP/s (39.127 ms) |
+| CubeK `BlackboxAccelerated` p1, skv2 | 1.152 | 1.154 TFLOP/s (22.341 ms) |
+| CubeK `BlackboxAccelerated` p1, sq2 | 1.052 | 1.136 TFLOP/s (22.686 ms) |
+| Hand-written gate best config (`attn_gate` v2, w4/kv64) | 0.682 | **1.199 TFLOP/s** (21.496 ms) |
+| Hand-written gate w2/kv64 | 0.725 | 0.797 TFLOP/s (32.340 ms) |
+| Hand-written gate w1/kv64 | 0.637 | 0.635 TFLOP/s (40.575 ms) |
+| Reuse redesign w2/kv16 (first measurement) | not measured | **1.234 TFLOP/s** (20.887 ms) |
+| Reuse redesign w2/kv32 | not measured | 1.161 TFLOP/s (22.209 ms) |
+| Reuse redesign w4/kv16 | not measured | 0.233 TFLOP/s (110.509 ms) |
+| CubeK f16 GEMM 4096x768x2048 | 6344 GFLOP/s | 6345.7 GFLOP/s |
+| CubeK f16 GEMM 4096x2048x768 | 4282 GFLOP/s | 4362.8 GFLOP/s |
+| CubeK f16 GEMM 4096x768x768 | 3672 GFLOP/s | 3702.8 GFLOP/s |
+| Ported f32 SGEMM (3 shapes) | 526-1008 GFLOP/s | **1250.7-1300.0 GFLOP/s** |
+| Ported RMSNorm 512x768 | 254-267 GB/s | 272.1 GB/s |
+| Ported Adam 111 M f32 | 12.1 ms | 12.131 ms, 256.2 GB/s |
+| CubeK f16 attention (SIMT in `cubecl-spike`) | 123 ms / 0.42 TFLOP/s | 124.066 ms / 0.42 TFLOP/s |
+| CubeK f32 attention | 520 ms / 0.10 TFLOP/s | 522.598 ms / 0.10 TFLOP/s |
+
+Parity is unchanged and inside tolerance: f32 SGEMM max abs 2.61e-8 (rel
+2.40e-7), RMSNorm 1.04e-7, Adam 7.45e-9, CubeK f16 GEMM rel 3.25e-4, CubeK
+attention 1.02e-8; both hand attention kernels report causal rel L2 2.25e-4 and
+max abs 2.79e-5. The reuse redesign is numerically correct and consistently
+faster than the hand-written gate configuration it was compared against
+(1.234 vs 1.199 TFLOP/s), but it does not change the decision: it is still well
+below both the 2 TFLOP/s "another iteration" bar and the 3 TFLOP/s go gate.
+The CubeK framework path also improved slightly at p4 (1.405 TFLOP/s) and remains
+far below the gate; its backward is still `todo!()`. The ported f32 SGEMM ran
+faster than the earlier noisy shared-T4 range, while f16 GEMM and CubeK attention
+reproduced within a few percent, confirming the prior measurements were real.
+
+**Rerun verdict: NEGATIVE, unchanged — do not fund a CubeCL/CubeK attention
+backend.** The failure is structural (fragment reuse/staging and missing
+backward), not a bad configuration. Keep the portable wgpu path; the remaining
+attention lever is algorithmic.
 
 ## 2. Kernel inventory and mapping
 
@@ -429,7 +479,9 @@ bit-exactness (it needs a tolerance decision — f16 accumulation order differs)
 
 **Attention gate: NEGATIVE — stop before the MVP.** The hand-written f16 CMMA
 attention reached **1.109 TFLOP/s** (parity 2.25e-4 rel, real `mma.sync` on
-`sm_75`), against a 3 TFLOP/s gate. One optimisation pass (MQA head batching,
+`sm_75`), against a 3 TFLOP/s gate; the 2026-12-24 rerun measured 1.199-1.405
+TFLOP/s across the hand/framework paths and 1.234 TFLOP/s for the reuse
+redesign, still below the gate. One optimisation pass (MQA head batching,
 kv-tile 64, hoisted Q fragments) regressed to 0.68–0.73 TFLOP/s. Recommendation:
 do **not** fund the 13–18 week MVP; the backends case rests on matmul alone.
 
@@ -484,6 +536,9 @@ uncomfortable) → re-measure before committing.
 ## 7. Artefacts
 
 - Spike crate (ported kernels + reference kernels): `/tmp/opencode/cubecl-spike`
+- Rerun (2026-12-24): Kaggle kernel **`sectionme/ferrisres-cubecl-cubek-rerun-2026-12-22`**
+  (version 2, COMPLETE), branch `spike/cubek-rerun-20261222`,
+  `scripts/kaggle/cubek_rerun/`; output in `/tmp/opencode/cubek-rerun-out2/`.
 - Kaggle kernel: **`sectionme/cubecl-ferrisres-t4-spike`** (version 3,
   COMPLETE, 2026-12-11 12:27), code in `/tmp/opencode/kag-cubecl/`.
   Per-run output (log, summary JSON, dumped PTX) is downloaded with
