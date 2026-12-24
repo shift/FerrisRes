@@ -186,7 +186,7 @@ class CampaignTimersAndBudgetTest(unittest.TestCase):
             for name in ("VAL_EVERY", "VAL_WINDOWS", "BACKGROUND_UPLOAD",
                          "UPLOAD_TIMEOUT_SEC")
         }
-        self.assertEqual(defaults["VAL_EVERY"], 180)
+        self.assertEqual(defaults["VAL_EVERY"], 90)
         self.assertEqual(defaults["VAL_WINDOWS"], 16)
         self.assertEqual(defaults["BACKGROUND_UPLOAD"], 1)
         self.assertEqual(defaults["UPLOAD_TIMEOUT_SEC"], 1200.0)
