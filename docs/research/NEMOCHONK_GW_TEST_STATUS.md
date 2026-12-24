@@ -180,4 +180,9 @@ path, and alpha NLL gate on real weights; the scope caveats above still apply
    direct-to-host-hidden bridge was a verified negative (alpha 0.0).
 4. `"Hi"` host prompt earlier produced odd Turkish-like repetition; likely
    prompt/chat-template or base-model behaviour, not reproduced with
-   `"The capital of France is"`; unresolved.
+   `"The capital of France is"`. Reproduced 2026-12-24 on gw: with prompt
+   `"Hi"` and 6 greedy tokens the model echoes the chat template
+   (`Hi\nuser: Hi\nassistant: Hi\nuser:...`) instead of a plain response; with
+   an explicit question prompt (`"The capital of France is"`, 12 tokens) it
+   produces coherent English. This is a prompt/chat-template quirk of the
+   raw-text prompt path, not a base-model non-English bias. Unresolved.
