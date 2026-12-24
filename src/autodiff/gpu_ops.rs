@@ -99,6 +99,17 @@ fn scalar_fallback() -> bool {
     std::env::var_os("FERRISRES_SCALAR_FALLBACK").is_some_and(|v| v != "0")
 }
 
+/// `FERRISRES_ATTN_TILED=0` forces the pre-tiled row attention kernel. The
+/// tiled forward is the default wherever its build gate and shape allow
+/// (`FERRISRES_ATTN_TILED=1` is therefore just explicit; the gate still
+/// applies, so an unsupported device never runs the tiled shader).
+fn attention_tiled_enabled() -> bool {
+    match std::env::var_os("FERRISRES_ATTN_TILED") {
+        None => true,
+        Some(v) => v != "0" && v != "false" && v != "off",
+    }
+}
+
 fn groups(n: u32, size: u32) -> u32 {
     if n == 0 {
         0
@@ -795,6 +806,201 @@ fn main(
     if (d < dim) { out[base + d] = acc2 * inv; }
     d = lane + 192u;
     if (d < dim) { out[base + d] = acc3 * inv; }
+}
+"#;
+
+// Tiled, K/V-reuse forward attention (docs/design/tiled-attention-wgsl.md §2).
+//
+// One workgroup owns a 16-row query block for one head. The 256 lanes are 16
+// row groups of 16 lanes; each lane holds its row's 48 Q values in registers,
+// owns 4 of the 64 keys in a tile (for the QK dot and softmax) and 3 of the
+// 48 output dims (for P*V). K/V tiles are staged once in padded shared memory
+// (stride 52) and reused by all 16 rows, cutting K/V traffic 16x and barriers
+// 2x. Reductions stay inside one warp via 16-lane `subgroupShuffleXor` (xor
+// masks 1/2/4/8 never cross a 16-lane boundary, so wave32 and wave64 both
+// work), so no workgroup reduction or barrier is needed for softmax.
+//
+// Shared memory: sK 13,312 + sV 13,312 + sP 4,096 = 30,720 bytes (< 32 KiB).
+// Only selected when `SUBGROUP` is present, the device reports at least 32 KiB
+// workgroup storage, block_size == 0 (causal only; RiRoPE stays on the row
+// kernel) and head_dim == 48. `FERRISRES_ATTN_TILED=0` forces the row kernel
+// for A/B runs; `=1` leaves the tiled path enabled subject to those gates.
+//
+// `lse` is [heads, seq] f32: `m_run + log(l_run)` per (head, query row).
+const ATTENTION_FWD_TILED: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k: array<f32>;
+@group(0) @binding(2) var<storage, read> v: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<storage, read_write> lse: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+
+const BR: u32 = 16u;
+const BC: u32 = 64u;
+const DIM: u32 = 48u;
+const PAD: u32 = 52u;
+const LANES: u32 = 256u;
+
+var<workgroup> sK: array<f32, 3328>;
+var<workgroup> sV: array<f32, 3328>;
+var<workgroup> sP: array<f32, 1024>;
+
+fn half_max(v: f32) -> f32 {
+    var r = v;
+    r = max(r, subgroupShuffleXor(r, 1u));
+    r = max(r, subgroupShuffleXor(r, 2u));
+    r = max(r, subgroupShuffleXor(r, 4u));
+    r = max(r, subgroupShuffleXor(r, 8u));
+    return r;
+}
+
+fn half_sum(v: f32) -> f32 {
+    var r = v;
+    r = r + subgroupShuffleXor(r, 1u);
+    r = r + subgroupShuffleXor(r, 2u);
+    r = r + subgroupShuffleXor(r, 4u);
+    r = r + subgroupShuffleXor(r, 8u);
+    return r;
+}
+
+@compute @workgroup_size(LANES, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let q0 = wid.x * BR;
+    let h = wid.y;
+    if (q0 >= p.seq || h >= p.heads) { return; }
+
+    let lane = lid.x;
+    let row_local = lane / 16u;
+    let half = lane % 16u;
+    let t = q0 + row_local;
+    let q1 = min(q0 + BR - 1u, p.seq - 1u);
+    let base = (t * p.heads + h) * DIM;
+
+    var qreg: array<f32, 48>;
+    if (t < p.seq) {
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            qreg[d] = q[base + d];
+        }
+    } else {
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            qreg[d] = 0.0;
+        }
+    }
+
+    var m_run = -1.0e30;
+    var l_run = 0.0;
+    var o0 = 0.0;
+    var o1 = 0.0;
+    var o2 = 0.0;
+    let d0 = half * 3u;
+    let d1 = d0 + 1u;
+    let d2 = d0 + 2u;
+    let key_local = half * 4u;
+
+    var k0 = 0u;
+    loop {
+        if (k0 > q1) { break; }
+        let k1 = k0 + BC - 1u;
+        let full = k1 <= q0;
+
+        // Stage this K/V tile into padded shared memory with coalesced flat
+        // loads; out-of-range keys are zero-filled so the full tile loop can
+        // run without per-key branches.
+        for (var i = lane; i < BC * DIM; i = i + LANES) {
+            let j = i / DIM;
+            let d = i - j * DIM;
+            let key = k0 + j;
+            var kv = 0.0;
+            var vv = 0.0;
+            if (key < p.seq) {
+                let g = (key * p.heads + h) * p.head_dim + d;
+                kv = k[g];
+                vv = v[g];
+            }
+            sK[j * PAD + d] = kv;
+            sV[j * PAD + d] = vv;
+        }
+        workgroupBarrier();
+
+        // Scores: each lane owns 4 keys of its row; dot against the shared K
+        // tile using the row's Q copy held in registers.
+        var dot0 = 0.0;
+        var dot1 = 0.0;
+        var dot2 = 0.0;
+        var dot3 = 0.0;
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            let qv = qreg[d];
+            dot0 = dot0 + qv * sK[(key_local + 0u) * PAD + d];
+            dot1 = dot1 + qv * sK[(key_local + 1u) * PAD + d];
+            dot2 = dot2 + qv * sK[(key_local + 2u) * PAD + d];
+            dot3 = dot3 + qv * sK[(key_local + 3u) * PAD + d];
+        }
+        let gkey = k0 + key_local;
+        var s0 = -1.0e30;
+        var s1 = -1.0e30;
+        var s2 = -1.0e30;
+        var s3 = -1.0e30;
+        if (full || gkey + 0u <= t) { s0 = dot0 * p.scale; }
+        if (full || gkey + 1u <= t) { s1 = dot1 * p.scale; }
+        if (full || gkey + 2u <= t) { s2 = dot2 * p.scale; }
+        if (full || gkey + 3u <= t) { s3 = dot3 * p.scale; }
+
+        let lmax = max(max(s0, s1), max(s2, s3));
+        let rmax = half_max(lmax);
+        let m_new = max(m_run, rmax);
+        let alpha = exp(m_run - m_new);
+
+        var e0 = 0.0;
+        var e1 = 0.0;
+        var e2 = 0.0;
+        var e3 = 0.0;
+        if (full || gkey + 0u <= t) { e0 = exp(s0 - m_new); }
+        if (full || gkey + 1u <= t) { e1 = exp(s1 - m_new); }
+        if (full || gkey + 2u <= t) { e2 = exp(s2 - m_new); }
+        if (full || gkey + 3u <= t) { e3 = exp(s3 - m_new); }
+        let lsum = half_sum(e0 + e1 + e2 + e3);
+        l_run = l_run * alpha + lsum;
+        m_run = m_new;
+
+        let prow = row_local * BC + key_local;
+        sP[prow + 0u] = e0;
+        sP[prow + 1u] = e1;
+        sP[prow + 2u] = e2;
+        sP[prow + 3u] = e3;
+        workgroupBarrier();
+
+        // P*V: each lane owns 3 output dims for its row and walks all 64 keys.
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        let srow = row_local * BC;
+        for (var j = 0u; j < BC; j = j + 1u) {
+            let pv = sP[srow + j];
+            a0 = a0 + pv * sV[j * PAD + d0];
+            a1 = a1 + pv * sV[j * PAD + d1];
+            a2 = a2 + pv * sV[j * PAD + d2];
+        }
+        o0 = o0 * alpha + a0;
+        o1 = o1 * alpha + a1;
+        o2 = o2 * alpha + a2;
+        workgroupBarrier();
+
+        k0 = k0 + BC;
+    }
+
+    if (t < p.seq) {
+        let inv = 1.0 / l_run;
+        out[base + d0] = o0 * inv;
+        out[base + d1] = o1 * inv;
+        out[base + d2] = o2 * inv;
+        if (half == 0u) {
+            lse[h * p.seq + t] = m_run + log(l_run);
+        }
+    }
 }
 "#;
 
@@ -1529,6 +1735,9 @@ pub struct TrainOps {
     gqa_fwd: Kernel,
     gqa_bwd: Kernel,
     attention_fwd: Kernel,
+    /// Tiled K/V-reuse forward: present only on subgroup-capable devices with
+    /// at least 32 KiB of workgroup storage and without scalar fallback.
+    attention_fwd_tiled: Option<Kernel>,
     attention_bwd_a: Kernel,
     attention_bwd_b: Kernel,
     embedding_fwd: Kernel,
@@ -1663,6 +1872,21 @@ impl TrainOps {
                 &[true, true, true, false],
                 true,
             ),
+            attention_fwd_tiled: if d.features().contains(wgpu::Features::SUBGROUP)
+                && d.limits().max_compute_workgroup_storage_size >= 32 * 1024
+                && !scalar_fallback()
+            {
+                Some(kernel(
+                    d,
+                    "attention_fwd_tiled",
+                    ATTENTION_FWD_TILED,
+                    "main",
+                    &[true, true, true, false, false],
+                    true,
+                ))
+            } else {
+                None
+            },
             attention_bwd_a: kernel(
                 d,
                 "attention_bwd_a",
@@ -2242,6 +2466,141 @@ impl TrainOps {
     /// (RiRoPE). `block_size == 0` is plain causal attention.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_forward_block(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<()> {
+        self.attention_forward_block_lse_inner(
+            enc, q, k, v, out, None, seq, heads, head_dim, scale, block_size,
+        )?;
+        Ok(())
+    }
+
+    /// Same as [`Self::attention_forward_block`], and writes the tiled
+    /// forward's `[heads, seq]` logsumexp (row-major by head) into `lse`.
+    /// Returns whether the tiled kernel actually ran; the row kernel leaves
+    /// `lse` untouched. The tiled path is used only when the device passed the
+    /// subgroup/32 KiB gate, `block_size == 0`, `head_dim == 48`, and
+    /// `FERRISRES_ATTN_TILED` is not `0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_forward_block_lse(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        lse: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<bool> {
+        self.attention_forward_block_lse_inner(
+            enc,
+            q,
+            k,
+            v,
+            out,
+            Some(lse),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            block_size,
+        )
+    }
+
+    /// Explicit pre-tiled row-kernel dispatch, kept for parity tests and A/B
+    /// runs where both paths must be used in the same process.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_forward_block_row(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<()> {
+        self.attention_forward_row_dispatch(
+            enc, q, k, v, out, seq, heads, head_dim, scale, block_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_forward_block_lse_inner(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        lse: Option<&GpuBuffer>,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<bool> {
+        if head_dim > 256 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention head_dim {head_dim} exceeds the 256 accumulator slots"
+            )));
+        }
+        let use_tiled = self.attention_fwd_tiled.is_some()
+            && attention_tiled_enabled()
+            && block_size == 0
+            && head_dim == 48;
+        if !use_tiled {
+            self.attention_forward_row_dispatch(
+                enc, q, k, v, out, seq, heads, head_dim, scale, block_size,
+            )?;
+            return Ok(false);
+        }
+        let tiled = self.attention_fwd_tiled.as_ref().expect("tiled kernel");
+        let scratch = if lse.is_none() {
+            let bytes = (heads as usize)
+                .saturating_mul(seq as usize)
+                .saturating_mul(std::mem::size_of::<f32>());
+            Some(GpuBuffer::new(
+                self.device.as_ref(),
+                bytes,
+                Some("attention_lse"),
+            )?)
+        } else {
+            None
+        };
+        let lse_buf = lse.unwrap_or_else(|| scratch.as_ref().expect("lse scratch"));
+        let p = params_attn(seq, heads, head_dim, scale, 0, 0);
+        let elements = seq * heads * head_dim;
+        let blocks = groups(seq, 16);
+        self.dispatch(
+            tiled,
+            enc,
+            &[q, k, v, out, lse_buf],
+            &p,
+            elements,
+            (blocks, heads, 1),
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_forward_row_dispatch(
         &self,
         enc: &mut wgpu::CommandEncoder,
         q: &GpuBuffer,
@@ -2907,7 +3266,7 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{grid, MAX_WORKGROUPS};
+    use super::{grid, ATTENTION_FWD_TILED, MAX_WORKGROUPS};
 
     /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
     /// the 65,535-per-dimension cap. Folding over two dimensions must cover
@@ -2958,5 +3317,27 @@ mod tests {
                 "numel {numel}: grid {gx}x{gy}x256 covers less than the tensor"
             );
         }
+    }
+
+    #[test]
+    fn tiled_attention_wgsl_parses_and_validates() {
+        let src = ATTENTION_FWD_TILED;
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+    }
+
+    #[test]
+    fn tiled_attention_stays_under_32k_shared_memory() {
+        // sK/sV 64*52 + sP 16*64, all f32.
+        let words = 2 * 64 * 52 + 16 * 64;
+        assert_eq!(words * 4, 30_720);
+        assert!(words * 4 <= 32 * 1024);
     }
 }

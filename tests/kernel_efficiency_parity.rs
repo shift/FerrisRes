@@ -363,3 +363,295 @@ fn blocked_sgemm_matches_2x2_on_training_shapes() {
         }
     }
 }
+
+/// CPU reference for causal attention forward plus the `[heads, seq]`
+/// logsumexp written by the tiled kernel.
+fn attention_forward_lse_ref(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    seq: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut out = vec![0.0f32; seq * heads * head_dim];
+    let mut lse = vec![0.0f32; heads * seq];
+    for h in 0..heads {
+        for t in 0..seq {
+            let base = (t * heads + h) * head_dim;
+            let mut score = vec![0.0f32; t + 1];
+            let mut mx = f32::NEG_INFINITY;
+            for s in 0..=t {
+                let kb = (s * heads + h) * head_dim;
+                let dot: f32 = (0..head_dim)
+                    .map(|d| q[base + d] * k[kb + d])
+                    .sum();
+                score[s] = dot * scale;
+                mx = mx.max(score[s]);
+            }
+            let mut sum = 0.0f32;
+            for s in score.iter_mut() {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            lse[h * seq + t] = mx + sum.ln();
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for s in 0..=t {
+                    acc += (score[s] / sum) * v[(s * heads + h) * head_dim + d];
+                }
+                out[base + d] = acc;
+            }
+        }
+    }
+    (out, lse)
+}
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_tiled_forward_matches_row_kernel_and_cpu() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Stage 1 gate: tiled vs current row kernel at the real shape, seq 1024,
+    // 16 heads, head_dim 48, relative L2 <= 1e-6.
+    {
+        let (seq, heads, head_dim) = (1024usize, 16usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 71);
+        let k = values(dim, 72);
+        let v = values(dim, 73);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let tiled = GpuBuffer::zeros(&device, &queue, dim * 4, Some("tiled")).unwrap();
+        let row = GpuBuffer::zeros(&device, &queue, dim * 4, Some("row")).unwrap();
+        let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &tiled,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                1.0,
+                0,
+            )
+            .unwrap();
+        ops.attention_forward_block_row(
+            &mut enc,
+            &qb,
+            &kb,
+            &vb,
+            &row,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            1.0,
+            0,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !ran {
+            eprintln!("skipped tiled-vs-row: adapter lacks SUBGROUP or 32 KiB workgroup storage");
+            return;
+        }
+        let got_tiled = read(&device, &queue, &tiled, dim);
+        let got_row = read(&device, &queue, &row, dim);
+        let e = rel_err(&got_tiled, &got_row);
+        eprintln!("tiled vs row seq={seq} heads={heads} d={head_dim}: rel_l2={e:.3e}");
+        assert!(e <= 1e-6, "tiled vs row rel L2 {e:.3e} exceeds 1e-6");
+    }
+
+    // CPU oracle at the small sequence lengths the unit tests use.
+    for seq in [1usize, 2, 17, 64, 128] {
+        let (heads, head_dim) = (2usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 101 + seq as u32);
+        let k = values(dim, 201 + seq as u32);
+        let v = values(dim, 301 + seq as u32);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let out = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out")).unwrap();
+        let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &out,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+            )
+            .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !ran {
+            eprintln!("skipped tiled CPU oracle: adapter lacks the tiled gate");
+            return;
+        }
+        let (want_out, want_lse) = attention_forward_lse_ref(
+            &q, &k, &v, seq, heads, head_dim, scale,
+        );
+        let got_out = read(&device, &queue, &out, dim);
+        let got_lse = read(&device, &queue, &lse, heads * seq);
+        let e_out = rel_err(&got_out, &want_out);
+        let e_lse = rel_err(&got_lse, &want_lse);
+        eprintln!(
+            "tiled CPU seq={seq} heads={heads} d={head_dim}: out_rel={e_out:.3e} lse_rel={e_lse:.3e}"
+        );
+        assert!(e_out <= 1e-5, "seq {seq}: output rel L2 {e_out:.3e}");
+        assert!(e_lse <= 1e-5, "seq {seq}: lse rel L2 {e_lse:.3e}");
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_tiled_forward_boundary_rows_and_block_mask() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Explicit masked-tile boundary rows, including the last row of seq 4096.
+    {
+        let (seq, heads, head_dim) = (4096usize, 16usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 411);
+        let k = values(dim, 412);
+        let v = values(dim, 413);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let tiled = GpuBuffer::zeros(&device, &queue, dim * 4, Some("tiled")).unwrap();
+        let row = GpuBuffer::zeros(&device, &queue, dim * 4, Some("row")).unwrap();
+        let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &tiled,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                1.0,
+                0,
+            )
+            .unwrap();
+        ops.attention_forward_block_row(
+            &mut enc,
+            &qb,
+            &kb,
+            &vb,
+            &row,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            1.0,
+            0,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !ran {
+            eprintln!("skipped tiled boundary rows: adapter lacks the tiled gate");
+        } else {
+            let got_tiled = read(&device, &queue, &tiled, dim);
+            let got_row = read(&device, &queue, &row, dim);
+            for t in [15usize, 16, 63, 64, 4095] {
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                for h in 0..heads {
+                    let base = (t * heads + h) * head_dim;
+                    a.extend_from_slice(&got_tiled[base..base + head_dim]);
+                    b.extend_from_slice(&got_row[base..base + head_dim]);
+                }
+                let e = rel_err(&a, &b);
+                eprintln!("tiled boundary t={t}: rel_l2={e:.3e}");
+                assert!(e <= 1e-6, "boundary t={t}: rel L2 {e:.3e}");
+            }
+        }
+    }
+
+    // block_size > 0 (RiRoPE) must stay on the row kernel: the tiled dispatch
+    // returns false and must not touch the lse buffer.
+    {
+        let (seq, heads, head_dim) = (64usize, 2usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 511);
+        let k = values(dim, 512);
+        let v = values(dim, 513);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let got = GpuBuffer::zeros(&device, &queue, dim * 4, Some("got")).unwrap();
+        let row = GpuBuffer::zeros(&device, &queue, dim * 4, Some("row")).unwrap();
+        let sentinel = vec![1234.5f32; heads * seq];
+        let lse = buf(&device, &queue, &sentinel);
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &got,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                1.0,
+                8,
+            )
+            .unwrap();
+        ops.attention_forward_block_row(
+            &mut enc,
+            &qb,
+            &kb,
+            &vb,
+            &row,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            1.0,
+            8,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        assert!(!ran, "block_size=8 must not select the tiled kernel");
+        let e = rel_err(
+            &read(&device, &queue, &got, dim),
+            &read(&device, &queue, &row, dim),
+        );
+        assert!(e <= 1e-6, "block-local row path mismatch {e:.3e}");
+        let got_lse = read(&device, &queue, &lse, heads * seq);
+        assert_eq!(got_lse, sentinel, "row fallback must not write lse");
+    }
+}

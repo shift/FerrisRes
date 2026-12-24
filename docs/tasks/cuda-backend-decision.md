@@ -1,9 +1,18 @@
 # CUDA backend decision
 
-Status: **open decision, 2026-11-26. No code, no branch.** Kaggle's T4 cannot run
-the wgpu/Vulkan path (measured, `docs/kaggle-readiness.md`). The GPU host runbook
-tests whether a rented host can (`docs/gpu-host-runbook.md`). This task exists
-for the case where that test also fails.
+Status: **closed 2026-12-24 — no CUDA backend.** The answer to the question
+below is: require a graphics-capable host and keep the portable wgpu path.
+Kaggle's T4 cannot run the wgpu/Vulkan path (measured, `docs/kaggle-readiness.md`).
+The option-B spike closed negative:
+`docs/architecture/cubecl-backend-spike.md` §1.7 records the 2026-12-24 T4
+rerun on `sectionme/ferrisres-cubecl-cubek-rerun-2026-12-22` (version 2,
+COMPLETE). Best CubeCL/CubeK attention was 1.405 TFLOP/s framework / 1.234
+TFLOP/s reuse redesign / 1.199 TFLOP/s hand kernel, all below the 3 TFLOP/s
+gate; CubeK attention backward is still `todo!()`; and CubeCL's f32 SGEMM
+(1.25–1.30 TFLOP/s) does not beat tuned wgpu `sgemm4` (1.26–2.90 TFLOP/s) on
+the same T4 (`docs/gpu-sgemm-t4.md`). Only f16 CUDA tensor-core GEMM remains a
+CubeCL win, not enough to fund a second compute path. The text below is the
+original decision record, kept for the record.
 
 ## The one question
 
