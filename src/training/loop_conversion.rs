@@ -1107,6 +1107,7 @@ mod tests {
             average_every: 25,
             exchange_timeout: std::time::Duration::from_secs(60),
             grad_clip: 0.0,
+            visit_sample: None,
         };
         let report = run(&options, &[1, 2, 3, 4, 5]).expect("resume from a converted checkpoint");
         assert_eq!(report.resumed_from, 0, "a converted checkpoint is step 0");

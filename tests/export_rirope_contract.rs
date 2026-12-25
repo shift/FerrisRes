@@ -79,6 +79,7 @@ fn train_tiny(dir: &Path, rirope: Option<RopeReindexSpec>) -> PathBuf {
         average_every: 25,
         exchange_timeout: std::time::Duration::from_secs(60),
         grad_clip: 0.0,
+        visit_sample: None,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);

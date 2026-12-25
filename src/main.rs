@@ -311,6 +311,17 @@ enum Commands {
         /// `0` (default) disables clipping; the GPU step is unchanged.
         #[arg(long, default_value_t = 0.0)]
         grad_clip: f32,
+        /// Lower bound of the per-step looped-depth sample. With
+        /// `--visit-sample-max`, each optimizer step draws its visit count
+        /// uniformly from `min..=max` instead of always applying `--visits`.
+        /// GPU path only; both bounds must be given together.
+        #[arg(long)]
+        visit_sample_min: Option<usize>,
+        /// Upper bound of the per-step looped-depth sample (see
+        /// `--visit-sample-min`). The checkpoint stores `--visits`, so the
+        /// sampled depth never changes the shipped architecture.
+        #[arg(long)]
+        visit_sample_max: Option<usize>,
     },
 
     /// Export an FRTRAIN1 training checkpoint to an inference-ready model.
@@ -1391,6 +1402,8 @@ async fn main() -> anyhow::Result<()> {
             average_every,
             exchange_timeout,
             grad_clip,
+            visit_sample_min,
+            visit_sample_max,
         } => {
             cmd_train(
                 hidden_dim,
@@ -1441,6 +1454,8 @@ async fn main() -> anyhow::Result<()> {
                 average_every,
                 exchange_timeout,
                 grad_clip,
+                visit_sample_min,
+                visit_sample_max,
             )
             .await
         }
@@ -2383,6 +2398,8 @@ async fn cmd_train(
     average_every: u64,
     exchange_timeout: u64,
     grad_clip: f32,
+    visit_sample_min: Option<usize>,
+    visit_sample_max: Option<usize>,
 ) -> anyhow::Result<()> {
     use ferrisres::training::f32_trainer::F32Config;
     use ferrisres::training::ternary::{Precision, TernaryConfig};
@@ -2706,6 +2723,32 @@ async fn cmd_train(
         );
     }
 
+    // Per-step looped-depth sampling: both bounds together, min <= max.
+    let visit_sample = match (visit_sample_min, visit_sample_max) {
+        (None, None) => None,
+        (Some(_), None) => anyhow::bail!("--visit-sample-min requires --visit-sample-max"),
+        (None, Some(_)) => anyhow::bail!("--visit-sample-max requires --visit-sample-min"),
+        (Some(min), Some(max)) => {
+            anyhow::ensure!(min >= 1, "--visit-sample-min must be >= 1, got {}", min);
+            anyhow::ensure!(
+                min <= max,
+                "--visit-sample-min ({}) must be <= --visit-sample-max ({})",
+                min,
+                max
+            );
+            Some((min, max))
+        }
+    };
+    if let Some((min, max)) = visit_sample {
+        info!(
+            event = "visit_sampling_enabled",
+            min,
+            max,
+            stored_visits = config.visits,
+            "per-step looped-depth sampling: each step draws visits from min..=max"
+        );
+    }
+
     let options = TrainOptions {
         config,
         seq_len,
@@ -2733,10 +2776,18 @@ async fn cmd_train(
         average_every,
         exchange_timeout: std::time::Duration::from_secs(exchange_timeout),
         grad_clip,
+        visit_sample,
     };
 
     let report = match device.as_str() {
-        "cpu" => ferrisres::training::train_loop::run(&options, &tokens)?,
+        "cpu" => {
+            if options.visit_sample.is_some() {
+                anyhow::bail!(
+                    "--visit-sample-min/--visit-sample-max is GPU-only today; \n                     rerun with --device gpu"
+                );
+            }
+            ferrisres::training::train_loop::run(&options, &tokens)?
+        }
         "gpu" => ferrisres::training::gpu_train_loop::run(&options, &tokens).await?,
         other => anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", other),
     };

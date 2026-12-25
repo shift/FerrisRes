@@ -62,6 +62,22 @@ pub struct RefreshStats {
     pub device_bytes: u64,
 }
 
+/// Host-side MoE routing statistics for one layer application of a forward
+/// pass. Collected from the host-readback routing path, where the selected
+/// expert ids and gate probabilities are already on the host. Instrumentation
+/// only: the trainer logs it, nothing branches on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutingStats {
+    /// Stable name of the routing site, e.g. `S0.L3.router` (visit, layer).
+    pub application: String,
+    /// Tokens routed to each expert, in expert order.
+    pub expert_counts: Vec<usize>,
+    /// Sum of the selected experts' gate probabilities over all tokens.
+    pub gate_prob_sum: f32,
+    /// Tokens that were routed at all.
+    pub tokens: usize,
+}
+
 /// One parameter's packed ternary weights: 2-bit words plus flat group scales.
 #[derive(Clone)]
 struct PackedWeightBuffers {
@@ -204,6 +220,15 @@ pub struct GpuModel {
     /// Enable visit-level checkpointing. Set from `visits` at construction and
     /// overridable by tests.
     checkpoint_visits: bool,
+    /// Visits applied by the next forward pass. Equals `config.visits` unless
+    /// per-step visit sampling (`--visit-sample-min/--visit-sample-max`) is
+    /// active, in which case the training loop sets it before every step.
+    visits_this_step: usize,
+    /// Host-side routing statistics from the most recent forward pass, one
+    /// entry per layer application with MoE routing. Collected from the
+    /// host-readback routing path's `top1_routing` output; empty on the
+    /// device-routing path (`FERRISRES_GPU_ROUTING`).
+    last_routing_stats: Vec<RoutingStats>,
     /// Stage 4 opt-in f16 attention kernels. Selected by
     /// `FERRISRES_ATTN_F16=1` when the device exposes `SHADER_F16`; the graph
     /// path stays f32 and the attention kernels convert at their boundaries.
@@ -497,6 +522,8 @@ impl GpuModel {
             // single-graph budget; the threshold is deliberately based on the
             // visit count, not on measured free memory.
             checkpoint_visits: model.config.visits >= 4,
+            visits_this_step: model.config.visits,
+            last_routing_stats: Vec::new(),
             mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight).unwrap_or(0.0),
             rirope: model.rope_reindex,
             grad_clip: 0.0,
@@ -1181,6 +1208,23 @@ impl GpuModel {
                 self.host_sync_router_calls += 1;
                 let (selected, probs, gate_scale) = top1_routing(&raw, seq, cfg.experts);
 
+                // Instrumentation: the routing decision is already on the
+                // host, so record per-expert utilisation for the gate
+                // statistics the M0 gate checks (collapse = one expert takes
+                // every token, or gate probabilities decay toward zero).
+                let mut expert_counts = vec![0usize; cfg.experts];
+                for &s in selected.iter() {
+                    if (s as usize) < expert_counts.len() {
+                        expert_counts[s as usize] += 1;
+                    }
+                }
+                self.last_routing_stats.push(RoutingStats {
+                    application: tag("router"),
+                    expert_counts,
+                    gate_prob_sum: probs.iter().sum(),
+                    tokens: seq,
+                });
+
                 let gate_buf = self.alloc(seq, "router_gate")?;
                 self.queue
                     .write_buffer(gate_buf.buffer(), 0, bytemuck::cast_slice(&gate_scale));
@@ -1496,14 +1540,16 @@ impl GpuModel {
 
         // Looped depth: the stored layer stack is applied `visits` times.
         self.last_layer_norms.clear();
+        self.last_routing_stats.clear();
         if self.checkpoint_visits {
             // One visit at a time. Only its `[seq, hidden]` output survives;
             // the backward pass rebuilds the visit and seeds it with the
             // upstream gradient, so ten visits cost one visit's activations.
             self.visit_checkpoints.clear();
             let mut x_node = x;
-            for visit in 0..cfg.visits {
-                let last = visit + 1 == cfg.visits;
+            let visits_now = self.visits_this_step.max(1);
+            for visit in 0..visits_now {
+                let last = visit + 1 == visits_now;
                 let x_out = self.apply_stack(&mut enc, x_node, seq, visit, last)?;
                 let cp = self.alloc(seq * h, "visit_checkpoint")?;
                 enc.copy_buffer_to_buffer(
@@ -1553,7 +1599,8 @@ impl GpuModel {
             x = x_final;
         } else {
             self.visit_final_input = None;
-            for visit in 0..cfg.visits {
+            let visits_now = self.visits_this_step.max(1);
+            for visit in 0..visits_now {
                 x = self.apply_stack(&mut enc, x, seq, visit, true)?;
             }
         }
@@ -1809,6 +1856,25 @@ impl GpuModel {
     /// explicitly so both graphs are checked.
     pub fn set_visit_checkpointing(&mut self, on: bool) {
         self.checkpoint_visits = on;
+    }
+
+    /// Set the visit count the next forward pass applies. Per-step visit
+    /// sampling calls this before every step; without sampling the value stays
+    /// at `config.visits`.
+    pub fn set_visits_this_step(&mut self, visits: usize) {
+        self.visits_this_step = visits;
+    }
+
+    /// The visit count the next forward pass will apply.
+    pub fn visits_this_step(&self) -> usize {
+        self.visits_this_step
+    }
+
+    /// Host-side routing statistics from the most recent forward pass. Empty
+    /// when routing stayed on the device (`FERRISRES_GPU_ROUTING`) or the
+    /// model is dense.
+    pub fn routing_stats(&self) -> Vec<RoutingStats> {
+        self.last_routing_stats.clone()
     }
 
     pub fn node_id(&self, name: &str) -> Option<NodeId> {
@@ -2465,7 +2531,7 @@ impl GpuModel {
                 .get(&layer)
                 .copied()
                 .unwrap_or(f32::NAN);
-            let last_step = (self.config.visits - 1) * self.config.num_layers + layer;
+            let last_step = (self.visits_this_step.max(1) - 1) * self.config.num_layers + layer;
             let cached_norm = self.last_layer_norms.get(layer).copied();
             let output_norm = if let Some(norm) = cached_norm {
                 norm

@@ -198,7 +198,22 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         }
     };
 
-    configure_visit_checkpointing(&mut model, options.seq_len, cfg.visits);
+    // With per-step visit sampling the deepest possible step decides whether
+    // one graph can hold every visit's activations, not the configured depth.
+    let effective_max_visits = options
+        .visit_sample
+        .map(|(_, max)| max)
+        .unwrap_or(cfg.visits);
+    configure_visit_checkpointing(&mut model, options.seq_len, effective_max_visits);
+    if effective_max_visits >= 4 {
+        // The constructor only enables checkpointing from `config.visits`;
+        // a sampled maximum above that needs it explicitly.
+        model.set_visit_checkpointing(true);
+    }
+    let mut visit_rng_state = options.visit_sample.map(|(lo, hi)| {
+        assert!(lo >= 1 && lo <= hi, "visit sample range must satisfy 1 <= min <= max");
+        (lo, hi)
+    });
 
     // Opt-in global-norm clipping. `0.0` leaves the step path untouched.
     model.grad_clip = options.grad_clip;
@@ -250,6 +265,12 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
 
     for step in (start_step + 1)..=total_step {
         let step_started = std::time::Instant::now();
+        if let Some((lo, hi)) = visit_rng_state {
+            let r = crate::training::train_loop::sample_visits(options.seed, step, lo, hi);
+            model.set_visits_this_step(r);
+            tracing::info!(event = "visit_sample", step, visits = r, "sampled loop depth");
+            println!("visit_sample: step={} visits={}", step, r);
+        }
         let mut ms_forward = 0.0f64;
         let mut ms_backward = 0.0f64;
         let mut ms_accumulate = 0.0f64;
@@ -304,6 +325,26 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             let t = std::time::Instant::now();
             model.accumulate_grads()?;
             ms_accumulate += t.elapsed().as_secs_f64() * 1e3;
+        }
+
+        // MoE gate statistics: one line per routing site per step, so the
+        // M0 gate can check that expert utilisation does not collapse.
+        if cfg.experts > 1 {
+            for stats in model.routing_stats() {
+                let frac: Vec<String> = stats
+                    .expert_counts
+                    .iter()
+                    .map(|c| format!("{:.3}", *c as f32 / stats.tokens.max(1) as f32))
+                    .collect();
+                let gate_prob_mean = stats.gate_prob_sum / stats.tokens.max(1) as f32;
+                println!(
+                    "moe_gate: step={} application={} expert_frac={} gate_prob_mean={:.4}",
+                    step,
+                    stats.application,
+                    frac.join("/"),
+                    gate_prob_mean
+                );
+            }
         }
 
         let mean_loss = step_loss / options.batch_size as f32;
@@ -870,6 +911,7 @@ mod tests {
             average_every: 100,
             exchange_timeout,
             grad_clip: 0.0,
+            visit_sample: None,
         }
     }
 
