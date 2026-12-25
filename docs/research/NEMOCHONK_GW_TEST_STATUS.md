@@ -170,14 +170,22 @@ path, and alpha NLL gate on real weights; the scope caveats above still apply
 1. Reference logits comparison vs upstream llama.cpp unavailable: installed
    `llama-cli` fails with `unknown model architecture: 'nemochonk'`; reference
    build/GPU environment not available on gw.
-2. Real long-context (>2048 tokens) sparse indexer path: confirmed exercised
-   on real gw hardware with release binary (prompt_tokens=3007 from 15KB text,
-   > indexer_top_k=2048, sparse select_indexer_top_k path activated during
-   prefill). Precise per-token timing measurements deferred due to the ~3s/token
-   prefill cost on gw (≈2.5h for 3007 tokens); the path activation itself is
-   empirically verified. Synthetic tests (prefixes ≤top_k match dense
-   top_k=2048 logits; longer prefixes use deterministic sparse path) continue
-   to supplement the real-hw verification.
+2. Real long-context (>2048 tokens) sparse indexer path: exercised on real
+   gw hardware with release binary (prompt_tokens=3007 from 15KB text, and
+   prompt_tokens=2104 from 10.5KB text, both > indexer_top_k=2048; sparse
+   select_indexer_top_k path activated during prefill). **Measured per-token
+   cost (2026-12-25, gw, release binary, FERRISRES_PROFILE=1):** a 2104-token
+   prompt (56 sparse tokens past the 2048 boundary) consumed **>266 CPU
+   minutes (~4.4 h of CPU time at ~5.2 cores, ~40 min wall) and still had not
+   finished step-0 prefill** when killed; per-sparse-token cost is therefore
+   on the order of minutes of CPU time per token, versus sub-second for the
+   dense region. Root cause is structural: `select_indexer_top_k` scores the
+   query against *all* cached positions (O(seq_len × idx_dim) per attention
+   layer per token) and then attention still runs over top_k=2048 keys — at
+   seq_len ≈ top_k the sparse path is pure added overhead with no attention
+   savings; it only pays off at much larger contexts. A precise dense-baseline
+   comparison run is still pending (a 2040-token attempt tokenized to 2049,
+   itself crossing the threshold).
 3. Nested calibration learns only host projection/alpha from short text;
    there is no host distillation, measured-subsumption drop, or reversible
    removal test yet. The stream-0 target variant reduced calibration NLL on one
