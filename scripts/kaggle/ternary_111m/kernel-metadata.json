@@ -1,0 +1,15 @@
+{
+  "id": "sectionme/ferrisres-ternary-111m",
+  "title": "FerrisRes ternary 111M",
+  "code_file": "train_ternary_111m.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "sectionme/ferrisres-pile-60k"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
