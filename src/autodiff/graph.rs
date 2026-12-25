@@ -262,6 +262,10 @@ pub struct ComputationGraph {
     /// backward pass reads them here instead of scanning the logit block again.
     /// Keyed by loss node so the main and MTP losses can each cache their own.
     loss_stats: HashMap<NodeId, GpuBuffer>,
+    /// `[heads, seq]` logsumexp written by the tiled attention forward, keyed
+    /// by the attention output node. The tiled backward-A reads it instead of
+    /// recomputing the row max/normaliser; absent when the row forward ran.
+    attention_lse: HashMap<NodeId, GpuBuffer>,
 }
 
 /// A parameter's packed ternary weights and scales, for the backward dA path.
@@ -290,6 +294,7 @@ impl ComputationGraph {
             packed_weights: HashMap::new(),
             zero_source: None,
             loss_stats: HashMap::new(),
+            attention_lse: HashMap::new(),
         }
     }
 
@@ -796,6 +801,19 @@ impl ComputationGraph {
         self.loss_stats.get(&loss_id)
     }
 
+    /// Attach the tiled forward's `[heads, seq]` logsumexp to the attention
+    /// output node it belongs to. The backward pass looks it up for the tiled
+    /// dQ path and falls back to the row kernel when it is absent.
+    pub fn record_attention_lse(&mut self, attention_id: NodeId, lse: GpuBuffer) {
+        self.attention_lse.insert(attention_id, lse);
+    }
+
+    /// Tiled-forward logsumexp for this attention node, if it ran the tiled
+    /// kernel and the activations have not been dropped since.
+    pub fn attention_lse(&self, attention_id: NodeId) -> Option<&GpuBuffer> {
+        self.attention_lse.get(&attention_id)
+    }
+
     /// Record a Block Summary cross-attention operation.
     ///
     /// Takes block tokens and summary queries as input, produces
@@ -1227,6 +1245,8 @@ impl ComputationGraph {
         self.tape.clear();
         self.nodes.clear();
         self.next_id = 0;
+        self.loss_stats.clear();
+        self.attention_lse.clear();
     }
 
     /// Drop one step's activations and inputs, keeping parameter nodes and
@@ -1235,6 +1255,7 @@ impl ComputationGraph {
     pub fn clear_activations(&mut self) {
         self.tape.clear();
         self.loss_stats.clear();
+        self.attention_lse.clear();
         self.nodes
             .retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
     }

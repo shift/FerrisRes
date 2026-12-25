@@ -1788,6 +1788,11 @@ impl BackwardPass {
                 let (dq, dq_size) = Self::node_grad_info(graph, q_id)?;
                 let (dk, dk_size) = Self::node_grad_info(graph, k_id)?;
                 let (dv, dv_size) = Self::node_grad_info(graph, v_id)?;
+                // The forward attention output; the tiled backward uses it for
+                // delta = rowsum(O * dout). Also pick up the tiled forward's
+                // logsumexp, if that path ran.
+                let (out, out_size) = Self::node_buf_info(graph, output_id)?;
+                let lse = graph.attention_lse(output_id).cloned();
 
                 // Softmax probabilities and d(score) for the generic attention
                 // backward. Both are per-call scratch; only the attention op
@@ -1830,12 +1835,14 @@ impl BackwardPass {
                     (probs.clone(), ds.clone())
                 };
 
-                self.ops.attention_backward_block(
+                self.ops.attention_backward_block_tiled(
                     encoder,
                     &GpuBuffer::from_existing(dout, dout_size),
                     &GpuBuffer::from_existing(q, q_size),
                     &GpuBuffer::from_existing(k, k_size),
                     &GpuBuffer::from_existing(v, v_size),
+                    &GpuBuffer::from_existing(out, out_size),
+                    lse.as_ref(),
                     &GpuBuffer::from_existing(dq, dq_size),
                     &GpuBuffer::from_existing(dk, dk_size),
                     &GpuBuffer::from_existing(dv, dv_size),
