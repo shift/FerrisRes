@@ -110,15 +110,21 @@ pub enum NodeKind {
         kv_heads: u32,
         head_dim: u32,
     },
-    /// Causal multi-head attention over pre-expanded K/V.
+    /// Causal multi-head attention over K/V.
     ///
     /// The causal mask is folded into the softmax as an additive bias, so
     /// masked positions get probability zero and their gradient is zero by
     /// construction. Scaling is a parameter because the reference model uses
     /// `scale = 1` (its per-head Q/K RMSNorm fixes the score scale).
+    ///
+    /// `kv_heads` is the number of KV heads in the K/V input. When it is less
+    /// than `heads`, K/V are in direct GQA layout `[seq, kv_heads, head_dim]`
+    /// and head `h` reads KV head `h / (heads / kv_heads)`; otherwise K/V are
+    /// pre-expanded to `[seq, heads, head_dim]`.
     Attention {
         seq: u32,
         heads: u32,
+        kv_heads: u32,
         head_dim: u32,
         scale: f32,
         /// 0 = plain causal; >0 = block-local (RiRoPE): query `t` only sees
@@ -262,9 +268,9 @@ pub struct ComputationGraph {
     /// backward pass reads them here instead of scanning the logit block again.
     /// Keyed by loss node so the main and MTP losses can each cache their own.
     loss_stats: HashMap<NodeId, GpuBuffer>,
-    /// `[heads, seq]` logsumexp written by the tiled attention forward, keyed
-    /// by the attention output node. The tiled backward-A reads it instead of
-    /// recomputing the row max/normaliser; absent when the row forward ran.
+    /// Forward logsumexp for one recorded Attention node, present only when
+    /// the tiled forward kernel ran. The backward pass reads it here to skip
+    /// recomputing the row max/denominator.
     attention_lse: HashMap<NodeId, GpuBuffer>,
 }
 
@@ -801,19 +807,6 @@ impl ComputationGraph {
         self.loss_stats.get(&loss_id)
     }
 
-    /// Attach the tiled forward's `[heads, seq]` logsumexp to the attention
-    /// output node it belongs to. The backward pass looks it up for the tiled
-    /// dQ path and falls back to the row kernel when it is absent.
-    pub fn record_attention_lse(&mut self, attention_id: NodeId, lse: GpuBuffer) {
-        self.attention_lse.insert(attention_id, lse);
-    }
-
-    /// Tiled-forward logsumexp for this attention node, if it ran the tiled
-    /// kernel and the activations have not been dropped since.
-    pub fn attention_lse(&self, attention_id: NodeId) -> Option<&GpuBuffer> {
-        self.attention_lse.get(&attention_id)
-    }
-
     /// Record a Block Summary cross-attention operation.
     ///
     /// Takes block tokens and summary queries as input, produces
@@ -1068,10 +1061,33 @@ impl ComputationGraph {
         scale: f32,
         block_size: u32,
     ) -> Result<NodeId> {
+        self.record_attention_block_kv(
+            q_id, k_id, v_id, output_buf, seq, heads, heads, head_dim, scale, block_size,
+        )
+    }
+
+    /// Record attention with K/V in direct GQA layout `[seq, kv_heads,
+    /// head_dim]`. Backward writes expanded dK/dV scratch and reduces it to
+    /// `kv_heads` before accumulating into the K/V gradient buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_attention_block_kv(
+        &mut self,
+        q_id: NodeId,
+        k_id: NodeId,
+        v_id: NodeId,
+        output_buf: GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<NodeId> {
         self.record_op(
             NodeKind::Attention {
                 seq,
                 heads,
+                kv_heads,
                 head_dim,
                 scale,
                 block_size,
@@ -1079,6 +1095,16 @@ impl ComputationGraph {
             vec![q_id, k_id, v_id],
             output_buf,
         )
+    }
+
+    /// Attach the forward `lse` buffer to an already-recorded Attention node.
+    pub fn set_attention_lse(&mut self, node_id: NodeId, lse: GpuBuffer) {
+        self.attention_lse.insert(node_id, lse);
+    }
+
+    /// Forward `lse` for an Attention node, if the tiled forward ran.
+    pub fn attention_lse(&self, node_id: NodeId) -> Option<&GpuBuffer> {
+        self.attention_lse.get(&node_id)
     }
 
     pub fn record_embedding_gather(
@@ -1244,9 +1270,8 @@ impl ComputationGraph {
         );
         self.tape.clear();
         self.nodes.clear();
-        self.next_id = 0;
-        self.loss_stats.clear();
         self.attention_lse.clear();
+        self.next_id = 0;
     }
 
     /// Drop one step's activations and inputs, keeping parameter nodes and
