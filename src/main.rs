@@ -3308,6 +3308,7 @@ async fn run_nemochonk_infer(
     nested_adapter_out: Option<&str>,
     nested_adapter_in: Option<&str>,
     nested_alpha_candidates: Option<&str>,
+    nested_subsumption_test: bool,
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::time::Instant;
@@ -3440,6 +3441,17 @@ async fn run_nemochonk_infer(
                     out,
                     adapter.alpha,
                     adapter.projection.len()
+                );
+            }
+            if nested_subsumption_test {
+                let rep = model.subsumption_test(&learn_ids, report.alpha)?;
+                eprintln!(
+                    "nemochonk: subsumption test host_only_nll={:.4} calibrated_nll={:.4} drop={:.4} alpha={:.3} tokens={}",
+                    rep.host_only_nll,
+                    rep.calibrated_nll,
+                    rep.subsumption_drop,
+                    rep.alpha,
+                    rep.tokens
                 );
             }
         }
@@ -3799,6 +3811,11 @@ async fn cmd_infer(
     nested_adapter_out: Option<String>,
     nested_adapter_in: Option<String>,
     nested_alpha_candidates: Option<String>,
+    /// Measure and report subsumption drop: NLL per token with the nested
+    /// model active at `alpha` vs removed (host-only, alpha=0). Requires
+    /// --nested-model-path and --nested-learn-file.
+    #[arg(long)]
+    nested_subsumption_test: bool,
     device: String,
     hidden_dim: usize,
     num_blocks: usize,
@@ -3943,6 +3960,7 @@ async fn cmd_infer(
                 nested_adapter_out.as_deref(),
                 nested_adapter_in.as_deref(),
                 nested_alpha_candidates.as_deref(),
+                nested_subsumption_test,
             )
             .await;
         }
