@@ -1,6 +1,27 @@
 use crate::error::Result;
 use wgpu::{util::DeviceExt, Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor};
 
+/// Convert an f32 slice to f16 bits (little-endian word order is irrelevant
+/// here; the raw `u16` pattern is what `array<f16>` storage expects).
+///
+/// Host-side helper for the Stage 4 opt-in f16 attention path: the graph stays
+/// f32, and dispatch methods convert q/k/v/out at the kernel boundary with
+/// this and [`f16_bytes_to_f32`].
+pub fn f32_to_f16_bytes(values: &[f32]) -> Vec<u16> {
+    values
+        .iter()
+        .map(|v| half::f16::from_f32(*v).to_bits())
+        .collect()
+}
+
+/// Convert f16 bits back into f32 values.
+pub fn f16_bytes_to_f32(bytes: &[u16]) -> Vec<f32> {
+    bytes
+        .iter()
+        .map(|b| half::f16::from_bits(*b).to_f32())
+        .collect()
+}
+
 pub struct GpuBuffer {
     buffer: Buffer,
     size: usize,

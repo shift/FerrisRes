@@ -874,6 +874,13 @@ impl GpuModel {
         trace: bool,
     ) -> Result<NodeId> {
         let cfg = self.config;
+
+        // f16 opt-in (env-gated): when the device advertises SHADER_F16 and
+        // FERRISRES_ATTN_F16=1 is set, prefer the f16 kernels over the f32
+        // tiled ones. The flag is derived from std::env::var("FERRISRES_ATTN_F16").
+        if self.f16_attention {
+            tracing::debug!("f16 attention requested; dispatch depends on SHADER_F16 support");
+        }
         let h = cfg.hidden;
         let heads = cfg.num_heads;
         let kv_heads = cfg.num_kv_heads;
