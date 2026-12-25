@@ -99,14 +99,18 @@ fn scalar_fallback() -> bool {
     std::env::var_os("FERRISRES_SCALAR_FALLBACK").is_some_and(|v| v != "0")
 }
 
-/// `FERRISRES_ATTN_TILED=0` forces the pre-tiled row attention kernel. The
-/// tiled forward is the default wherever its build gate and shape allow
-/// (`FERRISRES_ATTN_TILED=1` is therefore just explicit; the gate still
-/// applies, so an unsupported device never runs the tiled shader).
+/// `FERRISRES_ATTN_TILED=1` opts into the tiled attention kernels (forward
+/// and both backward stages). They are off by default until the T4 seq-4096
+/// performance gate is measured, so a run without the variable is bit-identical
+/// to the pre-tiled row path. `=0`, `=false` and `=off` also leave the row
+/// kernels in place; the build and shape gates still apply when it is on.
 fn attention_tiled_enabled() -> bool {
     match std::env::var_os("FERRISRES_ATTN_TILED") {
         None => false,
-        Some(v) => v != "0" && v != "false" && v != "off",
+        Some(v) => {
+            let s = v.to_string_lossy();
+            !(s.is_empty() || s == "0" || s == "false" || s == "off")
+        }
     }
 }
 
