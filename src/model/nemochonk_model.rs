@@ -43,6 +43,22 @@ pub struct NestedCalibrationReport {
     pub tokens: usize,
 }
 
+/// Result of measuring how much next-token NLL degrades when the nested
+/// model is removed (subsumption drop) versus when it is active at the
+/// calibrated alpha.
+#[derive(Debug, Clone)]
+pub struct NestedSubsumptionReport {
+    /// NLL per token with alpha = 0 (host-only).
+    pub host_only_nll: f32,
+    /// NLL per token with alpha = best calibrated alpha (nested active).
+    pub calibrated_nll: f32,
+    /// `calibrated_nll - host_only_nll`: negative means the nested model
+    /// improves prediction; zero means host-only subsumes the nested model.
+    pub subsumption_drop: f32,
+    pub alpha: f32,
+    pub tokens: usize,
+}
+
 /// Per-layer recurrent/KV state for incremental NemoChonk decode.
 enum LayerCache {
     /// GDP (gated DeltaNet) layer: causal conv history plus per-head delta state.
@@ -740,35 +756,8 @@ impl NemoChonkModel {
             v
         };
         for alpha in eval_alphas {
-            self.nested_alpha = alpha;
-            let mut cache = self.new_cache()?;
-            let (_last, hiddens, _stream0) = self.forward_cached_inner(tokens, &mut cache, true)?;
-            let mut nll = 0.0f64;
-            for t in 0..hiddens.len().saturating_sub(1) {
-                let logits = self.logits_from_hidden(&hiddens[t])?;
-                let target = tokens[t + 1] as usize;
-                if target >= logits.len() {
-                    return Err(FerrisResError::Shape(format!(
-                        "calibration target token {} out of vocabulary {}",
-                        target,
-                        logits.len()
-                    )));
-                }
-                let mut max = f32::NEG_INFINITY;
-                for &l in &logits {
-                    if l > max {
-                        max = l;
-                    }
-                }
-                let mut sum_exp = 0.0f64;
-                for &l in &logits {
-                    sum_exp += ((l - max) as f64).exp();
-                }
-                let log_prob = logits[target] as f64 - max as f64 - sum_exp.ln();
-                nll -= log_prob;
-            }
-            let mean_nll = nll / hiddens.len().saturating_sub(1).max(1) as f64;
-            scored.push((alpha, mean_nll as f32));
+            let mean_nll = self.mean_nll_at_alpha(tokens, alpha)?;
+            scored.push((alpha, mean_nll));
         }
 
         let (best_alpha, best_nll) = scored
@@ -801,6 +790,72 @@ impl NemoChonkModel {
             projection_len: projection.len(),
             host_embd,
             nested_dim,
+            tokens: tokens.len(),
+        })
+    }
+
+    /// Mean next-token NLL of `tokens` at a fixed nested `alpha`.
+    fn mean_nll_at_alpha(&mut self, tokens: &[u32], alpha: f32) -> Result<f32> {
+        self.nested_alpha = alpha;
+        let mut cache = self.new_cache()?;
+        let (_last, hiddens, _stream0) = self.forward_cached_inner(tokens, &mut cache, true)?;
+        let mut nll = 0.0f64;
+        for t in 0..hiddens.len().saturating_sub(1) {
+            let logits = self.logits_from_hidden(&hiddens[t])?;
+            let target = tokens[t + 1] as usize;
+            if target >= logits.len() {
+                return Err(FerrisResError::Shape(format!(
+                    "subsumption target token {} out of vocabulary {}",
+                    target,
+                    logits.len()
+                )));
+            }
+            let mut max = f32::NEG_INFINITY;
+            for &l in &logits {
+                if l > max {
+                    max = l;
+                }
+            }
+            let mut sum_exp = 0.0f64;
+            for &l in &logits {
+                sum_exp += ((l - max) as f64).exp();
+            }
+            let log_prob = logits[target] as f64 - max as f64 - sum_exp.ln();
+            nll -= log_prob;
+        }
+        Ok((nll / hiddens.len().saturating_sub(1).max(1) as f64) as f32)
+    }
+
+    /// Measure the subsumption drop: compare per-token NLL with the nested
+    /// model removed (alpha=0) versus active at the calibrated `alpha`.
+    ///
+    /// A `subsumption_drop <= 0` means the nested model contributes no
+    /// improvement over host-only on `tokens`, i.e. the host subsumes it.
+    /// The model's nested alpha is restored to its pre-call value.
+    pub fn subsumption_test(
+        &mut self,
+        tokens: &[u32],
+        alpha: f32,
+    ) -> Result<NestedSubsumptionReport> {
+        if self.nested_model.is_none() {
+            return Err(FerrisResError::Shape(
+                "subsumption_test requires an attached nested model".into(),
+            ));
+        }
+        if tokens.len() < 2 {
+            return Err(FerrisResError::Shape(
+                "subsumption_test requires at least two tokens".into(),
+            ));
+        }
+        let saved_alpha = self.nested_alpha;
+        let host_only_nll = self.mean_nll_at_alpha(tokens, 0.0)?;
+        let calibrated_nll = self.mean_nll_at_alpha(tokens, alpha.clamp(0.0, 1.0))?;
+        self.nested_alpha = saved_alpha;
+        Ok(NestedSubsumptionReport {
+            host_only_nll,
+            calibrated_nll,
+            subsumption_drop: calibrated_nll - host_only_nll,
+            alpha: alpha.clamp(0.0, 1.0),
             tokens: tokens.len(),
         })
     }
@@ -2360,6 +2415,66 @@ mod tests {
         assert_eq!(model2.nested_alpha(), model.nested_alpha());
         assert_eq!(model2.nested_projection(), model.nested_projection());
         let _ = std::fs::remove_file(path2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tiny_synthetic_subsumption_test_measures_drop_and_restores_alpha() {
+        let (mut model, path) = load_tiny_model();
+        let (nested, _calls) = PatternNestedModel::new(4, 1.0);
+        model = model.with_nested(Box::new(nested), 0.5).unwrap();
+        let tokens = [1u32, 5, 9, 3, 7];
+
+        let saved = model.nested_alpha();
+        let rep = model
+            .subsumption_test(&tokens, 0.25)
+            .expect("subsumption test succeeds");
+        assert_eq!(rep.tokens, tokens.len());
+        assert_eq!(rep.alpha, 0.25);
+        assert!(rep.host_only_nll.is_finite());
+        assert!(rep.calibrated_nll.is_finite());
+        assert!(
+            (rep.subsumption_drop - (rep.calibrated_nll - rep.host_only_nll)).abs() < 1e-6
+        );
+        // Alpha is restored after the test.
+        assert_eq!(model.nested_alpha(), saved);
+
+        // alpha=0 (host-only) and the host_only leg of the report agree.
+        let host_only = model.subsumption_test(&tokens, 0.0).expect("alpha 0 works");
+        assert!((host_only.calibrated_nll - host_only.host_only_nll).abs() < 1e-6);
+        assert!((host_only.subsumption_drop).abs() < 1e-6);
+
+        // Fewer than two tokens is rejected.
+        assert!(model.subsumption_test(&[1u32], 0.5).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tiny_synthetic_reversible_removal_round_trip() {
+        let (mut model, path) = load_tiny_model();
+        let (nested, _calls) = PatternNestedModel::new(4, 1.0);
+        model = model.with_nested(Box::new(nested), 0.5).unwrap();
+        let tokens = [1u32, 5, 9, 3, 7];
+        model
+            .calibrate_nested(&tokens, &[0.05, 0.1])
+            .expect("calibration succeeds");
+
+        // Snapshot the calibrated adapter (reversible removal step 1).
+        let adapter = model.nested_adapter().unwrap();
+        let calibrated_logits = model.forward_logits(&tokens).unwrap();
+
+        // Remove the nested model: alpha=0 makes the host run host-only.
+        let pre_removal_alpha = model.nested_alpha();
+        model.set_nested_alpha(0.0);
+        let removed_logits = model.forward_logits(&tokens).unwrap();
+        assert_ne!(removed_logits, calibrated_logits);
+
+        // Restore the adapter: logits match the pre-removal calibrated state.
+        model.apply_nested_adapter(&adapter).unwrap();
+        assert_eq!(model.nested_alpha(), pre_removal_alpha);
+        let restored_logits = model.forward_logits(&tokens).unwrap();
+        assert_eq!(restored_logits, calibrated_logits);
+
         let _ = std::fs::remove_file(path);
     }
 
