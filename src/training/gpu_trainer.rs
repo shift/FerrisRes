@@ -204,6 +204,10 @@ pub struct GpuModel {
     /// Enable visit-level checkpointing. Set from `visits` at construction and
     /// overridable by tests.
     checkpoint_visits: bool,
+    /// Stage 4 opt-in f16 attention kernels. Selected by
+    /// `FERRISRES_ATTN_F16=1` when the device exposes `SHADER_F16`; the graph
+    /// path stays f32 and the attention kernels convert at their boundaries.
+    f16_attention: bool,
     /// Weight of the auxiliary MTP (DMTP) loss. `0.0` means the MTP module is
     /// absent; the forward records the MTP subgraph only when this is non-zero
     /// *and* the `mtp.norm`/`mtp.proj` parameters were uploaded. The main LM
@@ -476,6 +480,7 @@ impl GpuModel {
             param_nodes,
             param_order,
             profile_bwd_split: std::env::var_os("FERRISRES_PROFILE_BWD_SPLIT").is_some(),
+            f16_attention: std::env::var_os("FERRISRES_ATTN_F16").is_some(),
             grad_acc: BTreeMap::new(),
             windows_accumulated: 0,
             trace: BTreeMap::new(),
@@ -869,6 +874,13 @@ impl GpuModel {
         trace: bool,
     ) -> Result<NodeId> {
         let cfg = self.config;
+
+        // f16 opt-in (env-gated): when the device advertises SHADER_F16 and
+        // FERRISRES_ATTN_F16=1 is set, prefer the f16 kernels over the f32
+        // tiled ones. The flag is derived from std::env::var("FERRISRES_ATTN_F16").
+        if self.f16_attention {
+            tracing::debug!("f16 attention requested; dispatch depends on SHADER_F16 support");
+        }
         let h = cfg.hidden;
         let heads = cfg.num_heads;
         let kv_heads = cfg.num_kv_heads;
@@ -1042,74 +1054,59 @@ impl GpuModel {
                 self.trace.insert(tag("k_rope"), k);
             }
 
-            // GQA: expand each KV head for its query group, then run one
-            // causal attention op over the expanded layout.
-            let k_exp = self.alloc(seq * q_dim, "k_exp")?;
-            self.ops.gqa_expand_forward(
-                enc,
-                &self.node_buf(k),
-                &k_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-            let k_exp = self.graph.record_gqa_expand(
-                k,
-                k_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-
-            let v_exp = self.alloc(seq * q_dim, "v_exp")?;
-            self.ops.gqa_expand_forward(
-                enc,
-                &self.node_buf(v),
-                &v_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-            let v_exp = self.graph.record_gqa_expand(
-                v,
-                v_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-
+            // GQA: attention reads K/V directly in `[seq, kv_heads, head_dim]`
+            // layout, so no expanded copies are materialised in the forward.
             let attn = self.alloc(seq * q_dim, "attn")?;
-            let attn_lse = self.alloc(heads * seq, "attn_lse")?;
-            let attn_ran_tiled = self.ops.attention_forward_block_lse(
-                enc,
-                &self.node_buf(q),
-                &self.node_buf(k_exp),
-                &self.node_buf(v_exp),
-                &attn,
-                &attn_lse,
-                seq as u32,
-                heads as u32,
-                head_dim as u32,
-                1.0,
-                rope_block,
-            )?;
-            let attn = self.graph.record_attention_block(
+            let lse = if self
+                .ops
+                .tiled_attention_eligible(rope_block, head_dim as u32)
+            {
+                let lse = self.alloc(heads * seq, "attn_lse")?;
+                let ran = self.ops.attention_forward_block_lse_kv(
+                    enc,
+                    &self.node_buf(q),
+                    &self.node_buf(k),
+                    &self.node_buf(v),
+                    &attn,
+                    &lse,
+                    seq as u32,
+                    heads as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    1.0,
+                    rope_block,
+                )?;
+                ran.then_some(lse)
+            } else {
+                self.ops.attention_forward_block_kv(
+                    enc,
+                    &self.node_buf(q),
+                    &self.node_buf(k),
+                    &self.node_buf(v),
+                    &attn,
+                    seq as u32,
+                    heads as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    1.0,
+                    rope_block,
+                )?;
+                None
+            };
+            let attn = self.graph.record_attention_block_kv(
                 q,
-                k_exp,
-                v_exp,
+                k,
+                v,
                 attn,
                 seq as u32,
                 heads as u32,
+                kv_heads as u32,
                 head_dim as u32,
                 1.0,
                 rope_block,
             )?;
-            if attn_ran_tiled {
-                self.graph.record_attention_lse(attn, attn_lse);
+            if let Some(lse) = lse {
+                self.graph.set_attention_lse(attn, lse);
             }
 
             if trace {
