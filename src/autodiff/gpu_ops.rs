@@ -1559,6 +1559,150 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+// Tiled backward-B (dK/dV) for head_dim == 48, causal attention.
+//
+// One workgroup per 64-key block and local head. Lane mapping matches the
+// tiled dQ/forward kernels: `key_group = lane / 16` owns four keys
+// (`4*key_group + {0..3}`) and `half = lane % 16` owns three dims
+// (`3*half + {0..2}`), so 16 * 4 = 64 keys and 16 * 3 = 48 dims are covered
+// by 256 lanes. Each lane accumulates its 4 x 3 dK/dV elements in registers
+// and writes every output element exactly once (no atomics).
+//
+// Strategy (A) of the design: read the `probs`/`ds` scratch written by the
+// tiled dQ kernel instead of recomputing S/dP, keeping the 5-matmul count.
+// The query-block loop starts at k0 because earlier query blocks cannot see
+// any key in this block (causal). Every scratch read is masked by both
+// `t < seq` and `s <= t`; masked or out-of-range entries stage as zero, even
+// if the scratch still holds values from another tile.
+const ATTENTION_BWD_B_TILED: &str = r#"
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, _pad0: u32, _pad1: u32 }
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read> probs: array<f32>;
+@group(0) @binding(3) var<storage, read> ds: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dk: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dv: array<f32>;
+@group(0) @binding(6) var<uniform> p: P;
+
+const BR: u32 = 16u;
+const BC: u32 = 64u;
+const DIM: u32 = 48u;
+const PAD: u32 = 52u;
+const LANES: u32 = 256u;
+
+// 16x52 + 16x52 + 16x64 + 16x64 = 3712 f32 = 14,848 B.
+var<workgroup> sQ: array<f32, 832>;
+var<workgroup> sdO: array<f32, 832>;
+var<workgroup> sP: array<f32, 1024>;
+var<workgroup> sD: array<f32, 1024>;
+
+@compute @workgroup_size(LANES, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let k0 = wid.x * BC;
+    let hl = wid.y;
+    let h = hl + p.head_offset;
+    // Uniform workgroup exit only; every surviving lane reaches each barrier.
+    if (k0 >= p.seq || h >= p.heads) { return; }
+
+    let lane = lid.x;
+    let key_group = lane / 16u;
+    let half = lane % 16u;
+    let key_base = key_group * 4u;
+    let d0 = half * 3u;
+    let d1 = d0 + 1u;
+    let d2 = d0 + 2u;
+
+    var dk_acc: array<f32, 12>;
+    var dv_acc: array<f32, 12>;
+    for (var i = 0u; i < 12u; i = i + 1u) {
+        dk_acc[i] = 0.0;
+        dv_acc[i] = 0.0;
+    }
+
+    // Query blocks before k0 see no key in [k0, k0+63] under the causal mask.
+    var q0 = k0;
+    loop {
+        if (q0 >= p.seq) { break; }
+
+        for (var i = lane; i < BR * DIM; i = i + LANES) {
+            let r = i / DIM;
+            let d = i - r * DIM;
+            let t = q0 + r;
+            var qv = 0.0;
+            var ov = 0.0;
+            if (t < p.seq) {
+                let gb = (t * p.heads + h) * DIM + d;
+                qv = q[gb];
+                ov = dout[gb];
+            }
+            sQ[r * PAD + d] = qv;
+            sdO[r * PAD + d] = ov;
+        }
+
+        // Stage probs/ds for this query tile. Both are read with the local
+        // head index hl, matching the `[head_chunk, seq, seq]` scratch layout.
+        for (var i = lane; i < BR * BC; i = i + LANES) {
+            let r = i / BC;
+            let ks = i - r * BC;
+            let t = q0 + r;
+            let s = k0 + ks;
+            var pv = 0.0;
+            var dvw = 0.0;
+            if (t < p.seq && s < p.seq && s <= t) {
+                let row = (hl * p.seq + t) * p.seq;
+                pv = probs[row + s];
+                dvw = ds[row + s];
+            }
+            sP[r * BC + ks] = pv;
+            sD[r * BC + ks] = dvw;
+        }
+        workgroupBarrier();
+
+        let rows = min(BR, p.seq - q0);
+        for (var r = 0u; r < rows; r = r + 1u) {
+            let qv0 = sQ[r * PAD + d0];
+            let qv1 = sQ[r * PAD + d1];
+            let qv2 = sQ[r * PAD + d2];
+            let ov0 = sdO[r * PAD + d0];
+            let ov1 = sdO[r * PAD + d1];
+            let ov2 = sdO[r * PAD + d2];
+            for (var j = 0u; j < 4u; j = j + 1u) {
+                let ks = key_base + j;
+                let pv = sP[r * BC + ks];
+                let dvw = sD[r * BC + ks];
+                let idx = j * 3u;
+                dk_acc[idx] = dk_acc[idx] + dvw * p.scale * qv0;
+                dk_acc[idx + 1u] = dk_acc[idx + 1u] + dvw * p.scale * qv1;
+                dk_acc[idx + 2u] = dk_acc[idx + 2u] + dvw * p.scale * qv2;
+                dv_acc[idx] = dv_acc[idx] + pv * ov0;
+                dv_acc[idx + 1u] = dv_acc[idx + 1u] + pv * ov1;
+                dv_acc[idx + 2u] = dv_acc[idx + 2u] + pv * ov2;
+            }
+        }
+        workgroupBarrier();
+        q0 = q0 + BR;
+    }
+
+    let key_out = k0 + key_base;
+    for (var j = 0u; j < 4u; j = j + 1u) {
+        let s = key_out + j;
+        if (s < p.seq) {
+            let gb = (s * p.heads + h) * DIM;
+            let idx = j * 3u;
+            dk[gb + d0] = dk[gb + d0] + dk_acc[idx];
+            dk[gb + d1] = dk[gb + d1] + dk_acc[idx + 1u];
+            dk[gb + d2] = dk[gb + d2] + dk_acc[idx + 2u];
+            dv[gb + d0] = dv[gb + d0] + dv_acc[idx];
+            dv[gb + d1] = dv[gb + d1] + dv_acc[idx + 1u];
+            dv[gb + d2] = dv[gb + d2] + dv_acc[idx + 2u];
+        }
+    }
+}
+"#;
+
 const EMBEDDING_FWD: &str = r#"
 struct P { seq: u32, vocab: u32, hidden: u32, _pad: u32, grid_x: u32, _pad2: u32, _pad3: u32, _pad4: u32 }
 @group(0) @binding(0) var<storage, read> ids: array<u32>;
@@ -1968,6 +2112,9 @@ pub struct TrainOps {
     /// present under the same subgroup/32 KiB gate as the tiled forward.
     attention_bwd_a_tiled: Option<Kernel>,
     attention_bwd_stats: Option<Kernel>,
+    /// Tiled backward-B (dK/dV) reading the tiled dQ's `probs`/`ds` scratch:
+    /// present under the same subgroup/32 KiB gate as the tiled forward.
+    attention_bwd_b_tiled: Option<Kernel>,
     attention_bwd_a: Kernel,
     attention_bwd_b: Kernel,
     /// Reusable `[seq, heads, 2]` statistics scratch for the tiled backward.
@@ -2138,6 +2285,18 @@ impl TrainOps {
                     ATTENTION_BWD_STATS,
                     "main",
                     &[true, true, true, false],
+                    true,
+                ))
+            } else {
+                None
+            },
+            attention_bwd_b_tiled: if tiled_ok {
+                Some(kernel(
+                    d,
+                    "attention_bwd_b_tiled",
+                    ATTENTION_BWD_B_TILED,
+                    "main",
+                    &[true, true, true, true, false, false],
                     true,
                 ))
             } else {
@@ -2981,12 +3140,14 @@ impl TrainOps {
     /// (`lse`) and its attention output (`out`, needed for
     /// `delta = sum_d out_d * dout_d`). Returns whether the tiled path ran.
     ///
-    /// Uses the tiled kernel only when the subgroup/32 KiB build gate passed,
+    /// Uses the tiled kernels only when the subgroup/32 KiB build gate passed,
     /// `FERRISRES_ATTN_TILED` is not `0`, `block_size == 0` (causal; RiRoPE
-    /// keeps the row kernel), `head_dim == 48`, and `lse` is `Some`. Otherwise
-    /// it delegates to [`Self::attention_backward_block`], so the old row
-    /// kernel is the fallback in every case. `probs`/`ds` keep their
-    /// `[head_chunk, seq, seq]` layout and `bwd_b` still runs per chunk.
+    /// keeps the row kernel), `head_dim == 48`, and `lse` is `Some`. Then, per
+    /// head chunk, it runs the tiled dQ kernel followed by the tiled dK/dV
+    /// kernel (`ATTENTION_BWD_B_TILED`) instead of `attention_bwd_b`.
+    /// Otherwise it delegates to [`Self::attention_backward_block`], so the
+    /// old row kernels are the fallback in every case. `probs`/`ds` keep their
+    /// `[head_chunk, seq, seq]` layout.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_backward_block_tiled(
         &self,
@@ -3024,9 +3185,10 @@ impl TrainOps {
                 return Ok(false);
             }
         };
-        let (Some(tiled), Some(stats_kernel)) = (
+        let (Some(tiled), Some(stats_kernel), Some(bwd_b_tiled)) = (
             self.attention_bwd_a_tiled.as_ref(),
             self.attention_bwd_stats.as_ref(),
+            self.attention_bwd_b_tiled.as_ref(),
         ) else {
             self.attention_backward_block(
                 enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale, block_size,
@@ -3095,15 +3257,65 @@ impl TrainOps {
                 (blocks, this_chunk, 1),
             )?;
             self.dispatch(
-                &self.attention_bwd_b,
+                bwd_b_tiled,
                 enc,
                 &[q, dout, probs, ds, dk, dv],
                 &p,
                 elements,
-                (seq, this_chunk, 1),
+                (groups(seq, 64), this_chunk, 1),
             )?;
             head_offset += this_chunk;
         }
+        Ok(true)
+    }
+
+    /// Dispatch only the tiled dK/dV kernel for one head chunk, reading a
+    /// caller-supplied `probs`/`ds` scratch. Returns `false` when the tiled
+    /// gate does not apply (`block_size != 0`, `head_dim != 48`, feature/layout
+    /// gate missed, or `FERRISRES_ATTN_TILED=0`).
+    ///
+    /// Exposed so tests can exercise the kernel's causal mask against a
+    /// scratch whose future-key entries hold sentinels, which the full tiled
+    /// backward cannot do because its dQ dispatch rewrites those entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_backward_b_tiled(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        dout: &GpuBuffer,
+        probs: &GpuBuffer,
+        ds: &GpuBuffer,
+        dk: &GpuBuffer,
+        dv: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+        head_offset: u32,
+        head_chunk: u32,
+    ) -> Result<bool> {
+        let Some(kernel) = self.attention_bwd_b_tiled.as_ref() else {
+            return Ok(false);
+        };
+        if !attention_tiled_enabled() || block_size != 0 || head_dim != 48 {
+            return Ok(false);
+        }
+        let remaining = heads.saturating_sub(head_offset);
+        let this_chunk = head_chunk.max(1).min(remaining);
+        if this_chunk == 0 {
+            return Ok(true);
+        }
+        let p = params_attn(seq, heads, head_dim, scale, block_size, head_offset);
+        let elements = seq * this_chunk * head_dim;
+        self.dispatch(
+            kernel,
+            enc,
+            &[q, dout, probs, ds, dk, dv],
+            &p,
+            elements,
+            (groups(seq, 64), this_chunk, 1),
+        )?;
         Ok(true)
     }
 
@@ -3664,7 +3876,8 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        grid, ATTENTION_BWD_A_TILED, ATTENTION_BWD_STATS, ATTENTION_FWD_TILED, MAX_WORKGROUPS,
+        grid, ATTENTION_BWD_A_TILED, ATTENTION_BWD_B_TILED, ATTENTION_BWD_STATS,
+        ATTENTION_FWD_TILED, MAX_WORKGROUPS,
     };
 
     /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
@@ -3744,6 +3957,7 @@ mod tests {
     fn tiled_backward_wgsl_parses_and_validates() {
         for (name, src) in [
             ("ATTENTION_BWD_A_TILED", ATTENTION_BWD_A_TILED),
+            ("ATTENTION_BWD_B_TILED", ATTENTION_BWD_B_TILED),
             ("ATTENTION_BWD_STATS", ATTENTION_BWD_STATS),
         ] {
             let module = naga::front::wgsl::parse_str(src)
@@ -3768,5 +3982,16 @@ mod tests {
         // default WebGPU max_storage_buffers_per_shader_stage. The uniform
         // binding is separate.
         assert_eq!(ATTENTION_BWD_A_TILED.matches("var<storage,").count(), 8);
+    }
+
+    #[test]
+    fn tiled_backward_b_stays_under_16k_shared_memory_and_6_storage_bindings() {
+        // sQ 16*52 + sdO 16*52 + sP 16*64 + sD 16*64, all f32.
+        let words = 2 * 16 * 52 + 2 * 16 * 64;
+        assert_eq!(words * 4, 14_848);
+        assert!(words * 4 < 16 * 1024);
+        // q, dout, probs, ds, dk, dv: six storage bindings; the uniform
+        // binding is separate.
+        assert_eq!(ATTENTION_BWD_B_TILED.matches("var<storage,").count(), 6);
     }
 }
