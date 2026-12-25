@@ -3029,15 +3029,15 @@ impl TrainOps {
             self.attention_bwd_stats.as_ref(),
         ) else {
             self.attention_backward_block(
-                enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale,
-                block_size, head_chunk,
+                enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale, block_size,
+                head_chunk,
             )?;
             return Ok(false);
         };
         if !attention_tiled_enabled() || block_size != 0 || head_dim != 48 {
             self.attention_backward_block(
-                enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale,
-                block_size, head_chunk,
+                enc, dout, q, k, v, dq, dk, dv, probs, ds, seq, heads, head_dim, scale, block_size,
+                head_chunk,
             )?;
             return Ok(false);
         }

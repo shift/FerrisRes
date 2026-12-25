@@ -384,9 +384,7 @@ fn attention_forward_lse_ref(
             let mut mx = f32::NEG_INFINITY;
             for s in 0..=t {
                 let kb = (s * heads + h) * head_dim;
-                let dot: f32 = (0..head_dim)
-                    .map(|d| q[base + d] * k[kb + d])
-                    .sum();
+                let dot: f32 = (0..head_dim).map(|d| q[base + d] * k[kb + d]).sum();
                 score[s] = dot * scale;
                 mx = mx.max(score[s]);
             }
@@ -510,9 +508,8 @@ fn attention_tiled_forward_matches_row_kernel_and_cpu() {
             eprintln!("skipped tiled CPU oracle: adapter lacks the tiled gate");
             return;
         }
-        let (want_out, want_lse) = attention_forward_lse_ref(
-            &q, &k, &v, seq, heads, head_dim, scale,
-        );
+        let (want_out, want_lse) =
+            attention_forward_lse_ref(&q, &k, &v, seq, heads, head_dim, scale);
         let got_out = read(&device, &queue, &out, dim);
         let got_lse = read(&device, &queue, &lse, heads * seq);
         let e_out = rel_err(&got_out, &want_out);
@@ -716,14 +713,7 @@ fn gpu_backward(
     head_chunk: u32,
     use_tiled: bool,
     scratch_sentinel: Option<f32>,
-) -> (
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    bool,
-) {
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, bool) {
     let dim = seq * heads * head_dim;
     let scratch = head_chunk as usize * seq * seq;
     let dq = GpuBuffer::zeros(device, queue, dim * 4, Some("dq")).unwrap();
@@ -841,9 +831,7 @@ fn attention_grads_ref(
             }
             for s in 0..=t {
                 let kb = (s * heads + h) * head_dim;
-                dp[s] = (0..head_dim)
-                    .map(|d| dout[base + d] * v[kb + d])
-                    .sum();
+                dp[s] = (0..head_dim).map(|d| dout[base + d] * v[kb + d]).sum();
             }
             let weighted: f32 = (0..=t).map(|s| probs[row + s] * dp[s]).sum();
             for s in 0..=t {
@@ -897,14 +885,47 @@ fn attention_tiled_backward_matches_row_and_cpu() {
             return;
         }
         let (rdq, rdk, rdv, _, _, _) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-            head_dim, scale, 0, 1, false, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            1,
+            false,
+            None,
         );
         let (tdq, tdk, tdv, _, _, ran) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-            head_dim, scale, 0, 1, true, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            1,
+            true,
+            None,
         );
-        assert!(ran, "tiled backward must select the tiled kernel at seq 1024 d 48");
+        assert!(
+            ran,
+            "tiled backward must select the tiled kernel at seq 1024 d 48"
+        );
         let e_dq = rel_err(&tdq, &rdq);
         let e_dk = rel_err(&tdk, &rdk);
         let e_dv = rel_err(&tdv, &rdv);
@@ -943,8 +964,23 @@ fn attention_tiled_backward_matches_row_and_cpu() {
             return;
         }
         let (dq, dk, dv, probs, ds, ran) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-            head_dim, scale, 0, heads as u32, true, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            heads as u32,
+            true,
+            None,
         );
         assert!(ran, "seq {seq}: tiled backward did not run");
         let (wdq, wdk, wdv, wprobs, wds) =
@@ -995,18 +1031,50 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
             return;
         }
         let (rdq, rdk, rdv, _, _, _) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-            head_dim, scale, 0, 1, false, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            1,
+            false,
+            None,
         );
         let (tdq, tdk, tdv, _, _, ran) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-            head_dim, scale, 0, 1, true, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            1,
+            true,
+            None,
         );
         assert!(ran);
         let full_dq = rel_err(&tdq, &rdq);
         let full_dk = rel_err(&tdk, &rdk);
         let full_dv = rel_err(&tdv, &rdv);
-        eprintln!("tiled boundary seq=1024 full: dq={full_dq:.3e} dk={full_dk:.3e} dv={full_dv:.3e}");
+        eprintln!(
+            "tiled boundary seq=1024 full: dq={full_dq:.3e} dk={full_dk:.3e} dv={full_dv:.3e}"
+        );
         assert!(full_dq <= 1e-5 && full_dk <= 1e-5 && full_dv <= 1e-5);
         for t in [15usize, 16, 63, 64, 1023] {
             let mut a = Vec::new();
@@ -1041,12 +1109,42 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
         );
         if ran_fwd {
             let (rdq, rdk, rdv, _, _, _) = gpu_backward(
-                &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-                head_dim, scale, 0, 1, false, None,
+                &ops,
+                &device,
+                &queue,
+                &qb,
+                &kb,
+                &vb,
+                &doutb,
+                &outb,
+                Some(&lseb),
+                seq,
+                heads,
+                head_dim,
+                scale,
+                0,
+                1,
+                false,
+                None,
             );
             let (tdq, tdk, tdv, _, _, ran) = gpu_backward(
-                &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-                head_dim, scale, 0, 1, true, None,
+                &ops,
+                &device,
+                &queue,
+                &qb,
+                &kb,
+                &vb,
+                &doutb,
+                &outb,
+                Some(&lseb),
+                seq,
+                heads,
+                head_dim,
+                scale,
+                0,
+                1,
+                true,
+                None,
             );
             assert!(ran);
             let e_dq = rel_err(&tdq, &rdq);
@@ -1088,15 +1186,49 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
         );
         let sentinel_lse = buf(&device, &queue, &vec![f32::NAN; heads * seq]);
         let (rdq, rdk, rdv, _, _, _) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&sentinel_lse), seq,
-            heads, head_dim, scale, 8, heads as u32, false, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&sentinel_lse),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            8,
+            heads as u32,
+            false,
+            None,
         );
         let (tdq, tdk, tdv, _, _, ran) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&sentinel_lse), seq,
-            heads, head_dim, scale, 8, heads as u32, true, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&sentinel_lse),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            8,
+            heads as u32,
+            true,
+            None,
         );
         assert!(!ran, "block_size=8 must not select the tiled backward");
-        assert!(rel_err(&tdq, &rdq) <= 1e-6 && rel_err(&tdk, &rdk) <= 1e-6 && rel_err(&tdv, &rdv) <= 1e-6);
+        assert!(
+            rel_err(&tdq, &rdq) <= 1e-6
+                && rel_err(&tdk, &rdk) <= 1e-6
+                && rel_err(&tdv, &rdv) <= 1e-6
+        );
     }
 
     // lse missing and head_dim != 48 also fall back to the row kernel.
@@ -1119,15 +1251,52 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
         );
         let lse = if lse_missing { None } else { Some(&lseb) };
         let (rdq, rdk, rdv, _, _, _) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, lse, seq, heads, head_dim,
-            scale, block_size, heads as u32, false, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            lse,
+            seq,
+            heads,
+            head_dim,
+            scale,
+            block_size,
+            heads as u32,
+            false,
+            None,
         );
         let (tdq, tdk, tdv, _, _, ran) = gpu_backward(
-            &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, lse, seq, heads, head_dim,
-            scale, block_size, heads as u32, true, None,
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            lse,
+            seq,
+            heads,
+            head_dim,
+            scale,
+            block_size,
+            heads as u32,
+            true,
+            None,
         );
-        assert!(!ran, "seq={seq} d={head_dim} lse_missing={lse_missing}: tiled must not run");
-        assert!(rel_err(&tdq, &rdq) <= 1e-6 && rel_err(&tdk, &rdk) <= 1e-6 && rel_err(&tdv, &rdv) <= 1e-6);
+        assert!(
+            !ran,
+            "seq={seq} d={head_dim} lse_missing={lse_missing}: tiled must not run"
+        );
+        assert!(
+            rel_err(&tdq, &rdq) <= 1e-6
+                && rel_err(&tdk, &rdk) <= 1e-6
+                && rel_err(&tdv, &rdv) <= 1e-6
+        );
     }
 }
 
@@ -1163,8 +1332,23 @@ fn attention_tiled_backward_uses_lse_and_overwrites_scratch() {
     // probability and dS, not leave the previous call's scratch rows behind.
     let sentinel = 1234.5f32;
     let (dq, dk, dv, probs, ds, ran) = gpu_backward(
-        &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&lseb), seq, heads,
-        head_dim, scale, 0, heads as u32, true, Some(sentinel),
+        &ops,
+        &device,
+        &queue,
+        &qb,
+        &kb,
+        &vb,
+        &doutb,
+        &outb,
+        Some(&lseb),
+        seq,
+        heads,
+        head_dim,
+        scale,
+        0,
+        heads as u32,
+        true,
+        Some(sentinel),
     );
     assert!(ran);
     assert!(rel_err(&dq, &wdq) <= 1e-5);
@@ -1192,12 +1376,33 @@ fn attention_tiled_backward_uses_lse_and_overwrites_scratch() {
         .collect();
     let shifted_lse = buf(&device, &queue, &shifted);
     let (sdq, _, _, spos, _, _) = gpu_backward(
-        &ops, &device, &queue, &qb, &kb, &vb, &doutb, &outb, Some(&shifted_lse), seq, heads,
-        head_dim, scale, 0, heads as u32, true, Some(sentinel),
+        &ops,
+        &device,
+        &queue,
+        &qb,
+        &kb,
+        &vb,
+        &doutb,
+        &outb,
+        Some(&shifted_lse),
+        seq,
+        heads,
+        head_dim,
+        scale,
+        0,
+        heads as u32,
+        true,
+        Some(sentinel),
     );
     let e_dq = rel_err(&sdq, &wdq);
     let e_p = rel_err(&spos, &wprobs);
     eprintln!("tiled backward with shifted lse: dq_rel={e_dq:.3e} probs_rel={e_p:.3e}");
-    assert!(e_dq > 1e-2, "shifted lse barely changed dq ({e_dq:.3e}); lse not used?");
-    assert!(e_p > 1e-2, "shifted lse barely changed probs ({e_p:.3e}); lse not used?");
+    assert!(
+        e_dq > 1e-2,
+        "shifted lse barely changed dq ({e_dq:.3e}); lse not used?"
+    );
+    assert!(
+        e_p > 1e-2,
+        "shifted lse barely changed probs ({e_p:.3e}); lse not used?"
+    );
 }
