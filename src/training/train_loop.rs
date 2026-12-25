@@ -117,6 +117,31 @@ pub struct TrainOptions {
     /// step. `0.0` (the default) disables clipping and leaves the GPU step
     /// byte-for-byte unchanged. Only the GPU path consumes this today.
     pub grad_clip: f32,
+    /// Per-step looped-depth sampling `(min, max)`: each optimizer step draws
+    /// its visit count uniformly from `min..=max` instead of always applying
+    /// `config.visits`. `None` (the default) keeps the fixed depth. Only the
+    /// GPU path consumes this today; the CPU path refuses it by name.
+    pub visit_sample: Option<(usize, usize)>,
+}
+
+/// Deterministic per-step visit count for `--visit-sample-min/--visit-sample-max`.
+///
+/// Hashes `(seed, step)` into `min..=max` with a splitmix64-style finaliser,
+/// so a resumed run samples the same depth sequence the original run did and
+/// every local-SGD rank sees the same depth for a given step.
+pub fn sample_visits(seed: u64, step: u64, min: usize, max: usize) -> usize {
+    debug_assert!(min >= 1);
+    debug_assert!(min <= max);
+    if max <= min {
+        return min;
+    }
+    let mut x = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ step.wrapping_add(0xA24B_AED4_963E_E407);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    min + (x as usize) % (max - min + 1)
 }
 
 /// What one invocation did. Enough for the CLI to report and for a test to
@@ -1417,6 +1442,7 @@ mod schedule_tests {
             average_every: 25,
             exchange_timeout: std::time::Duration::from_secs(60),
             grad_clip: 0.0,
+            visit_sample: None,
         }
     }
 
@@ -1697,5 +1723,43 @@ mod schedule_tests {
         assert!(error.to_string().contains("--tokens"));
         opts.tokens = Some(5_000_000);
         assert_eq!(total_steps(0, 50_000, &opts).unwrap(), 4_883);
+    }
+
+    #[test]
+    fn visit_sampling_stays_in_range_and_is_deterministic() {
+        // Same (seed, step) always yields the same depth, so a resumed run
+        // and every local-SGD rank see the same sequence.
+        for step in 0..500u64 {
+            let a = super::sample_visits(42, step, 2, 10);
+            let b = super::sample_visits(42, step, 2, 10);
+            assert_eq!(a, b, "sampling must be deterministic for step {}", step);
+            assert!((2..=10).contains(&a), "step {} drew {} outside 2..=10", step, a);
+        }
+    }
+
+    #[test]
+    fn visit_sampling_covers_the_range_and_degenerates_when_pinned() {
+        // Over enough steps every value in the range appears; a pinned range
+        // (min == max) always returns that value.
+        let mut seen = std::collections::BTreeSet::new();
+        for step in 0..5_000u64 {
+            seen.insert(super::sample_visits(7, step, 2, 6));
+        }
+        for v in 2..=6 {
+            assert!(seen.contains(&v), "value {} never sampled", v);
+        }
+        assert_eq!(super::sample_visits(7, 123, 4, 4), 4);
+    }
+
+    #[test]
+    fn visit_sampling_varies_across_steps() {
+        // The point of sampling: not every step gets the stored depth.
+        let depths: std::collections::BTreeSet<usize> =
+            (0..64).map(|step| super::sample_visits(99, step, 2, 10)).collect();
+        assert!(
+            depths.len() > 1,
+            "sampling produced only one depth {:?}",
+            depths
+        );
     }
 }

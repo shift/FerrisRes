@@ -86,6 +86,7 @@ fn train_with(dir: &Path, name: &str, cfg: F32Config, precision: ferrisres::trai
         average_every: 100,
         exchange_timeout: std::time::Duration::from_secs(300),
         grad_clip: 0.0,
+        visit_sample: None,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
