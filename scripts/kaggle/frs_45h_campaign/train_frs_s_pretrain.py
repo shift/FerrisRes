@@ -90,7 +90,7 @@ BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
 # A 45 h campaign must name an exact, already-verified commit on main. The
 # operator edits DEFAULT_COMMIT in the pushed copy, or sets FERRISRES_COMMIT in
 # the session environment. The sentinel fails closed rather than guessing.
-DEFAULT_COMMIT = "fc8f887244091dda03cb05d7c773cefd4d6d1c34"
+DEFAULT_COMMIT = "8ca5b89c433a866c053755d5e1d62d72d336aa50"
 PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
 if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
         PINNED_COMMIT == "0000000000000000000000000000000000000000":
@@ -725,6 +725,7 @@ ENV["VK_DRIVER_FILES"] = icds[0]
 ENV["VK_ICD_FILENAMES"] = icds[0]
 ENV["RUST_LOG"] = "info"
 ENV["WGPU_BACKEND"] = "vulkan"
+ENV["FERRISRES_ATTN_TILED"] = "1"
 
 if subprocess.run(["bash", "-lc", "command -v cargo"]).returncode != 0:
     r = run(
@@ -794,7 +795,7 @@ STATE["build_seconds"] = build_elapsed
 
 parity_env = {
     **build_env,
-    **{k: ENV[k] for k in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "WGPU_BACKEND", "RUST_LOG")},
+    **{k: ENV[k] for k in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "WGPU_BACKEND", "RUST_LOG", "FERRISRES_ATTN_TILED")},
 }
 parity_started = time.time()
 parity = run(
@@ -837,6 +838,7 @@ usable = [d for d in devs if not d.get("software")]
 ENV["WGPU_ADAPTER_INDEX"] = str(usable.index(vulkan_t4[0]))
 STATE["adapter"] = vulkan_t4[0]
 log(f"adapter WGPU_ADAPTER_INDEX={ENV['WGPU_ADAPTER_INDEX']}: {vulkan_t4[0]['name']}")
+log(f"FERRISRES_ATTN_TILED={ENV['FERRISRES_ATTN_TILED']}")
 
 # --- data: agentic text tokenized by the Rust builder ----------------------
 
