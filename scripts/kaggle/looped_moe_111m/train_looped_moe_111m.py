@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 REPO_URL = "https://github.com/shift/ferrisres.git"
-BRANCH = "feat/gpu-looped-moe"
+BRANCH = "main"
 WORK = Path("/kaggle/working")
 REPO = WORK / "ferrisres-src"
 LOG_DIR = WORK / "logs"
@@ -294,6 +294,8 @@ cmd = [
     "--target-params", "111000000",
     "--seq-len", str(SEQ_LEN),
     "--visits", "10",
+    "--visit-sample-min", "2",
+    "--visit-sample-max", "10",
     "--experts", "2",
     "--tie-embeddings",
     "--batch-size", "1",
