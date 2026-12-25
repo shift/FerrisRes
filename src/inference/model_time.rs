@@ -272,7 +272,10 @@ mod tests {
         assert_eq!(ModelTime::from_offset_secs(45).label(), "AM 45s");
         assert_eq!(ModelTime::from_offset_secs(-125).label(), "BM 2m 5s");
         assert_eq!(ModelTime::from_offset_secs(3_725).label(), "AM 1h 2m");
-        assert_eq!(ModelTime::from_offset_secs(-SECONDS_PER_DAY * 2 - 7_200).label(), "BM 2d 2h");
+        assert_eq!(
+            ModelTime::from_offset_secs(-SECONDS_PER_DAY * 2 - 7_200).label(),
+            "BM 2d 2h"
+        );
     }
 
     #[test]

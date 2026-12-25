@@ -804,9 +804,7 @@ impl CpuTokenGenerator {
         {
             return false;
         }
-        if !self.model.block_config.boundary_layers.is_empty()
-            && cache.block_reps.len() != visits
-        {
+        if !self.model.block_config.boundary_layers.is_empty() && cache.block_reps.len() != visits {
             return false;
         }
         cache.layers.iter().enumerate().all(|(slot, layer)| {
@@ -852,7 +850,8 @@ impl CpuTokenGenerator {
             layers.push(restored);
         }
         self.kv_cache.layers = layers;
-        let slots = if self.halting_active() && self.model.kv_sharing == KvSharing::FirstVisitShared {
+        let slots = if self.halting_active() && self.model.kv_sharing == KvSharing::FirstVisitShared
+        {
             self.model.num_layers * (1 + self.model.local_window)
         } else {
             self.model.num_layers * visits
@@ -872,8 +871,8 @@ impl CpuTokenGenerator {
         if first_shared > 0 {
             for visit in 0..visits {
                 for layer_idx in 0..self.model.num_layers {
-                    let is_shared = layer_idx >= first_shared
-                        && self.model.layers[layer_idx].kv_shared;
+                    let is_shared =
+                        layer_idx >= first_shared && self.model.layers[layer_idx].kv_shared;
                     if is_shared {
                         continue;
                     }
@@ -930,8 +929,13 @@ impl CpuTokenGenerator {
             return None;
         }
         let hidden = self.embed_tokens(token_ids);
-        self.model
-            .precompute_ple(&hidden, token_ids, token_ids.len(), self.model.hidden_dim, ple_dim)
+        self.model.precompute_ple(
+            &hidden,
+            token_ids,
+            token_ids.len(),
+            self.model.hidden_dim,
+            ple_dim,
+        )
     }
 
     /// Generate with an opt-in prefix KV session.
@@ -1207,8 +1211,7 @@ impl CpuTokenGenerator {
                         continue;
                     }
                     let p = head.probability(&hidden[t * hd..(t + 1) * hd]);
-                    let (w, _) =
-                        state.record_visit(t, p, visit, last_visit, min_visits, threshold);
+                    let (w, _) = state.record_visit(t, p, visit, last_visit, min_visits, threshold);
                     for d in 0..hd {
                         blend[t * hd + d] += w * hidden[t * hd + d];
                     }
@@ -1341,11 +1344,9 @@ impl CpuTokenGenerator {
         let mut new_snapshots: Vec<Vec<Vec<f32>>> = Vec::new();
 
         for visit in 0..max_visits {
-            if halting_pos.is_some_and(|t| {
-                self.halting
-                    .as_ref()
-                    .is_some_and(|state| state.halted[t])
-            }) {
+            if halting_pos
+                .is_some_and(|t| self.halting.as_ref().is_some_and(|state| state.halted[t]))
+            {
                 break;
             }
             let mut cur: Vec<Vec<f32>> = Vec::new();
@@ -1421,8 +1422,7 @@ impl CpuTokenGenerator {
                         .as_ref()
                         .expect("halting_plan requires a head");
                     let p = head.probability(&hidden);
-                    let (w, _) =
-                        state.record_visit(t, p, visit, last_visit, min_visits, threshold);
+                    let (w, _) = state.record_visit(t, p, visit, last_visit, min_visits, threshold);
                     for d in 0..hd {
                         blend[d] += w * hidden[d];
                     }
@@ -1932,8 +1932,7 @@ impl CpuTokenGenerator {
                     existing_k.extend_from_slice(&new_k);
                     existing_v.extend_from_slice(&new_v);
                 } else {
-                    self.shared_kv
-                        .insert(key, (new_k.clone(), new_v.clone()));
+                    self.shared_kv.insert(key, (new_k.clone(), new_v.clone()));
                 }
             }
         }
@@ -2065,11 +2064,7 @@ struct CpuRollbackState {
 /// Push one generated token and report whether generation must stop (EOS or
 /// token budget reached). Matches the non-speculative loop, which includes the
 /// EOS token in the returned sequence and stops after it.
-fn push_generated_token(
-    output: &mut Vec<u32>,
-    token: u32,
-    config: &CpuGenerateConfig,
-) -> bool {
+fn push_generated_token(output: &mut Vec<u32>, token: u32, config: &CpuGenerateConfig) -> bool {
     output.push(token);
     config.eos_token == Some(token) || output.len() >= config.max_tokens
 }
@@ -3242,7 +3237,12 @@ mod tests {
         }
         // Causal block state must also match the fresh accepted prefix.
         assert_eq!(gen.block_reps.len(), fresh.block_reps.len());
-        for (v, (ga, fb)) in gen.block_reps.iter().zip(fresh.block_reps.iter()).enumerate() {
+        for (v, (ga, fb)) in gen
+            .block_reps
+            .iter()
+            .zip(fresh.block_reps.iter())
+            .enumerate()
+        {
             for (e, (a, b)) in ga.iter().zip(fb.iter()).enumerate() {
                 let d = max_abs_diff(a, b);
                 assert!(
@@ -3266,18 +3266,12 @@ mod tests {
             ..decode_config(1, 4)
         };
         let mut gen = CpuTokenGenerator::new(copy_model(8), 64);
-        let err = gen
-            .generate(&[3, 3, 3, 3], &cfg)
-            .unwrap_err()
-            .to_string();
+        let err = gen.generate(&[3, 3, 3, 3], &cfg).unwrap_err().to_string();
         assert!(err.contains("spec_sampling_unsupported"), "{err}");
 
         cfg.temperature = 0.0;
         cfg.repetition_penalty = 1.2;
-        let err = gen
-            .generate(&[3, 3, 3, 3], &cfg)
-            .unwrap_err()
-            .to_string();
+        let err = gen.generate(&[3, 3, 3, 3], &cfg).unwrap_err().to_string();
         assert!(err.contains("spec_logit_processor_unsupported"), "{err}");
     }
 
@@ -3389,7 +3383,10 @@ mod tests {
         for (i, &token) in decoded.iter().enumerate() {
             let got = gen.decode_logits(token, &cfg).expect("decode");
             let d = max_abs_diff(&got, &model_decodes[i]);
-            assert!(d <= 1e-4, "generator/model halting decode differ by {d} at {i}");
+            assert!(
+                d <= 1e-4,
+                "generator/model halting decode differ by {d} at {i}"
+            );
         }
     }
 
@@ -3409,7 +3406,10 @@ mod tests {
         let got_prefill = halted.prefill_logits(&prefix, &cfg).expect("prefill");
         let expected_prefill = one.prefill_logits(&prefix, &one_cfg).expect("prefill");
         let d = max_abs_diff(&got_prefill, &expected_prefill);
-        assert!(d <= 1e-5, "early-exit prefill differs from one visit by {d}");
+        assert!(
+            d <= 1e-5,
+            "early-exit prefill differs from one visit by {d}"
+        );
         assert_eq!(
             halted.kv_cache().num_layers(),
             halted.model().num_layers,
@@ -3461,6 +3461,9 @@ mod tests {
         let state = gen.halting_state().expect("state persists");
         assert_eq!(state.weights.len(), prompt.len() + 1);
         let sum: f32 = state.weights.last().unwrap().iter().sum();
-        assert!((sum - 1.0).abs() < 1e-5, "new position weights sum to {sum}");
+        assert!(
+            (sum - 1.0).abs() < 1e-5,
+            "new position weights sum to {sum}"
+        );
     }
 }

@@ -335,8 +335,8 @@ fn prefix_cache_wiring_invalidation_scope_budget_and_corruption() {
         &mut ferrisres::inference::prefix_kv_cache::empty_cache_for(&model),
     );
     let reference = &reference_all[(TOTAL - 1) * VOCAB..TOTAL * VOCAB];
-    let mut zero = PrefixSession::open(zero_dir.path(), 0, "m".into(), "t".into(), Some("p".into()))
-        .unwrap();
+    let mut zero =
+        PrefixSession::open(zero_dir.path(), 0, "m".into(), "t".into(), Some("p".into())).unwrap();
     zero.prefill(&model, &shared);
     assert_eq!(zero.stats().bytes, 0);
     assert!(zero.stats().evictions >= 1);
@@ -352,7 +352,10 @@ fn prefix_cache_wiring_invalidation_scope_budget_and_corruption() {
     assert_eq!(again.covered_len, 0);
     assert_eq!(again.prefilled_tokens, TOTAL);
     let diff = max_abs_diff(&again.logits, reference);
-    assert!(diff <= 1e-5, "zero-budget fallback changed logits: {diff:e}");
+    assert!(
+        diff <= 1e-5,
+        "zero-budget fallback changed logits: {diff:e}"
+    );
 
     // A non-zero budget keeps the LRU within its byte limit.
     let budget_dir = TempDir::new("budget");
@@ -366,9 +369,14 @@ fn prefix_cache_wiring_invalidation_scope_budget_and_corruption() {
     let entry_bytes = probe.stats().bytes;
     assert!(entry_bytes > 0);
     let budget = entry_bytes * 2 + entry_bytes / 2;
-    let mut lru =
-        PrefixSession::open(budget_dir.path(), budget, "m".into(), "t".into(), Some("p".into()))
-            .unwrap();
+    let mut lru = PrefixSession::open(
+        budget_dir.path(),
+        budget,
+        "m".into(),
+        "t".into(),
+        Some("p".into()),
+    )
+    .unwrap();
     for seed in 0..4u32 {
         let ids = short_ids(seed);
         lru.prefill(&model, &ids);
@@ -476,7 +484,13 @@ fn run_infer(
         .arg(model_st)
         .arg("--prompt")
         .arg(prompt)
-        .args(["--max-tokens", "2", "--temperature", "0", "--no-default-persona"]);
+        .args([
+            "--max-tokens",
+            "2",
+            "--temperature",
+            "0",
+            "--no-default-persona",
+        ]);
     if let Some(dir) = cache_dir {
         cmd.arg("--prefix-cache").arg(dir);
     }

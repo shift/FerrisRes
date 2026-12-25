@@ -331,15 +331,9 @@ impl QuantTensor {
 
     /// Wrap owned f32 data (used when tensors are already dequantized to f32,
     /// as from [`gguf::GgufFile::load_tensor`]).
-    pub fn from_owned_f32(
-        data: Vec<f32>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self, String> {
+    pub fn from_owned_f32(data: Vec<f32>, rows: usize, cols: usize) -> Result<Self, String> {
         // Convert f32 data to bytes (row-major, contiguous).
-        let bytes: Vec<u8> = data.iter()
-            .flat_map(|&v| v.to_le_bytes())
-            .collect();
+        let bytes: Vec<u8> = data.iter().flat_map(|&v| v.to_le_bytes()).collect();
         let t = Self {
             storage: Storage::Owned(Arc::new(bytes)),
             offset: 0,
@@ -4015,7 +4009,6 @@ mod tests {
     fn iq2_s_multi_block_row_stride() {
         assert_iq2_flat_multi_block(GgmlType::IQ2s);
     }
-
 
     /// Build a deterministic 98-byte IQ3_XXS block with the given f16 scale.
     fn iq3_xxs_block(d: f32) -> Vec<u8> {

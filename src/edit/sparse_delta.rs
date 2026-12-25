@@ -296,10 +296,7 @@ mod tests {
         let w = vec![0.5, -1.0, 2.0, 0.25, 0.0, 1.5]; // [3x2]
         let x = vec![0.7, -0.3];
         // Patch (0,0) += 0.1 and (2,1) += 0.3.
-        let overlay = SparseDeltaOverlay::new(vec![
-            entry("t", 0, 0, 0.1),
-            entry("t", 2, 1, 0.3),
-        ]);
+        let overlay = SparseDeltaOverlay::new(vec![entry("t", 0, 0, 0.1), entry("t", 2, 1, 0.3)]);
 
         // Reference: patch the weights in F32, then forward.
         let mut patched = w.clone();
@@ -346,8 +343,14 @@ mod tests {
                 None
             }
         };
-        let err = overlay.check_preconditions(&oracle, 1e-6).unwrap_err().to_string();
-        assert!(err.contains("precondition mismatch"), "names the failure: {err}");
+        let err = overlay
+            .check_preconditions(&oracle, 1e-6)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("precondition mismatch"),
+            "names the failure: {err}"
+        );
     }
 
     #[test]
@@ -367,7 +370,10 @@ mod tests {
             ..entry("t", 0, 0, 1.0)
         }]);
         let oracle = |_t: &str, _r: usize, _c: usize| -> Option<f32> { Some(0.5) };
-        let err = overlay.check_preconditions(&oracle, 1e-6).unwrap_err().to_string();
+        let err = overlay
+            .check_preconditions(&oracle, 1e-6)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("hash mismatch"), "names the failure: {err}");
     }
 
@@ -378,7 +384,10 @@ mod tests {
             ..entry("missing", 0, 0, 1.0)
         }]);
         let oracle = |_t: &str, _r: usize, _c: usize| -> Option<f32> { None };
-        let err = overlay.check_preconditions(&oracle, 1e-6).unwrap_err().to_string();
+        let err = overlay
+            .check_preconditions(&oracle, 1e-6)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("absent"), "names the failure: {err}");
     }
 }

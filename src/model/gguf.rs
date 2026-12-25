@@ -2030,10 +2030,7 @@ mod tests {
     #[test]
     fn test_metadata_helpers_for_teacher_spec() {
         let mut metadata = std::collections::HashMap::new();
-        metadata.insert(
-            "qwen3.block_count".to_string(),
-            GgufValue::UInt32(28),
-        );
+        metadata.insert("qwen3.block_count".to_string(), GgufValue::UInt32(28));
         metadata.insert(
             "qwen3.rope.freq_base".to_string(),
             GgufValue::Float32(1_000_000.0),

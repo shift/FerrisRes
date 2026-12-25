@@ -438,10 +438,7 @@ impl Program {
             max_depth = max_depth.max(height);
             heights.push(height);
         }
-        Ok(StackAnalysis {
-            heights,
-            max_depth,
-        })
+        Ok(StackAnalysis { heights, max_depth })
     }
 
     /// Emit this program as a real WebAssembly binary.
@@ -493,9 +490,9 @@ fn stack_underflow(index: usize) -> FerrisResError {
 
 fn read_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32> {
     let start = *cursor;
-    let end = start
-        .checked_add(4)
-        .ok_or_else(|| FerrisResError::Shape("in_weights_wasm: immediate offset overflow".to_string()))?;
+    let end = start.checked_add(4).ok_or_else(|| {
+        FerrisResError::Shape("in_weights_wasm: immediate offset overflow".to_string())
+    })?;
     let chunk = bytes.get(start..end).ok_or_else(|| {
         FerrisResError::Shape(format!(
             "in_weights_wasm: truncated i32 immediate at byte {start}"
@@ -512,9 +509,9 @@ fn read_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32> {
 
 fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
     let start = *cursor;
-    let end = start
-        .checked_add(4)
-        .ok_or_else(|| FerrisResError::Shape("in_weights_wasm: immediate offset overflow".to_string()))?;
+    let end = start.checked_add(4).ok_or_else(|| {
+        FerrisResError::Shape("in_weights_wasm: immediate offset overflow".to_string())
+    })?;
     let chunk = bytes.get(start..end).ok_or_else(|| {
         FerrisResError::Shape(format!(
             "in_weights_wasm: truncated u32 immediate at byte {start}"
@@ -871,10 +868,7 @@ impl CompiledProgram {
         if layers == 0 {
             0
         } else {
-            self.tops
-                .get(layers - 1)
-                .copied()
-                .unwrap_or(self.final_top)
+            self.tops.get(layers - 1).copied().unwrap_or(self.final_top)
         }
     }
 
@@ -960,7 +954,11 @@ pub fn compile(
     let layout = Layout {
         stack_depth,
         num_locals,
-        memory_cells: if program.uses_memory() { MEMORY_CELLS } else { 0 },
+        memory_cells: if program.uses_memory() {
+            MEMORY_CELLS
+        } else {
+            0
+        },
     };
     let mut layers = Vec::new();
     let mut tops = Vec::new();
@@ -1080,12 +1078,7 @@ enum Bitwise {
     Xor,
 }
 
-fn emit_bitwise(
-    layers: &mut Vec<CompiledLayer>,
-    layout: &Layout,
-    top: usize,
-    kind: Bitwise,
-) {
+fn emit_bitwise(layers: &mut Vec<CompiledLayer>, layout: &Layout, top: usize, kind: Bitwise) {
     let mut layer = builder(layout);
     for bit in 0..BITS {
         let row = layout.stack_bit(top - 2, bit);
@@ -1211,7 +1204,12 @@ fn emit_shift(layers: &mut Vec<CompiledLayer>, layout: &Layout, top: usize, left
                 }
             };
             if let Some(source) = source {
-                layer.bil(row, layout.one_hot_bit(shift_amount), layout.stack_bit(value, source), 1.0);
+                layer.bil(
+                    row,
+                    layout.one_hot_bit(shift_amount),
+                    layout.stack_bit(value, source),
+                    1.0,
+                );
             }
         }
     }
@@ -1395,7 +1393,12 @@ fn emit_load(layers: &mut Vec<CompiledLayer>, layout: &Layout, top: usize) {
         let row = layout.stack_bit(address, bit);
         layer.write(row);
         for cell in 0..MEMORY_CELLS {
-            layer.bil(row, layout.one_hot_bit(cell), layout.memory_bit(cell, bit), 1.0);
+            layer.bil(
+                row,
+                layout.one_hot_bit(cell),
+                layout.memory_bit(cell, bit),
+                1.0,
+            );
         }
     }
     layers.push(layer.finish());
@@ -1545,8 +1548,12 @@ mod tests {
     const STACK_DEPTH: usize = 8;
 
     fn compile_ok(instructions: &[Instruction], num_locals: usize) -> CompiledProgram {
-        compile(&Program::new(instructions.to_vec()), num_locals, STACK_DEPTH)
-            .expect("test program should compile")
+        compile(
+            &Program::new(instructions.to_vec()),
+            num_locals,
+            STACK_DEPTH,
+        )
+        .expect("test program should compile")
     }
 
     /// Run `instructions` through both the compiled layers and wasmi,
@@ -1573,8 +1580,7 @@ mod tests {
         let module = oracle_program
             .wasm_module(num_locals)
             .expect("oracle module should emit");
-        let oracle =
-            run_wasmi(&module, initial_locals).expect("wasmi should execute the oracle");
+        let oracle = run_wasmi(&module, initial_locals).expect("wasmi should execute the oracle");
 
         let state = compiled.run_state(initial_locals);
         let machine = MachineState::decode(&state, &layout, compiled.final_top())
@@ -1714,18 +1720,15 @@ mod tests {
                 }
                 9 => instructions.push(Instruction::I32Eqz),
                 10 => {
-                    instructions
-                        .push(Instruction::LocalGet(rng.next_u32() % num_locals as u32));
+                    instructions.push(Instruction::LocalGet(rng.next_u32() % num_locals as u32));
                     height += 1;
                 }
                 11 => {
-                    instructions
-                        .push(Instruction::LocalSet(rng.next_u32() % num_locals as u32));
+                    instructions.push(Instruction::LocalSet(rng.next_u32() % num_locals as u32));
                     height -= 1;
                 }
                 12 => {
-                    instructions
-                        .push(Instruction::LocalTee(rng.next_u32() % num_locals as u32));
+                    instructions.push(Instruction::LocalTee(rng.next_u32() % num_locals as u32));
                 }
                 13 => {
                     instructions.push(Instruction::Select);
@@ -1989,7 +1992,8 @@ mod tests {
     }
 
     #[test]
-    fn stack_and_memory_program_matches_wasmi() {        let instructions = vec![
+    fn stack_and_memory_program_matches_wasmi() {
+        let instructions = vec![
             // mem[0] = 11, mem[1] = 22, mem[2] = 33.
             Instruction::I32Const(0),
             Instruction::I32Const(11),
@@ -2137,7 +2141,9 @@ mod tests {
             memory,
             top: 2,
         };
-        let state = machine.encode(&layout).expect("machine state should encode");
+        let state = machine
+            .encode(&layout)
+            .expect("machine state should encode");
         assert_eq!(state.len(), layout.state_len());
         assert_eq!(state[CONST_SLOT], 1.0);
         let decoded = MachineState::decode(&state, &layout, 2).expect("state should decode");

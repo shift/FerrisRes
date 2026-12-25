@@ -211,7 +211,10 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         model.set_visit_checkpointing(true);
     }
     let mut visit_rng_state = options.visit_sample.map(|(lo, hi)| {
-        assert!(lo >= 1 && lo <= hi, "visit sample range must satisfy 1 <= min <= max");
+        assert!(
+            lo >= 1 && lo <= hi,
+            "visit sample range must satisfy 1 <= min <= max"
+        );
         (lo, hi)
     });
 
@@ -268,7 +271,12 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         if let Some((lo, hi)) = visit_rng_state {
             let r = crate::training::train_loop::sample_visits(options.seed, step, lo, hi);
             model.set_visits_this_step(r);
-            tracing::info!(event = "visit_sample", step, visits = r, "sampled loop depth");
+            tracing::info!(
+                event = "visit_sample",
+                step,
+                visits = r,
+                "sampled loop depth"
+            );
             println!("visit_sample: step={} visits={}", step, r);
         }
         let mut ms_forward = 0.0f64;

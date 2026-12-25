@@ -57,7 +57,12 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn train_with(dir: &Path, name: &str, cfg: F32Config, precision: ferrisres::training::ternary::Precision) -> PathBuf {
+fn train_with(
+    dir: &Path,
+    name: &str,
+    cfg: F32Config,
+    precision: ferrisres::training::ternary::Precision,
+) -> PathBuf {
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 7) % cfg.vocab as u32).collect();
     let options = TrainOptions {
         config: cfg,
@@ -197,8 +202,8 @@ fn compare_gguf_against_safetensors(
     let mut compared = 0usize;
     let mut max_abs_error = 0.0f32;
     for (name, info) in &gguf.tensor_infos {
-        let (st_name, transpose_head) = gguf_to_safetensors(name)
-            .unwrap_or_else(|| panic!("unexpected GGUF tensor `{name}`"));
+        let (st_name, transpose_head) =
+            gguf_to_safetensors(name).unwrap_or_else(|| panic!("unexpected GGUF tensor `{name}`"));
         let st = mmap
             .get_tensor_f32(&st_name)
             .unwrap_or_else(|e| panic!("missing safetensors `{st_name}` for `{name}`: {e:?}"));
@@ -228,7 +233,10 @@ fn compare_gguf_against_safetensors(
         let loaded = gguf.load_tensor(name).expect("load GGUF tensor");
         assert_eq!(
             loaded.shape,
-            expected_dims.iter().map(|&d| d as usize).collect::<Vec<_>>()
+            expected_dims
+                .iter()
+                .map(|&d| d as usize)
+                .collect::<Vec<_>>()
         );
         assert_eq!(loaded.data.len(), expected.len(), "length for `{name}`");
 
@@ -261,9 +269,7 @@ fn compare_gguf_against_safetensors(
             }
             GgmlType::Q8_0 => {
                 for (block_idx, orig_block) in expected.chunks(32).enumerate() {
-                    let block_max = orig_block
-                        .iter()
-                        .fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let block_max = orig_block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                     let tol = Q8_0_TOLERANCE_FACTOR * block_max.max(1.0);
                     let start = block_idx * 32;
                     for (j, &orig) in orig_block.iter().enumerate() {
@@ -316,19 +322,12 @@ fn gguf_export_round_trips() {
     // config; it is also what infer --model-format safetensors loads.
     let st_prefix = dir.join("st");
     let st_report = export_checkpoint(&checkpoint_path, &st_prefix).expect("safetensors export");
-    let st_config: BlockMoeResConfig = serde_json::from_str(
-        &std::fs::read_to_string(&st_report.config_path).unwrap(),
-    )
-    .unwrap();
+    let st_config: BlockMoeResConfig =
+        serde_json::from_str(&std::fs::read_to_string(&st_report.config_path).unwrap()).unwrap();
 
     let gguf_prefix = dir.join("model");
-    let report = export_checkpoint_gguf(
-        &checkpoint_path,
-        &gguf_prefix,
-        GgufQuant::Q8_0,
-        None,
-    )
-    .expect("GGUF q8_0 export");
+    let report = export_checkpoint_gguf(&checkpoint_path, &gguf_prefix, GgufQuant::Q8_0, None)
+        .expect("GGUF q8_0 export");
 
     assert_eq!(report.quant, "q8_0");
     assert_eq!(report.architecture, "ferrisres");
@@ -348,7 +347,10 @@ fn gguf_export_round_trips() {
         PathBuf::from(format!("{}.gguf", gguf_prefix.display()))
     );
     assert!(report.gguf_path.exists());
-    assert_eq!(report.bytes_written, std::fs::metadata(&report.gguf_path).unwrap().len());
+    assert_eq!(
+        report.bytes_written,
+        std::fs::metadata(&report.gguf_path).unwrap().len()
+    );
     assert!(report.bytes_written > 0);
     println!(
         "gguf_export_round_trips: {} tensors ({} q8_0 + {} f32), {} bytes, tolerance {}",
@@ -365,37 +367,64 @@ fn gguf_export_round_trips() {
     assert_eq!(gguf.alignment, 32);
     assert_eq!(gguf.tensor_count as usize, report.tensor_count);
     assert_eq!(gguf.infer_num_layers(), checkpoint.config.num_layers);
-    assert_eq!(
-        gguf.infer_hidden_dim(),
-        Some(checkpoint.config.hidden)
-    );
-    assert_eq!(
-        gguf.infer_vocab_size(),
-        Some(checkpoint.config.vocab)
-    );
+    assert_eq!(gguf.infer_hidden_dim(), Some(checkpoint.config.hidden));
+    assert_eq!(gguf.infer_vocab_size(), Some(checkpoint.config.vocab));
 
     // Metadata config fields match the checkpoint/config.
     let cfg = &checkpoint.config;
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.embedding_length"), cfg.hidden as u64);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.block_count"), cfg.num_layers as u64);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.vocab_size"), cfg.vocab as u64);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.feed_forward_length"), cfg.intermediate as u64);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.context_length"), cfg.max_seq as u64);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.attention.head_count"), cfg.num_heads as u64);
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.embedding_length"),
+        cfg.hidden as u64
+    );
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.block_count"),
+        cfg.num_layers as u64
+    );
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.vocab_size"),
+        cfg.vocab as u64
+    );
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.feed_forward_length"),
+        cfg.intermediate as u64
+    );
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.context_length"),
+        cfg.max_seq as u64
+    );
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.attention.head_count"),
+        cfg.num_heads as u64
+    );
     assert_eq!(
         meta_u64(&gguf.metadata, "ferrisres.attention.head_count_kv"),
         cfg.num_kv_heads as u64
     );
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.attention.key_length"), cfg.head_dim as u64);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.rope.dimension_count"), cfg.head_dim as u64);
-    assert_eq!(meta_f32(&gguf.metadata, "ferrisres.rope.freq_base"), cfg.rope_theta);
-    assert_eq!(meta_f32(&gguf.metadata, "ferrisres.attention.layer_norm_rms_epsilon"), cfg.eps);
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.attention.key_length"),
+        cfg.head_dim as u64
+    );
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.rope.dimension_count"),
+        cfg.head_dim as u64
+    );
+    assert_eq!(
+        meta_f32(&gguf.metadata, "ferrisres.rope.freq_base"),
+        cfg.rope_theta
+    );
+    assert_eq!(
+        meta_f32(&gguf.metadata, "ferrisres.attention.layer_norm_rms_epsilon"),
+        cfg.eps
+    );
     assert_eq!(meta_u64(&gguf.metadata, "ferrisres.visits"), 1);
     assert_eq!(meta_u64(&gguf.metadata, "ferrisres.experts"), 1);
     assert!(!meta_bool(&gguf.metadata, "ferrisres.tie_embeddings"));
     assert_eq!(meta_u64(&gguf.metadata, "general.file_type"), 7);
     assert_eq!(meta_u64(&gguf.metadata, "general.quantization_version"), 2);
-    assert_eq!(meta_u64(&gguf.metadata, "ferrisres.checkpoint_step"), checkpoint.step);
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.checkpoint_step"),
+        checkpoint.step
+    );
 
     let scalars = meta_arr_f32(&gguf.metadata, "ferrisres.layer_scalars");
     assert_eq!(scalars.len(), cfg.num_layers);
@@ -448,7 +477,10 @@ fn gguf_export_round_trips() {
         "ferrisres.attn_res_norm",
         "ferrisres.attn_res_proj",
     ] {
-        assert!(gguf.tensor_infos.contains_key(expected), "missing `{expected}`");
+        assert!(
+            gguf.tensor_infos.contains_key(expected),
+            "missing `{expected}`"
+        );
     }
 
     // Load it back with the GGUF loader and compare logits with the native
@@ -505,9 +537,8 @@ fn gguf_f32_is_lossless_and_f16_round_trips_within_tolerance() {
     );
 
     let f16_prefix = dir.join("f16");
-    let f16_report =
-        export_checkpoint_gguf(&checkpoint_path, &f16_prefix, GgufQuant::F16, None)
-            .expect("GGUF f16 export");
+    let f16_report = export_checkpoint_gguf(&checkpoint_path, &f16_prefix, GgufQuant::F16, None)
+        .expect("GGUF f16 export");
     assert!(f16_report.f16_tensors > 0);
     assert!(f16_report.f32_tensors > 0);
     assert_eq!(f16_report.tolerance, F16_TOLERANCE_FACTOR);
@@ -546,7 +577,10 @@ fn gguf_tied_head_omits_output_and_loads() {
     compare_gguf_against_safetensors(&report.gguf_path, &st_prefix, GgufQuant::Q8_0);
 
     let model = load_gguf_model(&report.gguf_path).expect("load tied GGUF");
-    assert!(model.lm_head.is_empty(), "tied model derives head from embeddings");
+    assert!(
+        model.lm_head.is_empty(),
+        "tied model derives head from embeddings"
+    );
     let logits = logits_for(&model);
     assert_eq!(logits.len(), 4 * cfg.vocab);
     assert!(logits.iter().all(|v| v.is_finite()));
@@ -585,14 +619,9 @@ fn gguf_refuses_unimplemented_shapes_and_quants_by_name() {
         looped_cfg,
         ferrisres::training::ternary::Precision::F32,
     );
-    let err = export_checkpoint_gguf(
-        &looped,
-        &dir.join("looped"),
-        GgufQuant::F32,
-        None,
-    )
-    .unwrap_err()
-    .to_string();
+    let err = export_checkpoint_gguf(&looped, &dir.join("looped"), GgufQuant::F32, None)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("export: looped_not_supported"),
         "looped refusal must be named, got `{err}`"
@@ -642,8 +671,8 @@ fn gguf_refuses_unimplemented_shapes_and_quants_by_name() {
 fn gguf_tokenizer_metadata_is_recorded_and_mismatch_refused() {
     let dir = scratch_dir("tokenizer");
     let checkpoint_path = train_tiny(&dir);
-    let tokenizer_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("artifacts/frs-tokenizer-32k/0.1.0");
+    let tokenizer_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/frs-tokenizer-32k/0.1.0");
 
     let meta = read_tokenizer_metadata(&tokenizer_dir).expect("read committed 32k tokenizer");
     assert_eq!(meta.vocab_size, 32768);
@@ -684,14 +713,12 @@ fn gguf_tokenizer_metadata_is_recorded_and_mismatch_refused() {
         cfg,
         ferrisres::training::ternary::Precision::F32,
     );
-    let report = export_checkpoint_gguf(
-        &ckpt,
-        &dir.join("tok32k"),
-        GgufQuant::F32,
-        Some(&meta),
-    )
-    .expect("export with tokenizer metadata");
-    assert_eq!(report.tokenizer_sha256.as_deref(), Some(meta.sha256.as_str()));
+    let report = export_checkpoint_gguf(&ckpt, &dir.join("tok32k"), GgufQuant::F32, Some(&meta))
+        .expect("export with tokenizer metadata");
+    assert_eq!(
+        report.tokenizer_sha256.as_deref(),
+        Some(meta.sha256.as_str())
+    );
     assert_eq!(report.tokenizer_name.as_deref(), Some("frs-tokenizer-32k"));
     assert_eq!(report.tokenizer_version.as_deref(), Some("0.1.0"));
     let gguf = load_gguf(&report.gguf_path).unwrap();
@@ -753,7 +780,10 @@ fn old_v2_frtrain1_checkpoint_still_exports_to_gguf() {
     w_f32(&mut file, cfg.eps);
     w_u64(&mut file, checkpoint.block_config.num_blocks as u64);
     w_u64(&mut file, checkpoint.block_config.layers_per_block as u64);
-    w_u64(&mut file, checkpoint.block_config.boundary_layers.len() as u64);
+    w_u64(
+        &mut file,
+        checkpoint.block_config.boundary_layers.len() as u64,
+    );
     for &b in &checkpoint.block_config.boundary_layers {
         w_u64(&mut file, b as u64);
     }
@@ -770,7 +800,10 @@ fn old_v2_frtrain1_checkpoint_still_exports_to_gguf() {
     drop(file);
 
     let parsed = read_checkpoint(&v2_path).expect("old v2 checkpoint still loads");
-    assert_eq!(parsed.precision, ferrisres::training::ternary::Precision::F32);
+    assert_eq!(
+        parsed.precision,
+        ferrisres::training::ternary::Precision::F32
+    );
     assert_eq!(parsed.config.visits, 1);
     assert_eq!(parsed.config.experts, 1);
     assert!(!parsed.config.tie_embeddings);
@@ -813,7 +846,10 @@ fn cli_export_gguf_writes_file_and_refuses_q4_k_m_by_name() {
     assert_eq!(report["format"], "gguf");
     assert_eq!(report["quant"], "q8_0");
     let tol = report["tolerance"].as_f64().unwrap();
-    assert!((tol - Q8_0_TOLERANCE_FACTOR as f64).abs() < 1e-6, "tolerance {tol}");
+    assert!(
+        (tol - Q8_0_TOLERANCE_FACTOR as f64).abs() < 1e-6,
+        "tolerance {tol}"
+    );
     assert!(dir.join("cli-model.gguf").exists());
 
     // `infer --model-format gguf` routes a native GGUF to the CPU model path.

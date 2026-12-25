@@ -85,8 +85,7 @@ impl Ledger {
             episode_id: id.clone(),
             episode: episode.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&stored)
-            .context("serialize stored episode")?;
+        let bytes = serde_json::to_vec_pretty(&stored).context("serialize stored episode")?;
         self.put_object(&id, &bytes)?;
         self.append_index(&id)?;
         Ok(id)
@@ -113,7 +112,8 @@ impl Ledger {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let file = File::open(&path).with_context(|| format!("open ledger index {}", path.display()))?;
+        let file =
+            File::open(&path).with_context(|| format!("open ledger index {}", path.display()))?;
         let reader = BufReader::new(file);
         let mut ids = Vec::new();
         for line in reader.lines() {
@@ -129,8 +129,8 @@ impl Ledger {
     /// Load a stored episode by id.
     pub fn show(&self, id: &str) -> Result<StoredEpisode> {
         let bytes = self.get_object(id)?;
-        let stored: StoredEpisode = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse ledger object {id}"))?;
+        let stored: StoredEpisode =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse ledger object {id}"))?;
         Ok(stored)
     }
 
@@ -143,7 +143,10 @@ impl Ledger {
     }
 
     /// Episodes filtered by status.
-    pub fn list_by_status(&self, status: super::episode::EpisodeStatus) -> Result<Vec<StoredEpisode>> {
+    pub fn list_by_status(
+        &self,
+        status: super::episode::EpisodeStatus,
+    ) -> Result<Vec<StoredEpisode>> {
         let mut out = Vec::new();
         for id in self.list_ids()? {
             let stored = self.show(&id)?;
@@ -158,7 +161,9 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edit::episode::{Candidate, CandidateKind, Cost, Controls, EditEpisode, EpisodeStatus, Oracle};
+    use crate::edit::episode::{
+        Candidate, CandidateKind, Controls, Cost, EditEpisode, EpisodeStatus, Oracle,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -227,7 +232,11 @@ mod tests {
         let id1 = ledger.record(&e).unwrap();
         let id2 = ledger.record(&e).unwrap();
         assert_eq!(id1, id2);
-        assert_eq!(ledger.list_ids().unwrap().len(), 1, "no duplicate index entry");
+        assert_eq!(
+            ledger.list_ids().unwrap().len(),
+            1,
+            "no duplicate index entry"
+        );
     }
 
     #[test]
@@ -266,13 +275,20 @@ mod tests {
         let id = ledger.record(&e).unwrap();
         assert!(ledger.verify(&id).unwrap());
         // Tamper with the stored object on disk.
-        let path = tmp.0.join("ledger").join("objects").join(format!("{id}.json"));
+        let path = tmp
+            .0
+            .join("ledger")
+            .join("objects")
+            .join(format!("{id}.json"));
         let mut bytes = std::fs::read(&path).unwrap();
         // Flip a byte inside the base_sha value.
         let pos = bytes.iter().position(|b| *b == b'a').unwrap();
         bytes[pos] = b'b';
         std::fs::write(&path, bytes).unwrap();
-        assert!(!ledger.verify(&id).unwrap(), "tampered object must fail verify");
+        assert!(
+            !ledger.verify(&id).unwrap(),
+            "tampered object must fail verify"
+        );
     }
 
     #[test]

@@ -299,13 +299,7 @@ impl Supervisor {
         &self.config
     }
 
-    fn record(
-        &self,
-        event: AuditEvent,
-        pid: u32,
-        sha256: Option<String>,
-        detail: Option<String>,
-    ) {
+    fn record(&self, event: AuditEvent, pid: u32, sha256: Option<String>, detail: Option<String>) {
         if let Err(error) = self.audit.event(event, pid, sha256, detail) {
             tracing::warn!(%error, "could not write the supervisor audit log");
         }
@@ -365,8 +359,8 @@ impl Supervisor {
         }
 
         while !shutdown {
-            let restart_at = next_restart
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+            let restart_at =
+                next_restart.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
             let mut got_signal: Option<SignalKind> = None;
             let mut exit_status: Option<std::process::ExitStatus> = None;
             let mut restart_due = false;
@@ -421,9 +415,7 @@ impl Supervisor {
                             AuditEvent::HealthFailed,
                             pid,
                             self.worker_sha(),
-                            Some(format!(
-                                "unhealthy for {unhealthy_for:?}; sending SIGTERM"
-                            )),
+                            Some(format!("unhealthy for {unhealthy_for:?}; sending SIGTERM")),
                         );
                         send_signal(pid, sysinfo::Signal::Term);
                         forced_failure = true;
@@ -447,7 +439,10 @@ impl Supervisor {
                     AuditEvent::Exited,
                     pid,
                     self.worker_sha(),
-                    Some(format!("status: {status}; uptime: {:.1}s", uptime.as_secs_f64())),
+                    Some(format!(
+                        "status: {status}; uptime: {:.1}s",
+                        uptime.as_secs_f64()
+                    )),
                 );
                 if !shutdown && !upgrade_requested {
                     let delay = backoff.next_delay();
@@ -455,11 +450,7 @@ impl Supervisor {
                         AuditEvent::Restarted,
                         pid,
                         None,
-                        Some(format!(
-                            "attempt {}, delay {:?}",
-                            backoff.failures(),
-                            delay
-                        )),
+                        Some(format!("attempt {}, delay {:?}", backoff.failures(), delay)),
                     );
                     next_restart = Some(Instant::now() + delay);
                 }

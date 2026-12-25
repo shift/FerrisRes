@@ -2306,7 +2306,11 @@ impl TeacherSpec {
             down_proj: down.to_vec(),
             hidden_dim: self.hidden_dim,
             intermediate_dim: self.intermediate_dim,
-            activation: if gated { self.activation } else { Activation::Gelu },
+            activation: if gated {
+                self.activation
+            } else {
+                Activation::Gelu
+            },
             gated,
         }
     }
@@ -2325,7 +2329,11 @@ impl TeacherSpec {
             .metadata_usize(&key("block_count"))
             .or_else(|| {
                 let n = gguf.infer_num_layers();
-                if n > 0 { Some(n) } else { None }
+                if n > 0 {
+                    Some(n)
+                } else {
+                    None
+                }
             })
             .ok_or_else(|| format!("GGUF '{}' has no block_count", arch))?;
 
@@ -2354,9 +2362,7 @@ impl TeacherSpec {
             .or_else(|| gguf.infer_vocab_size())
             .ok_or_else(|| format!("GGUF '{}' has no vocabulary size", arch))?;
 
-        let max_position_embeddings = gguf
-            .metadata_usize(&key("context_length"))
-            .unwrap_or(0);
+        let max_position_embeddings = gguf.metadata_usize(&key("context_length")).unwrap_or(0);
 
         let experts = gguf
             .metadata_usize(&key("expert_count"))
@@ -2368,13 +2374,18 @@ impl TeacherSpec {
 
         let attention = if arch.starts_with("gemma") {
             AttentionPattern::SlidingGlobal {
-                window: gguf.metadata_usize(&key("attention.sliding_window")).unwrap_or(0),
+                window: gguf
+                    .metadata_usize(&key("attention.sliding_window"))
+                    .unwrap_or(0),
             }
         } else {
             AttentionPattern::Uniform
         };
 
-        let norm = if gguf.metadata.contains_key(&key("attention.layer_norm_rms_epsilon")) {
+        let norm = if gguf
+            .metadata
+            .contains_key(&key("attention.layer_norm_rms_epsilon"))
+        {
             NormKind::RmsNorm
         } else {
             NormKind::LayerNorm
@@ -2449,13 +2460,38 @@ impl TeacherSpec {
                 m.push(format!("{}: config={} file={}", name, a, b));
             }
         }
-        check(&mut mismatches, "hidden_dim", self.hidden_dim, file.hidden_dim);
-        check(&mut mismatches, "num_layers", self.num_layers, file.num_layers);
+        check(
+            &mut mismatches,
+            "hidden_dim",
+            self.hidden_dim,
+            file.hidden_dim,
+        );
+        check(
+            &mut mismatches,
+            "num_layers",
+            self.num_layers,
+            file.num_layers,
+        );
         check(&mut mismatches, "num_heads", self.num_heads, file.num_heads);
-        check(&mut mismatches, "num_kv_heads", self.num_kv_heads, file.num_kv_heads);
+        check(
+            &mut mismatches,
+            "num_kv_heads",
+            self.num_kv_heads,
+            file.num_kv_heads,
+        );
         check(&mut mismatches, "head_dim", self.head_dim, file.head_dim);
-        check(&mut mismatches, "intermediate_dim", self.intermediate_dim, file.intermediate_dim);
-        check(&mut mismatches, "vocab_size", self.vocab_size, file.vocab_size);
+        check(
+            &mut mismatches,
+            "intermediate_dim",
+            self.intermediate_dim,
+            file.intermediate_dim,
+        );
+        check(
+            &mut mismatches,
+            "vocab_size",
+            self.vocab_size,
+            file.vocab_size,
+        );
         if self.experts != file.experts {
             mismatches.push(format!(
                 "experts: config={:?} file={:?}",
@@ -3548,8 +3584,8 @@ impl MappedModel {
 
     /// Load and attach a sparse-delta overlay JSON file.
     pub fn load_sparse_overlay(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let sidecar = crate::edit::SparseOverlaySidecar::from_path(path)
-            .map_err(|e| format!("{e:#}"))?;
+        let sidecar =
+            crate::edit::SparseOverlaySidecar::from_path(path).map_err(|e| format!("{e:#}"))?;
         self.attach_sparse_overlay(sidecar);
         Ok(())
     }
@@ -3665,8 +3701,7 @@ impl MappedModel {
         // Try the canonical semantic key first, then the accepted aliases,
         // so entry files may use either spelling.
         let stem = module_name.strip_suffix("_proj").unwrap_or(module_name);
-        let candidates: Vec<String> = if module_name == "lm_head" || module_name == "embed_tokens"
-        {
+        let candidates: Vec<String> = if module_name == "lm_head" || module_name == "embed_tokens" {
             vec![
                 module_name.to_string(),
                 if module_name == "embed_tokens" {
@@ -4938,11 +4973,7 @@ impl ModelTeacher {
     ///
     /// Used by cached nested-model decode. Requires the dense-LLaMA KV-cached
     /// stack; callers check [`Self::supports_kv_cache`].
-    pub fn forward_hidden_cached(
-        &self,
-        token_ids: &[u32],
-        cache: &mut DenseKvCache,
-    ) -> Vec<f32> {
+    pub fn forward_hidden_cached(&self, token_ids: &[u32], cache: &mut DenseKvCache) -> Vec<f32> {
         if token_ids.is_empty() {
             return Vec::new();
         }
@@ -5113,13 +5144,16 @@ impl ModelTeacher {
             // quantised) projection. Disabled sidecar → no-op.
             self.model
                 .add_lora_delta(layer_idx, "q_proj", &normed, n_new, &mut q);
-            self.model.add_sparse_delta(layer_idx, "q_proj", &normed, n_new, &mut q);
+            self.model
+                .add_sparse_delta(layer_idx, "q_proj", &normed, n_new, &mut q);
             self.model
                 .add_lora_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
-            self.model.add_sparse_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
+            self.model
+                .add_sparse_delta(layer_idx, "k_proj", &normed, n_new, &mut k);
             self.model
                 .add_lora_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
-            self.model.add_sparse_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
+            self.model
+                .add_sparse_delta(layer_idx, "v_proj", &normed, n_new, &mut v);
 
             // Qwen2/2.5 add a projection bias after the (possibly quantised)
             // matmul. Biases are absent on LLaMA/Gemma, so this is a no-op
@@ -5303,13 +5337,8 @@ impl ModelTeacher {
                         );
                         self.model
                             .add_lora_delta(layer_idx, "up_proj", &normed2, n_new, &mut up);
-                        self.model.add_sparse_delta(
-                            layer_idx,
-                            "up_proj",
-                            &normed2,
-                            n_new,
-                            &mut up,
-                        );
+                        self.model
+                            .add_sparse_delta(layer_idx, "up_proj", &normed2, n_new, &mut up);
                         let mut combined = vec![0.0f32; n_new * layer_inter_dim];
                         match config.ffn_activation {
                             FfnActivation::GeluTanh => {
@@ -9992,7 +10021,10 @@ impl MappedModel {
     /// Build model from a raw weight map (used by GGUF and LLaMA loaders).
     /// Infers per-layer dimensions from actual tensor shapes so it works
     /// correctly with any Gemma 4 variant (mixed sliding/full attention).
-    pub fn from_raw_weights(mut config: ModelConfig, mut weights: RawWeights) -> Result<Self, String> {
+    pub fn from_raw_weights(
+        mut config: ModelConfig,
+        mut weights: RawWeights,
+    ) -> Result<Self, String> {
         let mut get = |name: &str| -> Option<Vec<f32>> { weights.take(name) };
 
         let hd = config.hidden_dim;
@@ -12355,9 +12387,11 @@ mod tests {
         for layer in &model_f32.layers {
             let attn = &layer.attn;
             let (gate, up, down) = match &layer.ffn {
-                FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
-                    (gate_proj, up_proj, down_proj)
-                }
+                FfnWeights::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => (gate_proj, up_proj, down_proj),
                 _ => panic!("expected dense ffn"),
             };
             qlayers.push(QuantLayerWeights {
@@ -12424,9 +12458,7 @@ mod tests {
         let base = ModelTeacher::new(model_q.clone()).forward(&tokens);
 
         // (a) Empty overlay: bit-identical to the base.
-        model_q.attach_sparse_overlay(SparseOverlaySidecar::new(
-            SparseDeltaOverlay::empty(),
-        ));
+        model_q.attach_sparse_overlay(SparseOverlaySidecar::new(SparseDeltaOverlay::empty()));
         assert!(model_q.has_sparse_overlay());
         let empty_logits = ModelTeacher::new(model_q.clone()).forward(&tokens);
         assert_eq!(base, empty_logits, "empty overlay must be bit-identical");
@@ -12658,9 +12690,7 @@ mod tests {
             let base = ModelTeacher::new(model.clone()).forward(tokens);
 
             // (a) Empty overlay: bit-identical to the base.
-            model.attach_sparse_overlay(SparseOverlaySidecar::new(
-                SparseDeltaOverlay::empty(),
-            ));
+            model.attach_sparse_overlay(SparseOverlaySidecar::new(SparseDeltaOverlay::empty()));
             let empty = ModelTeacher::new(model.clone()).forward(tokens);
             assert_eq!(
                 base, empty,
@@ -12670,7 +12700,10 @@ mod tests {
             // Overlay A must change the forward (sanity, not an identity).
             model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_a.clone()));
             let logits_a = ModelTeacher::new(model.clone()).forward(tokens);
-            assert_ne!(base, logits_a, "overlay A must change the forward (prompt {i})");
+            assert_ne!(
+                base, logits_a,
+                "overlay A must change the forward (prompt {i})"
+            );
 
             // (c) A → B → A returns to A's logits bit-for-bit.
             model.attach_sparse_overlay(SparseOverlaySidecar::new(overlay_b.clone()));
@@ -13036,21 +13069,111 @@ mod tests {
             gemma: bool,
         }
         let cases = [
-            Case { name: "e2b", layers: 35, heads: 8, experts: None, gemma: true },
-            Case { name: "e4b", layers: 42, heads: 8, experts: None, gemma: true },
-            Case { name: "12b", layers: 48, heads: 32, experts: Some((128, 2)), gemma: true },
-            Case { name: "27b", layers: 60, heads: 36, experts: Some((128, 2)), gemma: true },
-            Case { name: "27b-mm", layers: 35, heads: 8, experts: None, gemma: true },
-            Case { name: "26b-a4b", layers: 30, heads: 16, experts: Some((128, 8)), gemma: true },
-            Case { name: "31b", layers: 60, heads: 32, experts: None, gemma: true },
-            Case { name: "llama3-8b", layers: 32, heads: 32, experts: None, gemma: false },
-            Case { name: "llama3-70b", layers: 80, heads: 64, experts: None, gemma: false },
-            Case { name: "mistral-7b", layers: 32, heads: 32, experts: None, gemma: false },
-            Case { name: "mixtral-8x7b", layers: 32, heads: 32, experts: Some((8, 2)), gemma: false },
-            Case { name: "phi3-mini", layers: 32, heads: 32, experts: None, gemma: false },
-            Case { name: "qwen2-7b", layers: 28, heads: 28, experts: None, gemma: false },
-            Case { name: "qwen3-1.7b", layers: 28, heads: 16, experts: None, gemma: false },
-            Case { name: "qwen3-0.6b", layers: 28, heads: 16, experts: None, gemma: false },
+            Case {
+                name: "e2b",
+                layers: 35,
+                heads: 8,
+                experts: None,
+                gemma: true,
+            },
+            Case {
+                name: "e4b",
+                layers: 42,
+                heads: 8,
+                experts: None,
+                gemma: true,
+            },
+            Case {
+                name: "12b",
+                layers: 48,
+                heads: 32,
+                experts: Some((128, 2)),
+                gemma: true,
+            },
+            Case {
+                name: "27b",
+                layers: 60,
+                heads: 36,
+                experts: Some((128, 2)),
+                gemma: true,
+            },
+            Case {
+                name: "27b-mm",
+                layers: 35,
+                heads: 8,
+                experts: None,
+                gemma: true,
+            },
+            Case {
+                name: "26b-a4b",
+                layers: 30,
+                heads: 16,
+                experts: Some((128, 8)),
+                gemma: true,
+            },
+            Case {
+                name: "31b",
+                layers: 60,
+                heads: 32,
+                experts: None,
+                gemma: true,
+            },
+            Case {
+                name: "llama3-8b",
+                layers: 32,
+                heads: 32,
+                experts: None,
+                gemma: false,
+            },
+            Case {
+                name: "llama3-70b",
+                layers: 80,
+                heads: 64,
+                experts: None,
+                gemma: false,
+            },
+            Case {
+                name: "mistral-7b",
+                layers: 32,
+                heads: 32,
+                experts: None,
+                gemma: false,
+            },
+            Case {
+                name: "mixtral-8x7b",
+                layers: 32,
+                heads: 32,
+                experts: Some((8, 2)),
+                gemma: false,
+            },
+            Case {
+                name: "phi3-mini",
+                layers: 32,
+                heads: 32,
+                experts: None,
+                gemma: false,
+            },
+            Case {
+                name: "qwen2-7b",
+                layers: 28,
+                heads: 28,
+                experts: None,
+                gemma: false,
+            },
+            Case {
+                name: "qwen3-1.7b",
+                layers: 28,
+                heads: 16,
+                experts: None,
+                gemma: false,
+            },
+            Case {
+                name: "qwen3-0.6b",
+                layers: 28,
+                heads: 16,
+                experts: None,
+                gemma: false,
+            },
         ];
 
         for case in cases {
@@ -13190,29 +13313,84 @@ mod tests {
     fn test_gemma_spec_round_trips_to_model_config() {
         for name in ["e2b", "e4b", "12b", "27b", "27b-mm", "26b-a4b", "31b"] {
             let original = ModelConfig::from_name(name).unwrap();
-            let round = TeacherSpec::from_config_name(name).unwrap().to_model_config();
+            let round = TeacherSpec::from_config_name(name)
+                .unwrap()
+                .to_model_config();
             assert_eq!(round.hidden_dim, original.hidden_dim, "{} hidden", name);
             assert_eq!(round.num_layers, original.num_layers, "{} layers", name);
             assert_eq!(round.num_heads, original.num_heads, "{} heads", name);
             assert_eq!(round.num_kv_heads, original.num_kv_heads, "{} kv", name);
             assert_eq!(round.head_dim, original.head_dim, "{} head_dim", name);
-            assert_eq!(round.intermediate_dim, original.intermediate_dim, "{} inter", name);
+            assert_eq!(
+                round.intermediate_dim, original.intermediate_dim,
+                "{} inter",
+                name
+            );
             assert_eq!(round.num_experts, original.num_experts, "{} experts", name);
             assert_eq!(round.top_k, original.top_k, "{} top_k", name);
             assert_eq!(round.vocab_size, original.vocab_size, "{} vocab", name);
-            assert_eq!(round.max_position_embeddings, original.max_position_embeddings, "{} max_pos", name);
-            assert_eq!(round.sliding_window, original.sliding_window, "{} window", name);
+            assert_eq!(
+                round.max_position_embeddings, original.max_position_embeddings,
+                "{} max_pos",
+                name
+            );
+            assert_eq!(
+                round.sliding_window, original.sliding_window,
+                "{} window",
+                name
+            );
             assert_eq!(round.moe_layers, original.moe_layers, "{} moe_layers", name);
-            assert_eq!(round.layer_types, original.layer_types, "{} layer_types", name);
-            assert_eq!(round.global_head_dim, original.global_head_dim, "{} global_head_dim", name);
-            assert_eq!(round.rope_theta_sliding, original.rope_theta_sliding, "{} rope_sliding", name);
-            assert_eq!(round.rope_theta_full, original.rope_theta_full, "{} rope_full", name);
-            assert_eq!(round.partial_rotary_factor_full, original.partial_rotary_factor_full, "{} rotary", name);
-            assert_eq!(round.hidden_size_per_layer_input, original.hidden_size_per_layer_input, "{} ple", name);
-            assert_eq!(round.final_logit_softcapping, original.final_logit_softcapping, "{} softcap", name);
-            assert_eq!(round.num_kv_shared_layers, original.num_kv_shared_layers, "{} kv_shared", name);
-            assert_eq!(round.ffn_activation, original.ffn_activation, "{} activation", name);
-            assert_eq!(round.block_summary_injection_points(), original.block_summary_injection_points(), "{} boundaries", name);
+            assert_eq!(
+                round.layer_types, original.layer_types,
+                "{} layer_types",
+                name
+            );
+            assert_eq!(
+                round.global_head_dim, original.global_head_dim,
+                "{} global_head_dim",
+                name
+            );
+            assert_eq!(
+                round.rope_theta_sliding, original.rope_theta_sliding,
+                "{} rope_sliding",
+                name
+            );
+            assert_eq!(
+                round.rope_theta_full, original.rope_theta_full,
+                "{} rope_full",
+                name
+            );
+            assert_eq!(
+                round.partial_rotary_factor_full, original.partial_rotary_factor_full,
+                "{} rotary",
+                name
+            );
+            assert_eq!(
+                round.hidden_size_per_layer_input, original.hidden_size_per_layer_input,
+                "{} ple",
+                name
+            );
+            assert_eq!(
+                round.final_logit_softcapping, original.final_logit_softcapping,
+                "{} softcap",
+                name
+            );
+            assert_eq!(
+                round.num_kv_shared_layers, original.num_kv_shared_layers,
+                "{} kv_shared",
+                name
+            );
+            assert_eq!(
+                round.ffn_activation, original.ffn_activation,
+                "{} activation",
+                name
+            );
+            assert_eq!(
+                round.block_summary_injection_points(),
+                original.block_summary_injection_points(),
+                "{} boundaries",
+                name
+            );
         }
     }
 
@@ -13252,7 +13430,11 @@ mod tests {
         assert_eq!(mlp.down_proj.len(), hd * inter);
         assert_eq!(mlp.activation, Activation::SwiGlu);
         match mlp.to_ffn_weights() {
-            FfnWeights::Dense { gate_proj, up_proj, down_proj } => {
+            FfnWeights::Dense {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } => {
                 assert_eq!(gate_proj.len(), inter * hd);
                 assert_eq!(up_proj.len(), inter * hd);
                 assert_eq!(down_proj.len(), hd * inter);
@@ -13264,7 +13446,11 @@ mod tests {
         let config = spec.to_model_config();
         assert_eq!(config.num_experts, 1);
         assert!(config.moe_layers.is_empty());
-        assert_eq!(config.ffn_activation, FfnActivation::Silu, "Qwen3 dense FFN is SwiGLU");
+        assert_eq!(
+            config.ffn_activation,
+            FfnActivation::Silu,
+            "Qwen3 dense FFN is SwiGLU"
+        );
         // Dense block grouping is carried separately from moe_layers.
         assert_eq!(
             config.block_summary_injection_points(),
@@ -13290,7 +13476,9 @@ mod tests {
         assert!(mlp.gate_proj.is_none());
         assert_eq!(mlp.activation, Activation::Gelu);
         match mlp.to_ffn_weights() {
-            FfnWeights::Dense { gate_proj, up_proj, .. } => {
+            FfnWeights::Dense {
+                gate_proj, up_proj, ..
+            } => {
                 // Shape-compatible approximation: up is reused as the gate.
                 assert_eq!(gate_proj, up_proj);
                 assert_eq!(gate_proj.len(), 16 * 8);
@@ -13305,7 +13493,9 @@ mod tests {
         use std::collections::HashMap;
 
         let mut metadata = HashMap::new();
-        let mut put = |k: &str, v: GgufValue| { metadata.insert(k.to_string(), v); };
+        let mut put = |k: &str, v: GgufValue| {
+            metadata.insert(k.to_string(), v);
+        };
         put("general.architecture", GgufValue::String("qwen3".into()));
         put("qwen3.block_count", GgufValue::UInt32(28));
         put("qwen3.embedding_length", GgufValue::UInt32(1024));
@@ -13316,7 +13506,10 @@ mod tests {
         put("qwen3.context_length", GgufValue::UInt32(40960));
         put("qwen3.vocab_size", GgufValue::UInt32(151936));
         put("qwen3.rope.freq_base", GgufValue::Float32(1_000_000.0));
-        put("qwen3.attention.layer_norm_rms_epsilon", GgufValue::Float32(1e-6));
+        put(
+            "qwen3.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(1e-6),
+        );
 
         let gguf = GgufFile {
             version: 3,

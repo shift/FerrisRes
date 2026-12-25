@@ -50,7 +50,9 @@ pub enum TokenizerValidationError {
         actual: usize,
         origin: String,
     },
-    #[error("tokenizer_sha256_mismatch: tokenizer sha256={actual}, expected {expected} from {origin}")]
+    #[error(
+        "tokenizer_sha256_mismatch: tokenizer sha256={actual}, expected {expected} from {origin}"
+    )]
     ShaMismatch {
         expected: String,
         actual: String,
@@ -304,9 +306,9 @@ pub fn check_roundtrip(
 ) -> Result<(), TokenizerValidationError> {
     let vocab_size = tokenizer.get_vocab_size(true);
     let unk_id = tokenizer.get_vocab(true).get("<unk>").copied();
-    let encoding = tokenizer.encode(sample, false).map_err(|e| {
-        TokenizerValidationError::EncodeFailed(format!("{e} (sample {sample:?})"))
-    })?;
+    let encoding = tokenizer
+        .encode(sample, false)
+        .map_err(|e| TokenizerValidationError::EncodeFailed(format!("{e} (sample {sample:?})")))?;
     for &id in encoding.get_ids() {
         if id as usize >= vocab_size {
             return Err(TokenizerValidationError::UnknownToken { id, vocab_size });
@@ -315,9 +317,9 @@ pub fn check_roundtrip(
             return Err(TokenizerValidationError::UnknownToken { id, vocab_size });
         }
     }
-    let decoded = tokenizer.decode(encoding.get_ids(), false).map_err(|e| {
-        TokenizerValidationError::DecodeFailed(format!("{e} (sample {sample:?})"))
-    })?;
+    let decoded = tokenizer
+        .decode(encoding.get_ids(), false)
+        .map_err(|e| TokenizerValidationError::DecodeFailed(format!("{e} (sample {sample:?})")))?;
     if decoded != sample {
         return Err(TokenizerValidationError::RoundTripMismatch {
             sample: sample.to_string(),
@@ -414,12 +416,11 @@ pub fn validate_tokenizer(
         let bytes = std::fs::read(path).map_err(|e| {
             TokenizerValidationError::Load(format!("read sample {}: {e}", path.display()))
         })?;
-        let text = String::from_utf8(bytes).map_err(|e| {
-            TokenizerValidationError::SampleInvalidUtf8 {
+        let text =
+            String::from_utf8(bytes).map_err(|e| TokenizerValidationError::SampleInvalidUtf8 {
                 path: path.display().to_string(),
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
         samples.push(text);
     }
     for sample in &samples {

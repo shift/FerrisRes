@@ -155,9 +155,8 @@ pub fn run_suite_to_file(options: &EvalRunOptions, out: &Path) -> Result<EvalRec
     let record = run_suite(options)?;
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("eval_out_write_failed: create {}", parent.display())
-            })?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("eval_out_write_failed: create {}", parent.display()))?;
         }
     }
     let json = serde_json::to_string_pretty(&record)?;
@@ -176,10 +175,7 @@ fn default_tokenizer_fixtures() -> Vec<FixtureCase> {
             "roundtrip-rust-whitespace",
             "fn main() {\n\tlet s = \"trailing spaces   \";\n\tprintln!(\"{s}\\\\n\");\n}\n",
         ),
-        (
-            "roundtrip-utf8",
-            "UTF-8: ä ö ü ß 日本語 🦀 – “quotes”\n",
-        ),
+        ("roundtrip-utf8", "UTF-8: ä ö ü ß 日本語 🦀 – “quotes”\n"),
         (
             "roundtrip-german",
             "Die Quelle bleibt unverändert. Groß- und Kleinschreibung ist wichtig.\n",
@@ -202,27 +198,27 @@ fn default_tokenizer_fixtures() -> Vec<FixtureCase> {
             text: text.to_string(),
         })
         .collect();
-    cases.extend(fertility.into_iter().map(|(case, text)| FixtureCase::Fertility {
-        case: case.to_string(),
-        text: text.to_string(),
-        // A byte-fallback tokenizer cannot exceed one token per byte; the
-        // fixture gate catches expansion rather than claiming a teacher ratio.
-        max_tokens_per_byte: 1.0,
-    }));
+    cases.extend(
+        fertility
+            .into_iter()
+            .map(|(case, text)| FixtureCase::Fertility {
+                case: case.to_string(),
+                text: text.to_string(),
+                // A byte-fallback tokenizer cannot exceed one token per byte; the
+                // fixture gate catches expansion rather than claiming a teacher ratio.
+                max_tokens_per_byte: 1.0,
+            }),
+    );
     cases
 }
 
 fn load_fixtures(options: &EvalRunOptions) -> Result<Vec<FixtureCase>> {
     let cases = match &options.fixtures {
         Some(path) => {
-            let text = std::fs::read_to_string(path).with_context(|| {
-                format!("eval_fixtures_read_failed: read {}", path.display())
-            })?;
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("eval_fixtures_read_failed: read {}", path.display()))?;
             let suite: FixtureSuite = serde_json::from_str(&text).map_err(|e| {
-                anyhow::anyhow!(
-                    "eval_fixtures_invalid: parse {}: {e}",
-                    path.display()
-                )
+                anyhow::anyhow!("eval_fixtures_invalid: parse {}: {e}", path.display())
             })?;
             suite.cases
         }
@@ -441,8 +437,7 @@ fn run_tokenizer_suite(options: &EvalRunOptions) -> Result<EvalRecord> {
 }
 
 fn looks_like_version(name: &str) -> bool {
-    name.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && name.chars().any(|c| c == '.')
+    name.chars().next().is_some_and(|c| c.is_ascii_digit()) && name.chars().any(|c| c == '.')
 }
 
 fn parse_json_object(path: &Path) -> Option<serde_json::Value> {
@@ -488,7 +483,10 @@ fn model_info(model: &Path) -> ModelInfo {
         if id.is_none() {
             id = Some(stem.to_string());
         }
-        let sibling = PathBuf::from(format!("{}.safetensors", crate::tokenizer::validate::checkpoint_prefix(cfg_path).display()));
+        let sibling = PathBuf::from(format!(
+            "{}.safetensors",
+            crate::tokenizer::validate::checkpoint_prefix(cfg_path).display()
+        ));
         if sibling.is_file() {
             weights_path = Some(sibling);
         }

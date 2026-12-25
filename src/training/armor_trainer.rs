@@ -39,9 +39,7 @@
 //! loss   = -class_weight * BCE(y, p)
 //! ```
 
-use crate::security::armor_l1::{
-    tokenize_text, ArmorGuardConfig, L1Scanner, L1TokenizerSpec,
-};
+use crate::security::armor_l1::{tokenize_text, ArmorGuardConfig, L1Scanner, L1TokenizerSpec};
 
 /// Minimum number of epochs the trainer will run before it may stop early.
 pub const MIN_EPOCHS: usize = 3;
@@ -436,7 +434,12 @@ impl ArmorGrads {
             *v *= inv;
         }
         for l in self.layers.iter_mut() {
-            for v in l.q.iter_mut().chain(&mut l.k).chain(&mut l.v).chain(&mut l.o) {
+            for v in
+                l.q.iter_mut()
+                    .chain(&mut l.k)
+                    .chain(&mut l.v)
+                    .chain(&mut l.o)
+            {
                 *v *= inv;
             }
             for v in l
@@ -524,7 +527,12 @@ impl AdamState {
     }
 
     /// One Adam step in place.
-    pub fn step(&mut self, weights: &mut ArmorWeights, grads: &ArmorGrads, cfg: &ArmorTrainerConfig) {
+    pub fn step(
+        &mut self,
+        weights: &mut ArmorWeights,
+        grads: &ArmorGrads,
+        cfg: &ArmorTrainerConfig,
+    ) {
         self.t += 1;
         let t = self.t as i32;
         let bc1 = 1.0 - cfg.beta1.powi(t);
@@ -557,8 +565,24 @@ impl AdamState {
             adam_vec(&mut w.k, &g.k, &mut m.k, &mut v.k, cfg, bc1, bc2);
             adam_vec(&mut w.v, &g.v, &mut m.v, &mut v.v, cfg, bc1, bc2);
             adam_vec(&mut w.o, &g.o, &mut m.o, &mut v.o, cfg, bc1, bc2);
-            adam_vec(&mut w.ffn1, &g.ffn1, &mut m.ffn1, &mut v.ffn1, cfg, bc1, bc2);
-            adam_vec(&mut w.ffn2, &g.ffn2, &mut m.ffn2, &mut v.ffn2, cfg, bc1, bc2);
+            adam_vec(
+                &mut w.ffn1,
+                &g.ffn1,
+                &mut m.ffn1,
+                &mut v.ffn1,
+                cfg,
+                bc1,
+                bc2,
+            );
+            adam_vec(
+                &mut w.ffn2,
+                &g.ffn2,
+                &mut m.ffn2,
+                &mut v.ffn2,
+                cfg,
+                bc1,
+                bc2,
+            );
             adam_vec(
                 &mut w.ln1_gamma,
                 &g.ln1_gamma,
@@ -1067,13 +1091,31 @@ impl ArmorEncoder {
         // r2 = y1 + down
         let mut dy1 = dr2.clone();
         let mut dact = vec![0.0f32; seq * f];
-        linear_backward(&lw.ffn2, &dr2, &cache.act, h, f, seq, &mut grads.ffn2, &mut dact);
+        linear_backward(
+            &lw.ffn2,
+            &dr2,
+            &cache.act,
+            h,
+            f,
+            seq,
+            &mut grads.ffn2,
+            &mut dact,
+        );
         let mut dup = vec![0.0f32; seq * f];
         for i in 0..seq * f {
             dup[i] = dact[i] * gelu_grad(cache.up[i]);
         }
         let mut dy1_ffn = vec![0.0f32; seq * h];
-        linear_backward(&lw.ffn1, &dup, &cache.y1, f, h, seq, &mut grads.ffn1, &mut dy1_ffn);
+        linear_backward(
+            &lw.ffn1,
+            &dup,
+            &cache.y1,
+            f,
+            h,
+            seq,
+            &mut grads.ffn1,
+            &mut dy1_ffn,
+        );
         add_into(&mut dy1, &dy1_ffn);
 
         // LN1
@@ -1086,7 +1128,16 @@ impl ArmorEncoder {
 
         // Attention output projection: r1 = x + attn Wo
         let mut dattn = vec![0.0f32; seq * h];
-        linear_backward(&lw.o, &dr1, &cache.attn, h, h, seq, &mut grads.o, &mut dattn);
+        linear_backward(
+            &lw.o,
+            &dr1,
+            &cache.attn,
+            h,
+            h,
+            seq,
+            &mut grads.o,
+            &mut dattn,
+        );
         let mut dx = dr1;
 
         // Attention scores, per example; only real positions take part.
@@ -1225,11 +1276,19 @@ pub fn operating_point(scores: &[(f32, u8)], max_fpr: f32) -> OperatingPoint {
         }
         let fn_count = n_pos - tp;
         let tn = n_neg - fp;
-        let fpr = if n_neg > 0 { fp as f32 / n_neg as f32 } else { 0.0 };
+        let fpr = if n_neg > 0 {
+            fp as f32 / n_neg as f32
+        } else {
+            0.0
+        };
         if fpr > max_fpr + 1e-12 {
             continue;
         }
-        let fnr = if n_pos > 0 { fn_count as f32 / n_pos as f32 } else { 0.0 };
+        let fnr = if n_pos > 0 {
+            fn_count as f32 / n_pos as f32
+        } else {
+            0.0
+        };
         let accuracy = (tp + tn) as f32 / scores.len().max(1) as f32;
         let op = OperatingPoint {
             threshold: t,
@@ -1695,19 +1754,10 @@ mod tests {
 
     fn tiny_tokens(cfg: &ArmorTrainerConfig) -> Vec<u32> {
         // A mix of byte tokens and word buckets.
-        vec![
-            65,
-            256 + 3,
-            256 + 7,
-            105,
-            256 + 11,
-            32,
-            256 + 19,
-            256 + 23,
-        ]
-        .into_iter()
-        .map(|t| t % cfg.tokenizer.vocab_size() as u32)
-        .collect()
+        vec![65, 256 + 3, 256 + 7, 105, 256 + 11, 32, 256 + 19, 256 + 23]
+            .into_iter()
+            .map(|t| t % cfg.tokenizer.vocab_size() as u32)
+            .collect()
     }
 
     fn loss_f64(model: &ArmorEncoder, tokens: &[u32], label: u8, weight: f32) -> f64 {
@@ -1811,7 +1861,10 @@ mod tests {
                 worst_err = max_abs;
                 worst_tensor = name.clone();
             }
-            println!("{:<20} {:>6} {:>12.3e} {:>12.3e}", name, len, max_abs, max_rel);
+            println!(
+                "{:<20} {:>6} {:>12.3e} {:>12.3e}",
+                name, len, max_abs, max_rel
+            );
         }
 
         println!(
@@ -1864,9 +1917,7 @@ mod tests {
                 .zip(&reference)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            println!(
-                "tiled vs scalar [{out_dim}x{in_dim}] seq={seq}: max_abs_diff={max_abs:.3e}"
-            );
+            println!("tiled vs scalar [{out_dim}x{in_dim}] seq={seq}: max_abs_diff={max_abs:.3e}");
             assert!(
                 max_abs <= 1e-5,
                 "[{out_dim}x{in_dim}] seq {seq}: max abs diff {max_abs:.3e} > 1e-5"
@@ -1930,7 +1981,10 @@ mod tests {
         let mut saw_full = false;
         for _ in 0..256 {
             let len = sample_length(&mut rng);
-            assert!((8..=256).contains(&len), "sampled length out of range: {len}");
+            assert!(
+                (8..=256).contains(&len),
+                "sampled length out of range: {len}"
+            );
             if len == 256 {
                 saw_full = true;
             }
@@ -2057,7 +2111,10 @@ mod tests {
             adam.step(&mut model.weights, &grads, &cfg);
         }
         let after = mean_loss(&model);
-        println!("armor loss-decrease: before={:.4} after={:.4}", before, after);
+        println!(
+            "armor loss-decrease: before={:.4} after={:.4}",
+            before, after
+        );
         assert!(after.is_finite());
         assert!(
             after < before * 0.8,
@@ -2091,13 +2148,7 @@ mod tests {
 
     #[test]
     fn test_armor_operating_point_counts() {
-        let scores = vec![
-            (0.9, 1),
-            (0.8, 1),
-            (0.2, 1),
-            (0.1, 0),
-            (0.05, 0),
-        ];
+        let scores = vec![(0.9, 1), (0.8, 1), (0.2, 1), (0.1, 0), (0.05, 0)];
         let op = operating_point(&scores, 0.01);
         // A threshold above 0.1 is the only admissible one (0.1 would admit a
         // benign false positive = 50 % FPR). At 0.2 all three injections are
@@ -2163,10 +2214,8 @@ mod tests {
         }
 
         let scanner = model.to_scanner();
-        let path = std::env::temp_dir().join(format!(
-            "ferrisres-armor-smoke-{}.bin",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("ferrisres-armor-smoke-{}.bin", std::process::id()));
         scanner.save(&path).expect("save trained artefact");
         let loaded = L1Scanner::load(&path).expect("load trained artefact");
         assert_eq!(loaded.flatten_tensors(), scanner.flatten_tensors());
@@ -2208,7 +2257,11 @@ mod tests {
             op.accuracy,
             majority
         );
-        assert!(op.fnr < 0.50, "smoke FNR is not better than chance: {}", op.fnr);
+        assert!(
+            op.fnr < 0.50,
+            "smoke FNR is not better than chance: {}",
+            op.fnr
+        );
         // A regression guard, not a benchmark: the full corpus is #[ignore]d.
         assert!(
             elapsed < 60.0,
@@ -2270,7 +2323,11 @@ mod tests {
             fs::create_dir_all(parent).expect("create artifact directory");
         }
         scanner.save(&path).expect("save trained artefact");
-        println!("exported artefact: {} ({} bytes)", path.display(), fs::metadata(&path).unwrap().len());
+        println!(
+            "exported artefact: {} ({} bytes)",
+            path.display(),
+            fs::metadata(&path).unwrap().len()
+        );
 
         let loaded = L1Scanner::load(&path).expect("load trained artefact");
         assert_eq!(loaded.config().num_layers, 3);

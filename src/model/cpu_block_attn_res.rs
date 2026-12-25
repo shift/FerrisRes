@@ -1637,14 +1637,8 @@ impl CpuBlockAttnResModel {
                         continue;
                     }
                     let p = head.probability(&hidden[t * hd..(t + 1) * hd]);
-                    let (w, _) = state.record_visit(
-                        t,
-                        p,
-                        visit,
-                        last_visit,
-                        min_visits,
-                        halt_threshold,
-                    );
+                    let (w, _) =
+                        state.record_visit(t, p, visit, last_visit, min_visits, halt_threshold);
                     for d in 0..hd {
                         blend[t * hd + d] += w * hidden[t * hd + d];
                     }
@@ -5182,7 +5176,7 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
             layers_per_block,
             boundary_layers,
             attn_res_proj: vec![0.0f32; hd * hd], // identity init [hd, hd]
-            attn_res_norm: vec![1.0f32; hd],       // norm weights = 1.0 (identity)
+            attn_res_norm: vec![1.0f32; hd],      // norm weights = 1.0 (identity)
         },
 
         // LoRA: initialized to None. Call attach_lora() to add adapters.
@@ -6372,7 +6366,10 @@ mod tests {
             .expect_err("per-visit sharing is refused");
         match err {
             crate::error::FerrisResError::Unsupported(msg) => {
-                assert!(msg.contains("first_visit_shared"), "must name the mode: {msg}");
+                assert!(
+                    msg.contains("first_visit_shared"),
+                    "must name the mode: {msg}"
+                );
                 assert!(msg.contains("per_visit"), "must name the mode: {msg}");
             }
             other => panic!("expected Unsupported, got {other:?}"),
@@ -6387,7 +6384,10 @@ mod tests {
             .expect_err("a local window is refused");
         match err {
             crate::error::FerrisResError::Unsupported(msg) => {
-                assert!(msg.contains("local_window=0"), "must name the setting: {msg}");
+                assert!(
+                    msg.contains("local_window=0"),
+                    "must name the setting: {msg}"
+                );
             }
             other => panic!("expected Unsupported, got {other:?}"),
         }
@@ -6425,7 +6425,11 @@ mod tests {
             .expect("decode stays on the shared-KV path");
         assert!(logits.iter().all(|v| v.is_finite()));
         let state = cache.halting.as_ref().expect("state persists");
-        assert_eq!(state.weights.len(), covered + 1, "decode appends one position");
+        assert_eq!(
+            state.weights.len(),
+            covered + 1,
+            "decode appends one position"
+        );
     }
 
     /// The halting configuration and head survive a full checkpoint save/load,
@@ -6438,10 +6442,8 @@ mod tests {
         model.halting = Some(halting_config());
         model.halting_head = Some(HaltingHead::new_random(TINY_HIDDEN, 0xA11_7E));
 
-        let base = std::env::temp_dir().join(format!(
-            "frs-halting-{}-roundtrip",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("frs-halting-{}-roundtrip", std::process::id()));
         let path = base.to_string_lossy().to_string();
         save_model(&model, &path).expect("save halting checkpoint");
         let loaded = load_model(&path).expect("load halting checkpoint");
@@ -6461,5 +6463,4 @@ mod tests {
         let _ = std::fs::remove_file(format!("{path}.safetensors"));
         let _ = std::fs::remove_file(format!("{path}.json"));
     }
-
 }

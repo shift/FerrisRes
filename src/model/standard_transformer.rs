@@ -209,9 +209,21 @@ impl StandardTransformerLayer {
         let latent_dim = self.latent_dim;
         let f32_size = std::mem::size_of::<f32>();
         let seq_len_u32 = seq_len as u32;
-        let q_lat_buf = GpuBuffer::new(&self.device, seq_len * latent_dim * f32_size, Some("std_prefill_q_latent"))?;
-        let k_lat_buf = GpuBuffer::new(&self.device, seq_len * latent_dim * f32_size, Some("std_prefill_k_latent"))?;
-        let v_lat_buf = GpuBuffer::new(&self.device, seq_len * latent_dim * f32_size, Some("std_prefill_v_latent"))?;
+        let q_lat_buf = GpuBuffer::new(
+            &self.device,
+            seq_len * latent_dim * f32_size,
+            Some("std_prefill_q_latent"),
+        )?;
+        let k_lat_buf = GpuBuffer::new(
+            &self.device,
+            seq_len * latent_dim * f32_size,
+            Some("std_prefill_k_latent"),
+        )?;
+        let v_lat_buf = GpuBuffer::new(
+            &self.device,
+            seq_len * latent_dim * f32_size,
+            Some("std_prefill_v_latent"),
+        )?;
 
         if let Some(ref q_lat) = self.q_latent {
             q_lat.forward(encoder, q, &q_lat_buf, seq_len_u32)?;
@@ -237,7 +249,11 @@ impl StandardTransformerLayer {
         let hidden_dim = self.hidden_dim;
         let f32_size = std::mem::size_of::<f32>();
         let seq_len_u32 = seq_len as u32;
-        let out_buf = GpuBuffer::new(&self.device, seq_len * hidden_dim * f32_size, Some("std_deproject_out"))?;
+        let out_buf = GpuBuffer::new(
+            &self.device,
+            seq_len * hidden_dim * f32_size,
+            Some("std_deproject_out"),
+        )?;
 
         if let Some(ref out_lat) = self.out_latent {
             out_lat.forward(encoder, attn_out, &out_buf, seq_len_u32)?;
@@ -534,10 +550,24 @@ impl StandardTransformerLayer {
             seq_len as usize * attn_dim * f32_size,
             Some("std_prefill_rope_k"),
         )?;
-        self.rope
-            .dispatch_with_offset(encoder, &q_attn, &rope_q, seq_len, num_heads, attn_head_dim, 0)?;
-        self.rope
-            .dispatch_with_offset(encoder, &k_attn, &rope_k, seq_len, num_heads, attn_head_dim, 0)?;
+        self.rope.dispatch_with_offset(
+            encoder,
+            &q_attn,
+            &rope_q,
+            seq_len,
+            num_heads,
+            attn_head_dim,
+            0,
+        )?;
+        self.rope.dispatch_with_offset(
+            encoder,
+            &k_attn,
+            &rope_k,
+            seq_len,
+            num_heads,
+            attn_head_dim,
+            0,
+        )?;
 
         // Update KV cache with all prefill K/V.
         // KV cache stores latent_dim vectors when MLA is enabled.
@@ -585,22 +615,19 @@ impl StandardTransformerLayer {
                 seq_len as usize * hidden_dim * f32_size,
                 Some("std_prefill_residual_out"),
             )?;
-            self.residual_proj
-                .as_ref()
-                .unwrap()
-                .forward(encoder, &normed, &residual_out, seq_len)?;
+            self.residual_proj.as_ref().unwrap().forward(
+                encoder,
+                &normed,
+                &residual_out,
+                seq_len,
+            )?;
             let combined = GpuBuffer::new(
                 &self.device,
                 seq_len as usize * hidden_dim * f32_size,
                 Some("std_prefill_attn_res_combined"),
             )?;
-            self.elementwise.dispatch_add(
-                encoder,
-                &proj_out,
-                &residual_out,
-                &combined,
-                numel,
-            )?;
+            self.elementwise
+                .dispatch_add(encoder, &proj_out, &residual_out, &combined, numel)?;
             combined
         } else {
             proj_out
@@ -793,20 +820,26 @@ impl StandardTransformerLayer {
 
         // RoPE on Q and K
         let pos = effective_pos.unwrap_or_else(|| kv_cache.current_len());
-        let rope_q = GpuBuffer::new(
-            &self.device,
-            attn_dim * f32_size,
-            Some("std_decode_rope_q"),
+        let rope_q = GpuBuffer::new(&self.device, attn_dim * f32_size, Some("std_decode_rope_q"))?;
+        let rope_k = GpuBuffer::new(&self.device, attn_dim * f32_size, Some("std_decode_rope_k"))?;
+        self.rope.dispatch_with_offset(
+            encoder,
+            &q_attn,
+            &rope_q,
+            1u32,
+            num_heads,
+            attn_head_dim,
+            pos,
         )?;
-        let rope_k = GpuBuffer::new(
-            &self.device,
-            attn_dim * f32_size,
-            Some("std_decode_rope_k"),
+        self.rope.dispatch_with_offset(
+            encoder,
+            &k_attn,
+            &rope_k,
+            1u32,
+            num_heads,
+            attn_head_dim,
+            pos,
         )?;
-        self.rope
-            .dispatch_with_offset(encoder, &q_attn, &rope_q, 1u32, num_heads, attn_head_dim, pos)?;
-        self.rope
-            .dispatch_with_offset(encoder, &k_attn, &rope_k, 1u32, num_heads, attn_head_dim, pos)?;
 
         // Update KV cache (K+V). Cache stores latent_dim vectors when MLA is enabled.
         let _new_len = kv_cache.update(encoder, &rope_k, &v_attn)?;
@@ -831,7 +864,8 @@ impl StandardTransformerLayer {
         let proj_out: GpuBuffer = if use_mla {
             self.deproject_latent(encoder, &attn_out)?
         } else {
-            let proj_out = GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_proj"))?;
+            let proj_out =
+                GpuBuffer::new(&self.device, hidden_dim * f32_size, Some("std_decode_proj"))?;
             self.out_proj.forward(encoder, &attn_out, &proj_out, 1u32)?;
             proj_out
         };
@@ -944,13 +978,8 @@ impl StandardTransformerLayer {
                 hidden_dim * f32_size,
                 Some("std_decode_hc_out"),
             )?;
-            self.elementwise.dispatch_add(
-                encoder,
-                &output,
-                &skip,
-                &combined,
-                hidden_dim as u32,
-            )?;
+            self.elementwise
+                .dispatch_add(encoder, &output, &skip, &combined, hidden_dim as u32)?;
             combined
         } else {
             output

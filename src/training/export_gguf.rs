@@ -177,28 +177,20 @@ pub fn read_tokenizer_metadata(path: &Path) -> Result<TokenizerMetadata> {
     } else {
         path.to_path_buf()
     };
-    let bytes = fs::read(&file).map_err(|e| {
-        export_error(
-            "tokenizer_read",
-            format!("{}: {}", file.display(), e),
-        )
-    })?;
+    let bytes = fs::read(&file)
+        .map_err(|e| export_error("tokenizer_read", format!("{}: {}", file.display(), e)))?;
     let sha256 = crate::tokenizer::sha256_hex(&bytes);
-    let parsed = tokenizers::Tokenizer::from_bytes(&bytes).map_err(|e| {
-        export_error(
-            "tokenizer_parse",
-            format!("{}: {}", file.display(), e),
-        )
-    })?;
+    let parsed = tokenizers::Tokenizer::from_bytes(&bytes)
+        .map_err(|e| export_error("tokenizer_parse", format!("{}: {}", file.display(), e)))?;
     let vocab_size = parsed.get_vocab_size(true);
 
     // `frs-tokenizer-32k/0.1.0/tokenizer.json`: directory names carry the
     // artefact id and version. Other paths degrade to name-only.
     let dir = file.parent().unwrap_or_else(|| Path::new(""));
     let dir_name = dir.file_name().and_then(|s| s.to_str()).map(str::to_string);
-    let looks_like_version = dir_name
-        .as_deref()
-        .is_some_and(|name| name.chars().next().is_some_and(|c| c.is_ascii_digit()) && name.contains('.'));
+    let looks_like_version = dir_name.as_deref().is_some_and(|name| {
+        name.chars().next().is_some_and(|c| c.is_ascii_digit()) && name.contains('.')
+    });
     let (name, version) = if looks_like_version {
         (
             dir.parent()
@@ -391,20 +383,11 @@ fn push_common_metadata(
         "general.architecture".into(),
         MetaValue::String(GGUF_ARCHITECTURE.into()),
     ));
-    metadata.push((
-        "general.name".into(),
-        MetaValue::String("FerrisRes".into()),
-    ));
-    metadata.push((
-        "general.alignment".into(),
-        MetaValue::U32(GGUF_ALIGNMENT),
-    ));
+    metadata.push(("general.name".into(), MetaValue::String("FerrisRes".into())));
+    metadata.push(("general.alignment".into(), MetaValue::U32(GGUF_ALIGNMENT)));
     metadata.push(("general.file_type".into(), MetaValue::U32(file_type)));
     if quant == GgufQuant::Q8_0 {
-        metadata.push((
-            "general.quantization_version".into(),
-            MetaValue::U32(2),
-        ));
+        metadata.push(("general.quantization_version".into(), MetaValue::U32(2)));
     }
     let a = |key: &str, value: u64, out: &mut Vec<(String, MetaValue)>| {
         out.push((format!("ferrisres.{key}"), MetaValue::U64(value)));
@@ -452,7 +435,11 @@ fn push_common_metadata(
         "ferrisres.tie_embeddings".into(),
         MetaValue::Bool(cfg.tie_embeddings),
     ));
-    a("num_blocks", checkpoint.block_config.num_blocks as u64, metadata);
+    a(
+        "num_blocks",
+        checkpoint.block_config.num_blocks as u64,
+        metadata,
+    );
     a(
         "layers_per_block",
         checkpoint.block_config.layers_per_block as u64,
@@ -531,11 +518,7 @@ fn map_tensors_to_gguf(mapped: &[TensorToWrite]) -> Result<Vec<GgufTensorOut>> {
                         transposed[v * hidden + h] = tensor.data_f32[h * vocab + v];
                     }
                 }
-                (
-                    "output.weight".to_string(),
-                    vec![vocab, hidden],
-                    transposed,
-                )
+                ("output.weight".to_string(), vec![vocab, hidden], transposed)
             }
             "final_norm" => (
                 "output_norm.weight".to_string(),
@@ -935,11 +918,7 @@ fn meta_arr_f32(gguf: &GgufFile, key: &str) -> Result<Option<Vec<f32>>> {
     }
 }
 
-fn load_named_tensor(
-    gguf: &GgufFile,
-    name: &str,
-    expected_shape: &[usize],
-) -> Result<Vec<f32>> {
+fn load_named_tensor(gguf: &GgufFile, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
     let info = gguf.tensor_infos.get(name).ok_or_else(|| {
         loader_error(
             "tensor_missing",
@@ -1028,19 +1007,24 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
             "required metadata `ferrisres.layer_scalars` is missing".into(),
         )
     })?;
-    let partial_rotary_factor =
-        meta_f32(&gguf, "ferrisres.partial_rotary_factor").unwrap_or(1.0);
+    let partial_rotary_factor = meta_f32(&gguf, "ferrisres.partial_rotary_factor").unwrap_or(1.0);
     let use_gelu = meta_bool(&gguf, "ferrisres.use_gelu").unwrap_or(false);
     if visits != 1 {
         return Err(loader_error(
             "looped_not_supported",
-            format!("visits={} is not supported by the native GGUF loader", visits),
+            format!(
+                "visits={} is not supported by the native GGUF loader",
+                visits
+            ),
         ));
     }
     if experts != 1 {
         return Err(loader_error(
             "moe_not_supported",
-            format!("experts={} is not supported by the native GGUF loader", experts),
+            format!(
+                "experts={} is not supported by the native GGUF loader",
+                experts
+            ),
         ));
     }
     if layer_scalars.len() != num_layers {
@@ -1056,10 +1040,7 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
     if eps != 1e-6 {
         return Err(loader_error(
             "eps_not_representable",
-            format!(
-                "eps={} differs from the CPU loader's hardcoded 1e-6",
-                eps
-            ),
+            format!("eps={} differs from the CPU loader's hardcoded 1e-6", eps),
         ));
     }
 
@@ -1076,10 +1057,8 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
         transpose(&raw, vocab, hidden)
     };
     let final_norm = load_named_tensor(&gguf, "output_norm.weight", &[hidden])?;
-    let attn_res_norm =
-        load_named_tensor(&gguf, "ferrisres.attn_res_norm", &[hidden])?;
-    let attn_res_proj =
-        load_named_tensor(&gguf, "ferrisres.attn_res_proj", &[hidden, hidden])?;
+    let attn_res_norm = load_named_tensor(&gguf, "ferrisres.attn_res_norm", &[hidden])?;
+    let attn_res_proj = load_named_tensor(&gguf, "ferrisres.attn_res_proj", &[hidden, hidden])?;
 
     let mut layers = Vec::with_capacity(num_layers);
     for i in 0..num_layers {
@@ -1100,7 +1079,11 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
             kv_dim,
         );
         let out_proj = CpuLinear::from_weight(
-            load_named_tensor(&gguf, &format!("{}.attn_output.weight", pfx), &[hidden, q_dim])?,
+            load_named_tensor(
+                &gguf,
+                &format!("{}.attn_output.weight", pfx),
+                &[hidden, q_dim],
+            )?,
             q_dim,
             hidden,
         );
@@ -1109,7 +1092,11 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
             1e-6,
         );
         let post_attn_norm = CpuRmsNorm::from_weight(
-            load_named_tensor(&gguf, &format!("{}.post_attention_norm.weight", pfx), &[hidden])?,
+            load_named_tensor(
+                &gguf,
+                &format!("{}.post_attention_norm.weight", pfx),
+                &[hidden],
+            )?,
             1e-6,
         );
         let pre_ffn_norm = CpuRmsNorm::from_weight(
@@ -1130,12 +1117,20 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
         );
         let v_norm = CpuRmsNorm::from_weight(vec![1.0f32; kv_dim], 1e-6);
         let ffn_gate = CpuLinear::from_weight(
-            load_named_tensor(&gguf, &format!("{}.ffn_gate.weight", pfx), &[intermediate, hidden])?,
+            load_named_tensor(
+                &gguf,
+                &format!("{}.ffn_gate.weight", pfx),
+                &[intermediate, hidden],
+            )?,
             hidden,
             intermediate,
         );
         let ffn_up = CpuLinear::from_weight(
-            load_named_tensor(&gguf, &format!("{}.ffn_up.weight", pfx), &[intermediate, hidden])?,
+            load_named_tensor(
+                &gguf,
+                &format!("{}.ffn_up.weight", pfx),
+                &[intermediate, hidden],
+            )?,
             hidden,
             intermediate,
         );

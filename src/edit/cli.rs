@@ -28,8 +28,7 @@ fn resolve_ledger(explicit: Option<PathBuf>) -> Result<PathBuf> {
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            return Ok(PathBuf::from(home)
-                .join(".local/share/ferrisres/edit-ledger"));
+            return Ok(PathBuf::from(home).join(".local/share/ferrisres/edit-ledger"));
         }
     }
     Ok(PathBuf::from(".ferrisres/edit-ledger"))
@@ -37,7 +36,11 @@ fn resolve_ledger(explicit: Option<PathBuf>) -> Result<PathBuf> {
 
 /// Load a base model for precondition validation. Mirrors the CLI's model
 /// loading: GGUF via `load_gguf_model`, safetensors via mmap.
-fn load_base_model(path: &Path, format: &str, config_name: &str) -> Result<crate::model::model_mapper::MappedModel> {
+fn load_base_model(
+    path: &Path,
+    format: &str,
+    config_name: &str,
+) -> Result<crate::model::model_mapper::MappedModel> {
     use crate::model::model_mapper::{load_gguf_model, MappedModel};
     match format {
         "gguf" => {
@@ -109,12 +112,15 @@ pub fn apply_episode(
     // Resolve the delta payload: --delta file, else the ledger CAS.
     let payload = match delta_override {
         Some(p) => {
-            let bytes = std::fs::read(p)
-                .with_context(|| format!("read delta payload {}", p.display()))?;
+            let bytes =
+                std::fs::read(p).with_context(|| format!("read delta payload {}", p.display()))?;
             let sha = super::episode::sha256_hex(&bytes);
-            let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("episode {} declares no delta_sha", id)
-            })?;
+            let want = stored
+                .episode
+                .candidate
+                .delta_sha
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("episode {} declares no delta_sha", id))?;
             if sha != want {
                 bail!(
                     "delta payload {} hashes to {sha}, but episode {}'s delta_sha is {want}; candidate refused",
@@ -125,17 +131,18 @@ pub fn apply_episode(
             bytes
         }
         None => {
-            let want = stored.episode.candidate.delta_sha.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("episode {} declares no delta_sha", id)
-            })?;
+            let want = stored
+                .episode
+                .candidate
+                .delta_sha
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("episode {} declares no delta_sha", id))?;
             ledger
                 .get_object(want)
                 .with_context(|| format!("fetch delta payload {want} from ledger"))?
         }
     };
-    let sidecar = super::SparseOverlaySidecar::from_json_str(&String::from_utf8_lossy(
-        &payload,
-    ))?;
+    let sidecar = super::SparseOverlaySidecar::from_json_str(&String::from_utf8_lossy(&payload))?;
     // If the overlay file pins a base SHA, it must match the episode's.
     if let Some(file_base) = sidecar.base_sha() {
         if file_base != stored.episode.base_sha {
@@ -169,7 +176,8 @@ pub fn apply_episode(
 }
 
 fn print_stored(stored: &super::episode::StoredEpisode) {
-    let json = serde_json::to_string_pretty(stored).unwrap_or_else(|e| format!("<serialize error: {e}>"));
+    let json =
+        serde_json::to_string_pretty(stored).unwrap_or_else(|e| format!("<serialize error: {e}>"));
     println!("{json}");
 }
 
@@ -297,7 +305,11 @@ fn parse_status(s: &str) -> Result<EpisodeStatus> {
 
 pub async fn run(command: EditCommand) -> Result<()> {
     match command {
-        EditCommand::Record { episode, ledger, delta } => {
+        EditCommand::Record {
+            episode,
+            ledger,
+            delta,
+        } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
             let e = load_episode(&episode)?;
@@ -369,7 +381,11 @@ pub async fn run(command: EditCommand) -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
-        EditCommand::Retrieve { signature, status, ledger } => {
+        EditCommand::Retrieve {
+            signature,
+            status,
+            ledger,
+        } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
             let want = status
@@ -399,7 +415,12 @@ pub async fn run(command: EditCommand) -> Result<()> {
                 }
             }
         }
-        EditCommand::RetrieveSimilar { query, k, status, ledger } => {
+        EditCommand::RetrieveSimilar {
+            query,
+            k,
+            status,
+            ledger,
+        } => {
             let dir = resolve_ledger(ledger)?;
             let l = Ledger::open(&dir)?;
             let want = status

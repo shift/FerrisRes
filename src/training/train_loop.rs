@@ -27,10 +27,10 @@ use super::checkpoint::{
     ensure_finite_checkpoint, ensure_finite_loss, ensure_finite_state, ensure_step_finite,
 };
 use super::f32_trainer::{Adam, F32BlockConfig, F32Config, F32Model, Gradients};
-use crate::model::halting::HaltingConfig;
 use super::sampler::WindowSampler;
 use super::ternary::{self, Precision, TernaryConfig, TernaryTensor};
 use super::validation::{write_loss_csv, LossRow, ValidationData};
+use crate::model::halting::HaltingConfig;
 
 /// Everything the loop needs that is not the token stream itself.
 #[derive(Debug, Clone)]
@@ -135,9 +135,7 @@ pub fn sample_visits(seed: u64, step: u64, min: usize, max: usize) -> usize {
     if max <= min {
         return min;
     }
-    let mut x = seed
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ step.wrapping_add(0xA24B_AED4_963E_E407);
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ step.wrapping_add(0xA24B_AED4_963E_E407);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
@@ -1635,7 +1633,10 @@ mod schedule_tests {
         let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 4);
         assert_eq!(sampler_seed, Some(0x5EED));
-        let recovered = loaded.halting.as_ref().expect("halting config+head rebuilt");
+        let recovered = loaded
+            .halting
+            .as_ref()
+            .expect("halting config+head rebuilt");
         assert_eq!(recovered.config.max_visits, 2);
         assert_eq!(recovered.config.threshold, 0.75);
         assert_eq!(recovered.config.ponder_weight, 0.05);
@@ -1733,7 +1734,12 @@ mod schedule_tests {
             let a = super::sample_visits(42, step, 2, 10);
             let b = super::sample_visits(42, step, 2, 10);
             assert_eq!(a, b, "sampling must be deterministic for step {}", step);
-            assert!((2..=10).contains(&a), "step {} drew {} outside 2..=10", step, a);
+            assert!(
+                (2..=10).contains(&a),
+                "step {} drew {} outside 2..=10",
+                step,
+                a
+            );
         }
     }
 
@@ -1754,8 +1760,9 @@ mod schedule_tests {
     #[test]
     fn visit_sampling_varies_across_steps() {
         // The point of sampling: not every step gets the stored depth.
-        let depths: std::collections::BTreeSet<usize> =
-            (0..64).map(|step| super::sample_visits(99, step, 2, 10)).collect();
+        let depths: std::collections::BTreeSet<usize> = (0..64)
+            .map(|step| super::sample_visits(99, step, 2, 10))
+            .collect();
         assert!(
             depths.len() > 1,
             "sampling produced only one depth {:?}",

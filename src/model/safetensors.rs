@@ -601,9 +601,7 @@ impl LoadedWeights {
     /// `layers.0.attn.q_latent.weight`).
     pub fn find_latent_tensor(&self, kind: &str) -> Option<&LoadedTensor> {
         let needle = format!("{}_latent", kind);
-        self.tensors
-            .values()
-            .find(|t| t.name.contains(&needle))
+        self.tensors.values().find(|t| t.name.contains(&needle))
     }
 
     /// Find all latent projection tensors, keyed by kind ("q", "k", "v", "out").
@@ -775,14 +773,18 @@ pub fn detect_architecture_from_names(names: &[&str]) -> ModelArchitecture {
     }
 
     // --- New: Grouped-Head Latent Attention (GHLAT) — each head group has its own latent bottleneck ---
-    if names.iter().any(|n| n.contains("group_q_latent")) || names.iter().any(|n| n.contains("group_k_latent")) || names.iter().any(|n| n.contains("group_v_latent"))
+    if names.iter().any(|n| n.contains("group_q_latent"))
+        || names.iter().any(|n| n.contains("group_k_latent"))
+        || names.iter().any(|n| n.contains("group_v_latent"))
     {
         return ModelArchitecture::Ghlat;
     }
 
     // --- New: Multi-Head Latent Attention (MLA) — latent projections ---
     //   q/k/v stored under "latent_*" tensors.
-    if names.iter().any(|n| n.contains("q_latent")) || names.iter().any(|n| n.contains("k_latent")) || names.iter().any(|n| n.contains("v_latent"))
+    if names.iter().any(|n| n.contains("q_latent"))
+        || names.iter().any(|n| n.contains("k_latent"))
+        || names.iter().any(|n| n.contains("v_latent"))
     {
         return ModelArchitecture::Mla;
     }
@@ -1117,7 +1119,10 @@ mod tests {
             "model.layers.0.attn.v_latent.weight".to_string(),
         ];
         let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        assert_eq!(detect_architecture_from_names(&names), ModelArchitecture::Mla);
+        assert_eq!(
+            detect_architecture_from_names(&names),
+            ModelArchitecture::Mla
+        );
     }
 
     #[test]
@@ -1128,7 +1133,10 @@ mod tests {
             "model.layers.0.attn.group_v_latent.weight".to_string(),
         ];
         let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        assert_eq!(detect_architecture_from_names(&names), ModelArchitecture::Ghlat);
+        assert_eq!(
+            detect_architecture_from_names(&names),
+            ModelArchitecture::Ghlat
+        );
     }
 
     #[test]
@@ -1141,7 +1149,10 @@ mod tests {
         ];
         let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         // Standard path with model.layers. prefix and no gate_proj -> Mistral
-        assert_eq!(detect_architecture_from_names(&names), ModelArchitecture::Mistral);
+        assert_eq!(
+            detect_architecture_from_names(&names),
+            ModelArchitecture::Mistral
+        );
     }
 
     #[test]
@@ -1170,7 +1181,10 @@ mod tests {
         assert!(weights.find_latent_tensor("q").is_some());
         assert!(weights.find_latent_tensor("v").is_some());
         assert!(weights.find_latent_tensor("k").is_none());
-        assert_eq!(weights.find_latent_tensor("q").unwrap().name, "layers.0.attn.q_latent.weight");
+        assert_eq!(
+            weights.find_latent_tensor("q").unwrap().name,
+            "layers.0.attn.q_latent.weight"
+        );
     }
 
     #[test]
@@ -1577,7 +1591,10 @@ mod tests {
         let path = dir.join("missing.safetensors");
         write_raw_safetensors(&path, &[("solo.weight", "U32", vec![1, 2], vec![0u8; 8])]);
         let err = load_safetensors(&path).unwrap_err().to_string();
-        assert!(err.contains("MLX int4"), "error should name MLX int4: {err}");
+        assert!(
+            err.contains("MLX int4"),
+            "error should name MLX int4: {err}"
+        );
         assert!(
             err.contains("solo.scales"),
             "error should name the missing sibling: {err}"
@@ -1679,7 +1696,11 @@ mod tests {
                 let g = v / group;
                 let s = scales[r * groups + g];
                 let b = biases[r * groups + g];
-                let (lo, hi) = if s >= 0.0 { (b, b + 15.0 * s) } else { (b + 15.0 * s, b) };
+                let (lo, hi) = if s >= 0.0 {
+                    (b, b + 15.0 * s)
+                } else {
+                    (b + 15.0 * s, b)
+                };
                 let val = data[r * values_per_row + v];
                 let eps = (hi - lo).abs() * 1e-5 + 1e-6;
                 assert!(
@@ -1827,11 +1848,13 @@ impl MmapedSafetensors {
     /// Metadata of a tensor as a `TensorMeta` (adapter for the shared
     /// MLX int4 helpers, which speak `TensorMeta`).
     fn meta_of(&self, name: &str) -> Option<TensorMeta> {
-        self.tensor_meta.get(name).map(|(dtype, shape, start, end)| TensorMeta {
-            dtype: dtype.clone(),
-            shape: shape.clone(),
-            data_offsets: (*start, *end),
-        })
+        self.tensor_meta
+            .get(name)
+            .map(|(dtype, shape, start, end)| TensorMeta {
+                dtype: dtype.clone(),
+                shape: shape.clone(),
+                data_offsets: (*start, *end),
+            })
     }
 
     /// Raw bytes of a tensor's data from the mapping.
@@ -1861,9 +1884,7 @@ impl MmapedSafetensors {
             .ok_or_else(|| FerrisResError::Shape(format!("Tensor '{}' not found", name)))?;
 
         if dtype == "U32" && name.ends_with(".weight") {
-            let meta = self
-                .meta_of(name)
-                .expect("meta_of just found this tensor");
+            let meta = self.meta_of(name).expect("meta_of just found this tensor");
             let (scales_name, scales_meta, biases_name, biases_meta) =
                 mlx_int4_siblings(name, &|n| self.meta_of(n))?;
             let weight_raw = self.mmap_tensor_slice(name, &meta)?;
@@ -2061,11 +2082,13 @@ impl FileSafetensors {
     /// Metadata of a tensor as a `TensorMeta` (adapter for the shared
     /// MLX int4 helpers, which speak `TensorMeta`).
     fn meta_of(&self, name: &str) -> Option<TensorMeta> {
-        self.tensor_meta.get(name).map(|(dtype, shape, start, end)| TensorMeta {
-            dtype: dtype.clone(),
-            shape: shape.clone(),
-            data_offsets: (*start, *end),
-        })
+        self.tensor_meta
+            .get(name)
+            .map(|(dtype, shape, start, end)| TensorMeta {
+                dtype: dtype.clone(),
+                shape: shape.clone(),
+                data_offsets: (*start, *end),
+            })
     }
 
     /// Read a byte range `[start, end)` of tensor data via seek+read.
@@ -2096,9 +2119,7 @@ impl FileSafetensors {
             .clone();
 
         if dtype == "U32" && name.ends_with(".weight") {
-            let meta = self
-                .meta_of(name)
-                .expect("meta_of just found this tensor");
+            let meta = self.meta_of(name).expect("meta_of just found this tensor");
             let (_scales_name, scales_meta, _biases_name, biases_meta) =
                 mlx_int4_siblings(name, &|n| self.meta_of(n))?;
             let weight_raw = self.read_range(meta.data_offsets.0, meta.data_offsets.1)?;

@@ -1,7 +1,7 @@
-pub mod armor_trainer;
-pub mod armor_jsonl;
 #[cfg(test)]
 pub mod armor_corpus;
+pub mod armor_jsonl;
+pub mod armor_trainer;
 pub mod async_offload;
 pub mod backward;
 pub mod bit_moe;
@@ -35,8 +35,8 @@ pub mod validation;
 
 pub use armor_trainer::{
     operating_point, sample_length, score_items_at, AdamState, ArmorCache, ArmorEncoder,
-    ArmorGrads, ArmorLayerWeights, ArmorTrainerConfig, ArmorWeights, EpochReport,
-    OperatingPoint, SplitMix64, TrainReport,
+    ArmorGrads, ArmorLayerWeights, ArmorTrainerConfig, ArmorWeights, EpochReport, OperatingPoint,
+    SplitMix64, TrainReport,
 };
 pub use async_offload::AsyncGradientOffload;
 pub use checkpointing::CheckpointStore;

@@ -846,7 +846,10 @@ mod tests {
                 retrieval_method: RetrievalMethod::Sparse,
             },
             RetrievedDocument {
-                document: Document::new("2", "This is a much longer second document with more text"),
+                document: Document::new(
+                    "2",
+                    "This is a much longer second document with more text",
+                ),
                 score: 0.8,
                 retrieval_method: RetrievalMethod::Sparse,
             },

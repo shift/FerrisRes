@@ -927,7 +927,10 @@ impl ApiServer {
         let addr = format!("{}:{}", self.config.host, self.config.port);
         let listener = match crate::supervisor::inherited_listener() {
             Some(listener) => {
-                println!("FerrisRes API server adopting the supervisor's socket on {}", addr);
+                println!(
+                    "FerrisRes API server adopting the supervisor's socket on {}",
+                    addr
+                );
                 tokio::net::TcpListener::from_std(listener)?
             }
             None => tokio::net::TcpListener::bind(&addr).await?,

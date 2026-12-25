@@ -102,10 +102,7 @@ pub struct FertilityReport {
 }
 
 /// Measure tokens per byte for `text` with an already-loaded tokenizer.
-pub fn fertility_text(
-    tokenizer: &tokenizers::Tokenizer,
-    text: &str,
-) -> Result<FertilityReport> {
+pub fn fertility_text(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<FertilityReport> {
     let encoding = tokenizer
         .encode(text, false)
         .map_err(|e| anyhow::anyhow!("encode text: {e}"))?;

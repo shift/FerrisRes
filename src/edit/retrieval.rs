@@ -43,7 +43,9 @@ pub fn similarity(query: &str, episode: &EditEpisode) -> f32 {
         return 0.0;
     }
     let mut e: std::collections::HashSet<String> =
-        tokens(episode.failure_signature.as_deref().unwrap_or("")).into_iter().collect();
+        tokens(episode.failure_signature.as_deref().unwrap_or(""))
+            .into_iter()
+            .collect();
     for t in &episode.candidate.targets {
         e.extend(tokens(t));
     }
@@ -112,7 +114,9 @@ fn splitmix64(x: u64) -> u64 {
 /// demonstrating that semantic structure (not mere retrieval) is what makes
 /// case-based reuse work.
 pub fn random_control(ledger: &Ledger, k: usize, seed: u64) -> Vec<Hit> {
-    let episodes = ledger.list_by_status(EpisodeStatus::Accepted).unwrap_or_default();
+    let episodes = ledger
+        .list_by_status(EpisodeStatus::Accepted)
+        .unwrap_or_default();
     let mut keyed: Vec<(u64, StoredEpisode)> = episodes
         .into_iter()
         .enumerate()
@@ -245,7 +249,12 @@ mod tests {
                 Some("attention mask bug for causal decoding"),
             ],
         );
-        let hits = retrieve(&ledger, "tokenizer mismatch with BPE", EpisodeStatus::Accepted, 3);
+        let hits = retrieve(
+            &ledger,
+            "tokenizer mismatch with BPE",
+            EpisodeStatus::Accepted,
+            3,
+        );
         assert!(!hits.is_empty());
         assert!(
             hits[0].signature.as_deref().unwrap().contains("tokenizer"),
@@ -302,13 +311,23 @@ mod tests {
             .list_by_status(EpisodeStatus::Accepted)
             .unwrap()
             .into_iter()
-            .find(|s| s.episode.failure_signature.as_deref().unwrap().contains("tokenizer"))
+            .find(|s| {
+                s.episode
+                    .failure_signature
+                    .as_deref()
+                    .unwrap()
+                    .contains("tokenizer")
+            })
             .map(|s| s.episode_id)
             .unwrap();
         let mut control_hits = 0;
         for seed in 0..200u64 {
             let hits = random_control(&ledger, 1, seed);
-            if hits.first().map(|h| h.episode_id == correct_id).unwrap_or(false) {
+            if hits
+                .first()
+                .map(|h| h.episode_id == correct_id)
+                .unwrap_or(false)
+            {
                 control_hits += 1;
             }
         }
@@ -319,7 +338,10 @@ mod tests {
             "control should sit near chance (1/4), got {control_hits}/200"
         );
         let semantic = retrieve(&ledger, "tokenizer mismatch", EpisodeStatus::Accepted, 1);
-        assert_eq!(semantic.first().map(|h| h.episode_id.as_str()), Some(correct_id.as_str()));
+        assert_eq!(
+            semantic.first().map(|h| h.episode_id.as_str()),
+            Some(correct_id.as_str())
+        );
     }
 
     #[test]
@@ -343,7 +365,12 @@ mod tests {
             .collect();
         assert!(corpus_sigs[0].starts_with("early"));
         assert!(corpus_sigs[1].starts_with("early"));
-        assert!(held_out[0].episode.failure_signature.as_deref().unwrap().starts_with("late"));
+        assert!(held_out[0]
+            .episode
+            .failure_signature
+            .as_deref()
+            .unwrap()
+            .starts_with("late"));
     }
 
     #[test]

@@ -24,8 +24,8 @@
 pub mod runner;
 
 pub use runner::{
-    EvalRecord, EvalRunOptions, Failure, FixtureCase, FixtureSuite, Metric, ModelInfo, DeviceInfo,
-    run_suite, run_suite_to_file, TOKENIZER_SUITE_VERSION,
+    run_suite, run_suite_to_file, DeviceInfo, EvalRecord, EvalRunOptions, Failure, FixtureCase,
+    FixtureSuite, Metric, ModelInfo, TOKENIZER_SUITE_VERSION,
 };
 
 use std::collections::BTreeMap;
@@ -174,9 +174,10 @@ impl EvalTokenizer {
     }
 
     fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
-        let encoding = self.inner.encode(text, false).map_err(|e| {
-            anyhow::anyhow!("eval_tokenizer_encode_failed: {e}")
-        })?;
+        let encoding = self
+            .inner
+            .encode(text, false)
+            .map_err(|e| anyhow::anyhow!("eval_tokenizer_encode_failed: {e}"))?;
         let mut ids = Vec::with_capacity(encoding.len());
         for &id in encoding.get_ids() {
             if id as usize >= self.vocab_size {
@@ -212,7 +213,10 @@ fn parse_config(prefix: &Path) -> anyhow::Result<BlockMoeResConfig> {
     })
 }
 
-fn ablation_flags(config: &BlockMoeResConfig, model: &crate::model::cpu_block_attn_res::CpuBlockAttnResModel) -> AblationFlags {
+fn ablation_flags(
+    config: &BlockMoeResConfig,
+    model: &crate::model::cpu_block_attn_res::CpuBlockAttnResModel,
+) -> AblationFlags {
     let effective_packed = model
         .layers
         .iter()
@@ -312,15 +316,10 @@ fn load_token_ids(
     }
 
     let mut ids: Vec<u32> = Vec::new();
-    let mut examples = load_dataset_with(
-        &options.data,
-        format,
-        &DatasetOptions::default(),
-    )
-    .map_err(|e| anyhow::anyhow!("eval_corpus_read_failed: {e}"))?;
+    let mut examples = load_dataset_with(&options.data, format, &DatasetOptions::default())
+        .map_err(|e| anyhow::anyhow!("eval_corpus_read_failed: {e}"))?;
     while let Some(example) = examples.next() {
-        let example =
-            example.map_err(|e| anyhow::anyhow!("eval_corpus_read_failed: {e}"))?;
+        let example = example.map_err(|e| anyhow::anyhow!("eval_corpus_read_failed: {e}"))?;
         let rendered = example.render(options.chat_template);
         let mut text = rendered;
         text.push('\n');
@@ -401,8 +400,8 @@ pub fn evaluate_heldout(options: &EvalOptions) -> anyhow::Result<HeldoutEvalRepo
 
     // Fail closed on tokenizer/config/checkpoint mismatch before loading weights
     // or scoring anything.
-    let validation = validate_tokenizer(&options.tokenizer, &prefix, None)
-        .map_err(anyhow::Error::new)?;
+    let validation =
+        validate_tokenizer(&options.tokenizer, &prefix, None).map_err(anyhow::Error::new)?;
     let tok = EvalTokenizer::load(&options.tokenizer)?;
     if tok.vocab_size != config.vocab_size || validation.vocab_size != config.vocab_size {
         return Err(anyhow::anyhow!(
@@ -487,11 +486,12 @@ pub fn evaluate_heldout(options: &EvalOptions) -> anyhow::Result<HeldoutEvalRepo
         }
         let chunk = &tokens[start..end];
         reset_eda_state(&model);
-        let logits = if let (Some(gpu), Some(dispatch)) = (gpu_accel.as_ref(), gpu_dispatch.as_ref()) {
-            model.forward_gpu(chunk, gpu, dispatch)
-        } else {
-            model.forward(chunk)
-        };
+        let logits =
+            if let (Some(gpu), Some(dispatch)) = (gpu_accel.as_ref(), gpu_dispatch.as_ref()) {
+                model.forward_gpu(chunk, gpu, dispatch)
+            } else {
+                model.forward(chunk)
+            };
         let vocab = model.vocab_size;
         if logits.len() != chunk.len() * vocab {
             return Err(anyhow::anyhow!(

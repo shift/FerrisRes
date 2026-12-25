@@ -1,10 +1,7 @@
 use crate::compute::GpuBuffer;
 use crate::error::Result;
 use std::sync::Arc;
-use wgpu::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, Device,
-    Queue, ShaderStages,
-};
+use wgpu::{BindGroupLayoutEntry, BindingType, BufferBindingType, Device, Queue, ShaderStages};
 
 const ELEMENTWISE_WGSL: &str = r#"
 struct EW { param: u32, grid_x: u32, _a: u32, _b: u32 }

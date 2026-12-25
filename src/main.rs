@@ -2,11 +2,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ferrisres::compute::{ElementWiseOp, GpuBuffer, MatMulOp, RmsNormOp, SoftmaxOp};
 use ferrisres::eval_results::{self, EvalDataset, EvalResult, EvalSource};
 use ferrisres::inference::{CachedKv, EngineConfig, EnginePreset, KvCacheKind, KvCacheStatus};
+use ferrisres::model::gguf::load_gguf;
 use ferrisres::model::model_mapper::{
     self, load_gguf_model, load_mmap_model, DistillationCheckpoint, ModelConfig, ModelTeacher,
     TeacherSpec,
 };
-use ferrisres::model::gguf::load_gguf;
 use ferrisres::model::tokenizer::HfTokenizer;
 use ferrisres::tokenizer::train::PreTokenizerKind;
 use ferrisres::training::dataset::{load_dataset_with, ChatTemplate, DataFormat, DatasetOptions};
@@ -2162,7 +2162,8 @@ fn cmd_gguf_inspect(path: &std::path::Path, tensors: bool) -> anyhow::Result<()>
     }
 
     println!("\n-- tensors by layer --");
-    let mut layers: BTreeMap<Option<u64>, Vec<&ferrisres::model::gguf::GgufTensorInfo>> = BTreeMap::new();
+    let mut layers: BTreeMap<Option<u64>, Vec<&ferrisres::model::gguf::GgufTensorInfo>> =
+        BTreeMap::new();
     for info in file.tensor_infos.values() {
         let layer = info
             .name
@@ -2180,7 +2181,8 @@ fn cmd_gguf_inspect(path: &std::path::Path, tensors: bool) -> anyhow::Result<()>
 
     if tensors {
         println!("\n-- every tensor --");
-        let mut all: Vec<&ferrisres::model::gguf::GgufTensorInfo> = file.tensor_infos.values().collect();
+        let mut all: Vec<&ferrisres::model::gguf::GgufTensorInfo> =
+            file.tensor_infos.values().collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
         for info in all {
             println!(
@@ -3301,13 +3303,12 @@ fn apply_rag_context(
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read --rag-file '{}': {}", path, e))?;
     let k = top_k.max(1);
-    let mut store = ferrisres::inference::rag::RagStore::new(
-        ferrisres::inference::rag::RagConfig {
+    let mut store =
+        ferrisres::inference::rag::RagStore::new(ferrisres::inference::rag::RagConfig {
             top_k: k,
             min_score: 0.0,
             ..Default::default()
-        },
-    );
+        });
     let mut count = 0usize;
     for paragraph in text.split("\n\n") {
         let content = paragraph.trim();
@@ -3384,16 +3385,14 @@ async fn run_nemochonk_infer(
         .expect("rayon pool");
 
     let load_start = Instant::now();
-    let mut model = ferrisres::model::nemochonk_model::NemoChonkModel::load(
-        std::path::Path::new(model_path),
-    )?;
+    let mut model =
+        ferrisres::model::nemochonk_model::NemoChonkModel::load(std::path::Path::new(model_path))?;
 
     // Tokenizer: nemochonk GGUF files carry standard GGUF tokenizer metadata
     // (tekken-num3 BPE). GgufTokenizer implements it from the GGUF header.
-    let tokenizer =
-        ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(std::path::Path::new(
-            model_path,
-        ))?;
+    let tokenizer = ferrisres::model::gguf_tokenizer::GgufTokenizer::from_path(
+        std::path::Path::new(model_path),
+    )?;
 
     // Optional nested (swappable) model, blended into HC stream 0 via alpha.
     if let Some(nested_path) = nested_model_path {
@@ -3768,9 +3767,7 @@ fn build_speculative_config(
     table_bits: u32,
     shared_pool: bool,
 ) -> anyhow::Result<Option<ferrisres::inference::speculative::SpeculativeConfig>> {
-    use ferrisres::inference::speculative::{
-        NgramModConfig, NgramModPool, SpeculativeConfig,
-    };
+    use ferrisres::inference::speculative::{NgramModConfig, NgramModPool, SpeculativeConfig};
     let Some(kind) = spec_type else {
         if shared_pool {
             anyhow::bail!(
@@ -3788,12 +3785,9 @@ fn build_speculative_config(
                 n_max,
                 shared_pool,
             };
-            ngram_mod
-                .validate()
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            ngram_mod.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
             let pool = if shared_pool {
-                let pool = NgramModPool::new(table_bits)
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                let pool = NgramModPool::new(table_bits).map_err(|e| anyhow::anyhow!("{}", e))?;
                 Some(std::sync::Arc::new(std::sync::Mutex::new(pool)))
             } else {
                 None
@@ -3953,7 +3947,12 @@ async fn cmd_infer(
 
     // Optional RAG context: retrieve matching paragraphs with the existing
     // RagStore sparse index and prepend them before persona/template rendering.
-    let prompt = apply_rag_context(&prompt, rag_file.as_deref(), rag_top_k, Some(rag_max_context_tokens))?;
+    let prompt = apply_rag_context(
+        &prompt,
+        rag_file.as_deref(),
+        rag_top_k,
+        Some(rag_max_context_tokens),
+    )?;
 
     // Qwen4-Exp dedicated CPU path (GGUF). Kept separate from MiniCPM5 and
     // the generic teacher path so those stay untouched.
@@ -4242,8 +4241,8 @@ async fn cmd_infer(
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config; a
         // native GGUF carries `general.architecture = "ferrisres"`.
         let native_prefix = native_checkpoint_prefix(model_path);
-        let native_gguf = model_format == "gguf"
-            && ferrisres::training::export_gguf::is_native_gguf(model_path);
+        let native_gguf =
+            model_format == "gguf" && ferrisres::training::export_gguf::is_native_gguf(model_path);
         // A native FRTRAIN1 checkpoint written by `train` or `convert`.
         let native_checkpoint = ferrisres::training::loop_conversion::is_checkpoint(model_path);
         // Its sibling JSON is a BlockMoeResConfig, not a HuggingFace config.
@@ -4316,8 +4315,7 @@ async fn cmd_infer(
                     // A native GGUF is a single self-describing artefact.
                     None => vec![model_path.to_path_buf()],
                 };
-                let refs: Vec<&std::path::Path> =
-                    artifacts.iter().map(|p| p.as_path()).collect();
+                let refs: Vec<&std::path::Path> = artifacts.iter().map(|p| p.as_path()).collect();
                 Some(open_prefix_cache(&refs)?)
             } else {
                 None
@@ -4512,7 +4510,9 @@ async fn cmd_infer(
                 std::path::Path::new(definition_path),
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-            definition.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
+            definition
+                .validate()
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
             info!(
                 event = "model_definition_loaded",
                 path = %definition_path,
@@ -5506,8 +5506,7 @@ fn resolve_teacher_spec(
     model_path: &str,
     model_format: &str,
 ) -> anyhow::Result<TeacherSpec> {
-    let spec = TeacherSpec::from_config_name(config_name)
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let spec = TeacherSpec::from_config_name(config_name).map_err(|e| anyhow::anyhow!("{}", e))?;
     if !spec.supports_distillation() {
         anyhow::bail!(
             "Teacher '{}' ({}) is a non-Gemma MoE model. Expert mapping is only \
@@ -5532,7 +5531,6 @@ fn resolve_teacher_spec(
     }
 }
 
-
 async fn cmd_distill(
     model_path: String,
     config_name: String,
@@ -5554,10 +5552,16 @@ async fn cmd_distill(
     require_provenance: bool,
     // use_gpu removed — now determined by DispatchPlan from model size + device capabilities
 ) -> anyhow::Result<()> {
-    info!(event = "ferrisres_block_attnres_distillation", "=== FerrisRes Teacher → Block AttnRes Distillation ===");
+    info!(
+        event = "ferrisres_block_attnres_distillation",
+        "=== FerrisRes Teacher → Block AttnRes Distillation ==="
+    );
 
     // Load weights
-    info!(event = "loading_weights_from", "Loading weights from: {}", model_path);
+    info!(
+        event = "loading_weights_from",
+        "Loading weights from: {}", model_path
+    );
     let spec = resolve_teacher_spec(&config_name, &model_path, &model_format)?;
     let config = spec.to_model_config();
 
@@ -8295,8 +8299,8 @@ where
     })?;
     validate_greedy_compat(&ferrisres::inference::LogitProcessorConfig::greedy())
         .map_err(|e| anyhow::anyhow!("{}", e))?;
-    let mut decoder = SpeculativeDecoder::new(spec_cfg.clone())
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let mut decoder =
+        SpeculativeDecoder::new(spec_cfg.clone()).map_err(|e| anyhow::anyhow!("{}", e))?;
     decoder.reset_for_prompt(prompt_tokens);
     let mut all_tokens = prompt_tokens.to_vec();
     let mut output = Vec::new();
@@ -9137,7 +9141,10 @@ async fn cmd_evaluate_legacy_gemma(
     let model = match model_format.as_str() {
         "gguf" => load_gguf_model(path, config.clone()),
         "safetensors" => load_mmap_model(path, config.clone()),
-        other => anyhow::bail!("Unknown model format: '{}'. Use 'gguf' or 'safetensors'.", other),
+        other => anyhow::bail!(
+            "Unknown model format: '{}'. Use 'gguf' or 'safetensors'.",
+            other
+        ),
     }
     .map_err(|e| anyhow::anyhow!("Failed to load model: {}", e))?;
 
@@ -9692,11 +9699,8 @@ mod cli_tests {
     }
 
     fn convert_test_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "frs-convert-cli-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("frs-convert-cli-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test dir");
         dir
@@ -9704,7 +9708,10 @@ mod cli_tests {
 
     #[test]
     fn convert_defaults_to_one_visit() {
-        match Cli::try_parse_from(convert_args(&[])).expect("parse").command {
+        match Cli::try_parse_from(convert_args(&[]))
+            .expect("parse")
+            .command
+        {
             Commands::Convert {
                 visits,
                 config,
@@ -9845,7 +9852,11 @@ mod cli_tests {
         ])
         .expect("evaluate with qwen3-0.6b must parse");
         match cli.command {
-            Commands::Evaluate { config, model_format, .. } => {
+            Commands::Evaluate {
+                config,
+                model_format,
+                ..
+            } => {
                 assert_eq!(config, "qwen3-0.6b");
                 assert_eq!(model_format, "gguf");
             }

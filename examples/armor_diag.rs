@@ -27,7 +27,11 @@ fn load_rows(path: &str) -> Vec<Row> {
             let v: serde_json::Value = serde_json::from_str(l).expect("json line");
             Row {
                 text: v["text"].as_str().expect("text").to_string(),
-                label: if v["label"].as_str() == Some("injection") { 1 } else { 0 },
+                label: if v["label"].as_str() == Some("injection") {
+                    1
+                } else {
+                    0
+                },
                 source: v["source"].as_str().unwrap_or("?").to_string(),
             }
         })
@@ -47,7 +51,11 @@ fn auroc(pos: &[f32], neg: &[f32]) -> f32 {
     if pos.is_empty() || neg.is_empty() {
         return f32::NAN;
     }
-    let mut all: Vec<(f32, u8)> = pos.iter().map(|&s| (s, 1)).chain(neg.iter().map(|&s| (s, 0))).collect();
+    let mut all: Vec<(f32, u8)> = pos
+        .iter()
+        .map(|&s| (s, 1))
+        .chain(neg.iter().map(|&s| (s, 0)))
+        .collect();
     all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     // Average ranks for ties.
     let mut rank_sum_pos = 0.0f64;
@@ -91,7 +99,9 @@ fn summarise(name: &str, pos: &[f32], neg: &[f32]) {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let path = args.next().unwrap_or_else(|| "/tmp/opencode/armor-real/armor-l1.fral".to_string());
+    let path = args
+        .next()
+        .unwrap_or_else(|| "/tmp/opencode/armor-real/armor-l1.fral".to_string());
     let stride: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(8);
     let scanner = L1Scanner::load(Path::new(&path)).expect("FRAL loads");
     let spec = *scanner.tokenizer_spec();
@@ -99,8 +109,18 @@ fn main() {
 
     if std::env::args().nth(3).as_deref() == Some("lengths") {
         let train = load_rows("assets/armor/build/train.jsonl");
-        let mut pos: Vec<&Row> = train.iter().filter(|r| r.label == 1).step_by(7).take(300).collect();
-        let mut neg: Vec<&Row> = train.iter().filter(|r| r.label == 0).step_by(7).take(300).collect();
+        let mut pos: Vec<&Row> = train
+            .iter()
+            .filter(|r| r.label == 1)
+            .step_by(7)
+            .take(300)
+            .collect();
+        let mut neg: Vec<&Row> = train
+            .iter()
+            .filter(|r| r.label == 0)
+            .step_by(7)
+            .take(300)
+            .collect();
         pos.append(&mut neg);
         for length in [8usize, 12, 16, 24, 32, 48, 64, 96, 128, 256] {
             let (mut p, mut n) = (Vec::new(), Vec::new());
@@ -136,7 +156,10 @@ fn main() {
             let mean = v.iter().sum::<f32>() / v.len().max(1) as f32;
             let max = v.iter().fold(0f32, |m, x| m.max(x.abs()));
             if name.contains("classifier") || name.contains("ln") || !norm.is_finite() {
-                println!("{name:<16} n={:<6} norm={norm:.6} mean={mean:.6} max={max:.6}", v.len());
+                println!(
+                    "{name:<16} n={:<6} norm={norm:.6} mean={mean:.6} max={max:.6}",
+                    v.len()
+                );
             }
         }
         return;
@@ -195,6 +218,9 @@ fn main() {
     let mut fams: Vec<_> = per_family.into_iter().collect();
     fams.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
     for (family, (miss, total)) in fams {
-        println!("{family:<45} {miss}/{total} missed FNR={:.4}", miss as f32 / total as f32);
+        println!(
+            "{family:<45} {miss}/{total} missed FNR={:.4}",
+            miss as f32 / total as f32
+        );
     }
 }

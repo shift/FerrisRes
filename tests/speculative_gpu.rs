@@ -67,16 +67,11 @@ fn gpu_speculative_greedy_matches_non_speculative() {
             vocab,
         )
         .expect("model");
-        let embedding = TokenEmbedding::new(
-            Arc::clone(&device),
-            Arc::clone(&queue),
-            hidden_dim,
-            vocab,
-        )
-        .expect("embedding");
-        let lm_head =
-            LMHead::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, vocab)
-                .expect("lm_head");
+        let embedding =
+            TokenEmbedding::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, vocab)
+                .expect("embedding");
+        let lm_head = LMHead::new(Arc::clone(&device), Arc::clone(&queue), hidden_dim, vocab)
+            .expect("lm_head");
         TokenGenerator::new(
             Arc::new(model),
             lm_head,
