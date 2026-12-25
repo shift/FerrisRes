@@ -39,6 +39,12 @@ runs/
 # Procedure v7 build scratch (downloaded v6, training split, generated rows)
 .work/
 
+# Local build outputs and working copies that live in the repo root
+/ferrisres
+/ferrisres-src/
+/nemochonk-model/
+.direnv/
+
 # Local hosted-generator provider config (may contain an API key)
 .ferris-hosted.json
 ferris-hosted.local.json

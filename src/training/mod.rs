@@ -16,6 +16,7 @@ pub mod export_gguf;
 pub mod f32_trainer;
 pub mod gpu_train_loop;
 pub mod gpu_trainer;
+pub mod grad_audit;
 pub mod gradient_accum;
 pub mod loop_conversion;
 pub mod lora;
