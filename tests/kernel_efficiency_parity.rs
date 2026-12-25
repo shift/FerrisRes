@@ -862,9 +862,9 @@ fn attention_tiled_backward_matches_row_and_cpu() {
     };
     let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
 
-    // Stage 2 gate: tiled backward-A + existing bwd_b vs the old row path on
-    // the real shape, seq 1024, 16 heads, head_dim 48. head_chunk=1 keeps the
-    // probs/ds scratch at 4 MiB each.
+    // Stage 2/3 gate: tiled backward-A + tiled backward-B (dK/dV) vs the old
+    // row path on the real shape, seq 1024, 16 heads, head_dim 48.
+    // head_chunk=1 keeps the probs/ds scratch at 4 MiB each.
     {
         let (seq, heads, head_dim) = (1024usize, 16usize, 48usize);
         let dim = seq * heads * head_dim;
@@ -1088,6 +1088,29 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
             eprintln!("tiled boundary t={t}: dq_rel={e:.3e}");
             assert!(e <= 1e-5, "boundary t={t}: dq rel L2 {e:.3e}");
         }
+        // Key-tile boundaries for dK/dV: first/last key of the first key block
+        // (0..63), the second block (64..127) and the final key.
+        for k in [0usize, 15, 16, 63, 64, 1023] {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for h in 0..heads {
+                let base = (k * heads + h) * head_dim;
+                a.extend_from_slice(&tdk[base..base + head_dim]);
+                b.extend_from_slice(&rdk[base..base + head_dim]);
+            }
+            let e_dk = rel_err(&a, &b);
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for h in 0..heads {
+                let base = (k * heads + h) * head_dim;
+                a.extend_from_slice(&tdv[base..base + head_dim]);
+                b.extend_from_slice(&rdv[base..base + head_dim]);
+            }
+            let e_dv = rel_err(&a, &b);
+            eprintln!("tiled boundary key={k}: dk_rel={e_dk:.3e} dv_rel={e_dv:.3e}");
+            assert!(e_dk <= 1e-5, "boundary key={k}: dk rel L2 {e_dk:.3e}");
+            assert!(e_dv <= 1e-5, "boundary key={k}: dv rel L2 {e_dv:.3e}");
+        }
     }
 
     // The last row of seq 4096 uses the last partial 64-key tile. One head
@@ -1159,11 +1182,29 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
                 b.extend_from_slice(&rdq[base..base + head_dim]);
             }
             let e_row = rel_err(&a, &b);
+            let mut a_dk = Vec::new();
+            let mut b_dk = Vec::new();
+            let mut a_dv = Vec::new();
+            let mut b_dv = Vec::new();
+            for h in 0..heads {
+                let base = (t * heads + h) * head_dim;
+                a_dk.extend_from_slice(&tdk[base..base + head_dim]);
+                b_dk.extend_from_slice(&rdk[base..base + head_dim]);
+                a_dv.extend_from_slice(&tdv[base..base + head_dim]);
+                b_dv.extend_from_slice(&rdv[base..base + head_dim]);
+            }
+            let e_key_dk = rel_err(&a_dk, &b_dk);
+            let e_key_dv = rel_err(&a_dv, &b_dv);
             eprintln!(
-                "tiled boundary seq=4096: dq={e_dq:.3e} dk={e_dk:.3e} dv={e_dv:.3e} t=4095 dq={e_row:.3e}"
+                "tiled boundary seq=4096: dq={e_dq:.3e} dk={e_dk:.3e} dv={e_dv:.3e} \
+                 t=4095 dq={e_row:.3e} key=4095 dk={e_key_dk:.3e} dv={e_key_dv:.3e}"
             );
             assert!(e_dq <= 1e-5 && e_dk <= 1e-5 && e_dv <= 1e-5);
             assert!(e_row <= 1e-5, "seq 4096 t=4095 dq rel L2 {e_row:.3e}");
+            assert!(
+                e_key_dk <= 1e-5 && e_key_dv <= 1e-5,
+                "seq 4096 key 4095 dk/dv rel L2 {e_key_dk:.3e}/{e_key_dv:.3e}"
+            );
         }
     }
 
@@ -1405,4 +1446,184 @@ fn attention_tiled_backward_uses_lse_and_overwrites_scratch() {
         e_p > 1e-2,
         "shifted lse barely changed probs ({e_p:.3e}); lse not used?"
     );
+}
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_tiled_backward_b_causal_mask_and_head_chunks() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Direct tiled dK/dV dispatch with sentinels in every future-key entry of
+    // probs/ds. The kernel must mask s > t itself: the tiled dQ kernel does not
+    // write every future-key slot, so stale scratch must not affect dK/dV.
+    {
+        let (seq, heads, head_dim) = (64usize, 2usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let scale = 0.7f32;
+        let q = values(dim, 1001);
+        let k = values(dim, 1002);
+        let v = values(dim, 1003);
+        let dout = values(dim, 1004);
+        let (_, wdk, wdv, wprobs, wds) =
+            attention_grads_ref(&q, &k, &v, &dout, seq, heads, head_dim, scale);
+        let qb = buf(&device, &queue, &q);
+        let doutb = buf(&device, &queue, &dout);
+
+        let probs_clean = buf(&device, &queue, &wprobs);
+        let ds_clean = buf(&device, &queue, &wds);
+        let dk_clean = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_clean")).unwrap();
+        let dv_clean = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_clean")).unwrap();
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let ran = ops
+            .attention_backward_b_tiled(
+                &mut enc,
+                &qb,
+                &doutb,
+                &probs_clean,
+                &ds_clean,
+                &dk_clean,
+                &dv_clean,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+                0,
+                heads as u32,
+            )
+            .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !ran {
+            eprintln!("skipped tiled backward-B mask test: adapter lacks the tiled gate");
+            return;
+        }
+        let got_clean_dk = read(&device, &queue, &dk_clean, dim);
+        let got_clean_dv = read(&device, &queue, &dv_clean, dim);
+        let e_dk = rel_err(&got_clean_dk, &wdk);
+        let e_dv = rel_err(&got_clean_dv, &wdv);
+        eprintln!("tiled backward-B clean scratch: dk={e_dk:.3e} dv={e_dv:.3e}");
+        assert!(e_dk <= 1e-5, "tiled dK rel L2 {e_dk:.3e}");
+        assert!(e_dv <= 1e-5, "tiled dV rel L2 {e_dv:.3e}");
+
+        let mut bad_probs = wprobs.clone();
+        let mut bad_ds = wds.clone();
+        for h in 0..heads {
+            for t in 0..seq {
+                let row = (h * seq + t) * seq;
+                for s in (t + 1)..seq {
+                    bad_probs[row + s] = 1234.5f32;
+                    bad_ds[row + s] = -9876.5f32;
+                }
+            }
+        }
+        let probs_bad = buf(&device, &queue, &bad_probs);
+        let ds_bad = buf(&device, &queue, &bad_ds);
+        let dk_bad = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_bad")).unwrap();
+        let dv_bad = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_bad")).unwrap();
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let ran = ops
+            .attention_backward_b_tiled(
+                &mut enc,
+                &qb,
+                &doutb,
+                &probs_bad,
+                &ds_bad,
+                &dk_bad,
+                &dv_bad,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+                0,
+                heads as u32,
+            )
+            .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        assert!(ran, "tiled dK/dV must run");
+        let got_bad_dk = read(&device, &queue, &dk_bad, dim);
+        let got_bad_dv = read(&device, &queue, &dv_bad, dim);
+        let e_dk = rel_err(&got_bad_dk, &got_clean_dk);
+        let e_dv = rel_err(&got_bad_dv, &got_clean_dv);
+        eprintln!("tiled backward-B future sentinels: dk_delta={e_dk:.3e} dv_delta={e_dv:.3e}");
+        assert!(e_dk <= 1e-6, "future-key scratch changed dK by {e_dk:.3e}");
+        assert!(e_dv <= 1e-6, "future-key scratch changed dV by {e_dv:.3e}");
+    }
+
+    // head_chunk=1 vs the full head chunk must agree on the tiled path.
+    {
+        let (seq, heads, head_dim) = (128usize, 4usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let scale = 0.9f32;
+        let q = values(dim, 1101);
+        let k = values(dim, 1102);
+        let v = values(dim, 1103);
+        let dout = values(dim, 1104);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let doutb = buf(&device, &queue, &dout);
+        let (outb, lseb, ran_fwd) = gpu_forward_lse(
+            &ops, &device, &queue, &qb, &kb, &vb, seq, heads, head_dim, scale, 0,
+        );
+        if !ran_fwd {
+            eprintln!("skipped tiled backward-B chunk test: adapter lacks the tiled gate");
+            return;
+        }
+        let (dq1, dk1, dv1, _, _, ran1) = gpu_backward(
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            1,
+            true,
+            None,
+        );
+        let (dq4, dk4, dv4, _, _, ran4) = gpu_backward(
+            &ops,
+            &device,
+            &queue,
+            &qb,
+            &kb,
+            &vb,
+            &doutb,
+            &outb,
+            Some(&lseb),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            0,
+            heads as u32,
+            true,
+            None,
+        );
+        assert!(ran1 && ran4, "tiled backward must run for both head chunks");
+        let e_dq = rel_err(&dq1, &dq4);
+        let e_dk = rel_err(&dk1, &dk4);
+        let e_dv = rel_err(&dv1, &dv4);
+        eprintln!(
+            "tiled backward head_chunk=1 vs {heads}: dq={e_dq:.3e} dk={e_dk:.3e} dv={e_dv:.3e}"
+        );
+        assert!(e_dq <= 1e-5, "head_chunk dq mismatch {e_dq:.3e}");
+        assert!(e_dk <= 1e-5, "head_chunk dk mismatch {e_dk:.3e}");
+        assert!(e_dv <= 1e-5, "head_chunk dv mismatch {e_dv:.3e}");
+    }
 }
