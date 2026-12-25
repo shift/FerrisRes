@@ -2177,6 +2177,39 @@ fn main(
     }
 }
 "#;
+const ATTENTION_CAST_F32_TO_F16: &str = r#"
+enable f16;
+struct P { numel: u32, _pad: u32, _pad2: u32, _pad3: u32 }
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f16>;
+@group(0) @binding(2) var<uniform> p: P;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let i = gid.x;
+    if (i >= p.numel) { return; }
+    dst[i] = f16(src[i]);
+}
+"#;
+
+const ATTENTION_CAST_F16_TO_F32: &str = r#"
+enable f16;
+struct P { numel: u32, _pad: u32, _pad2: u32, _pad3: u32 }
+@group(0) @binding(0) var<storage, read> src: array<f16>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let i = gid.x;
+    if (i >= p.numel) { return; }
+    dst[i] = f32(src[i]);
+}
+"#;
 
 
 const ATTENTION_BWD_B: &str = r#"
@@ -2636,6 +2669,10 @@ pub struct TrainOps {
     attention_bwd_a_tiled_f16: Option<Kernel>,
     /// Stage 4 opt-in f16 tiled backward-B.
     attention_bwd_b_tiled_f16: Option<Kernel>,
+    /// Stage 4 f32→f16 cast kernel, present with the f16 attention kernels.
+    cast_f32_to_f16: Option<Kernel>,
+    /// Stage 4 f16→f32 cast kernel, present with the f16 attention kernels.
+    cast_f16_to_f32: Option<Kernel>,
     attention_bwd_b: Kernel,
     embedding_fwd: Kernel,
     embedding_bwd: Kernel,
@@ -2664,6 +2701,10 @@ impl TrainOps {
         crate::compute::profile::init(d);
         let params_pool = crate::compute::params_pool::ParamsPool::new(&device, &queue, 32, 4096)
             .expect("train ops params pool");
+        let f16_attn = match std::env::var_os("FERRISRES_ATTN_F16") {
+            None => false,
+            Some(v) => v != "0" && v != "false" && v != "off",
+        };
         Self {
             rmsnorm_fwd: kernel(
                 d,
@@ -2827,31 +2868,56 @@ impl TrainOps {
             } else {
                 None
             },
-            attention_fwd_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && std::env::var("FERRISRES_ATTN_F16").is_ok() {
+            attention_fwd_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
                 Some(kernel(
                     d,
                     "attention_fwd_tiled_f16",
                     ATTENTION_FWD_TILED_F16,
                     "main",
-                    &[true, true, true, false, false, false],
+                    &[true, true, true, false, false],
                     true,
                 ))
             } else {
                 None
             },
-            attention_bwd_a_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && std::env::var("FERRISRES_ATTN_F16").is_ok() {
+            attention_bwd_a_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
                 Some(kernel(
                     d,
                     "attention_bwd_a_tiled_f16",
                     ATTENTION_BWD_A_TILED_F16,
                     "main",
-                    &[true, true, true, true, false, false, false],
+                    &[true, true, true, true, false, false, false, true, true],
                     true,
                 ))
             } else {
                 None
             },
-            attention_bwd_b_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && std::env::var("FERRISRES_ATTN_F16").is_ok() {
+            cast_f32_to_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
+                Some(kernel(
+                    d,
+                    "cast_f32_to_f16",
+                    ATTENTION_CAST_F32_TO_F16,
+                    "main",
+                    &[true, false],
+                    true,
+                ))
+            } else {
+                None
+            },
+
+            cast_f16_to_f32: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
+                Some(kernel(
+                    d,
+                    "cast_f16_to_f32",
+                    ATTENTION_CAST_F16_TO_F32,
+                    "main",
+                    &[true, false],
+                    true,
+                ))
+            } else {
+                None
+            },
+            attention_bwd_b_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
                 Some(kernel(
                     d,
                     "attention_bwd_b_tiled_f16",
@@ -3546,6 +3612,16 @@ impl TrainOps {
     /// Whether the tiled forward kernel will be selected for this shape when
     /// the device gates and `FERRISRES_ATTN_TILED` allow it. The trainer uses
     /// this to decide whether to allocate an `lse` buffer for the backward.
+    pub fn f16_attention_available(&self) -> bool {
+        self.attention_fwd_tiled_f16.is_some()
+            && self.attention_bwd_a_tiled_f16.is_some()
+            && self.attention_bwd_b_tiled_f16.is_some()
+            && self.cast_f32_to_f16.is_some()
+            && self.cast_f16_to_f32.is_some()
+    }
+
+    /// Whether tiled backward-A can run for this shape. It also requires an
+    /// `lse` buffer written by the tiled forward.
     pub fn tiled_attention_eligible(&self, block_size: u32, head_dim: u32) -> bool {
         self.attention_fwd_tiled.is_some()
             && attention_tiled_enabled()
@@ -3617,6 +3693,11 @@ impl TrainOps {
             return Err(crate::error::FerrisResError::Device(format!(
                 "attention heads {heads} must be a positive multiple of kv_heads {kv_heads}"
             )));
+        }
+        if self.fwd_f16_eligible(block_size, head_dim) {
+            return self.attention_forward_block_lse_kv_f16(
+                enc, q, k, v, out, lse, seq, heads, kv_heads, head_dim, scale, block_size,
+            );
         }
         let use_tiled = self.tiled_attention_eligible(block_size, head_dim);
         if !use_tiled {
@@ -3882,6 +3963,12 @@ impl TrainOps {
                 "attention heads {heads} must be a positive multiple of kv_heads {kv_heads}"
             )));
         }
+        if lse.is_some() && out.is_some() && self.bwd_a_f16_eligible(block_size, head_dim) {
+            return self.attention_backward_block_kv_f16(
+                enc, dout, q, k, v, dq, dk, dv, probs, ds, lse, out, seq, heads, kv_heads,
+                head_dim, scale, block_size, head_chunk,
+            );
+        }
         let use_tiled_a =
             lse.is_some() && out.is_some() && self.tiled_backward_a_eligible(block_size, head_dim);
         let use_tiled_b = use_tiled_a && self.tiled_backward_b_eligible(block_size, head_dim);
@@ -3958,6 +4045,271 @@ impl TrainOps {
             head_offset += this_chunk;
         }
         Ok(use_tiled_a)
+    }
+
+    /// Cast f32 storage `src` (numel f32 elements) into f16 storage `dst` (numel * 2 bytes).
+    /// `dst` must be sized `numel * 2` bytes before dispatch.
+    fn cast_f32_to_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src: &GpuBuffer,
+        dst: &GpuBuffer,
+        numel: u32,
+    ) -> Result<()> {
+        let kernel = self.cast_f32_to_f16.as_ref().expect("cast f32→f16 kernel");
+        let p = numel.to_le_bytes();
+        let blocks = groups(numel, 256);
+        assert!(
+            blocks <= MAX_WORKGROUPS,
+            "cast kernel element count too large for one-dimensional dispatch"
+        );
+        self.dispatch(kernel, enc, &[src, dst], &p, numel, (blocks, 1, 1))
+    }
+
+    /// Cast f16 storage `src` (numel elements) into f32 storage `dst` (numel * 4 bytes).
+    fn cast_f16_to_f32(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        src: &GpuBuffer,
+        dst: &GpuBuffer,
+        numel: u32,
+    ) -> Result<()> {
+        let kernel = self.cast_f16_to_f32.as_ref().expect("cast f16→f32 kernel");
+        let p = numel.to_le_bytes();
+        let blocks = groups(numel, 256);
+        assert!(
+            blocks <= MAX_WORKGROUPS,
+            "cast kernel element count too large for one-dimensional dispatch"
+        );
+        self.dispatch(kernel, enc, &[src, dst], &p, numel, (blocks, 1, 1))
+    }
+
+    fn fwd_f16_eligible(&self, block_size: u32, head_dim: u32) -> bool {
+        self.attention_fwd_tiled_f16.is_some()
+            && block_size == 0
+            && head_dim == 48
+    }
+
+    fn bwd_a_f16_eligible(&self, block_size: u32, head_dim: u32) -> bool {
+        self.attention_bwd_a_tiled_f16.is_some()
+            && self.attention_bwd_b_tiled_f16.is_some()
+            && self.cast_f32_to_f16.is_some()
+            && self.cast_f16_to_f32.is_some()
+            && block_size == 0
+            && head_dim == 48
+    }
+
+    /// Forward attention using the f16 tiled kernel.
+    ///
+    /// Converts q/k/v from f32→f16 at the boundary, dispatches the f16 tiled
+    /// forward kernel, then converts out back f16→f32. `lse` stays f32.
+    pub fn attention_forward_block_lse_kv_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        lse: Option<&GpuBuffer>,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<bool> {
+        if head_dim > 256 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention head_dim {head_dim} exceeds the 256 accumulator slots"
+            )));
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention heads {heads} must be a positive multiple of kv_heads {kv_heads}"
+            )));
+        }
+        let q_numel = seq.saturating_mul(heads).saturating_mul(head_dim);
+        let kv_numel = seq.saturating_mul(kv_heads).saturating_mul(head_dim);
+        // f16 scratch buffers sized numel*2 bytes
+        let q16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_q16"),
+        )?;
+        let k16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (kv_numel as usize).saturating_mul(2),
+            Some("attention_k16"),
+        )?;
+        let v16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (kv_numel as usize).saturating_mul(2),
+            Some("attention_v16"),
+        )?;
+        let out16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_out16"),
+        )?;
+        self.cast_f32_to_f16(enc, q, &q16, q_numel)?;
+        self.cast_f32_to_f16(enc, k, &k16, kv_numel)?;
+        self.cast_f32_to_f16(enc, v, &v16, kv_numel)?;
+        let kernel = self.attention_fwd_tiled_f16.as_ref().expect("fwd f16 kernel");
+        let p = params_attn(seq, heads, head_dim, scale, block_size, 0, kv_heads);
+        let blocks = groups(seq, 16);
+        let scratch = if lse.is_none() {
+            let bytes = (heads as usize)
+                .saturating_mul(seq as usize)
+                .saturating_mul(std::mem::size_of::<f32>());
+            Some(GpuBuffer::new(self.device.as_ref(), bytes, Some("attention_lse"))?)
+        } else {
+            None
+        };
+        let lse_buf = lse.unwrap_or_else(|| scratch.as_ref().expect("lse scratch"));
+        self.dispatch(
+            kernel,
+            enc,
+            &[&q16, &k16, &v16, &out16, lse_buf],
+            &p,
+            seq.saturating_mul(heads).saturating_mul(head_dim),
+            (blocks, heads, 1),
+        )?;
+        self.cast_f16_to_f32(enc, &out16, out, q_numel)?;
+        Ok(true)
+    }
+
+    /// Backward attention using the f16 tiled kernels.
+    ///
+    /// Converts q/k/v/out from f32→f16, dispatches f16 backward-A and backward-B,
+    /// then converts dq/dk/dv back f16→f32. `dk`/`dv` target expanded `[seq, heads,
+    /// head_dim]` buffers, to be reduced by `gqa_expand_backward` when `kv_heads < heads`.
+    pub fn attention_backward_block_kv_f16(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        dq: &GpuBuffer,
+        dk: &GpuBuffer,
+        dv: &GpuBuffer,
+        probs: &GpuBuffer,
+        ds: &GpuBuffer,
+        lse: Option<&GpuBuffer>,
+        out: Option<&GpuBuffer>,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+        head_chunk: u32,
+    ) -> Result<bool> {
+        if head_dim == 0 {
+            return Err(crate::error::FerrisResError::Device(
+                "attention head_dim must be non-zero".into(),
+            ));
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention heads {heads} must be a positive multiple of kv_heads {kv_heads}"
+            )));
+        }
+        let q_numel = seq.saturating_mul(heads).saturating_mul(head_dim);
+        let kv_numel = seq.saturating_mul(kv_heads).saturating_mul(head_dim);
+        let q16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_q16"),
+        )?;
+        let k16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (kv_numel as usize).saturating_mul(2),
+            Some("attention_k16"),
+        )?;
+        let v16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (kv_numel as usize).saturating_mul(2),
+            Some("attention_v16"),
+        )?;
+        let out16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_out16"),
+        )?;
+        let dq16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_dq16"),
+        )?;
+        let dk16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_dk16"),
+        )?;
+        let dv16 = GpuBuffer::new(
+            self.device.as_ref(),
+            (q_numel as usize).saturating_mul(2),
+            Some("attention_dv16"),
+        )?;
+        self.cast_f32_to_f16(enc, q, &q16, q_numel)?;
+        self.cast_f32_to_f16(enc, k, &k16, kv_numel)?;
+        self.cast_f32_to_f16(enc, v, &v16, kv_numel)?;
+        self.cast_f32_to_f16(enc, out.expect("f16 backward out"), &out16, q_numel)?;
+        // zero expanded f16 scratch before accumulation
+        enc.clear_buffer(dk16.buffer(), 0, Some((q_numel * 2) as u64));
+        enc.clear_buffer(dv16.buffer(), 0, Some((q_numel * 2) as u64));
+        let bwd_a_kernel = self.attention_bwd_a_tiled_f16.as_ref().expect("bwd_a f16 kernel");
+        let bwd_b_kernel = self.attention_bwd_b_tiled_f16.as_ref().expect("bwd_b f16 kernel");
+        let lse_buf = lse.expect("fwd f16 lse buffer");
+        let chunk = head_chunk.max(1);
+        let mut head_offset = 0u32;
+        while head_offset < heads {
+            let this_chunk = chunk.min(heads - head_offset);
+            let p = params_attn(
+                seq,
+                heads,
+                head_dim,
+                scale,
+                block_size,
+                head_offset,
+                kv_heads,
+            );
+            let elements = seq.saturating_mul(this_chunk).saturating_mul(head_dim);
+            let blocks_a = groups(seq, 16);
+            let blocks_b = groups(seq, 64);
+            self.dispatch(
+                bwd_a_kernel,
+                enc,
+                &[
+                    dout,
+                    &q16,
+                    &k16,
+                    &v16,
+                    &dq16,
+                    probs,
+                    ds,
+                    lse_buf,
+                    &out16,
+                ],
+                &p,
+                elements,
+                (blocks_a, this_chunk, 1),
+            )?;
+            self.dispatch(
+                bwd_b_kernel,
+                enc,
+                &[&q16, dout, probs, ds, &dk16, &dv16],
+                &p,
+                elements,
+                (blocks_b, this_chunk, 1),
+            )?;
+            head_offset += this_chunk;
+        }
+        self.cast_f16_to_f32(enc, &dq16, dq, q_numel)?;
+        self.cast_f16_to_f32(enc, &dk16, dk, q_numel)?;
+        self.cast_f16_to_f32(enc, &dv16, dv, q_numel)?;
+        Ok(true)
     }
 
     pub fn embedding_forward(
