@@ -99,14 +99,18 @@ fn scalar_fallback() -> bool {
     std::env::var_os("FERRISRES_SCALAR_FALLBACK").is_some_and(|v| v != "0")
 }
 
-/// `FERRISRES_ATTN_TILED=0` forces the pre-tiled row attention kernel. The
-/// tiled forward is the default wherever its build gate and shape allow
-/// (`FERRISRES_ATTN_TILED=1` is therefore just explicit; the gate still
-/// applies, so an unsupported device never runs the tiled shader).
+/// `FERRISRES_ATTN_TILED=1` opts into the tiled attention kernels (forward
+/// and both backward stages). They are off by default until the T4 seq-4096
+/// performance gate is measured, so a run without the variable is bit-identical
+/// to the pre-tiled row path. `=0`, `=false` and `=off` also leave the row
+/// kernels in place; the build and shape gates still apply when it is on.
 fn attention_tiled_enabled() -> bool {
     match std::env::var_os("FERRISRES_ATTN_TILED") {
-        None => true,
-        Some(v) => v != "0" && v != "false" && v != "off",
+        None => false,
+        Some(v) => {
+            let s = v.to_string_lossy();
+            !(s.is_empty() || s == "0" || s == "false" || s == "off")
+        }
     }
 }
 
@@ -823,8 +827,8 @@ fn main(
 // Shared memory: sK 13,312 + sV 13,312 + sP 4,096 = 30,720 bytes (< 32 KiB).
 // Only selected when `SUBGROUP` is present, the device reports at least 32 KiB
 // workgroup storage, block_size == 0 (causal only; RiRoPE stays on the row
-// kernel) and head_dim == 48. `FERRISRES_ATTN_TILED=0` forces the row kernel
-// for A/B runs; `=1` leaves the tiled path enabled subject to those gates.
+// kernel) and head_dim == 48. `FERRISRES_ATTN_TILED=1` enables the tiled
+// path subject to those gates; unset or `=0` stays on the row kernel.
 //
 // `lse` is [heads, seq] f32: `m_run + log(l_run)` per (head, query row).
 const ATTENTION_FWD_TILED: &str = r#"
@@ -2905,7 +2909,7 @@ impl TrainOps {
     /// Returns whether the tiled kernel actually ran; the row kernel leaves
     /// `lse` untouched. The tiled path is used only when the device passed the
     /// subgroup/32 KiB gate, `block_size == 0`, `head_dim == 48`, and
-    /// `FERRISRES_ATTN_TILED` is not `0`.
+    /// `FERRISRES_ATTN_TILED=1` is set.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_forward_block_lse(
         &self,
@@ -3141,7 +3145,7 @@ impl TrainOps {
     /// `delta = sum_d out_d * dout_d`). Returns whether the tiled path ran.
     ///
     /// Uses the tiled kernels only when the subgroup/32 KiB build gate passed,
-    /// `FERRISRES_ATTN_TILED` is not `0`, `block_size == 0` (causal; RiRoPE
+    /// `FERRISRES_ATTN_TILED=1` is set, `block_size == 0` (causal; RiRoPE
     /// keeps the row kernel), `head_dim == 48`, and `lse` is `Some`. Then, per
     /// head chunk, it runs the tiled dQ kernel followed by the tiled dK/dV
     /// kernel (`ATTENTION_BWD_B_TILED`) instead of `attention_bwd_b`.
@@ -3272,7 +3276,7 @@ impl TrainOps {
     /// Dispatch only the tiled dK/dV kernel for one head chunk, reading a
     /// caller-supplied `probs`/`ds` scratch. Returns `false` when the tiled
     /// gate does not apply (`block_size != 0`, `head_dim != 48`, feature/layout
-    /// gate missed, or `FERRISRES_ATTN_TILED=0`).
+    /// gate missed, or `FERRISRES_ATTN_TILED` unset/`0`).
     ///
     /// Exposed so tests can exercise the kernel's causal mask against a
     /// scratch whose future-key entries hold sentinels, which the full tiled

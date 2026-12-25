@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""A/B the `feat/kernel-perf` attention optimisation against the scalar fallback.
+"""A/B the tiled attention kernels (`FERRISRES_ATTN_TILED`) against the row kernels.
 
-The perf commit replaces the scalar attention shaders with subgroup shaders:
-`ATTENTION_FWD_SUBGROUP` and `ATTENTION_BWD_A_SUBGROUP` are selected when the
-adapter exposes `wgpu::Features::SUBGROUP` and
-`FERRISRES_SCALAR_FALLBACK` is unset. `attention_bwd_b` is unchanged. This
-kernel runs the *same* `gpu_train_bench` binary twice on the *same* T4 with only
-that switch differing:
+Stage 1-3 of `docs/design/tiled-attention-wgsl.md` added tiled forward,
+tiled backward-A (dQ, seeded by the forward LSE and a stats kernel) and
+tiled backward-B (dK/dV reading the `probs`/`ds` scratch). They are opt-in:
+`FERRISRES_ATTN_TILED=1` selects them where the device/shape gates pass, and
+unset/`0` keeps the pre-tiled row kernels.
 
-  * A (optimised): default, subgroup shaders, requires SUBGROUP
-  * B (scalar):    FERRISRES_SCALAR_FALLBACK=1, pre-optimisation shaders
+This kernel runs the *same* `gpu_train_bench` binary on the *same* T4,
+alternating baseline and candidate for three repetitions at the production
+shape (seq 4096, f32, head_dim 48, causal, 16 attention applications per
+step):
 
-The bench uses synthetic tokens, so no corpus, tokenizer or checkpoint is
-needed: the kernel cost does not depend on token values. Every reported number
-is parsed from the bench's own stdout (the per-kernel table comes from
-`FERRISRES_KERNEL_PROFILE=1`); nothing is estimated.
+  * baseline:  `FERRISRES_ATTN_TILED=0` (row subgroup kernels)
+  * candidate: `FERRISRES_ATTN_TILED=1` (tiled forward + backward A + backward B)
+
+Every reported number is parsed from the bench's own stdout; medians over the
+three interleaved runs are compared against the design's §6 gates. The bench
+uses synthetic tokens, so no corpus, tokenizer or checkpoint is needed.
 
 The bench example reads exactly these override variables (examples/gpu_train_bench.rs):
 
@@ -23,10 +26,6 @@ The bench example reads exactly these override variables (examples/gpu_train_ben
     FERRISRES_BENCH_PACKED, FERRISRES_BENCH_JSON
 
 and profiling is requested by `FERRISRES_KERNEL_PROFILE` (src/compute/profile.rs).
-The A/B switch itself is `FERRISRES_SCALAR_FALLBACK` (src/autodiff/gpu_ops.rs).
-
-Primary pair: seq 512, f32, 10 measured steps, 2 warm-up steps. A second pair
-at seq 1024/ternary runs only if the wall-clock budget still allows it.
 """
 
 import glob
@@ -42,9 +41,10 @@ import time
 from pathlib import Path
 
 REPO_URL = "https://github.com/shift/ferrisres.git"
-BRANCH = "feat/kernel-perf"
-# The perf commit that added the subgroup attention shaders.
-EXPECTED_COMMIT = "234370f8b26db6c0379546954d27a53642e22c68"
+BRANCH = "main"
+# The merge commit of the opt-in fix (PR #249) on main. It contains Stage 1-3
+# tiled attention with FERRISRES_ATTN_TILED defaulting to off.
+EXPECTED_COMMIT = "f3062e3e36edeaf883e48471585ebab903480c94"
 
 WORK = Path("/kaggle/working")
 REPO = WORK / "ferrisres-src"
@@ -53,23 +53,19 @@ SUMMARY = WORK / "attention-ab-summary.json"
 BENCH = WORK / "gpu_train_bench"
 BIN = WORK / "ferrisres"
 
-STEPS = int(os.environ.get("AB_STEPS", "10"))
-WARMUP = int(os.environ.get("AB_WARMUP", "2"))
-# (name, seq, precision, optional). The second pair is best-effort.
+STEPS = int(os.environ.get("AB_STEPS", "5"))
+WARMUP = int(os.environ.get("AB_WARMUP", "1"))
+REPS = int(os.environ.get("AB_REPS", "3"))
+# (name, seq, precision, optional). One production shape is the gate.
 CONFIGS = [
-    ("seq512_f32", 512, "f32", False),
-    ("seq1024_ternary", 1024, "ternary", True),
+    ("seq4096_f32", 4096, "f32", False),
 ]
-# Build (~20 min) + pair 1 + a possible second pair. Pair 2 only starts with
-# enough time left to finish; its numbers never change pair 1's verdict.
-TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", str(3 * 3600)))
+TOTAL_BUDGET_SEC = float(os.environ.get("TOTAL_BUDGET_SEC", str(4 * 3600)))
 SECOND_PAIR_MIN_REMAINING_SEC = float(
     os.environ.get("SECOND_PAIR_MIN_REMAINING_SEC", str(20 * 60))
 )
 RUN_TIMEOUT_SEC = float(os.environ.get("RUN_TIMEOUT_SEC", str(35 * 60)))
-NOISE_TOLERANCE = 1.05
 
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
 T0 = time.time()
 STATE = {
     "kernel": "ferrisres-attention-ab",
@@ -78,14 +74,15 @@ STATE = {
     "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "steps": STEPS,
     "warmup": WARMUP,
-    "noise_tolerance": NOISE_TOLERANCE,
+    "reps": REPS,
     "configs": [
         {"name": name, "seq": seq, "precision": precision, "optional": optional}
         for name, seq, precision, optional in CONFIGS
     ],
     "runs": {},
     "pairs": {},
-    "assertions": {},
+    "verdicts": {},
+    "problems": [],
 }
 
 
@@ -124,6 +121,8 @@ def fail(stage, message, log_text=""):
 def remaining_budget():
     return TOTAL_BUDGET_SEC - (time.time() - T0)
 
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 # --- host: NVIDIA Vulkan userspace + Rust + build -------------------------
 
@@ -169,9 +168,12 @@ ENV["PATH"] = str(Path.home() / ".cargo" / "bin") + ":" + ENV.get("PATH", "")
 log(run(["bash", "-lc", "rustc --version && cargo --version"], env=ENV).stdout.strip())
 
 if not REPO.exists():
-    r = run(["git", "clone", "--branch", BRANCH, "--depth", "1", REPO_URL, str(REPO)], timeout=900)
+    r = run(["git", "clone", "--branch", BRANCH, "--depth", "200", REPO_URL, str(REPO)], timeout=900)
     if r.returncode != 0:
         fail("clone", "git clone failed", r.stdout + r.stderr)
+r = run(["git", "-C", str(REPO), "checkout", EXPECTED_COMMIT], timeout=300)
+if r.returncode != 0:
+    fail("clone", f"cannot check out pinned commit {EXPECTED_COMMIT}", r.stdout + r.stderr)
 head = run(["git", "-C", str(REPO), "rev-parse", "HEAD"]).stdout.strip()
 STATE["commit"] = head
 STATE["commit_subject"] = run(["git", "-C", str(REPO), "log", "-1", "--format=%s"]).stdout.strip()
@@ -183,6 +185,7 @@ if head != EXPECTED_COMMIT:
     )
 
 build_env = ENV.copy()
+build_env.pop("FERRISRES_ATTN_TILED", None)
 build_env.update(
     {
         "CARGO_PROFILE_RELEASE_DEBUG": "false",
@@ -248,8 +251,14 @@ TOKENS_RE = re.compile(r"^tokens/s: ([0-9.]+)")
 ADAPTER_RE = re.compile(r"^adapter: (.+?) \((.+?)\) features=(.*)$")
 PROFILE_HDR_RE = re.compile(r"^(forward kernels|backward kernels): ")
 NONFINITE_RE = re.compile(r"(?i)\b(nan|inf(?:inity)?)\b")
-WANTED_KERNELS = ("attention_fwd", "attention_bwd_a", "attention_bwd_b")
-SPEED_GATED_KERNELS = ("attention_fwd", "attention_bwd_a")
+
+ROW_KERNELS = ("attention_fwd", "attention_bwd_a", "attention_bwd_b")
+TILED_KERNELS = (
+    "attention_fwd_tiled",
+    "attention_bwd_a_tiled",
+    "attention_bwd_stats",
+    "attention_bwd_b_tiled",
+)
 
 
 def parse_profile_row(line):
@@ -273,7 +282,7 @@ def parse_profile_row(line):
     }
 
 
-def bench_run(label, seq, precision, scalar, timeout):
+def bench_run(label, seq, precision, tiled, timeout):
     """Run the bench once and parse only its printed numbers."""
     env = ENV.copy()
     env.pop("FERRISRES_SCALAR_FALLBACK", None)
@@ -285,14 +294,13 @@ def bench_run(label, seq, precision, scalar, timeout):
             "FERRISRES_BENCH_SEQ": str(seq),
             "FERRISRES_BENCH_STEPS": str(STEPS),
             "FERRISRES_BENCH_WARMUP": str(WARMUP),
+            "FERRISRES_ATTN_TILED": "1" if tiled else "0",
         }
     )
-    if scalar:
-        env["FERRISRES_SCALAR_FALLBACK"] = "1"
     log_path = LOG_DIR / f"bench_{label}.log"
     log(
         f"BENCH {label}: seq={seq} precision={precision} "
-        f"scalar_fallback={int(scalar)} profile=1 steps={STEPS} warmup={WARMUP}"
+        f"tiled={int(tiled)} profile=1 steps={STEPS} warmup={WARMUP}"
     )
     proc = subprocess.Popen(
         [str(BENCH)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -401,7 +409,7 @@ def bench_run(label, seq, precision, scalar, timeout):
         "label": label,
         "seq": seq,
         "precision": precision,
-        "scalar_fallback": scalar,
+        "tiled": tiled,
         "steps_requested": STEPS,
         "warmup": WARMUP,
         "seconds": round(time.time() - started, 1),
@@ -425,96 +433,292 @@ def bench_run(label, seq, precision, scalar, timeout):
     return result
 
 
-def compare_pair(pair_name, optimised, scalar):
-    """Delta is (optimised - scalar) / scalar; negative means optimised faster."""
-    pair = {"optimised_run": optimised["label"], "scalar_run": scalar["label"]}
-    for key in ("tokens_per_s",):
-        a, b = optimised.get(key), scalar.get(key)
-        if a and b:
-            pair[f"{key}_delta_pct"] = round(100.0 * (a - b) / b, 2)
-            pair[f"{key}_speedup"] = round(a / b, 3)
-    if optimised.get("mean") and scalar.get("mean"):
-        for key in ("forward_ms", "backward_ms", "total_ms"):
-            a = optimised["mean"].get(key)
-            b = scalar["mean"].get(key)
-            if a and b:
-                pair[f"{key}_delta_pct"] = round(100.0 * (a - b) / b, 2)
-    kernels = {}
-    for name in WANTED_KERNELS:
-        a = optimised["kernels"].get(name)
-        b = scalar["kernels"].get(name)
-        if a and b and a.get("ms_per_call") and b.get("ms_per_call"):
-            kernels[name] = {
-                "optimised_ms_per_call": a["ms_per_call"],
-                "scalar_ms_per_call": b["ms_per_call"],
-                "delta_pct": round(
-                    100.0 * (a["ms_per_call"] - b["ms_per_call"]) / b["ms_per_call"], 2
-                ),
-                "speedup": round(b["ms_per_call"] / a["ms_per_call"], 3),
-                "optimised_calls": a["calls"],
-                "scalar_calls": b["calls"],
-            }
-        else:
-            kernels[name] = {
-                "optimised_ms_per_call": a.get("ms_per_call") if a else None,
-                "scalar_ms_per_call": b.get("ms_per_call") if b else None,
-                "delta_pct": None,
-                "speedup": None,
-            }
-    pair["kernels"] = kernels
-    STATE["pairs"][pair_name] = pair
-    return pair
-
-
 def check_run(pair_name, role, result):
     problems = []
     if result["exit_code"] != 0:
-        problems.append(f"{role} exit_code={result['exit_code']}")
+        problems.append(f"{pair_name}/{role} exit_code={result['exit_code']}")
     if result["timed_out"]:
-        problems.append(f"{role} hit the run budget")
+        problems.append(f"{pair_name}/{role} hit the run budget")
     if result["steps_measured"] != STEPS:
         problems.append(
-            f"{role} measured {result['steps_measured']}/{STEPS} steps"
+            f"{pair_name}/{role} measured {result['steps_measured']}/{STEPS} steps"
         )
     if not result["mean"]:
-        problems.append(f"{role} printed no mean line")
+        problems.append(f"{pair_name}/{role} printed no mean line")
     if not result["tokens_per_s"]:
-        problems.append(f"{role} printed no tokens/s")
+        problems.append(f"{pair_name}/{role} printed no tokens/s")
     if not result["all_losses_finite"]:
-        problems.append(f"{role} printed a non-finite loss")
+        problems.append(f"{pair_name}/{role} printed a non-finite loss")
     if result["nonfinite_lines"]:
-        problems.append(f"{role} printed NaN/inf")
-    for name in WANTED_KERNELS:
-        if name not in result["kernels"]:
-            problems.append(f"{role} profile has no {name} row")
-    return problems
-
-
-def check_speed(pair_name, pair):
-    problems = []
-    for name in SPEED_GATED_KERNELS:
-        k = pair["kernels"].get(name, {})
-        a, b = k.get("optimised_ms_per_call"), k.get("scalar_ms_per_call")
-        if not a or not b:
-            problems.append(f"{pair_name}: cannot compare {name} (missing ms/call)")
-            continue
-        ratio = a / b
-        STATE["assertions"][f"{pair_name}.{name}"] = {
-            "optimised_ms_per_call": a,
-            "scalar_ms_per_call": b,
-            "ratio_optimised_over_scalar": round(ratio, 4),
-            "tolerance": NOISE_TOLERANCE,
-            "passed": ratio <= NOISE_TOLERANCE,
-        }
-        if ratio > NOISE_TOLERANCE:
+        problems.append(f"{pair_name}/{role} printed NaN/inf")
+    want = ROW_KERNELS if role == "baseline" else TILED_KERNELS
+    for name in want:
+        entry = result["kernels"].get(name)
+        if not entry or not entry.get("calls"):
+            problems.append(f"{pair_name}/{role} profile has no {name} row with calls")
+    other = TILED_KERNELS if role == "baseline" else ROW_KERNELS
+    for name in other:
+        entry = result["kernels"].get(name)
+        if entry and entry.get("calls"):
             problems.append(
-                f"{pair_name}: {name} is {ratio:.3f}x scalar "
-                f"({a:.4f} vs {b:.4f} ms/call), over the {NOISE_TOLERANCE:.2f}x tolerance"
+                f"{pair_name}/{role} unexpectedly ran {name} ({entry['calls']} calls)"
             )
     return problems
 
 
-problems = []
+def median(values):
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return None
+    n = len(vals)
+    if n % 2:
+        return vals[n // 2]
+    return (vals[n // 2 - 1] + vals[n // 2]) / 2.0
+
+
+def kernel_median(runs, name, field="ms_per_call"):
+    vals = []
+    for r in runs:
+        entry = (r.get("kernels") or {}).get(name)
+        if entry and entry.get(field) is not None:
+            vals.append(entry[field])
+    return round(median(vals), 6) if vals else None
+
+
+def kernel_calls(runs, name):
+    vals = []
+    for r in runs:
+        entry = (r.get("kernels") or {}).get(name)
+        if entry and entry.get("calls") is not None:
+            vals.append(entry["calls"])
+    return median(vals)
+
+
+def speedup(base, cand):
+    if base and cand:
+        return round(base / cand, 4)
+    return None
+
+
+def median_mean(runs, key):
+    vals = [(r.get("mean") or {}).get(key) for r in runs]
+    m = median(vals)
+    return round(m, 3) if m is not None else None
+
+
+def median_tokens(runs):
+    m = median([r.get("tokens_per_s") for r in runs])
+    return round(m, 3) if m is not None else None
+
+
+def compare_rep(pair_name, rep, baseline, candidate):
+    pair = {
+        "rep": rep,
+        "baseline_run": baseline["label"],
+        "candidate_run": candidate["label"],
+        "baseline": {
+            "total_ms": (baseline.get("mean") or {}).get("total_ms"),
+            "tokens_per_s": baseline.get("tokens_per_s"),
+            "kernels": {
+                k: (baseline["kernels"].get(k) or {}).get("ms_per_call")
+                for k in ROW_KERNELS
+            },
+            "calls": {
+                k: (baseline["kernels"].get(k) or {}).get("calls")
+                for k in ROW_KERNELS
+            },
+            "loss_first": baseline.get("loss_first"),
+            "loss_last": baseline.get("loss_last"),
+        },
+        "candidate": {
+            "total_ms": (candidate.get("mean") or {}).get("total_ms"),
+            "tokens_per_s": candidate.get("tokens_per_s"),
+            "kernels": {
+                k: (candidate["kernels"].get(k) or {}).get("ms_per_call")
+                for k in TILED_KERNELS
+            },
+            "calls": {
+                k: (candidate["kernels"].get(k) or {}).get("calls")
+                for k in TILED_KERNELS
+            },
+            "loss_first": candidate.get("loss_first"),
+            "loss_last": candidate.get("loss_last"),
+        },
+    }
+    pair["speedups"] = {
+        "step": speedup(
+            (baseline.get("mean") or {}).get("total_ms"),
+            (candidate.get("mean") or {}).get("total_ms"),
+        ),
+        "tokens_per_s": speedup(
+            candidate.get("tokens_per_s"), baseline.get("tokens_per_s")
+        ),
+        "attention_fwd": speedup(
+            (baseline["kernels"].get("attention_fwd") or {}).get("ms_per_call"),
+            (candidate["kernels"].get("attention_fwd_tiled") or {}).get("ms_per_call"),
+        ),
+        "attention_bwd_a": speedup(
+            (baseline["kernels"].get("attention_bwd_a") or {}).get("ms_per_call"),
+            (candidate["kernels"].get("attention_bwd_a_tiled") or {}).get("ms_per_call"),
+        ),
+        "attention_bwd_b": speedup(
+            (baseline["kernels"].get("attention_bwd_b") or {}).get("ms_per_call"),
+            (candidate["kernels"].get("attention_bwd_b_tiled") or {}).get("ms_per_call"),
+        ),
+    }
+    STATE["pairs"][pair_name][str(rep)] = pair
+    write_state()
+    return pair
+
+
+def gate_verdicts(pair_name, base_runs, cand_runs):
+    """Medians over the interleaved repetitions and the design §6 verdicts."""
+    base = {
+        "step_ms": median_mean(base_runs, "total_ms"),
+        "forward_ms": median_mean(base_runs, "forward_ms"),
+        "backward_ms": median_mean(base_runs, "backward_ms"),
+        "tokens_per_s": median_tokens(base_runs),
+        "attention_fwd": kernel_median(base_runs, "attention_fwd"),
+        "attention_bwd_a": kernel_median(base_runs, "attention_bwd_a"),
+        "attention_bwd_b": kernel_median(base_runs, "attention_bwd_b"),
+        "calls": {
+            k: kernel_calls(base_runs, k) for k in ROW_KERNELS
+        },
+    }
+    cand = {
+        "step_ms": median_mean(cand_runs, "total_ms"),
+        "forward_ms": median_mean(cand_runs, "forward_ms"),
+        "backward_ms": median_mean(cand_runs, "backward_ms"),
+        "tokens_per_s": median_tokens(cand_runs),
+        "attention_fwd": kernel_median(cand_runs, "attention_fwd_tiled"),
+        "attention_bwd_a": kernel_median(cand_runs, "attention_bwd_a_tiled"),
+        "attention_bwd_stats": kernel_median(cand_runs, "attention_bwd_stats"),
+        "attention_bwd_b": kernel_median(cand_runs, "attention_bwd_b_tiled"),
+        "calls": {
+            k: kernel_calls(cand_runs, k) for k in TILED_KERNELS
+        },
+        "loss_first": median([r.get("loss_first") for r in cand_runs]),
+        "loss_last": median([r.get("loss_last") for r in cand_runs]),
+    }
+    base["loss_first"] = median([r.get("loss_first") for r in base_runs])
+    base["loss_last"] = median([r.get("loss_last") for r in base_runs])
+
+    sp = {
+        "attention_fwd": speedup(base["attention_fwd"], cand["attention_fwd"]),
+        "attention_bwd_a": speedup(base["attention_bwd_a"], cand["attention_bwd_a"]),
+        "attention_bwd_b": speedup(base["attention_bwd_b"], cand["attention_bwd_b"]),
+        "combined_backward": speedup(
+            (base["attention_bwd_a"] or 0) + (base["attention_bwd_b"] or 0)
+            if base["attention_bwd_a"] and base["attention_bwd_b"] else None,
+            (cand["attention_bwd_a"] or 0) + (cand["attention_bwd_b"] or 0)
+            if cand["attention_bwd_a"] and cand["attention_bwd_b"] else None,
+        ),
+        "step": speedup(base["step_ms"], cand["step_ms"]),
+        "tokens_per_s": speedup(cand["tokens_per_s"], base["tokens_per_s"]),
+    }
+
+    v = {"pair": pair_name, "baseline": base, "candidate": cand, "speedups": sp}
+
+    # Stage 0: the baseline must reproduce the design's calibration window
+    # (287.5 / 675 ms/call and 27.4 s, each +/-10%).
+    def within(actual, expected, pct=0.10):
+        if actual is None:
+            return None
+        return expected * (1 - pct) <= actual <= expected * (1 + pct)
+
+    v["stage0"] = {
+        "attention_fwd_ms_per_call": base["attention_fwd"],
+        "attention_fwd_expected": 287.5,
+        "attention_fwd_within_10pct": within(base["attention_fwd"], 287.5),
+        "attention_bwd_a_ms_per_call": base["attention_bwd_a"],
+        "attention_bwd_a_expected": 675.0,
+        "attention_bwd_a_within_10pct": within(base["attention_bwd_a"], 675.0),
+        "step_ms": base["step_ms"],
+        "step_expected": 27400.0,
+        "step_within_10pct": within(base["step_ms"], 27400.0),
+        "calls_16": all(base["calls"].get(k) == 16 for k in ROW_KERNELS),
+    }
+
+    fwd = cand["attention_fwd"]
+    if fwd is None:
+        fwd_verdict = "missing"
+    elif fwd <= 72:
+        fwd_verdict = "continue_br32"
+    elif fwd <= 144:
+        fwd_verdict = "continue"
+    elif fwd <= 205:
+        fwd_verdict = "reconsider_bc32_br8"
+    else:
+        fwd_verdict = "stop"
+    v["stage1"] = {
+        "attention_fwd_tiled_ms_per_call": fwd,
+        "speedup": sp["attention_fwd"],
+        "verdict": fwd_verdict,
+        "weak_gate_step_le_25200ms": (
+            cand["step_ms"] is not None and cand["step_ms"] <= 25200.0
+        ),
+        "weak_gate_tokens_per_s_ge_162": (
+            cand["tokens_per_s"] is not None and cand["tokens_per_s"] >= 162.0
+        ),
+    }
+
+    bwd_a = cand["attention_bwd_a"]
+    if bwd_a is None:
+        bwd_a_verdict = "missing"
+    elif bwd_a <= 337:
+        bwd_a_verdict = "continue_to_stage3"
+    elif bwd_a <= 470:
+        bwd_a_verdict = "continue_keep_5matmul"
+    else:
+        bwd_a_verdict = "stop_backward"
+    v["stage2"] = {
+        "attention_bwd_a_tiled_ms_per_call": bwd_a,
+        "speedup": sp["attention_bwd_a"],
+        "verdict": bwd_a_verdict,
+    }
+
+    combined_ok = (
+        cand["step_ms"] is not None
+        and cand["step_ms"] <= 18000.0
+        and cand["tokens_per_s"] is not None
+        and cand["tokens_per_s"] >= 225.0
+    )
+    v["stage3"] = {
+        "attention_bwd_b_tiled_ms_per_call": cand["attention_bwd_b"],
+        "attention_bwd_stats_ms_per_call": cand["attention_bwd_stats"],
+        "combined_backward_speedup": sp["combined_backward"],
+        "step_ms": cand["step_ms"],
+        "tokens_per_s": cand["tokens_per_s"],
+        "combined_gate_step_le_18000ms_and_tokens_per_s_ge_225": combined_ok,
+        "verdict": "pass" if combined_ok else "fail",
+    }
+
+    # A stage landing in the 1.8x-2.2x band is inconclusive by the design's
+    # drift rule, not a pass.
+    v["inconclusive_speedups"] = [
+        name
+        for name in ("attention_fwd", "attention_bwd_a")
+        if sp.get(name) is not None and 1.8 <= sp[name] <= 2.2
+    ]
+    v["loss_tracking"] = {
+        "baseline_loss_first": base["loss_first"],
+        "baseline_loss_last": base["loss_last"],
+        "candidate_loss_first": cand["loss_first"],
+        "candidate_loss_last": cand["loss_last"],
+        "finite": all(
+            x is not None and math.isfinite(x)
+            for x in (
+                base["loss_first"], base["loss_last"],
+                cand["loss_first"], cand["loss_last"],
+            )
+        ),
+    }
+    STATE["verdicts"][pair_name] = v
+    write_state()
+    return v
+
+
+problems = STATE["problems"]
 for pair_name, seq, precision, optional in CONFIGS:
     if optional:
         if remaining_budget() < SECOND_PAIR_MIN_REMAINING_SEC:
@@ -525,15 +729,22 @@ for pair_name, seq, precision, optional in CONFIGS:
             log(f"skipping optional {pair_name}: {remaining_budget():.0f}s left")
             write_state()
             continue
-    timeout = max(60.0, min(RUN_TIMEOUT_SEC, remaining_budget() - 60.0))
-    optimised = bench_run(f"optimised_{pair_name}", seq, precision, False, timeout)
-    scalar = bench_run(f"scalar_{pair_name}", seq, precision, True, timeout)
-    pair = compare_pair(pair_name, optimised, scalar)
-    write_state()
-    log(f"PAIR {pair_name} " + json.dumps(pair, indent=2))
-    problems += check_run(pair_name, "optimised", optimised)
-    problems += check_run(pair_name, "scalar", scalar)
-    problems += check_speed(pair_name, pair)
+    STATE["pairs"][pair_name] = {}
+    base_runs = []
+    cand_runs = []
+    for rep in range(REPS):
+        timeout = max(60.0, min(RUN_TIMEOUT_SEC, remaining_budget() - 60.0))
+        baseline = bench_run(f"baseline_r{rep}_{pair_name}", seq, precision, False, timeout)
+        problems.extend(check_run(pair_name, "baseline", baseline))
+        base_runs.append(baseline)
+        timeout = max(60.0, min(RUN_TIMEOUT_SEC, remaining_budget() - 60.0))
+        candidate = bench_run(f"tiled_r{rep}_{pair_name}", seq, precision, True, timeout)
+        problems.extend(check_run(pair_name, "candidate", candidate))
+        cand_runs.append(candidate)
+        pair = compare_rep(pair_name, rep, baseline, candidate)
+        log(f"PAIR {pair_name} rep {rep} " + json.dumps(pair, indent=2))
+    verdict = gate_verdicts(pair_name, base_runs, cand_runs)
+    log(f"VERDICT {pair_name} " + json.dumps(verdict, indent=2))
 
 # --- verdict ---------------------------------------------------------------
 
@@ -545,8 +756,7 @@ subgroup_seen = any(
 STATE["subgroup_enabled"] = subgroup_seen
 if not subgroup_seen:
     problems.append(
-        "the T4 adapter did not report SUBGROUP; the optimised run would silently "
-        "use the scalar shaders and the A/B would be meaningless"
+        "the T4 adapter did not report SUBGROUP; the tiled A/B would be meaningless"
     )
 
 STATE["status"] = "ok" if not problems else "failed"
