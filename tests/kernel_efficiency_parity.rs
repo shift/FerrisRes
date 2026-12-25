@@ -72,6 +72,19 @@ fn rel_err(got: &[f32], want: &[f32]) -> f32 {
     (num.sqrt() / den.sqrt().max(1e-12)) as f32
 }
 
+/// Relative L2 error with an absolute floor for tensors whose expected values
+/// are all zero (e.g. dQ/dS at seq 1, where softmax has one key and the true
+/// gradient is exactly zero).
+fn rel_err_floor(got: &[f32], want: &[f32]) -> f32 {
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (g, w) in got.iter().zip(want.iter()) {
+        num += ((*g - *w) as f64).powi(2);
+        den += (*w as f64).powi(2);
+    }
+    (num.sqrt() / den.sqrt().max(1.0)) as f32
+}
+
 /// CPU reference for causal attention, scale 1, pre-expanded K/V.
 fn attention_ref(
     q: &[f32],
@@ -81,7 +94,15 @@ fn attention_ref(
     seq: usize,
     heads: usize,
     head_dim: usize,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+) -> (
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+    Vec<f32>,
+) {
     let q_dim = heads * head_dim;
     let mut out = vec![0.0f32; seq * q_dim];
     let mut dq = vec![0.0f32; seq * q_dim];
@@ -90,6 +111,7 @@ fn attention_ref(
     let scratch = heads * seq * seq;
     let mut probs = vec![0.0f32; scratch];
     let mut ds = vec![0.0f32; scratch];
+    let mut lse = vec![0.0f32; heads * seq];
     let mut dp = vec![0.0f32; seq];
     for h in 0..heads {
         for t in 0..seq {
@@ -108,6 +130,7 @@ fn attention_ref(
                 probs[row + s] = e;
                 sum += e;
             }
+            lse[h * seq + t] = mx + sum.ln();
             for s in 0..=t {
                 probs[row + s] /= sum;
             }
@@ -139,7 +162,7 @@ fn attention_ref(
             }
         }
     }
-    (out, dq, dk, dv, probs, ds)
+    (out, dq, dk, dv, probs, ds, lse)
 }
 
 #[test]
@@ -204,7 +227,7 @@ fn attention_real_shape_matches_cpu() {
     queue.submit([enc.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
-    let (out, dq, dk, dv, probs, ds) = attention_ref(&q, &k, &v, &dout, seq, heads, head_dim);
+    let (out, dq, dk, dv, probs, ds, _lse) = attention_ref(&q, &k, &v, &dout, seq, heads, head_dim);
     let fwd = rel_err(&read(&device, &queue, &outb, dim), &out);
     let e_dq = rel_err(&read(&device, &queue, &dqb, dim), &dq);
     let e_dk = rel_err(&read(&device, &queue, &dkb, dim), &dk);
@@ -384,9 +407,7 @@ fn attention_forward_lse_ref(
             let mut mx = f32::NEG_INFINITY;
             for s in 0..=t {
                 let kb = (s * heads + h) * head_dim;
-                let dot: f32 = (0..head_dim)
-                    .map(|d| q[base + d] * k[kb + d])
-                    .sum();
+                let dot: f32 = (0..head_dim).map(|d| q[base + d] * k[kb + d]).sum();
                 score[s] = dot * scale;
                 mx = mx.max(score[s]);
             }
@@ -510,9 +531,8 @@ fn attention_tiled_forward_matches_row_kernel_and_cpu() {
             eprintln!("skipped tiled CPU oracle: adapter lacks the tiled gate");
             return;
         }
-        let (want_out, want_lse) = attention_forward_lse_ref(
-            &q, &k, &v, seq, heads, head_dim, scale,
-        );
+        let (want_out, want_lse) =
+            attention_forward_lse_ref(&q, &k, &v, seq, heads, head_dim, scale);
         let got_out = read(&device, &queue, &out, dim);
         let got_lse = read(&device, &queue, &lse, heads * seq);
         let e_out = rel_err(&got_out, &want_out);
@@ -653,5 +673,505 @@ fn attention_tiled_forward_boundary_rows_and_block_mask() {
         assert!(e <= 1e-6, "block-local row path mismatch {e:.3e}");
         let got_lse = read(&device, &queue, &lse, heads * seq);
         assert_eq!(got_lse, sentinel, "row fallback must not write lse");
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_tiled_backward_matches_row_kernel_and_cpu() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Stage 2 gate: tiled forward+bwd_a vs the current row forward+bwd at the
+    // real shape, seq 1024, 16 heads, head_dim 48, relative L2 <= 1e-5.
+    {
+        let (seq, heads, head_dim) = (1024usize, 16usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 71);
+        let k = values(dim, 72);
+        let v = values(dim, 73);
+        let dout = values(dim, 74);
+        let scale = 1.0f32;
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let doutb = buf(&device, &queue, &dout);
+        let scratch = heads * seq * seq * 4;
+
+        let out_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out_t")).unwrap();
+        let dq_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_t")).unwrap();
+        let dk_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_t")).unwrap();
+        let dv_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_t")).unwrap();
+        let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+        let probs_t = GpuBuffer::zeros(&device, &queue, scratch, Some("p_t")).unwrap();
+        let ds_t = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_t")).unwrap();
+
+        let out_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out_r")).unwrap();
+        let dq_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_r")).unwrap();
+        let dk_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_r")).unwrap();
+        let dv_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_r")).unwrap();
+        let probs_r = GpuBuffer::zeros(&device, &queue, scratch, Some("p_r")).unwrap();
+        let ds_r = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_r")).unwrap();
+
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let fwd_ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &out_t,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+            )
+            .unwrap();
+        let bwd_ran = if fwd_ran {
+            ops.attention_backward_block_lse(
+                &mut enc,
+                &doutb,
+                &qb,
+                &kb,
+                &vb,
+                &dq_t,
+                &dk_t,
+                &dv_t,
+                &probs_t,
+                &ds_t,
+                Some(&lse),
+                Some(&out_t),
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+                heads as u32,
+            )
+            .unwrap()
+        } else {
+            false
+        };
+        ops.attention_forward_block_row(
+            &mut enc,
+            &qb,
+            &kb,
+            &vb,
+            &out_r,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+        )
+        .unwrap();
+        ops.attention_backward_block(
+            &mut enc,
+            &doutb,
+            &qb,
+            &kb,
+            &vb,
+            &dq_r,
+            &dk_r,
+            &dv_r,
+            &probs_r,
+            &ds_r,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+            heads as u32,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !fwd_ran {
+            eprintln!("skipped tiled backward: adapter lacks the tiled forward gate");
+            return;
+        }
+        if !bwd_ran {
+            eprintln!("skipped tiled backward: adapter lacks the tiled backward-A gate");
+            return;
+        }
+
+        let e_dq = rel_err(
+            &read(&device, &queue, &dq_t, dim),
+            &read(&device, &queue, &dq_r, dim),
+        );
+        let e_dk = rel_err(
+            &read(&device, &queue, &dk_t, dim),
+            &read(&device, &queue, &dk_r, dim),
+        );
+        let e_dv = rel_err(
+            &read(&device, &queue, &dv_t, dim),
+            &read(&device, &queue, &dv_r, dim),
+        );
+        let e_p = rel_err(
+            &read(&device, &queue, &probs_t, heads * seq * seq),
+            &read(&device, &queue, &probs_r, heads * seq * seq),
+        );
+        let e_ds = rel_err(
+            &read(&device, &queue, &ds_t, heads * seq * seq),
+            &read(&device, &queue, &ds_r, heads * seq * seq),
+        );
+        eprintln!(
+            "tiled vs row backward seq={seq} heads={heads} d={head_dim}: dq={e_dq:.3e} dk={e_dk:.3e} dv={e_dv:.3e} probs={e_p:.3e} ds={e_ds:.3e}"
+        );
+        for (name, e) in [
+            ("dq", e_dq),
+            ("dk", e_dk),
+            ("dv", e_dv),
+            ("probs", e_p),
+            ("ds", e_ds),
+        ] {
+            assert!(e <= 1e-5, "{name} relative L2 {e:.3e} exceeds 1e-5");
+        }
+    }
+
+    // CPU oracle at the small sequence lengths the unit tests use.
+    for seq in [1usize, 2, 17, 64, 128] {
+        let (heads, head_dim) = (2usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 101 + seq as u32);
+        let k = values(dim, 201 + seq as u32);
+        let v = values(dim, 301 + seq as u32);
+        let dout = values(dim, 401 + seq as u32);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let doutb = buf(&device, &queue, &dout);
+        let out = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out")).unwrap();
+        let dq = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq")).unwrap();
+        let dk = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk")).unwrap();
+        let dv = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv")).unwrap();
+        let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+        let scratch = heads * seq * seq * 4;
+        let probs = GpuBuffer::zeros(&device, &queue, scratch, Some("p")).unwrap();
+        let ds = GpuBuffer::zeros(&device, &queue, scratch, Some("ds")).unwrap();
+
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let scale = 1.0f32;
+        let fwd_ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &out,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+            )
+            .unwrap();
+        let bwd_ran = if fwd_ran {
+            ops.attention_backward_block_lse(
+                &mut enc,
+                &doutb,
+                &qb,
+                &kb,
+                &vb,
+                &dq,
+                &dk,
+                &dv,
+                &probs,
+                &ds,
+                Some(&lse),
+                Some(&out),
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+                heads as u32,
+            )
+            .unwrap()
+        } else {
+            false
+        };
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !fwd_ran || !bwd_ran {
+            eprintln!("skipped tiled backward CPU oracle: adapter lacks the tiled gates");
+            return;
+        }
+        let (want_out, want_dq, want_dk, want_dv, want_probs, want_ds, want_lse) =
+            attention_ref(&q, &k, &v, &dout, seq, heads, head_dim);
+        let got_out = read(&device, &queue, &out, dim);
+        let got_dq = read(&device, &queue, &dq, dim);
+        let got_dk = read(&device, &queue, &dk, dim);
+        let got_dv = read(&device, &queue, &dv, dim);
+        let got_lse = read(&device, &queue, &lse, heads * seq);
+        let got_p = read(&device, &queue, &probs, heads * seq * seq);
+        let got_ds = read(&device, &queue, &ds, heads * seq * seq);
+        let e_out = rel_err_floor(&got_out, &want_out);
+        let e_dq = rel_err_floor(&got_dq, &want_dq);
+        let e_dk = rel_err_floor(&got_dk, &want_dk);
+        let e_dv = rel_err_floor(&got_dv, &want_dv);
+        let e_lse = rel_err_floor(&got_lse, &want_lse);
+        let e_p = rel_err_floor(&got_p, &want_probs);
+        let e_ds = rel_err_floor(&got_ds, &want_ds);
+        eprintln!(
+            "tiled backward CPU seq={seq} heads={heads} d={head_dim}: out={e_out:.3e} lse={e_lse:.3e} dq={e_dq:.3e} dk={e_dk:.3e} dv={e_dv:.3e} probs={e_p:.3e} ds={e_ds:.3e}"
+        );
+        for (name, e) in [
+            ("out", e_out),
+            ("lse", e_lse),
+            ("dq", e_dq),
+            ("dk", e_dk),
+            ("dv", e_dv),
+            ("probs", e_p),
+            ("ds", e_ds),
+        ] {
+            assert!(e <= 1e-5, "seq {seq}: {name} rel L2 {e:.3e}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_tiled_backward_boundary_rows_and_block_fallback() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Explicit masked-tile boundary rows at t/s = 15, 16, 63, 64, 1023.
+    {
+        let (seq, heads, head_dim) = (1024usize, 4usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 511);
+        let k = values(dim, 512);
+        let v = values(dim, 513);
+        let dout = values(dim, 514);
+        let scale = 1.0f32;
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let doutb = buf(&device, &queue, &dout);
+        let scratch = heads * seq * seq * 4;
+
+        let out_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out_t")).unwrap();
+        let dq_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_t")).unwrap();
+        let dk_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_t")).unwrap();
+        let dv_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_t")).unwrap();
+        let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+        let probs_t = GpuBuffer::zeros(&device, &queue, scratch, Some("p_t")).unwrap();
+        let ds_t = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_t")).unwrap();
+        let out_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out_r")).unwrap();
+        let dq_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_r")).unwrap();
+        let dk_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_r")).unwrap();
+        let dv_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_r")).unwrap();
+        let probs_r = GpuBuffer::zeros(&device, &queue, scratch, Some("p_r")).unwrap();
+        let ds_r = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_r")).unwrap();
+
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let fwd_ran = ops
+            .attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &out_t,
+                &lse,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+            )
+            .unwrap();
+        let bwd_ran = if fwd_ran {
+            ops.attention_backward_block_lse(
+                &mut enc,
+                &doutb,
+                &qb,
+                &kb,
+                &vb,
+                &dq_t,
+                &dk_t,
+                &dv_t,
+                &probs_t,
+                &ds_t,
+                Some(&lse),
+                Some(&out_t),
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                0,
+                heads as u32,
+            )
+            .unwrap()
+        } else {
+            false
+        };
+        ops.attention_forward_block_row(
+            &mut enc,
+            &qb,
+            &kb,
+            &vb,
+            &out_r,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+        )
+        .unwrap();
+        ops.attention_backward_block(
+            &mut enc,
+            &doutb,
+            &qb,
+            &kb,
+            &vb,
+            &dq_r,
+            &dk_r,
+            &dv_r,
+            &probs_r,
+            &ds_r,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+            heads as u32,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        if !fwd_ran || !bwd_ran {
+            eprintln!("skipped tiled backward boundary rows: adapter lacks the tiled gates");
+            return;
+        }
+        let got_dq_t = read(&device, &queue, &dq_t, dim);
+        let got_dq_r = read(&device, &queue, &dq_r, dim);
+        let got_dk_t = read(&device, &queue, &dk_t, dim);
+        let got_dk_r = read(&device, &queue, &dk_r, dim);
+        let got_dv_t = read(&device, &queue, &dv_t, dim);
+        let got_dv_r = read(&device, &queue, &dv_r, dim);
+        for t in [15usize, 16, 63, 64, 1023] {
+            let mut a_dq = Vec::new();
+            let mut b_dq = Vec::new();
+            let mut a_dk = Vec::new();
+            let mut b_dk = Vec::new();
+            let mut a_dv = Vec::new();
+            let mut b_dv = Vec::new();
+            for h in 0..heads {
+                let base = (t * heads + h) * head_dim;
+                a_dq.extend_from_slice(&got_dq_t[base..base + head_dim]);
+                b_dq.extend_from_slice(&got_dq_r[base..base + head_dim]);
+                a_dk.extend_from_slice(&got_dk_t[base..base + head_dim]);
+                b_dk.extend_from_slice(&got_dk_r[base..base + head_dim]);
+                a_dv.extend_from_slice(&got_dv_t[base..base + head_dim]);
+                b_dv.extend_from_slice(&got_dv_r[base..base + head_dim]);
+            }
+            let e_dq = rel_err(&a_dq, &b_dq);
+            let e_dk = rel_err(&a_dk, &b_dk);
+            let e_dv = rel_err(&a_dv, &b_dv);
+            eprintln!("tiled backward boundary t={t}: dq={e_dq:.3e} dk={e_dk:.3e} dv={e_dv:.3e}");
+            assert!(e_dq <= 1e-5, "boundary t={t}: dq {e_dq:.3e}");
+            assert!(e_dk <= 1e-5, "boundary t={t}: dk {e_dk:.3e}");
+            assert!(e_dv <= 1e-5, "boundary t={t}: dv {e_dv:.3e}");
+        }
+    }
+
+    // block_size > 0 (RiRoPE) must stay on the row backward even if an lse
+    // buffer happens to be present.
+    {
+        let (seq, heads, head_dim) = (64usize, 2usize, 48usize);
+        let dim = seq * heads * head_dim;
+        let q = values(dim, 611);
+        let k = values(dim, 612);
+        let v = values(dim, 613);
+        let dout = values(dim, 614);
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let doutb = buf(&device, &queue, &dout);
+        let scratch = heads * seq * seq * 4;
+        let lse = buf(&device, &queue, &vec![1234.5f32; heads * seq]);
+
+        let dq_a = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_a")).unwrap();
+        let dk_a = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_a")).unwrap();
+        let dv_a = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_a")).unwrap();
+        let probs_a = GpuBuffer::zeros(&device, &queue, scratch, Some("p_a")).unwrap();
+        let ds_a = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_a")).unwrap();
+        let dq_b = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_b")).unwrap();
+        let dk_b = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_b")).unwrap();
+        let dv_b = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_b")).unwrap();
+        let probs_b = GpuBuffer::zeros(&device, &queue, scratch, Some("p_b")).unwrap();
+        let ds_b = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_b")).unwrap();
+
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let ran = ops
+            .attention_backward_block_lse(
+                &mut enc,
+                &doutb,
+                &qb,
+                &kb,
+                &vb,
+                &dq_a,
+                &dk_a,
+                &dv_a,
+                &probs_a,
+                &ds_a,
+                Some(&lse),
+                None,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                1.0,
+                8,
+                heads as u32,
+            )
+            .unwrap();
+        ops.attention_backward_block(
+            &mut enc,
+            &doutb,
+            &qb,
+            &kb,
+            &vb,
+            &dq_b,
+            &dk_b,
+            &dv_b,
+            &probs_b,
+            &ds_b,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            1.0,
+            8,
+            heads as u32,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        assert!(
+            !ran,
+            "block_size=8 must not select the tiled backward-A kernel"
+        );
+        for (name, a, b) in [
+            ("dq", &dq_a, &dq_b),
+            ("dk", &dk_a, &dk_b),
+            ("dv", &dv_a, &dv_b),
+        ] {
+            let e = rel_err(
+                &read(&device, &queue, a, dim),
+                &read(&device, &queue, b, dim),
+            );
+            assert!(e <= 1e-6, "block-local backward {name} mismatch {e:.3e}");
+        }
     }
 }

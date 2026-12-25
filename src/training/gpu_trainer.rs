@@ -1083,18 +1083,40 @@ impl GpuModel {
             )?;
 
             let attn = self.alloc(seq * q_dim, "attn")?;
-            self.ops.attention_forward_block(
-                enc,
-                &self.node_buf(q),
-                &self.node_buf(k_exp),
-                &self.node_buf(v_exp),
-                &attn,
-                seq as u32,
-                heads as u32,
-                head_dim as u32,
-                1.0,
-                rope_block,
-            )?;
+            let lse = if self
+                .ops
+                .tiled_attention_eligible(rope_block, head_dim as u32)
+            {
+                let lse = self.alloc(heads * seq, "attn_lse")?;
+                let ran = self.ops.attention_forward_block_lse(
+                    enc,
+                    &self.node_buf(q),
+                    &self.node_buf(k_exp),
+                    &self.node_buf(v_exp),
+                    &attn,
+                    &lse,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    1.0,
+                    rope_block,
+                )?;
+                ran.then_some(lse)
+            } else {
+                self.ops.attention_forward_block(
+                    enc,
+                    &self.node_buf(q),
+                    &self.node_buf(k_exp),
+                    &self.node_buf(v_exp),
+                    &attn,
+                    seq as u32,
+                    heads as u32,
+                    head_dim as u32,
+                    1.0,
+                    rope_block,
+                )?;
+                None
+            };
             let attn = self.graph.record_attention_block(
                 q,
                 k_exp,
@@ -1106,6 +1128,9 @@ impl GpuModel {
                 1.0,
                 rope_block,
             )?;
+            if let Some(lse) = lse {
+                self.graph.set_attention_lse(attn, lse);
+            }
 
             if trace {
                 self.trace.insert(tag("attn"), attn);

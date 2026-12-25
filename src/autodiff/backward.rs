@@ -1830,7 +1830,9 @@ impl BackwardPass {
                     (probs.clone(), ds.clone())
                 };
 
-                self.ops.attention_backward_block(
+                let lse = graph.attention_lse(output_id).cloned();
+                let (out, out_size) = Self::node_buf_info(graph, output_id)?;
+                self.ops.attention_backward_block_lse(
                     encoder,
                     &GpuBuffer::from_existing(dout, dout_size),
                     &GpuBuffer::from_existing(q, q_size),
@@ -1841,6 +1843,8 @@ impl BackwardPass {
                     &GpuBuffer::from_existing(dv, dv_size),
                     &probs,
                     &ds,
+                    lse.as_ref(),
+                    Some(&GpuBuffer::from_existing(out, out_size)),
                     *seq,
                     *heads,
                     *head_dim,

@@ -262,6 +262,10 @@ pub struct ComputationGraph {
     /// backward pass reads them here instead of scanning the logit block again.
     /// Keyed by loss node so the main and MTP losses can each cache their own.
     loss_stats: HashMap<NodeId, GpuBuffer>,
+    /// Forward logsumexp for one recorded Attention node, present only when
+    /// the tiled forward kernel ran. The backward pass reads it here to skip
+    /// recomputing the row max/denominator.
+    attention_lse: HashMap<NodeId, GpuBuffer>,
 }
 
 /// A parameter's packed ternary weights and scales, for the backward dA path.
@@ -290,6 +294,7 @@ impl ComputationGraph {
             packed_weights: HashMap::new(),
             zero_source: None,
             loss_stats: HashMap::new(),
+            attention_lse: HashMap::new(),
         }
     }
 
@@ -1063,6 +1068,16 @@ impl ComputationGraph {
         )
     }
 
+    /// Attach the forward `lse` buffer to an already-recorded Attention node.
+    pub fn set_attention_lse(&mut self, node_id: NodeId, lse: GpuBuffer) {
+        self.attention_lse.insert(node_id, lse);
+    }
+
+    /// Forward `lse` for an Attention node, if the tiled forward ran.
+    pub fn attention_lse(&self, node_id: NodeId) -> Option<&GpuBuffer> {
+        self.attention_lse.get(&node_id)
+    }
+
     pub fn record_embedding_gather(
         &mut self,
         token_ids_id: NodeId,
@@ -1226,6 +1241,7 @@ impl ComputationGraph {
         );
         self.tape.clear();
         self.nodes.clear();
+        self.attention_lse.clear();
         self.next_id = 0;
     }
 
@@ -1235,6 +1251,7 @@ impl ComputationGraph {
     pub fn clear_activations(&mut self) {
         self.tape.clear();
         self.loss_stats.clear();
+        self.attention_lse.clear();
         self.nodes
             .retain(|_, node| matches!(node.kind, NodeKind::Parameter { .. }));
     }
