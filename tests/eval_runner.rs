@@ -71,7 +71,10 @@ fn assert_record_shape(record: &serde_json::Value) {
     keys.sort_unstable();
     let mut expected = RECORD_KEYS.to_vec();
     expected.sort_unstable();
-    assert_eq!(keys, expected, "record must match docs/eval-runner.md exactly");
+    assert_eq!(
+        keys, expected,
+        "record must match docs/eval-runner.md exactly"
+    );
     let model = record["model"].as_object().unwrap();
     let mut model_keys: Vec<&str> = model.keys().map(String::as_str).collect();
     model_keys.sort_unstable();

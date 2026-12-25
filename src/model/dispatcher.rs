@@ -104,9 +104,8 @@ impl ArchitectureDetector {
             "block-attn-res" | "block_attn_res" => DetectedArchitecture::BlockAttnRes,
             "qwen4exp" => DetectedArchitecture::Qwen4Exp,
             "nemochonk" => DetectedArchitecture::NemoChonk,
-            "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" | "mla" | "ghlat" => {
-                DetectedArchitecture::Standard
-            }
+            "llama" | "mistral" | "gpt-neox" | "gpt_neox" | "falcon" | "mpt" | "gemma" | "mla"
+            | "ghlat" => DetectedArchitecture::Standard,
             _ => {
                 // Fallback: GGUF files are standard transformers by default
                 DetectedArchitecture::Standard
@@ -375,17 +374,15 @@ impl AnyModel {
                     vocab_size: c.vocab_size,
                 }
             }
-            Self::NemoChonk(m) => {
-                AnyModelConfig {
-                    hidden_dim: m.cfg.n_embd,
-                    num_heads: m.cfg.n_head(),
-                    num_layers: m.cfg.n_layer_all,
-                    intermediate_dim: 0,
-                    head_dim: m.cfg.n_embd_head_v,
-                    latent_dim: None,
-                    vocab_size: m.cfg.vocab_size.unwrap_or(0),
-                }
-            }
+            Self::NemoChonk(m) => AnyModelConfig {
+                hidden_dim: m.cfg.n_embd,
+                num_heads: m.cfg.n_head(),
+                num_layers: m.cfg.n_layer_all,
+                intermediate_dim: 0,
+                head_dim: m.cfg.n_embd_head_v,
+                latent_dim: None,
+                vocab_size: m.cfg.vocab_size.unwrap_or(0),
+            },
         }
     }
 
@@ -412,11 +409,9 @@ impl AnyModel {
                 let cache = kv_cache.layer(layer_idx);
                 layer.forward_decode_token_direct(encoder, hidden_states, cache, effective_pos)
             }
-            Self::NemoChonk(_) => {
-                Err(FerrisResError::Unsupported(
-                    "nemochonk does not support per-layer decode; use forward_tokens".into(),
-                ))
-            }
+            Self::NemoChonk(_) => Err(FerrisResError::Unsupported(
+                "nemochonk does not support per-layer decode; use forward_tokens".into(),
+            )),
         }
     }
 
@@ -440,11 +435,9 @@ impl AnyModel {
                 let cache = kv_cache.layer(layer_idx);
                 layer.forward_prefill(encoder, hidden_states, cache, seq_len)
             }
-            Self::NemoChonk(_) => {
-                Err(FerrisResError::Unsupported(
-                    "nemochonk does not support per-layer prefill; use forward_tokens".into(),
-                ))
-            }
+            Self::NemoChonk(_) => Err(FerrisResError::Unsupported(
+                "nemochonk does not support per-layer prefill; use forward_tokens".into(),
+            )),
         }
     }
 

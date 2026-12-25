@@ -79,17 +79,15 @@ impl SparseOverlaySidecar {
             .with_context(|| format!("parse sparse-delta overlay JSON: {text}"))?;
         let (entries, base_sha) = match value {
             serde_json::Value::Array(items) => {
-                let entries: Vec<SparseEntry> = serde_json::from_value(
-                    serde_json::Value::Array(items),
-                )
-                .context("parse sparse-delta overlay entries")?;
+                let entries: Vec<SparseEntry> =
+                    serde_json::from_value(serde_json::Value::Array(items))
+                        .context("parse sparse-delta overlay entries")?;
                 (entries, None)
             }
             serde_json::Value::Object(map) => {
-                let wrapped: WrappedOverlay = serde_json::from_value(
-                    serde_json::Value::Object(map),
-                )
-                .context("parse sparse-delta overlay file")?;
+                let wrapped: WrappedOverlay =
+                    serde_json::from_value(serde_json::Value::Object(map))
+                        .context("parse sparse-delta overlay file")?;
                 (wrapped.entries, wrapped.base_sha)
             }
             other => {

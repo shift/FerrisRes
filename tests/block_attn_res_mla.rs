@@ -88,7 +88,8 @@ async fn latent_layer_prefill_and_decode() {
     let (_c, device, queue) = gpu().await;
     let hidden = 16usize;
     let config = latent_config(hidden);
-    let layer = BlockAttnResLayer::new(Arc::clone(&device), Arc::clone(&queue), &config, 0).unwrap();
+    let layer =
+        BlockAttnResLayer::new(Arc::clone(&device), Arc::clone(&queue), &config, 0).unwrap();
 
     assert_eq!(layer.latent_dim(), hidden / 2);
     assert!(layer.q_latent().is_some());
@@ -118,16 +119,16 @@ async fn latent_layer_prefill_and_decode() {
         "mla_prefill_in",
     );
     let mut enc = device.create_command_encoder(&Default::default());
-    let prefill_out = layer.forward_prefill(&mut enc, &input, &cache, seq).unwrap();
+    let prefill_out = layer
+        .forward_prefill(&mut enc, &input, &cache, seq)
+        .unwrap();
     queue.submit(std::iter::once(enc.finish()));
-    assert_eq!(prefill_out.size(), seq as usize * hidden * std::mem::size_of::<f32>());
-
-    let token = upload(
-        &device,
-        &queue,
-        &deterministic(hidden, 12),
-        "mla_decode_in",
+    assert_eq!(
+        prefill_out.size(),
+        seq as usize * hidden * std::mem::size_of::<f32>()
     );
+
+    let token = upload(&device, &queue, &deterministic(hidden, 12), "mla_decode_in");
     let mut enc = device.create_command_encoder(&Default::default());
     let decode_out = layer
         .forward_decode_token_direct(&mut enc, &token, &cache, None)

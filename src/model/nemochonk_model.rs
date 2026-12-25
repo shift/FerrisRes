@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use crate::error::{FerrisResError, Result};
 use crate::model::gguf::load_gguf;
+use crate::model::nemochonk::{validate_tensor_names, NemoChonkConfig};
 use crate::model::nested::{
-    blend_nested_into_stream, fit_nested_projection, init_nested_projection,
-    project_nested_hidden, NestedAdapter, NestedModel,
+    blend_nested_into_stream, fit_nested_projection, init_nested_projection, project_nested_hidden,
+    NestedAdapter, NestedModel,
 };
 use crate::model::quant_gemv::QuantTensor;
-use crate::model::nemochonk::{NemoChonkConfig, validate_tensor_names};
 use memmap2::MmapOptions;
 
 /// Loaded NemoChonk model: configuration plus tensor map.
@@ -62,7 +62,10 @@ pub struct NestedSubsumptionReport {
 /// Per-layer recurrent/KV state for incremental NemoChonk decode.
 enum LayerCache {
     /// GDP (gated DeltaNet) layer: causal conv history plus per-head delta state.
-    Recurrent { conv_hist: Vec<f32>, state: Vec<f32> },
+    Recurrent {
+        conv_hist: Vec<f32>,
+        state: Vec<f32>,
+    },
     /// Full MQA layer: append-only cached K/V (`[pos][kv_head][head_dim]`)
     /// plus the indexer's per-token normalized key (`[pos][indexer_head_size]`).
     FullAttn {
@@ -104,7 +107,8 @@ impl NemoChonkCache {
             } else {
                 let n_head = cfg.n_head_at(il);
                 let n_head_kv = cfg.n_head_kv(il);
-                if n_head == 0 || n_head_kv == 0 || cfg.n_embd_head_k == 0 || cfg.n_embd_head_v == 0 {
+                if n_head == 0 || n_head_kv == 0 || cfg.n_embd_head_k == 0 || cfg.n_embd_head_v == 0
+                {
                     return Err(FerrisResError::Shape(format!(
                         "blk.{} invalid MQA shape for cache",
                         il
@@ -327,12 +331,7 @@ impl NemoChonkModel {
             Some(p) => p.clone(),
             None => vec![0.0f32; self.cfg.n_embd * nested_dim],
         };
-        NestedAdapter::new(
-            self.cfg.n_embd,
-            nested_dim,
-            self.nested_alpha,
-            projection,
-        )
+        NestedAdapter::new(self.cfg.n_embd, nested_dim, self.nested_alpha, projection)
     }
 
     /// Raw nested hidden state for a host token prefix. The host token prefix
@@ -357,7 +356,8 @@ impl NemoChonkModel {
         let Some(hidden) = self.nested_raw_hidden_for(tokens)? else {
             return Ok(None);
         };
-        let projected = project_nested_hidden(&hidden, self.nested_proj.as_deref(), self.cfg.n_embd)?;
+        let projected =
+            project_nested_hidden(&hidden, self.nested_proj.as_deref(), self.cfg.n_embd)?;
         Ok(Some(projected))
     }
 
@@ -401,11 +401,7 @@ impl NemoChonkModel {
     /// is processed independently through all blocks while the recurrent GDP
     /// state and full-attention K/V cache carry cross-token context. Returns
     /// the last token's final host hidden state `[n_embd]`.
-    pub fn forward_cached(
-        &self,
-        tokens: &[u32],
-        cache: &mut NemoChonkCache,
-    ) -> Result<Vec<f32>> {
+    pub fn forward_cached(&self, tokens: &[u32], cache: &mut NemoChonkCache) -> Result<Vec<f32>> {
         Ok(self.forward_cached_inner(tokens, cache, false)?.0)
     }
 
@@ -428,9 +424,7 @@ impl NemoChonkModel {
             ));
         }
         if n_embd == 0 {
-            return Err(FerrisResError::Shape(
-                "model has embedding_length 0".into(),
-            ));
+            return Err(FerrisResError::Shape("model has embedding_length 0".into()));
         }
         if cache.layers.len() != n_layer_all {
             return Err(FerrisResError::Shape(format!(
@@ -526,14 +520,7 @@ impl NemoChonkModel {
                             )))
                         }
                     };
-                    let out = ssm_forward_step(
-                        self,
-                        &normed,
-                        il,
-                        &self.cfg,
-                        conv_hist,
-                        state,
-                    )?;
+                    let out = ssm_forward_step(self, &normed, il, &self.cfg, conv_hist, state)?;
                     t_ssm += tb.elapsed().as_secs_f64();
                     out
                 } else {
@@ -567,11 +554,7 @@ impl NemoChonkModel {
 
                 // Blend the projected nested hidden state into HC stream 0.
                 if let Some(ref nh) = nested_hidden {
-                    blend_nested_into_stream(
-                        &mut streams[..n_embd],
-                        nh,
-                        self.nested_alpha,
-                    );
+                    blend_nested_into_stream(&mut streams[..n_embd], nh, self.nested_alpha);
                 }
 
                 // HC write: streams = hc_attn_mix @ streams + outer(hc_attn_write, block_out).
@@ -605,8 +588,7 @@ impl NemoChonkModel {
                     let ffn_out = match (self.cfg.is_moe(il), self.cfg.n_ff(il)) {
                         (true, _) => {
                             let moe_read_w = self.layer_vec(il, "hc_moe_read.weight")?;
-                            let pre_exp_norm_g =
-                                self.layer_vec(il, "ffn_pre_exp_norm.weight")?;
+                            let pre_exp_norm_g = self.layer_vec(il, "ffn_pre_exp_norm.weight")?;
                             if moe_read_w.len() != hc || pre_exp_norm_g.len() != n_embd {
                                 return Err(FerrisResError::Shape(format!(
                                     "blk.{} hc_moe_read/ffn_pre_exp_norm has wrong length",
@@ -1452,9 +1434,7 @@ fn select_indexer_top_k(
     let mut order: Vec<usize> = (0..seq_len).collect();
     if top_k < seq_len {
         order.select_nth_unstable_by(top_k, |&a, &b| {
-            scores[b]
-                .total_cmp(&scores[a])
-                .then_with(|| a.cmp(&b))
+            scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
         });
         order.truncate(top_k);
     }
@@ -1551,8 +1531,18 @@ fn moe_forward(
         Ok(())
     };
     check("ffn_gate_inp.weight", ffn_gate_inp, n_expert, n_embd)?;
-    check("ffn_latent_down.weight", ffn_latent_down, moe_latent_size, n_embd)?;
-    check("ffn_latent_up.weight", ffn_latent_up, n_embd, moe_latent_size)?;
+    check(
+        "ffn_latent_down.weight",
+        ffn_latent_down,
+        moe_latent_size,
+        n_embd,
+    )?;
+    check(
+        "ffn_latent_up.weight",
+        ffn_latent_up,
+        n_embd,
+        moe_latent_size,
+    )?;
     check(
         "ffn_up_exps.weight",
         ffn_up_exps,
@@ -1672,7 +1662,12 @@ fn moe_forward(
 // Reference semantics from llama.cpp `build_ffn` (nemochonk.cpp:244-250)
 // with LLM_FFN_RELU_SQR: sqrelu(x) = clamp(relu(x)^2, 0, relu_clamp).
 //
-fn ffn_forward(model: &NemoChonkModel, normed: &[f32], il: usize, cfg: &NemoChonkConfig) -> Result<Vec<f32>> {
+fn ffn_forward(
+    model: &NemoChonkModel,
+    normed: &[f32],
+    il: usize,
+    cfg: &NemoChonkConfig,
+) -> Result<Vec<f32>> {
     if cfg.n_ff(il) == 0 {
         return Err(FerrisResError::Shape(format!(
             "ffn_forward called for layer {} with no dense feed-forward",
@@ -1967,7 +1962,11 @@ mod tests {
             .map(|_| {
                 let v = xorshift(&mut s) * scale;
                 if v.abs() < scale * 0.1 {
-                    if v < 0.0 { v - scale * 0.1 } else { v + scale * 0.1 }
+                    if v < 0.0 {
+                        v - scale * 0.1
+                    } else {
+                        v + scale * 0.1
+                    }
                 } else {
                     v
                 }
@@ -1992,7 +1991,10 @@ mod tests {
             ("nemochonk.context_length", TestMetaValue::U32(64)),
             ("nemochonk.embedding_length", TestMetaValue::U32(8)),
             ("nemochonk.vocab_size", TestMetaValue::U32(16)),
-            ("nemochonk.feed_forward_length", TestMetaValue::ArrU32(vec![16, 0])),
+            (
+                "nemochonk.feed_forward_length",
+                TestMetaValue::ArrU32(vec![16, 0]),
+            ),
             (
                 "nemochonk.expert_feed_forward_length",
                 TestMetaValue::ArrU32(vec![0, 8]),
@@ -2012,12 +2014,18 @@ mod tests {
             ),
             ("nemochonk.attention.key_length", TestMetaValue::U32(4)),
             ("nemochonk.attention.value_length", TestMetaValue::U32(4)),
-            ("nemochonk.attention.indexer.head_count", TestMetaValue::U32(1)),
+            (
+                "nemochonk.attention.indexer.head_count",
+                TestMetaValue::U32(1),
+            ),
             (
                 "nemochonk.attention.indexer.key_length",
                 TestMetaValue::U32(4),
             ),
-            ("nemochonk.attention.indexer.top_k", TestMetaValue::U32(indexer_top_k)),
+            (
+                "nemochonk.attention.indexer.top_k",
+                TestMetaValue::U32(indexer_top_k),
+            ),
             (
                 "nemochonk.attention.layer_norm_rms_epsilon",
                 TestMetaValue::F32(1e-5),
@@ -2163,7 +2171,11 @@ mod tests {
             vec![8, 4],
             rand_vec(8 * 4, 46, 0.1),
         );
-        add("blk.1.indexer.proj.weight", vec![8, 1], rand_vec(8, 47, 0.1));
+        add(
+            "blk.1.indexer.proj.weight",
+            vec![8, 1],
+            rand_vec(8, 47, 0.1),
+        );
         add("blk.1.ffn_norm.weight", vec![8, 1], vec![1.0; 8]);
         add("blk.1.hc_ffn_read.weight", vec![3, 1], vec![1.0 / 3.0; 3]);
         add("blk.1.hc_ffn_write.weight", vec![3, 1], vec![0.1; 3]);
@@ -2275,7 +2287,11 @@ mod tests {
     }
 
     fn assert_finite(v: &[f32]) {
-        assert!(v.iter().all(|x| x.is_finite()), "non-finite values in {:?}", v);
+        assert!(
+            v.iter().all(|x| x.is_finite()),
+            "non-finite values in {:?}",
+            v
+        );
     }
 
     #[test]
@@ -2433,9 +2449,7 @@ mod tests {
         assert_eq!(rep.alpha, 0.25);
         assert!(rep.host_only_nll.is_finite());
         assert!(rep.calibrated_nll.is_finite());
-        assert!(
-            (rep.subsumption_drop - (rep.calibrated_nll - rep.host_only_nll)).abs() < 1e-6
-        );
+        assert!((rep.subsumption_drop - (rep.calibrated_nll - rep.host_only_nll)).abs() < 1e-6);
         // Alpha is restored after the test.
         assert_eq!(model.nested_alpha(), saved);
 
@@ -2505,22 +2519,24 @@ mod tests {
 
         // Sparse attention is deterministic and works through the incremental
         // cache path (each chunk's query selects from the cache as it grows).
-        assert_eq!(
-            sparse_model.forward_logits(&tokens).unwrap(),
-            sparse_long
-        );
+        assert_eq!(sparse_model.forward_logits(&tokens).unwrap(), sparse_long);
         let mut cache = sparse_model.new_cache().unwrap();
         let mut incremental = None;
         for chunk in [&tokens[..1], &tokens[1..3], &tokens[3..4], &tokens[4..]] {
-            incremental =
-                Some(sparse_model.forward_logits_cached(chunk, &mut cache).unwrap());
+            incremental = Some(
+                sparse_model
+                    .forward_logits_cached(chunk, &mut cache)
+                    .unwrap(),
+            );
         }
         assert_eq!(cache.len(), tokens.len());
         assert_eq!(incremental.unwrap(), sparse_long);
 
         cache.reset();
         assert_eq!(
-            sparse_model.forward_logits_cached(&tokens, &mut cache).unwrap(),
+            sparse_model
+                .forward_logits_cached(&tokens, &mut cache)
+                .unwrap(),
             sparse_long
         );
 

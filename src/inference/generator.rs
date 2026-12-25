@@ -7,11 +7,11 @@ use crate::error::Result;
 use crate::inference::cpu_generator::matched_stop_len;
 use crate::inference::kv_cache::ModelKVCache;
 use crate::inference::logit_processors::{argmax_token, LogitProcessor, LogitProcessorConfig};
+use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
 use crate::inference::speculative::{
     validate_greedy_compat, verify_greedy_drafts, SpeculativeConfig, SpeculativeDecoder,
     SpeculativeStats,
 };
-use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
 use crate::model::embedding::TokenEmbedding;
 use crate::model::lm_head::LMHead;
 use crate::model::model::BlockAttnResModel;
@@ -485,15 +485,16 @@ impl TokenGenerator {
         let seq_len = prompt_tokens.len() as u32;
         self.kv_cache.reset_all();
         let hidden_bytes = seq_len as usize * hidden_dim * f32_size;
-        let hidden_states = GpuBuffer::new(&self.device, hidden_bytes, Some("spec_prefill_hidden"))?;
+        let hidden_states =
+            GpuBuffer::new(&self.device, hidden_bytes, Some("spec_prefill_hidden"))?;
         let token_ids_bytes = prompt_tokens.len() * std::mem::size_of::<u32>();
         let token_ids_buf =
             GpuBuffer::new(&self.device, token_ids_bytes, Some("spec_prefill_ids"))?;
-        let mut encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Spec Prefill"),
-                });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Spec Prefill"),
+            });
         self.queue.write_buffer(
             token_ids_buf.buffer(),
             0,
@@ -518,8 +519,11 @@ impl TokenGenerator {
             Some(last_hidden_bytes as u64),
         );
         let vocab_size = self.lm_head.vocab_size();
-        let logits_buf =
-            GpuBuffer::new(&self.device, vocab_size * f32_size, Some("spec_prefill_logits"))?;
+        let logits_buf = GpuBuffer::new(
+            &self.device,
+            vocab_size * f32_size,
+            Some("spec_prefill_logits"),
+        )?;
         self.lm_head
             .forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -530,18 +534,21 @@ impl TokenGenerator {
         let hidden_dim = self.model.config().hidden_dim;
         let f32_size = std::mem::size_of::<f32>();
         let vocab_size = self.lm_head.vocab_size();
-        let token_buf =
-            GpuBuffer::new(&self.device, std::mem::size_of::<u32>(), Some("spec_decode_id"))?;
+        let token_buf = GpuBuffer::new(
+            &self.device,
+            std::mem::size_of::<u32>(),
+            Some("spec_decode_id"),
+        )?;
         let embed_buf = GpuBuffer::new(
             &self.device,
             hidden_dim * f32_size,
             Some("spec_decode_embed"),
         )?;
-        let mut encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Spec Decode"),
-                });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Spec Decode"),
+            });
         self.queue
             .write_buffer(token_buf.buffer(), 0, &token.to_le_bytes());
         self.embedding
@@ -549,10 +556,14 @@ impl TokenGenerator {
         let mut current = embed_buf;
         for (i, layer) in self.model.layers().iter().enumerate() {
             let kv = self.kv_cache.layer(i);
-            current = layer.forward_decode_token_direct(&mut encoder, &current, kv, effective_pos)?;
+            current =
+                layer.forward_decode_token_direct(&mut encoder, &current, kv, effective_pos)?;
         }
-        let logits_buf =
-            GpuBuffer::new(&self.device, vocab_size * f32_size, Some("spec_decode_logits"))?;
+        let logits_buf = GpuBuffer::new(
+            &self.device,
+            vocab_size * f32_size,
+            Some("spec_decode_logits"),
+        )?;
         self.lm_head
             .forward(&mut encoder, &current, &logits_buf, 1)?;
         self.queue.submit(std::iter::once(encoder.finish()));

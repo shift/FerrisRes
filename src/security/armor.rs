@@ -654,7 +654,8 @@ mod tests {
             l1_enabled: false,
             ..Default::default()
         };
-        let armor = ArmorLayer::try_with_config(config, None).expect("L1 disabled needs no weights");
+        let armor =
+            ArmorLayer::try_with_config(config, None).expect("L1 disabled needs no weights");
         assert!(!armor.config.l1_enabled);
     }
 

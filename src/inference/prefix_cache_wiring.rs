@@ -85,11 +85,7 @@ impl PrefixSession {
     }
 
     /// Insert a cache that covers exactly `token_ids`.
-    pub fn insert(
-        &mut self,
-        token_ids: &[u32],
-        cache: &ModelKVCache,
-    ) -> Result<(), PrefixKvError> {
+    pub fn insert(&mut self, token_ids: &[u32], cache: &ModelKVCache) -> Result<(), PrefixKvError> {
         self.store.insert(token_ids, cache, self.scope.as_deref())
     }
 

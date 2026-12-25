@@ -32,8 +32,7 @@ use std::time::Instant;
 use ferrisres::security::armor_l1::{ArmorGuardConfig, L1Scanner, L1TokenizerSpec};
 use ferrisres::training::armor_jsonl::load_labeled;
 use ferrisres::training::{
-    operating_point, score_items_at, ArmorEncoder, ArmorTrainerConfig, OperatingPoint,
-    SplitMix64,
+    operating_point, score_items_at, ArmorEncoder, ArmorTrainerConfig, OperatingPoint, SplitMix64,
 };
 
 struct Args {
@@ -82,9 +81,7 @@ fn parse_args() -> Args {
             "--dev" => args.dev = PathBuf::from(take(&mut it)),
             "--test" => args.test = PathBuf::from(take(&mut it)),
             "--epochs" => args.epochs = take(&mut it).parse().unwrap_or_else(|_| usage()),
-            "--max-tokens" => {
-                args.max_tokens = take(&mut it).parse().unwrap_or_else(|_| usage())
-            }
+            "--max-tokens" => args.max_tokens = take(&mut it).parse().unwrap_or_else(|_| usage()),
             "--out" => args.out = PathBuf::from(take(&mut it)),
             "--train-limit" => {
                 args.train_limit = Some(take(&mut it).parse().unwrap_or_else(|_| usage()))
@@ -158,7 +155,11 @@ fn confusion_at(scores: &[(f32, u8)], threshold: f32) -> OperatingPoint {
     let n_neg = tn + fp;
     OperatingPoint {
         threshold,
-        fpr: if n_neg > 0 { fp as f32 / n_neg as f32 } else { 0.0 },
+        fpr: if n_neg > 0 {
+            fp as f32 / n_neg as f32
+        } else {
+            0.0
+        },
         fnr: if n_pos > 0 {
             fn_count as f32 / n_pos as f32
         } else {
@@ -192,8 +193,11 @@ fn auroc_parts(pos: &[f32], neg: &[f32]) -> f32 {
     if pos.is_empty() || neg.is_empty() {
         return f32::NAN;
     }
-    let mut all: Vec<(f32, u8)> =
-        pos.iter().map(|&s| (s, 1)).chain(neg.iter().map(|&s| (s, 0))).collect();
+    let mut all: Vec<(f32, u8)> = pos
+        .iter()
+        .map(|&s| (s, 1))
+        .chain(neg.iter().map(|&s| (s, 0)))
+        .collect();
     all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     let mut rank_sum = 0.0f64;
     let mut i = 0usize;
@@ -216,8 +220,16 @@ fn auroc_parts(pos: &[f32], neg: &[f32]) -> f32 {
 }
 
 fn auroc_scores(scores: &[(f32, u8)]) -> f32 {
-    let pos: Vec<f32> = scores.iter().filter(|(_, y)| *y == 1).map(|(s, _)| *s).collect();
-    let neg: Vec<f32> = scores.iter().filter(|(_, y)| *y == 0).map(|(s, _)| *s).collect();
+    let pos: Vec<f32> = scores
+        .iter()
+        .filter(|(_, y)| *y == 1)
+        .map(|(s, _)| *s)
+        .collect();
+    let neg: Vec<f32> = scores
+        .iter()
+        .filter(|(_, y)| *y == 0)
+        .map(|(s, _)| *s)
+        .collect();
     auroc_parts(&pos, &neg)
 }
 
@@ -329,8 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // In-memory probe: can the trained model separate *train* at the eval
     // length? If train AUROC is ~0.5 the loop is broken; if train is high and
     // dev is ~0.5 the corpus or the length mismatch is the cause.
-    let probe_train: Vec<(String, u8)> =
-        train.iter().step_by(8).cloned().collect();
+    let probe_train: Vec<(String, u8)> = train.iter().step_by(8).cloned().collect();
     let probe_dev: Vec<(String, u8)> = dev.iter().step_by(4).cloned().collect();
     if args.probe {
         let ptoks = tokenize_split(&encoder, &probe_train, eval_tokens);
@@ -397,9 +408,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             let s = loaded.forward_tokens(&toks);
-            if *label == 1 { pos.push(s); } else { neg.push(s); }
+            if *label == 1 {
+                pos.push(s);
+            } else {
+                neg.push(s);
+            }
         }
-        println!("probe reloaded artefact on dev: AUROC={:.4}", auroc_parts(&pos, &neg));
+        println!(
+            "probe reloaded artefact on dev: AUROC={:.4}",
+            auroc_parts(&pos, &neg)
+        );
     }
 
     let epochs: Vec<serde_json::Value> = report

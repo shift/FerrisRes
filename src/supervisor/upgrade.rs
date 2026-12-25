@@ -231,7 +231,10 @@ mod tests {
         let dir = temp_dir("verify");
         assert_eq!(default_verify_command(&dir), None);
         fs::create_dir_all(dir.join("scripts")).expect("mkdir scripts");
-        write(&dir.join("scripts/verify-ferrisres.sh"), b"#!/bin/sh\nexit 0\n");
+        write(
+            &dir.join("scripts/verify-ferrisres.sh"),
+            b"#!/bin/sh\nexit 0\n",
+        );
         assert_eq!(
             default_verify_command(&dir),
             Some("scripts/verify-ferrisres.sh --sha HEAD".to_string())

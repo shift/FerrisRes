@@ -80,12 +80,17 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// The seed depends only on the layer and group index, so the flip is identical
 /// for every token stored in that group.
 fn seeded_signs(layer: usize, group: usize, len: usize) -> Vec<f32> {
-    let mut state = (layer as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mut state = (layer as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (group as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
         ^ 0xA076_1D64_78BD_642F;
     (0..len)
-        .map(|_| if splitmix64(&mut state) & 1 == 0 { 1.0 } else { -1.0 })
+        .map(|_| {
+            if splitmix64(&mut state) & 1 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        })
         .collect()
 }
 
@@ -244,8 +249,7 @@ fn quantize_lloyd_max(values: &[f32]) -> (Vec<u8>, f32) {
         return (Vec::new(), 0.0);
     }
 
-    let mean_sq =
-        values.iter().map(|v| v * v).sum::<f32>() / values.len() as f32;
+    let mean_sq = values.iter().map(|v| v * v).sum::<f32>() / values.len() as f32;
     let scale = mean_sq.sqrt();
 
     if !(scale > 0.0) || !scale.is_finite() {
@@ -253,10 +257,7 @@ fn quantize_lloyd_max(values: &[f32]) -> (Vec<u8>, f32) {
     }
 
     let inv = 1.0 / scale;
-    let codes = values
-        .iter()
-        .map(|&v| nearest_centroid(v * inv))
-        .collect();
+    let codes = values.iter().map(|&v| nearest_centroid(v * inv)).collect();
     (codes, scale)
 }
 
@@ -493,18 +494,10 @@ impl TurboQuantKVCache {
             let k_codes = unpack_3bit(&self.k_cache[layer][pos], self.kv_dim);
             let v_codes = unpack_3bit(&self.v_cache[layer][pos], self.kv_dim);
 
-            let k_deq = self.dequantize_vector(
-                layer,
-                &k_codes,
-                &self.k_scales[layer][pos],
-                self.kv_dim,
-            );
-            let v_deq = self.dequantize_vector(
-                layer,
-                &v_codes,
-                &self.v_scales[layer][pos],
-                self.kv_dim,
-            );
+            let k_deq =
+                self.dequantize_vector(layer, &k_codes, &self.k_scales[layer][pos], self.kv_dim);
+            let v_deq =
+                self.dequantize_vector(layer, &v_codes, &self.v_scales[layer][pos], self.kv_dim);
 
             k[i * self.kv_dim..(i + 1) * self.kv_dim].copy_from_slice(&k_deq);
             v[i * self.kv_dim..(i + 1) * self.kv_dim].copy_from_slice(&v_deq);
@@ -521,10 +514,8 @@ impl TurboQuantKVCache {
 
         let k_codes = unpack_3bit(&self.k_cache[layer][pos], self.kv_dim);
         let v_codes = unpack_3bit(&self.v_cache[layer][pos], self.kv_dim);
-        let k =
-            self.dequantize_vector(layer, &k_codes, &self.k_scales[layer][pos], self.kv_dim);
-        let v =
-            self.dequantize_vector(layer, &v_codes, &self.v_scales[layer][pos], self.kv_dim);
+        let k = self.dequantize_vector(layer, &k_codes, &self.k_scales[layer][pos], self.kv_dim);
+        let v = self.dequantize_vector(layer, &v_codes, &self.v_scales[layer][pos], self.kv_dim);
 
         (k, v)
     }
@@ -664,20 +655,13 @@ impl TurboQuantKVCache {
             let mut buf = vec![0.0f32; n];
             buf[..data.len()].copy_from_slice(data);
             fwht_normalized(&mut buf);
-            for (d, (&b, &s)) in data
-                .iter_mut()
-                .zip(buf.iter().zip(signs.iter()))
-            {
+            for (d, (&b, &s)) in data.iter_mut().zip(buf.iter().zip(signs.iter())) {
                 *d = b * s;
             }
         }
     }
 
-    fn quantize_vector(
-        &self,
-        layer: usize,
-        values: &[f32],
-    ) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+    fn quantize_vector(&self, layer: usize, values: &[f32]) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
         let n = values.len();
         let num_groups = (n + self.group_size - 1) / self.group_size;
         let mut all_codes = Vec::with_capacity(n);
@@ -945,13 +929,8 @@ mod tests {
         let kv_dim = 128;
         let group_size = 128;
         let mut unrotated = TurboQuantKVCache::new(1, kv_dim, 64, group_size);
-        let mut rotated = TurboQuantKVCache::new_with_rotation(
-            1,
-            kv_dim,
-            64,
-            group_size,
-            KvRotation::Hadamard,
-        );
+        let mut rotated =
+            TurboQuantKVCache::new_with_rotation(1, kv_dim, 64, group_size, KvRotation::Hadamard);
 
         let num_vecs = 16usize;
         let mut unrotated_mse = 0.0f32;
@@ -1007,9 +986,7 @@ mod tests {
         // Smooth, bounded vectors (typical of normalized KV activations) are
         // reconstructed with > 0.99 cosine by the default 3-bit path.
         let kv_dim = 128;
-        let values: Vec<f32> = (0..kv_dim)
-            .map(|i| (i as f32 * 0.1 - 6.4).sin())
-            .collect();
+        let values: Vec<f32> = (0..kv_dim).map(|i| (i as f32 * 0.1 - 6.4).sin()).collect();
         let mut cache = TurboQuantKVCache::new(1, kv_dim, 8, 128);
         cache.append(0, &values, &values);
         let (out, _) = cache.get(0, 0);
@@ -1022,10 +999,8 @@ mod tests {
     fn test_rotation_deterministic_bytes() {
         let k = gaussian_vec(64, 7);
         let v = gaussian_vec(64, 11);
-        let mut a =
-            TurboQuantKVCache::new_with_rotation(1, 64, 8, 64, KvRotation::Hadamard);
-        let mut b =
-            TurboQuantKVCache::new_with_rotation(1, 64, 8, 64, KvRotation::Hadamard);
+        let mut a = TurboQuantKVCache::new_with_rotation(1, 64, 8, 64, KvRotation::Hadamard);
+        let mut b = TurboQuantKVCache::new_with_rotation(1, 64, 8, 64, KvRotation::Hadamard);
         a.append(0, &k, &v);
         b.append(0, &k, &v);
 
@@ -1037,7 +1012,9 @@ mod tests {
 
     #[test]
     fn test_none_rotation_matches_legacy_quantize() {
-        let values: Vec<f32> = (0..16).map(|i| (i as f32 * 0.9 - 7.0).sin() * 2.5).collect();
+        let values: Vec<f32> = (0..16)
+            .map(|i| (i as f32 * 0.9 - 7.0).sin() * 2.5)
+            .collect();
         let mut cache = TurboQuantKVCache::new(1, 16, 8, 8);
         cache.append(0, &values, &values);
         let (k_out, v_out) = cache.get(0, 0);
@@ -1057,13 +1034,7 @@ mod tests {
 
     #[test]
     fn test_non_power_of_two_group_falls_back() {
-        let cache = TurboQuantKVCache::new_with_rotation(
-            1,
-            100,
-            8,
-            100,
-            KvRotation::Hadamard,
-        );
+        let cache = TurboQuantKVCache::new_with_rotation(1, 100, 8, 100, KvRotation::Hadamard);
         assert_eq!(cache.rotation, KvRotation::None);
 
         // Behaviour matches a plain (unrotated) cache bit for bit.

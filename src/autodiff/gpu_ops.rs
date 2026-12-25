@@ -1194,7 +1194,6 @@ fn main(
 }
 "#;
 
-
 // The backward pass recomputes the row instead of reading a stored score
 // matrix: same tile structure as the forward kernel, and it still writes the
 // probabilities and d(score) the dk/dv kernel transposes over.
@@ -1936,7 +1935,6 @@ fn main(
 }
 "#;
 
-
 // Stage 3: tiled dK/dV, key-block outer (docs/design/tiled-attention-wgsl.md
 // §3.3). One workgroup owns a 64-key block for one head and loops over causal
 // 16-row query blocks, accumulating dK/dV in registers so each output element is
@@ -2210,7 +2208,6 @@ fn main(
     dst[i] = f32(src[i]);
 }
 "#;
-
 
 const ATTENTION_BWD_B: &str = r#"
 struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
@@ -2868,7 +2865,9 @@ impl TrainOps {
             } else {
                 None
             },
-            attention_fwd_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
+            attention_fwd_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16)
+                && f16_attn
+            {
                 Some(kernel(
                     d,
                     "attention_fwd_tiled_f16",
@@ -2880,7 +2879,9 @@ impl TrainOps {
             } else {
                 None
             },
-            attention_bwd_a_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
+            attention_bwd_a_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16)
+                && f16_attn
+            {
                 Some(kernel(
                     d,
                     "attention_bwd_a_tiled_f16",
@@ -2917,7 +2918,9 @@ impl TrainOps {
             } else {
                 None
             },
-            attention_bwd_b_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && f16_attn {
+            attention_bwd_b_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16)
+                && f16_attn
+            {
                 Some(kernel(
                     d,
                     "attention_bwd_b_tiled_f16",
@@ -4085,9 +4088,7 @@ impl TrainOps {
     }
 
     fn fwd_f16_eligible(&self, block_size: u32, head_dim: u32) -> bool {
-        self.attention_fwd_tiled_f16.is_some()
-            && block_size == 0
-            && head_dim == 48
+        self.attention_fwd_tiled_f16.is_some() && block_size == 0 && head_dim == 48
     }
 
     fn bwd_a_f16_eligible(&self, block_size: u32, head_dim: u32) -> bool {
@@ -4154,14 +4155,21 @@ impl TrainOps {
         self.cast_f32_to_f16(enc, q, &q16, q_numel)?;
         self.cast_f32_to_f16(enc, k, &k16, kv_numel)?;
         self.cast_f32_to_f16(enc, v, &v16, kv_numel)?;
-        let kernel = self.attention_fwd_tiled_f16.as_ref().expect("fwd f16 kernel");
+        let kernel = self
+            .attention_fwd_tiled_f16
+            .as_ref()
+            .expect("fwd f16 kernel");
         let p = params_attn(seq, heads, head_dim, scale, block_size, 0, kv_heads);
         let blocks = groups(seq, 16);
         let scratch = if lse.is_none() {
             let bytes = (heads as usize)
                 .saturating_mul(seq as usize)
                 .saturating_mul(std::mem::size_of::<f32>());
-            Some(GpuBuffer::new(self.device.as_ref(), bytes, Some("attention_lse"))?)
+            Some(GpuBuffer::new(
+                self.device.as_ref(),
+                bytes,
+                Some("attention_lse"),
+            )?)
         } else {
             None
         };
@@ -4259,8 +4267,14 @@ impl TrainOps {
         // zero expanded f16 scratch before accumulation
         enc.clear_buffer(dk16.buffer(), 0, Some((q_numel * 2) as u64));
         enc.clear_buffer(dv16.buffer(), 0, Some((q_numel * 2) as u64));
-        let bwd_a_kernel = self.attention_bwd_a_tiled_f16.as_ref().expect("bwd_a f16 kernel");
-        let bwd_b_kernel = self.attention_bwd_b_tiled_f16.as_ref().expect("bwd_b f16 kernel");
+        let bwd_a_kernel = self
+            .attention_bwd_a_tiled_f16
+            .as_ref()
+            .expect("bwd_a f16 kernel");
+        let bwd_b_kernel = self
+            .attention_bwd_b_tiled_f16
+            .as_ref()
+            .expect("bwd_b f16 kernel");
         let lse_buf = lse.expect("fwd f16 lse buffer");
         let chunk = head_chunk.max(1);
         let mut head_offset = 0u32;
@@ -4281,17 +4295,7 @@ impl TrainOps {
             self.dispatch(
                 bwd_a_kernel,
                 enc,
-                &[
-                    dout,
-                    &q16,
-                    &k16,
-                    &v16,
-                    &dq16,
-                    probs,
-                    ds,
-                    lse_buf,
-                    &out16,
-                ],
+                &[dout, &q16, &k16, &v16, &dq16, probs, ds, lse_buf, &out16],
                 &p,
                 elements,
                 (blocks_a, this_chunk, 1),
@@ -4860,10 +4864,9 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        grid, ATTENTION_BWD_A_TILED, ATTENTION_BWD_A_TILED_SHARED_BYTES, ATTENTION_BWD_B_TILED,
-        ATTENTION_BWD_B_TILED_SHARED_BYTES, ATTENTION_FWD_TILED,
-        ATTENTION_BWD_A_TILED_F16, ATTENTION_BWD_B_TILED_F16, ATTENTION_FWD_TILED_F16,
-        MAX_WORKGROUPS,
+        grid, ATTENTION_BWD_A_TILED, ATTENTION_BWD_A_TILED_F16, ATTENTION_BWD_A_TILED_SHARED_BYTES,
+        ATTENTION_BWD_B_TILED, ATTENTION_BWD_B_TILED_F16, ATTENTION_BWD_B_TILED_SHARED_BYTES,
+        ATTENTION_FWD_TILED, ATTENTION_FWD_TILED_F16, MAX_WORKGROUPS,
     };
 
     /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
@@ -5029,5 +5032,4 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|error| panic!("{error:?}"));
     }
-
 }

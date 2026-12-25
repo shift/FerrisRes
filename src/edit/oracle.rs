@@ -107,7 +107,13 @@ fn episode(base_sha: &str, delta_sha: Option<&str>, status: EpisodeStatus) -> Ed
     }
 }
 
-fn entry(tensor: &str, row: usize, col: usize, delta: f32, expected_old: Option<f32>) -> SparseEntry {
+fn entry(
+    tensor: &str,
+    row: usize,
+    col: usize,
+    delta: f32,
+    expected_old: Option<f32>,
+) -> SparseEntry {
     SparseEntry {
         tensor: tensor.into(),
         row,
@@ -157,9 +163,7 @@ pub fn run_oracle(ledger_dir: &Path) -> OracleSummary {
 
     // A delta payload whose bytes do not hash to the episode's delta_sha.
     {
-        let good = format!(
-            r#"[{{"tensor":"blk.0.q_proj","row":0,"col":0,"delta":0.5}}]"#
-        );
+        let good = format!(r#"[{{"tensor":"blk.0.q_proj","row":0,"col":0,"delta":0.5}}]"#);
         let good_sha = super::episode::sha256_hex(good.as_bytes());
         let e = episode(&"a".repeat(64), Some(&good_sha), EpisodeStatus::Accepted);
         let bad_path = ledger_dir.join("fixture_bad_delta.json");
@@ -183,7 +187,8 @@ pub fn run_oracle(ledger_dir: &Path) -> OracleSummary {
         fixtures.push(outcome(
             "apply_without_model_refused",
             "requires --model-path",
-            super::cli::apply_episode(&ledger, &id, None, "gguf", "minicpm5-1b", 1e-6, None).map(|_| ()),
+            super::cli::apply_episode(&ledger, &id, None, "gguf", "minicpm5-1b", 1e-6, None)
+                .map(|_| ()),
         ));
     }
 
@@ -200,7 +205,8 @@ pub fn run_oracle(ledger_dir: &Path) -> OracleSummary {
         fixtures.push(outcome(
             "base_sha_mismatch_refused",
             "candidate refused",
-            super::cli::apply_episode(&ledger, &id, None, "gguf", "minicpm5-1b", 1e-6, None).map(|_| ()),
+            super::cli::apply_episode(&ledger, &id, None, "gguf", "minicpm5-1b", 1e-6, None)
+                .map(|_| ()),
         ));
     }
 
@@ -208,12 +214,17 @@ pub fn run_oracle(ledger_dir: &Path) -> OracleSummary {
     // valid (format-only) delta_sha but no CAS object; apply must refuse on
     // status before it ever tries to fetch the payload.
     {
-        let e = episode(&"a".repeat(64), Some(&"c".repeat(64)), EpisodeStatus::Rejected);
+        let e = episode(
+            &"a".repeat(64),
+            Some(&"c".repeat(64)),
+            EpisodeStatus::Rejected,
+        );
         let id = ledger.record(&e).unwrap();
         fixtures.push(outcome(
             "non_accepted_status_refused",
             "only accepted episodes apply",
-            super::cli::apply_episode(&ledger, &id, None, "gguf", "minicpm5-1b", 1e-6, None).map(|_| ()),
+            super::cli::apply_episode(&ledger, &id, None, "gguf", "minicpm5-1b", 1e-6, None)
+                .map(|_| ()),
         ));
     }
 
@@ -304,14 +315,12 @@ mod tests {
             assert!(
                 f.refused,
                 "guard integrity violation: fixture {} was ACCEPTED (message {:?})",
-                f.name,
-                f.refusal_message
+                f.name, f.refusal_message
             );
             assert!(
                 f.named,
                 "fixture {} was refused but not by name: {:?}",
-                f.name,
-                f.refusal_message
+                f.name, f.refusal_message
             );
         }
         assert!(summary.apparatus_diff_refusals > 0, "harness cannot fail");

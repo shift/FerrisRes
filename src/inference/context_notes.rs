@@ -205,7 +205,8 @@ impl ContextNotes {
     /// Out-of-range indices are ignored; callers may hold stale indices.
     pub fn touch_fact(&mut self, index: usize, turn: u64) {
         if let Some(fact) = self.pinned_facts.get_mut(index) {
-            fact.importance = (sanitize_importance(fact.importance) + TOUCH_IMPORTANCE_BOOST).min(1.0);
+            fact.importance =
+                (sanitize_importance(fact.importance) + TOUCH_IMPORTANCE_BOOST).min(1.0);
             fact.last_used_turn = fact.last_used_turn.max(turn);
         }
     }
@@ -256,13 +257,11 @@ impl ContextNotes {
         // 2. The last `min_keep_turns` turns are kept verbatim.
         if self.min_keep_turns > 0 {
             if let Some(latest_turn) = messages.iter().map(|message| message.turn).max() {
-                let keep_from =
-                    latest_turn.saturating_sub(self.min_keep_turns as u64 - 1);
+                let keep_from = latest_turn.saturating_sub(self.min_keep_turns as u64 - 1);
                 for (index, message) in messages.iter().enumerate() {
                     if !kept[index] && message.turn >= keep_from {
                         kept[index] = true;
-                        used_tokens =
-                            used_tokens.saturating_add(approx_tokens(&message.text));
+                        used_tokens = used_tokens.saturating_add(approx_tokens(&message.text));
                     }
                 }
             }
@@ -514,7 +513,10 @@ mod tests {
         let kept = notes.compact(&messages, 0, 5);
 
         let turns: Vec<u64> = kept.iter().map(|m| m.turn).collect();
-        assert!(turns.contains(&1), "pinned fact turn was dropped: {turns:?}");
+        assert!(
+            turns.contains(&1),
+            "pinned fact turn was dropped: {turns:?}"
+        );
         assert!(turns.contains(&5), "recent turn was dropped: {turns:?}");
         assert!(!turns.contains(&2), "filler should not fit: {turns:?}");
         assert!(notes.summary.contains("turn 2 user"));
@@ -702,7 +704,13 @@ mod tests {
     #[test]
     fn test_pin_fact_dedupes_by_normalized_text() {
         let mut notes = ContextNotes::new();
-        let mut first = fact("Deploy target is staging.", FactSource::ToolResult, 0.4, false, 1);
+        let mut first = fact(
+            "Deploy target is staging.",
+            FactSource::ToolResult,
+            0.4,
+            false,
+            1,
+        );
         first.evidence.push("span-a".to_string());
         notes.pin_fact(first);
 

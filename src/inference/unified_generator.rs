@@ -15,11 +15,11 @@ use crate::error::Result;
 use crate::inference::context_extension::ContextExtensionEngine;
 use crate::inference::kv_cache::ModelKVCache;
 use crate::inference::logit_processors::{argmax_token, LogitProcessor, LogitProcessorConfig};
+use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
 use crate::inference::speculative::{
     validate_greedy_compat, verify_greedy_drafts, SpeculativeConfig, SpeculativeDecoder,
     SpeculativeStats,
 };
-use crate::inference::prompt_templates::{PromptTemplateRegistry, TemplateFormat};
 use crate::model::dispatcher::{AnyModel, DetectedArchitecture};
 use crate::model::embedding::TokenEmbedding;
 use crate::model::lm_head::LMHead;
@@ -450,11 +450,11 @@ impl UnifiedTokenGenerator {
             prompt_tokens.len() * std::mem::size_of::<u32>(),
             Some("uspec_prefill_ids"),
         )?;
-        let mut encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Unified Spec Prefill"),
-                });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Unified Spec Prefill"),
+            });
         self.queue.write_buffer(
             token_ids_buf.buffer(),
             0,
@@ -484,8 +484,11 @@ impl UnifiedTokenGenerator {
             Some(last_hidden_bytes as u64),
         );
         let vocab_size = self.lm_head.vocab_size();
-        let logits_buf =
-            GpuBuffer::new(&self.device, vocab_size * f32_size, Some("uspec_prefill_logits"))?;
+        let logits_buf = GpuBuffer::new(
+            &self.device,
+            vocab_size * f32_size,
+            Some("uspec_prefill_logits"),
+        )?;
         self.lm_head
             .forward(&mut encoder, &last_hidden, &logits_buf, 1)?;
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -506,11 +509,11 @@ impl UnifiedTokenGenerator {
             hidden_dim * f32_size,
             Some("uspec_decode_embed"),
         )?;
-        let mut encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Unified Spec Decode"),
-                });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Unified Spec Decode"),
+            });
         self.queue
             .write_buffer(token_buf.buffer(), 0, &token.to_le_bytes());
         self.embedding
@@ -525,8 +528,11 @@ impl UnifiedTokenGenerator {
                 effective_pos,
             )?;
         }
-        let logits_buf =
-            GpuBuffer::new(&self.device, vocab_size * f32_size, Some("uspec_decode_logits"))?;
+        let logits_buf = GpuBuffer::new(
+            &self.device,
+            vocab_size * f32_size,
+            Some("uspec_decode_logits"),
+        )?;
         self.lm_head
             .forward(&mut encoder, &current, &logits_buf, 1)?;
         self.queue.submit(std::iter::once(encoder.finish()));

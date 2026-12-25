@@ -30,12 +30,12 @@ pub mod model_prefix_cache;
 pub mod model_time;
 pub mod paca;
 pub mod paged_attention;
-pub mod prefix_cache_wiring;
-pub mod prefix_kv_cache;
 pub mod pdf_ingestion;
 pub mod persona;
 pub mod plan_cache;
 pub mod plan_executor;
+pub mod prefix_cache_wiring;
+pub mod prefix_kv_cache;
 pub mod proactive_controller;
 pub mod prompt_templates;
 pub mod rag;
@@ -88,9 +88,7 @@ pub use episodic_memory::{
     RetrievedEpisode, ToolTrace,
 };
 pub use generator::{GenerateConfig, TokenGenerator};
-pub use head_dispatcher::{
-    AstGrammarHead, ComposableHead, HeadDispatcher, HeadFrame, HeadState,
-};
+pub use head_dispatcher::{AstGrammarHead, ComposableHead, HeadDispatcher, HeadFrame, HeadState};
 pub use hull_kv_cache::{Attention2D, HullKVCache, Point2D};
 pub use kv_cache::{LayerKVCache, ModelKVCache};
 pub use llm_computer::{CalmInstruction, CalmOp, LlmComputer, LlmComputerConfig, VmState};

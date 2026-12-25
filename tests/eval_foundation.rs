@@ -278,7 +278,10 @@ fn synthetic_heldout_eval_is_deterministic_and_counts_tokens() {
         "chunk count matches deterministic stride"
     );
     assert_eq!(first.stride, 7);
-    assert_eq!(first.mean_nll, second.mean_nll, "loss must be deterministic");
+    assert_eq!(
+        first.mean_nll, second.mean_nll,
+        "loss must be deterministic"
+    );
     assert_eq!(first.tokens_scored, second.tokens_scored);
     assert_eq!(first.tokens_total, second.tokens_total);
     assert_eq!(first.chunks, second.chunks);
@@ -369,8 +372,7 @@ fn tokenizer_validate_round_trips_and_names_mismatches() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("tokenizer_vocab_mismatch")
-            || err.contains("tokenizer_special"),
+        err.contains("tokenizer_vocab_mismatch") || err.contains("tokenizer_special"),
         "unexpected named error: {err} (other vocab {other_vocab}, expected {})",
         fx.vocab
     );

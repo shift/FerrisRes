@@ -55,7 +55,10 @@ impl WorkerCommand {
     pub fn display(&self) -> String {
         self.argv()
             .map(|word| {
-                if word.is_empty() || word.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"')
+                if word.is_empty()
+                    || word
+                        .chars()
+                        .any(|c| c.is_whitespace() || c == '\'' || c == '"')
                 {
                     format!("{word:?}")
                 } else {
@@ -305,7 +308,10 @@ mod tests {
             split_command_line(r"a\ b c").expect("parse"),
             vec!["a b", "c"]
         );
-        assert_eq!(split_command_line("   ").expect("parse"), Vec::<String>::new());
+        assert_eq!(
+            split_command_line("   ").expect("parse"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -338,11 +344,8 @@ mod tests {
         assert!(!status.success());
 
         // ...and the backoff grows between attempts.
-        let mut backoff = crate::supervisor::Backoff::new(
-            Duration::from_millis(1),
-            2,
-            Duration::from_millis(4),
-        );
+        let mut backoff =
+            crate::supervisor::Backoff::new(Duration::from_millis(1), 2, Duration::from_millis(4));
         assert_eq!(backoff.next_delay(), Duration::from_millis(1));
         assert_eq!(backoff.next_delay(), Duration::from_millis(2));
         assert_eq!(backoff.next_delay(), Duration::from_millis(4));

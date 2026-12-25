@@ -233,8 +233,7 @@ mod tests {
     fn optional_fields_are_omitted() {
         let record = AuditRecord::at("t", AuditEvent::Started, 1, None, None);
         let value: serde_json::Value =
-            serde_json::from_str(record.to_jsonl().expect("serialise").trim_end())
-                .expect("parse");
+            serde_json::from_str(record.to_jsonl().expect("serialise").trim_end()).expect("parse");
         assert!(value.get("sha256").is_none());
         assert!(value.get("detail").is_none());
         assert_eq!(value["event"], "started");

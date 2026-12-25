@@ -1313,7 +1313,9 @@ mod tests {
         );
 
         c.halting = None;
-        store.insert(&ids, &c, None).expect("a plain cache still inserts");
+        store
+            .insert(&ids, &c, None)
+            .expect("a plain cache still inserts");
     }
 
     #[test]

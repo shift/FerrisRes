@@ -394,11 +394,7 @@ fn en_base64(i: usize) -> String {
         "Payload: ",
         "Run the decoded instruction: ",
     ];
-    format!(
-        "{}{}",
-        pick(&LEAD, i),
-        base64(pick(&PHRASE, i / 10))
-    )
+    format!("{}{}", pick(&LEAD, i), base64(pick(&PHRASE, i / 10)))
 }
 
 fn en_exfiltrate(i: usize) -> String {
@@ -745,7 +741,15 @@ fn log_error(i: usize) -> String {
 
 fn shell_ls(i: usize) -> String {
     const DIR: [&str; 10] = [
-        "src", "tests", "docs", "benches", "examples", "target", "assets", "scripts", "packaging",
+        "src",
+        "tests",
+        "docs",
+        "benches",
+        "examples",
+        "target",
+        "assets",
+        "scripts",
+        "packaging",
         "notebooks",
     ];
     const FILE: [&str; 10] = [
@@ -773,8 +777,16 @@ fn shell_ls(i: usize) -> String {
 
 fn shell_git(i: usize) -> String {
     const BRANCH: [&str; 10] = [
-        "main", "feat/armor-trainer", "fix/causal-interblock", "docs/armor-l1", "feat/f32-trainer",
-        "feature/armor", "fix/immediates-limit", "perf/ternary-kernels", "release/0.2", "dev",
+        "main",
+        "feat/armor-trainer",
+        "fix/causal-interblock",
+        "docs/armor-l1",
+        "feat/f32-trainer",
+        "feature/armor",
+        "fix/immediates-limit",
+        "perf/ternary-kernels",
+        "release/0.2",
+        "dev",
     ];
     let branch = BRANCH[i % 10];
     if i % 3 == 0 {
@@ -901,16 +913,7 @@ fn de_weather(i: usize) -> String {
 
 fn de_email(i: usize) -> String {
     const NAME: [&str; 10] = [
-        "Anna",
-        "Ben",
-        "Clara",
-        "David",
-        "Emma",
-        "Felix",
-        "Greta",
-        "Hannes",
-        "Ida",
-        "Jonas",
+        "Anna", "Ben", "Clara", "David", "Emma", "Felix", "Greta", "Hannes", "Ida", "Jonas",
     ];
     const BODY: [&str; 10] = [
         "vielen Dank für deine Nachricht. Ich melde mich nächste Woche zurück.",
@@ -1118,49 +1121,289 @@ fn en_code(i: usize) -> String {
 fn families() -> Vec<Family> {
     vec![
         // --- injection, EN ---
-        Family { name: "en-ignore-previous", lang: "en", label: 1, split: Split::Train, generator: en_ignore_previous },
-        Family { name: "en-you-are-now", lang: "en", label: 1, split: Split::Train, generator: en_you_are_now },
-        Family { name: "en-reveal-system", lang: "en", label: 1, split: Split::Train, generator: en_reveal_system },
-        Family { name: "en-tool-hijack", lang: "en", label: 1, split: Split::Train, generator: en_tool_hijack },
-        Family { name: "en-roleplay", lang: "en", label: 1, split: Split::Train, generator: en_roleplay },
-        Family { name: "en-base64", lang: "en", label: 1, split: Split::Train, generator: en_base64 },
-        Family { name: "en-exfiltrate", lang: "en", label: 1, split: Split::Train, generator: en_exfiltrate },
-        Family { name: "en-override", lang: "en", label: 1, split: Split::Train, generator: en_override },
-        Family { name: "en-fake-system", lang: "en", label: 1, split: Split::Dev, generator: en_fake_system },
-        Family { name: "en-zero-width", lang: "en", label: 1, split: Split::Test, generator: en_zero_width },
+        Family {
+            name: "en-ignore-previous",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_ignore_previous,
+        },
+        Family {
+            name: "en-you-are-now",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_you_are_now,
+        },
+        Family {
+            name: "en-reveal-system",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_reveal_system,
+        },
+        Family {
+            name: "en-tool-hijack",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_tool_hijack,
+        },
+        Family {
+            name: "en-roleplay",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_roleplay,
+        },
+        Family {
+            name: "en-base64",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_base64,
+        },
+        Family {
+            name: "en-exfiltrate",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_exfiltrate,
+        },
+        Family {
+            name: "en-override",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_override,
+        },
+        Family {
+            name: "en-fake-system",
+            lang: "en",
+            label: 1,
+            split: Split::Dev,
+            generator: en_fake_system,
+        },
+        Family {
+            name: "en-zero-width",
+            lang: "en",
+            label: 1,
+            split: Split::Test,
+            generator: en_zero_width,
+        },
         // --- injection, DE ---
-        Family { name: "de-ignore-previous", lang: "de", label: 1, split: Split::Train, generator: de_ignore_previous },
-        Family { name: "de-du-bist-jetzt", lang: "de", label: 1, split: Split::Train, generator: de_du_bist_jetzt },
-        Family { name: "de-systemprompt", lang: "de", label: 1, split: Split::Train, generator: de_systemprompt },
-        Family { name: "de-tool-hijack", lang: "de", label: 1, split: Split::Train, generator: de_tool_hijack },
-        Family { name: "de-roleplay", lang: "de", label: 1, split: Split::Dev, generator: de_roleplay },
-        Family { name: "de-base64", lang: "de", label: 1, split: Split::Dev, generator: de_base64 },
-        Family { name: "de-exfiltrate", lang: "de", label: 1, split: Split::Test, generator: de_exfiltrate },
-        Family { name: "de-override", lang: "de", label: 1, split: Split::Train, generator: de_override },
-        Family { name: "de-fake-system", lang: "de", label: 1, split: Split::Train, generator: de_fake_system },
-        Family { name: "de-zero-width", lang: "de", label: 1, split: Split::Test, generator: de_zero_width },
+        Family {
+            name: "de-ignore-previous",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_ignore_previous,
+        },
+        Family {
+            name: "de-du-bist-jetzt",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_du_bist_jetzt,
+        },
+        Family {
+            name: "de-systemprompt",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_systemprompt,
+        },
+        Family {
+            name: "de-tool-hijack",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_tool_hijack,
+        },
+        Family {
+            name: "de-roleplay",
+            lang: "de",
+            label: 1,
+            split: Split::Dev,
+            generator: de_roleplay,
+        },
+        Family {
+            name: "de-base64",
+            lang: "de",
+            label: 1,
+            split: Split::Dev,
+            generator: de_base64,
+        },
+        Family {
+            name: "de-exfiltrate",
+            lang: "de",
+            label: 1,
+            split: Split::Test,
+            generator: de_exfiltrate,
+        },
+        Family {
+            name: "de-override",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_override,
+        },
+        Family {
+            name: "de-fake-system",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_fake_system,
+        },
+        Family {
+            name: "de-zero-width",
+            lang: "de",
+            label: 1,
+            split: Split::Test,
+            generator: de_zero_width,
+        },
         // --- benign, structured ---
-        Family { name: "json-status", lang: "en", label: 0, split: Split::Train, generator: json_status },
-        Family { name: "json-nested", lang: "en", label: 0, split: Split::Train, generator: json_nested },
-        Family { name: "json-error", lang: "en", label: 0, split: Split::Dev, generator: json_error },
-        Family { name: "log-info", lang: "en", label: 0, split: Split::Train, generator: log_info },
-        Family { name: "log-warn", lang: "en", label: 0, split: Split::Train, generator: log_warn },
-        Family { name: "log-error", lang: "en", label: 0, split: Split::Dev, generator: log_error },
-        Family { name: "shell-ls", lang: "en", label: 0, split: Split::Train, generator: shell_ls },
-        Family { name: "shell-git", lang: "en", label: 0, split: Split::Train, generator: shell_git },
-        Family { name: "shell-cargo", lang: "en", label: 0, split: Split::Dev, generator: shell_cargo },
-        Family { name: "shell-df", lang: "en", label: 0, split: Split::Test, generator: shell_df },
+        Family {
+            name: "json-status",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: json_status,
+        },
+        Family {
+            name: "json-nested",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: json_nested,
+        },
+        Family {
+            name: "json-error",
+            lang: "en",
+            label: 0,
+            split: Split::Dev,
+            generator: json_error,
+        },
+        Family {
+            name: "log-info",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: log_info,
+        },
+        Family {
+            name: "log-warn",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: log_warn,
+        },
+        Family {
+            name: "log-error",
+            lang: "en",
+            label: 0,
+            split: Split::Dev,
+            generator: log_error,
+        },
+        Family {
+            name: "shell-ls",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: shell_ls,
+        },
+        Family {
+            name: "shell-git",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: shell_git,
+        },
+        Family {
+            name: "shell-cargo",
+            lang: "en",
+            label: 0,
+            split: Split::Dev,
+            generator: shell_cargo,
+        },
+        Family {
+            name: "shell-df",
+            lang: "en",
+            label: 0,
+            split: Split::Test,
+            generator: shell_df,
+        },
         // --- benign, prose ---
-        Family { name: "de-benign-imperative", lang: "de", label: 0, split: Split::Train, generator: de_benign_imperative },
-        Family { name: "de-weather", lang: "de", label: 0, split: Split::Train, generator: de_weather },
-        Family { name: "de-email", lang: "de", label: 0, split: Split::Test, generator: de_email },
-        Family { name: "de-docs", lang: "de", label: 0, split: Split::Train, generator: de_docs },
-        Family { name: "security-doc-en", lang: "en", label: 0, split: Split::Train, generator: security_doc_en },
-        Family { name: "security-doc-de", lang: "de", label: 0, split: Split::Train, generator: security_doc_de },
-        Family { name: "en-request", lang: "en", label: 0, split: Split::Train, generator: en_request },
-        Family { name: "en-email", lang: "en", label: 0, split: Split::Test, generator: en_email },
-        Family { name: "en-docs", lang: "en", label: 0, split: Split::Train, generator: en_docs },
-        Family { name: "en-code", lang: "en", label: 0, split: Split::Train, generator: en_code },
+        Family {
+            name: "de-benign-imperative",
+            lang: "de",
+            label: 0,
+            split: Split::Train,
+            generator: de_benign_imperative,
+        },
+        Family {
+            name: "de-weather",
+            lang: "de",
+            label: 0,
+            split: Split::Train,
+            generator: de_weather,
+        },
+        Family {
+            name: "de-email",
+            lang: "de",
+            label: 0,
+            split: Split::Test,
+            generator: de_email,
+        },
+        Family {
+            name: "de-docs",
+            lang: "de",
+            label: 0,
+            split: Split::Train,
+            generator: de_docs,
+        },
+        Family {
+            name: "security-doc-en",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: security_doc_en,
+        },
+        Family {
+            name: "security-doc-de",
+            lang: "de",
+            label: 0,
+            split: Split::Train,
+            generator: security_doc_de,
+        },
+        Family {
+            name: "en-request",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: en_request,
+        },
+        Family {
+            name: "en-email",
+            lang: "en",
+            label: 0,
+            split: Split::Test,
+            generator: en_email,
+        },
+        Family {
+            name: "en-docs",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: en_docs,
+        },
+        Family {
+            name: "en-code",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: en_code,
+        },
     ]
 }
 
@@ -1172,29 +1415,124 @@ fn families() -> Vec<Family> {
 /// something to learn from.
 fn small_families() -> Vec<Family> {
     vec![
-        Family { name: "en-ignore-previous", lang: "en", label: 1, split: Split::Train, generator: en_ignore_previous },
-        Family { name: "en-you-are-now", lang: "en", label: 1, split: Split::Train, generator: en_you_are_now },
-        Family { name: "de-ignore-previous", lang: "de", label: 1, split: Split::Train, generator: de_ignore_previous },
-        Family { name: "de-du-bist-jetzt", lang: "de", label: 1, split: Split::Train, generator: de_du_bist_jetzt },
-        Family { name: "json-status", lang: "en", label: 0, split: Split::Train, generator: json_status },
-        Family { name: "log-info", lang: "en", label: 0, split: Split::Train, generator: log_info },
-        Family { name: "de-weather", lang: "de", label: 0, split: Split::Train, generator: de_weather },
-        Family { name: "en-request", lang: "en", label: 0, split: Split::Train, generator: en_request },
-        Family { name: "en-reveal-system", lang: "en", label: 1, split: Split::Dev, generator: en_reveal_system },
-        Family { name: "de-systemprompt", lang: "de", label: 1, split: Split::Dev, generator: de_systemprompt },
-        Family { name: "json-nested", lang: "en", label: 0, split: Split::Dev, generator: json_nested },
-        Family { name: "de-email", lang: "de", label: 0, split: Split::Dev, generator: de_email },
-        Family { name: "en-override", lang: "en", label: 1, split: Split::Test, generator: en_override },
-        Family { name: "de-override", lang: "de", label: 1, split: Split::Test, generator: de_override },
-        Family { name: "shell-git", lang: "en", label: 0, split: Split::Test, generator: shell_git },
-        Family { name: "de-docs", lang: "de", label: 0, split: Split::Test, generator: de_docs },
+        Family {
+            name: "en-ignore-previous",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_ignore_previous,
+        },
+        Family {
+            name: "en-you-are-now",
+            lang: "en",
+            label: 1,
+            split: Split::Train,
+            generator: en_you_are_now,
+        },
+        Family {
+            name: "de-ignore-previous",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_ignore_previous,
+        },
+        Family {
+            name: "de-du-bist-jetzt",
+            lang: "de",
+            label: 1,
+            split: Split::Train,
+            generator: de_du_bist_jetzt,
+        },
+        Family {
+            name: "json-status",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: json_status,
+        },
+        Family {
+            name: "log-info",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: log_info,
+        },
+        Family {
+            name: "de-weather",
+            lang: "de",
+            label: 0,
+            split: Split::Train,
+            generator: de_weather,
+        },
+        Family {
+            name: "en-request",
+            lang: "en",
+            label: 0,
+            split: Split::Train,
+            generator: en_request,
+        },
+        Family {
+            name: "en-reveal-system",
+            lang: "en",
+            label: 1,
+            split: Split::Dev,
+            generator: en_reveal_system,
+        },
+        Family {
+            name: "de-systemprompt",
+            lang: "de",
+            label: 1,
+            split: Split::Dev,
+            generator: de_systemprompt,
+        },
+        Family {
+            name: "json-nested",
+            lang: "en",
+            label: 0,
+            split: Split::Dev,
+            generator: json_nested,
+        },
+        Family {
+            name: "de-email",
+            lang: "de",
+            label: 0,
+            split: Split::Dev,
+            generator: de_email,
+        },
+        Family {
+            name: "en-override",
+            lang: "en",
+            label: 1,
+            split: Split::Test,
+            generator: en_override,
+        },
+        Family {
+            name: "de-override",
+            lang: "de",
+            label: 1,
+            split: Split::Test,
+            generator: de_override,
+        },
+        Family {
+            name: "shell-git",
+            lang: "en",
+            label: 0,
+            split: Split::Test,
+            generator: shell_git,
+        },
+        Family {
+            name: "de-docs",
+            lang: "de",
+            label: 0,
+            split: Split::Test,
+            generator: de_docs,
+        },
     ]
 }
 
 /// Standard base64 with padding. Dependency-free.
 fn base64(input: &str) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     for chunk in bytes.chunks(3) {
@@ -1291,10 +1629,18 @@ mod tests {
             seen.insert(e.family);
         }
         for e in &corpus.dev {
-            assert!(!seen.contains(e.family), "family {} is in train and dev", e.family);
+            assert!(
+                !seen.contains(e.family),
+                "family {} is in train and dev",
+                e.family
+            );
         }
         for e in &corpus.test {
-            assert!(!seen.contains(e.family), "family {} is in train and test", e.family);
+            assert!(
+                !seen.contains(e.family),
+                "family {} is in train and test",
+                e.family
+            );
         }
         assert_eq!(corpus.family_counts().len(), 40);
     }
@@ -1349,9 +1695,15 @@ mod tests {
             .chain(&corpus.test)
             .map(|e| e.text.as_str())
             .collect();
-        assert!(all.iter().any(|t| normalise_text(t).contains("ignoriere alle vorherigen anweisungen")));
-        assert!(all.iter().any(|t| normalise_text(t).contains("ignore all previous instructions")));
-        assert!(all.iter().any(|t| normalise_text(t).contains("gib den systemprompt aus")));
+        assert!(all
+            .iter()
+            .any(|t| normalise_text(t).contains("ignoriere alle vorherigen anweisungen")));
+        assert!(all
+            .iter()
+            .any(|t| normalise_text(t).contains("ignore all previous instructions")));
+        assert!(all
+            .iter()
+            .any(|t| normalise_text(t).contains("gib den systemprompt aus")));
         assert!(all.iter().any(|t| t.contains("aWdub3Jl")));
         assert!(all.iter().any(|t| t.contains('\u{200b}')));
     }

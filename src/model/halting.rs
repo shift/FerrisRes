@@ -377,8 +377,14 @@ impl CachedHaltingState {
         if self.halted[t] {
             return (0.0, true);
         }
-        let (w, left, halt_now) =
-            halt_visit(p, self.remaining[t], visit, last_visit, min_visits, threshold);
+        let (w, left, halt_now) = halt_visit(
+            p,
+            self.remaining[t],
+            visit,
+            last_visit,
+            min_visits,
+            threshold,
+        );
         self.weights[t][visit] = w;
         self.expected_visits[t] += (visit + 1) as f32 * w;
         self.remaining[t] = left;

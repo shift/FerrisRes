@@ -196,9 +196,8 @@ fn sft_happy_path_has_provenance_redaction_and_deterministic_id() {
         )],
     );
     let provider_key = "provider-key-XYZ-1234567890";
-    let response_text = format!(
-        "Answer with {STRIPE_EXAMPLE} and {BEARER_EXAMPLE} and {provider_key}"
-    );
+    let response_text =
+        format!("Answer with {STRIPE_EXAMPLE} and {BEARER_EXAMPLE} and {provider_key}");
 
     let mut options = GenerateOptions::new(GenerateTask::Sft, "CC-BY-4.0");
     options.seed = 42;

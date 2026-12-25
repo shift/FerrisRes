@@ -14,9 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{FerrisResError, Result};
-use crate::inference::logit_processors::{
-    argmax_token, LogitProcessor, LogitProcessorConfig,
-};
+use crate::inference::logit_processors::{argmax_token, LogitProcessor, LogitProcessorConfig};
 
 // ---------------------------------------------------------------------------
 // Draft model trait
@@ -1173,8 +1171,7 @@ mod tests {
         let mut short = NgramModDraftModel::with_pool(seed_cfg, Arc::clone(&pool)).unwrap();
         short.record_tokens(&[7, 8, 9]);
         assert_eq!(short.propose_ids(6), vec![10]);
-        let mut strict =
-            NgramModDraftModel::with_pool(mod_cfg(10, 3, 5, 6), pool).unwrap();
+        let mut strict = NgramModDraftModel::with_pool(mod_cfg(10, 3, 5, 6), pool).unwrap();
         strict.record_tokens(&[7, 8, 9]);
         assert!(strict.propose_ids(6).is_empty());
     }
@@ -1210,13 +1207,10 @@ mod tests {
         assert_eq!(b.propose_ids(3), vec![4]);
         // Mismatched pool size is refused by name.
         let wrong = Arc::new(Mutex::new(NgramModPool::new(8).unwrap()));
-        let err = NgramModDraftModel::with_pool(
-            mod_cfg(10, 3, 1, 3),
-            wrong,
-        )
-        .err()
-        .unwrap()
-        .to_string();
+        let err = NgramModDraftModel::with_pool(mod_cfg(10, 3, 1, 3), wrong)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("spec_invalid_params"), "{err}");
     }
 
