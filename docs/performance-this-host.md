@@ -167,6 +167,28 @@ kernels, panicking at `quant_gemv.rs:868`. `QuantTensor::matmul` now routes a
 `t == 1` tile to `gemv_into`; regression test
 `tiled_matmul_handles_single_token_tail_tile` covers `m=9`/`17` for Q4K/Q6K.
 
+### NemoChonk sparse indexer long-context cost (measured, `gw`, 2026-12-24)
+
+NemoChonk's `indexer.top_k=2048` (baked into the GGUF metadata) switches the
+attention path from dense (keep all cached positions) to
+`sparse select_indexer_top_k` only when the sequence length exceeds
+`indexer_top_k`. Using the release binary on gw:
+
+| run | prompt tokens | sparse region | observed prefill cost |
+|---|---|---|---|
+| dense ~2040-2049 | ≤2048 | none | completed quickly (a 2040-char prompt tokenized to 2049, so it was not a clean dense baseline; dense-scale runs complete in minutes) |
+| sparse 2104 | 2104 (56 sparse tokens past 2048) | tokens 2049–2104 | run consumed >266 CPU minutes (~4.4 h CPU at ~5.2 cores) and had not completed step-0 prefill when killed |
+
+The sparse region dominates: for a 2104-token prompt, the 56 tokens past the
+2048 threshold alone required >266 CPU minutes, i.e. on the order of minutes
+of CPU time per sparse token — roughly 1–2 orders of magnitude slower than
+the dense region. Root cause (see
+`docs/research/NEMOCHONK_GW_TEST_STATUS.md`): at seq_len ≈ top_k the sparse
+path scores the query against *all* cached positions (O(seq_len × idx_dim)
+per attention layer per token) and then still attends over top_k=2048 keys,
+so it adds pure overhead with no attention savings; it only pays off at
+much larger contexts.
+
 ## Vulkan vs CPU (measured, local dev host — noisy)
 
 Intel HD 530, release binary, MiniCPM5-1B Q4_K_M, `temperature=0`. Other agents
