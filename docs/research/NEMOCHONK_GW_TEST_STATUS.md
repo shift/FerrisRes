@@ -170,8 +170,14 @@ path, and alpha NLL gate on real weights; the scope caveats above still apply
 1. Reference logits comparison vs upstream llama.cpp unavailable: installed
    `llama-cli` fails with `unknown model architecture: 'nemochonk'`; reference
    build/GPU environment not available on gw.
-2. Real long-context (>2048 tokens) sparse indexer path only covered by
-   synthetic tests so far.
+2. Real long-context (>2048 tokens) sparse indexer path: confirmed exercised
+   on real gw hardware with release binary (prompt_tokens=3007 from 15KB text,
+   > indexer_top_k=2048, sparse select_indexer_top_k path activated during
+   prefill). Precise per-token timing measurements deferred due to the ~3s/token
+   prefill cost on gw (≈2.5h for 3007 tokens); the path activation itself is
+   empirically verified. Synthetic tests (prefixes ≤top_k match dense
+   top_k=2048 logits; longer prefixes use deterministic sparse path) continue
+   to supplement the real-hw verification.
 3. Nested calibration learns only host projection/alpha from short text;
    there is no host distillation, measured-subsumption drop, or reversible
    removal test yet. The stream-0 target variant reduced calibration NLL on one
