@@ -1175,3 +1175,137 @@ fn attention_tiled_backward_boundary_rows_and_block_fallback() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_tiled_backward_b_chunked_heads_matches_row() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Exercise the chunked scratch layout used in training: `probs`/`ds` are
+    // indexed by the local head in the chunk, not by the global head index.
+    // heads=5 with chunk=2 produces chunks of 2, 2, 1.
+    let (seq, heads, head_dim) = (96usize, 5usize, 48usize);
+    let dim = seq * heads * head_dim;
+    let q = values(dim, 811);
+    let k = values(dim, 812);
+    let v = values(dim, 813);
+    let dout = values(dim, 814);
+    let scale = 1.0f32;
+    let qb = buf(&device, &queue, &q);
+    let kb = buf(&device, &queue, &k);
+    let vb = buf(&device, &queue, &v);
+    let doutb = buf(&device, &queue, &dout);
+    let scratch = 2 * seq * seq * 4;
+
+    let out_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out_t")).unwrap();
+    let dq_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_t")).unwrap();
+    let dk_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_t")).unwrap();
+    let dv_t = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_t")).unwrap();
+    let lse = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse")).unwrap();
+    let probs_t = GpuBuffer::zeros(&device, &queue, scratch, Some("p_t")).unwrap();
+    let ds_t = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_t")).unwrap();
+    let out_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("out_r")).unwrap();
+    let dq_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dq_r")).unwrap();
+    let dk_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dk_r")).unwrap();
+    let dv_r = GpuBuffer::zeros(&device, &queue, dim * 4, Some("dv_r")).unwrap();
+    let probs_r = GpuBuffer::zeros(&device, &queue, scratch, Some("p_r")).unwrap();
+    let ds_r = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_r")).unwrap();
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let fwd_ran = ops
+        .attention_forward_block_lse(
+            &mut enc,
+            &qb,
+            &kb,
+            &vb,
+            &out_t,
+            &lse,
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+        )
+        .unwrap();
+    let bwd_ran = if fwd_ran {
+        ops.attention_backward_block_lse(
+            &mut enc,
+            &doutb,
+            &qb,
+            &kb,
+            &vb,
+            &dq_t,
+            &dk_t,
+            &dv_t,
+            &probs_t,
+            &ds_t,
+            Some(&lse),
+            Some(&out_t),
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            0,
+            2,
+        )
+        .unwrap()
+    } else {
+        false
+    };
+    ops.attention_forward_block_row(
+        &mut enc,
+        &qb,
+        &kb,
+        &vb,
+        &out_r,
+        seq as u32,
+        heads as u32,
+        head_dim as u32,
+        scale,
+        0,
+    )
+    .unwrap();
+    ops.attention_backward_block(
+        &mut enc,
+        &doutb,
+        &qb,
+        &kb,
+        &vb,
+        &dq_r,
+        &dk_r,
+        &dv_r,
+        &probs_r,
+        &ds_r,
+        seq as u32,
+        heads as u32,
+        head_dim as u32,
+        scale,
+        0,
+        2,
+    )
+    .unwrap();
+    queue.submit([enc.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    if !fwd_ran || !bwd_ran {
+        eprintln!("skipped chunked tiled backward: adapter lacks the tiled gates");
+        return;
+    }
+    eprintln!(
+        "tiled backward-B eligible: {}",
+        ops.tiled_backward_b_eligible(0, head_dim as u32)
+    );
+    for (name, a, b) in [
+        ("dq", &dq_t, &dq_r),
+        ("dk", &dk_t, &dk_r),
+        ("dv", &dv_t, &dv_r),
+    ] {
+        let e = rel_err(
+            &read(&device, &queue, a, dim),
+            &read(&device, &queue, b, dim),
+        );
+        assert!(e <= 1e-5, "chunked backward {name} mismatch {e:.3e}");
+    }
+}
