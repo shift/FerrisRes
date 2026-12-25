@@ -1069,7 +1069,7 @@ fn main(
     var qreg: array<f32, 48>;
     if (t < p.seq) {
         for (var d = 0u; d < DIM; d = d + 1u) {
-            qreg[d] = q[base + d];
+            qreg[d] = f32(q[base + d]);
         }
     } else {
         for (var d = 0u; d < DIM; d = d + 1u) {
@@ -1104,8 +1104,8 @@ fn main(
             var vv = 0.0;
             if (key < p.seq) {
                 let g = (key * p.kv_heads + kh) * p.head_dim + d;
-                kv = k[g];
-                vv = v[g];
+                kv = f32(k[g]);
+                vv = f32(v[g]);
             }
             sK[j * PAD + d] = kv;
             sV[j * PAD + d] = vv;
@@ -1180,9 +1180,9 @@ fn main(
 
     if (t < p.seq) {
         let inv = 1.0 / l_run;
-        out[base + d0] = o0 * inv;
-        out[base + d1] = o1 * inv;
-        out[base + d2] = o2 * inv;
+        out[base + d0] = f16(o0 * inv);
+        out[base + d1] = f16(o1 * inv);
+        out[base + d2] = f16(o2 * inv);
         if (half == 0u) {
             lse[h * p.seq + t] = m_run + log(l_run);
         }
@@ -1779,8 +1779,8 @@ fn main(
         var dv = 0.0;
         if (tt < p.seq) {
             let idx = (tt * p.heads + h) * DIM + d;
-            qv = q[idx];
-            dv = dout[idx];
+            qv = f32(q[idx]);
+            dv = f32(dout[idx]);
         }
         sQ[r * PAD + d] = qv;
         sdO[r * PAD + d] = dv;
@@ -1800,9 +1800,9 @@ fn main(
     var delta_partial = 0.0;
     if (valid_row) {
         let ob = (t * p.heads + h) * p.head_dim;
-        delta_partial = sdO[qrow + d0] * out[ob + d0]
-            + sdO[qrow + d1] * out[ob + d1]
-            + sdO[qrow + d2] * out[ob + d2];
+        delta_partial = sdO[qrow + d0] * f32(out[ob + d0])
+            + sdO[qrow + d1] * f32(out[ob + d1])
+            + sdO[qrow + d2] * f32(out[ob + d2]);
     }
     let delta = half_sum(delta_partial);
     var dq0 = 0.0;
@@ -1821,8 +1821,8 @@ fn main(
             var vv = 0.0;
             if (key < p.seq) {
                 let g = (key * p.kv_heads + kh) * DIM + d;
-                kv = k[g];
-                vv = v[g];
+                kv = f32(k[g]);
+                vv = f32(v[g]);
             }
             sK[j * PAD + d] = kv;
             sV[j * PAD + d] = vv;
@@ -1925,9 +1925,9 @@ fn main(
 
     if (valid_row) {
         let base = (t * p.heads + h) * p.head_dim;
-        dq[base + d0] = dq[base + d0] + dq0 * p.scale;
-        dq[base + d1] = dq[base + d1] + dq1 * p.scale;
-        dq[base + d2] = dq[base + d2] + dq2 * p.scale;
+        dq[base + d0] = dq[base + d0] + f16(dq0 * p.scale);
+        dq[base + d1] = dq[base + d1] + f16(dq1 * p.scale);
+        dq[base + d2] = dq[base + d2] + f16(dq2 * p.scale);
     }
 }
 "#;
@@ -2119,8 +2119,8 @@ fn main(
             var dv = 0.0;
             if (tt < p.seq) {
                 let idx = (tt * p.heads + h) * DIM + d;
-                qv = q[idx];
-                dv = dout[idx];
+                qv = f32(q[idx]);
+                dv = f32(dout[idx]);
             }
             sQ[r * PAD + d] = qv;
             sdO[r * PAD + d] = dv;
@@ -2167,8 +2167,8 @@ fn main(
         let base = (s * p.heads + h) * p.head_dim;
         for (var i = 0u; i < 12u; i = i + 1u) {
             let d = dbase + i;
-            dk[base + d] = dk[base + d] + dk_acc[i] * p.scale;
-            dv[base + d] = dv[base + d] + dv_acc[i];
+            dk[base + d] = dk[base + d] + f16(dk_acc[i] * p.scale);
+            dv[base + d] = dv[base + d] + f16(dv_acc[i]);
         }
     }
 }
