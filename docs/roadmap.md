@@ -42,7 +42,7 @@ ordered the way they are.
 | per-layer zero-fraction, ternary | 0.2593–0.2626 | Verified |
 | looped depth + top-1 MoE, CPU | 1 707 tests; 20-step run loss 5.73 → 0.51 | Verified |
 | documented Small parameter count | 110 729 480 (tied head) | Verified (unit test) |
-| GPU support for visits / experts / tied head | refuses with `Unsupported` | **Implemented, not run** |
+| GPU support for visits / experts / tied head | accepts `--visits 10 --experts 2 --tie-embeddings` | **Verified** (M0 gate 1, local Vulkan run, no Unsupported) |
 | ternary artefact export | refuses looped/MoE/tied checkpoints | **Not implemented** |
 | master-free training | adapter ~4.6 % worse, discrete 0.72 nats worse (3 seeds, tiny) | Verified on tiny config only |
 | corpus | 81.8 M-token-scale plan; measured gaps in the Pile source | In progress |
@@ -52,11 +52,18 @@ ordered the way they are.
 Entry: looped + MoE answer on CPU (done). Exit gates, all measured:
 
 1. `--device gpu` accepts `--visits 10 --experts 2 --tie-embeddings` with no `Unsupported`;
+   **Verified** — local run on Intel HD 530 (Vulkan): `ferrisres train --device gpu --visits 10 --experts 2 --tie-embeddings ...` completed 1 step, loss 5.779933, no `Unsupported`.
 2. **CPU/GPU parity** for that shape: forward loss and gradients within a stated tolerance,
-   with the observed max delta reported;
+   with the observed max delta reported; **Verified** — ignored parity test
+   `looped_moe_tied_matches_cpu_forward_and_gradients` passes: logits max_abs 7.26e-4 (<1e-3),
+   loss diff 5.4e-5 (<1e-4), all gradients relative L2 <1e-2. Visits=10 (checkpointing path)
+   measured: logits max_abs 7.263e-4, loss cpu 3.903903 vs gpu 3.903849, gradients relative
+   L2 within 1e-2 (worst abs 0.01185 on embed, accumulated over 10 visits).
 3. a ≤20-minute Kaggle run at `hidden 768, stored 8, experts 2` with **sampled visits**
    `R∈{2..10}` producing a falling loss, zero-fraction ~0.25, and gate statistics that do not
-   collapse (arXiv:2611.29704, arXiv:2610.00673).
+   collapse (arXiv:2611.29704, arXiv:2610.00673). **Implemented** — `--visit-sample-min/--visit-sample-max`
+   + `moe_gate:` stats shipped in PR #259 (main @ c7771ad0); end-to-end run verified locally.
+   **Blocked on external** — Kaggle Rust install issue (user side).
 
 Anything that says "documented limitation" in place of 1–3 is not a milestone.
 
