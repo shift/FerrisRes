@@ -1042,88 +1042,53 @@ impl GpuModel {
                 self.trace.insert(tag("k_rope"), k);
             }
 
-            // GQA: expand each KV head for its query group, then run one
-            // causal attention op over the expanded layout.
-            let k_exp = self.alloc(seq * q_dim, "k_exp")?;
-            self.ops.gqa_expand_forward(
-                enc,
-                &self.node_buf(k),
-                &k_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-            let k_exp = self.graph.record_gqa_expand(
-                k,
-                k_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-
-            let v_exp = self.alloc(seq * q_dim, "v_exp")?;
-            self.ops.gqa_expand_forward(
-                enc,
-                &self.node_buf(v),
-                &v_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-            let v_exp = self.graph.record_gqa_expand(
-                v,
-                v_exp,
-                seq as u32,
-                heads as u32,
-                kv_heads as u32,
-                head_dim as u32,
-            )?;
-
+            // GQA: attention reads K/V directly in `[seq, kv_heads, head_dim]`
+            // layout, so no expanded copies are materialised in the forward.
             let attn = self.alloc(seq * q_dim, "attn")?;
             let lse = if self
                 .ops
                 .tiled_attention_eligible(rope_block, head_dim as u32)
             {
                 let lse = self.alloc(heads * seq, "attn_lse")?;
-                let ran = self.ops.attention_forward_block_lse(
+                let ran = self.ops.attention_forward_block_lse_kv(
                     enc,
                     &self.node_buf(q),
-                    &self.node_buf(k_exp),
-                    &self.node_buf(v_exp),
+                    &self.node_buf(k),
+                    &self.node_buf(v),
                     &attn,
                     &lse,
                     seq as u32,
                     heads as u32,
+                    kv_heads as u32,
                     head_dim as u32,
                     1.0,
                     rope_block,
                 )?;
                 ran.then_some(lse)
             } else {
-                self.ops.attention_forward_block(
+                self.ops.attention_forward_block_kv(
                     enc,
                     &self.node_buf(q),
-                    &self.node_buf(k_exp),
-                    &self.node_buf(v_exp),
+                    &self.node_buf(k),
+                    &self.node_buf(v),
                     &attn,
                     seq as u32,
                     heads as u32,
+                    kv_heads as u32,
                     head_dim as u32,
                     1.0,
                     rope_block,
                 )?;
                 None
             };
-            let attn = self.graph.record_attention_block(
+            let attn = self.graph.record_attention_block_kv(
                 q,
-                k_exp,
-                v_exp,
+                k,
+                v,
                 attn,
                 seq as u32,
                 heads as u32,
+                kv_heads as u32,
                 head_dim as u32,
                 1.0,
                 rope_block,

@@ -508,7 +508,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#;
 
 const ATTENTION_FWD: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> k: array<f32>;
 @group(0) @binding(2) var<storage, read> v: array<f32>;
@@ -531,6 +531,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (t >= p.seq || h >= p.heads) { return; }
     let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
+    let kh = h / (p.heads / p.kv_heads);
 
     // Pass 1: online max and normaliser, one tile of 64 keys at a time.
     // block_size > 0 restricts query t to the keys of its own block (RiRoPE
@@ -544,7 +545,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let s = k0 + lane;
         var score = -1.0e30;
         if (allowed(s, t)) {
-            let kb = (s * p.heads + h) * p.head_dim;
+            let kb = (s * p.kv_heads + kh) * p.head_dim;
             var acc = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
             score = acc * p.scale;
@@ -596,7 +597,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
             let s = j0 + lane;
             var pv = 0.0;
             if (allowed(s, t)) {
-                let kb = (s * p.heads + h) * p.head_dim;
+                let kb = (s * p.kv_heads + kh) * p.head_dim;
                 var dot = 0.0;
                 for (var d = 0u; d < dim; d = d + 1u) { dot = dot + q[base + d] * k[kb + d]; }
                 pv = exp(dot * p.scale - m_run) * inv;
@@ -608,7 +609,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
                 for (var j = 0u; j < 64u; j = j + 1u) {
                     let key = j0 + j;
                     if (allowed(key, t)) {
-                        acc = acc + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                        acc = acc + tile[j] * v[(key * p.kv_heads + kh) * p.head_dim + d0];
                     }
                 }
             }
@@ -646,7 +647,7 @@ fn allowed(s: u32, t: u32) -> bool {
 // when the device exposes `SUBGROUP`; `FERRISRES_SCALAR_FALLBACK=1` forces the
 // old kernel.
 const ATTENTION_FWD_SUBGROUP: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> k: array<f32>;
 @group(0) @binding(2) var<storage, read> v: array<f32>;
@@ -699,6 +700,7 @@ fn main(
     if (t >= p.seq || h >= p.heads) { return; }
     let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
+    let kh = h / (p.heads / p.kv_heads);
     let chunks = (dim + 63u) / 64u;
 
     // Q is constant for the whole workgroup; read it once instead of once per
@@ -720,7 +722,7 @@ fn main(
         let s = k0 + lane;
         var score = -1.0e30;
         if (allowed(s, t)) {
-            let kb = (s * p.heads + h) * p.head_dim;
+            let kb = (s * p.kv_heads + kh) * p.head_dim;
             var acc = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) { acc = acc + qs[d] * k[kb + d]; }
             score = acc * p.scale;
@@ -748,7 +750,7 @@ fn main(
                 for (var j = 0u; j < WG; j = j + 1u) {
                     let key = k0 + j;
                     if (allowed(key, t)) {
-                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + lane];
+                        a = a + tile[j] * v[(key * p.kv_heads + kh) * p.head_dim + lane];
                     }
                 }
             }
@@ -761,7 +763,7 @@ fn main(
                 for (var j = 0u; j < WG; j = j + 1u) {
                     let key = k0 + j;
                     if (allowed(key, t)) {
-                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                        a = a + tile[j] * v[(key * p.kv_heads + kh) * p.head_dim + d0];
                     }
                 }
             }
@@ -774,7 +776,7 @@ fn main(
                 for (var j = 0u; j < WG; j = j + 1u) {
                     let key = k0 + j;
                     if (allowed(key, t)) {
-                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                        a = a + tile[j] * v[(key * p.kv_heads + kh) * p.head_dim + d0];
                     }
                 }
             }
@@ -787,7 +789,7 @@ fn main(
                 for (var j = 0u; j < WG; j = j + 1u) {
                     let key = k0 + j;
                     if (allowed(key, t)) {
-                        a = a + tile[j] * v[(key * p.heads + h) * p.head_dim + d0];
+                        a = a + tile[j] * v[(key * p.kv_heads + kh) * p.head_dim + d0];
                     }
                 }
             }
@@ -828,7 +830,7 @@ fn main(
 //
 // `lse` is [heads, seq] f32: `m_run + log(l_run)` per (head, query row).
 const ATTENTION_FWD_TILED: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> k: array<f32>;
 @group(0) @binding(2) var<storage, read> v: array<f32>;
@@ -879,6 +881,7 @@ fn main(
     let t = q0 + row_local;
     let q1 = min(q0 + BR - 1u, p.seq - 1u);
     let base = (t * p.heads + h) * DIM;
+    let kh = h / (p.heads / p.kv_heads);
 
     var qreg: array<f32, 48>;
     if (t < p.seq) {
@@ -917,7 +920,7 @@ fn main(
             var kv = 0.0;
             var vv = 0.0;
             if (key < p.seq) {
-                let g = (key * p.heads + h) * p.head_dim + d;
+                let g = (key * p.kv_heads + kh) * p.head_dim + d;
                 kv = k[g];
                 vv = v[g];
             }
@@ -1008,7 +1011,7 @@ fn main(
 // matrix: same tile structure as the forward kernel, and it still writes the
 // probabilities and d(score) the dk/dv kernel transposes over.
 const ATTENTION_BWD_A: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -1029,6 +1032,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (t >= p.seq || h >= p.heads) { return; }
     let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
+    let kh = h / (p.heads / p.kv_heads);
     let row = (hl * p.seq + t) * p.seq;
 
     var k0 = 0u;
@@ -1040,7 +1044,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         let s = k0 + lane;
         var score = -1.0e30;
         if (allowed(s, t)) {
-            let kb = (s * p.heads + h) * p.head_dim;
+            let kb = (s * p.kv_heads + kh) * p.head_dim;
             var acc = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) { acc = acc + q[base + d] * k[kb + d]; }
             score = acc * p.scale;
@@ -1083,7 +1087,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         if (j0 > t) { break; }
         let s = j0 + lane;
         if (allowed(s, t)) {
-            let kb = (s * p.heads + h) * p.head_dim;
+            let kb = (s * p.kv_heads + kh) * p.head_dim;
             var dot = 0.0;
             var dp = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) {
@@ -1125,7 +1129,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
             if (allowed(s, t)) {
-                let kb = (s * p.heads + h) * p.head_dim;
+                let kb = (s * p.kv_heads + kh) * p.head_dim;
                 acc = acc + ds[row + s] * p.scale * k[kb + d0];
             }
         }
@@ -1152,7 +1156,7 @@ fn allowed(s: u32, t: u32) -> bool {
 //  * the final dq read waits on a workgroup barrier, not a storage barrier: the
 //    `ds` row is written and consumed by this same workgroup.
 const ATTENTION_BWD_A_SUBGROUP: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -1209,6 +1213,7 @@ fn main(
     if (t >= p.seq || h >= p.heads) { return; }
     let dim = p.head_dim;
     let base = (t * p.heads + h) * p.head_dim;
+    let kh = h / (p.heads / p.kv_heads);
     let row = (hl * p.seq + t) * p.seq;
 
     // Q and dout are constant for the whole workgroup; stage them once so the
@@ -1229,7 +1234,7 @@ fn main(
         let s = k0 + lane;
         var score = -1.0e30;
         if (allowed(s, t)) {
-            let kb = (s * p.heads + h) * p.head_dim;
+            let kb = (s * p.kv_heads + kh) * p.head_dim;
             var acc = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) { acc = acc + qs[d] * k[kb + d]; }
             score = acc * p.scale;
@@ -1254,7 +1259,7 @@ fn main(
         if (j0 > t) { break; }
         let s = j0 + lane;
         if (allowed(s, t)) {
-            let kb = (s * p.heads + h) * p.head_dim;
+            let kb = (s * p.kv_heads + kh) * p.head_dim;
             var dp = 0.0;
             for (var d = 0u; d < dim; d = d + 1u) {
                 dp = dp + douts[d] * v[kb + d];
@@ -1287,7 +1292,7 @@ fn main(
         var acc = 0.0;
         for (var s = 0u; s <= t; s = s + 1u) {
             if (allowed(s, t)) {
-                let kb = (s * p.heads + h) * p.head_dim;
+                let kb = (s * p.kv_heads + kh) * p.head_dim;
                 acc = acc + ds[row + s] * p.scale * k[kb + d0];
             }
         }
@@ -1309,7 +1314,7 @@ fn main(
 const ATTENTION_BWD_A_TILED_SHARED_BYTES: u32 = (2 * 16 * 52 + 2 * 64 * 52 + 16 * 64) * 4;
 
 const ATTENTION_BWD_A_TILED: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> dout: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -1350,6 +1355,7 @@ fn main(
     let q0 = wid.x * BR;
     let hl = wid.y;
     let h = hl + p.head_offset;
+    let kh = h / (p.heads / p.kv_heads);
     if (q0 >= p.seq || h >= p.heads) { return; }
 
     let lane = lid.x;
@@ -1410,7 +1416,7 @@ fn main(
             var kv = 0.0;
             var vv = 0.0;
             if (key < p.seq) {
-                let g = (key * p.heads + h) * DIM + d;
+                let g = (key * p.kv_heads + kh) * DIM + d;
                 kv = k[g];
                 vv = v[g];
             }
@@ -1533,7 +1539,7 @@ fn main(
 const ATTENTION_BWD_B_TILED_SHARED_BYTES: u32 = (2 * 16 * 52 + 2 * 16 * 64) * 4;
 
 const ATTENTION_BWD_B_TILED: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
 @group(0) @binding(2) var<storage, read> probs: array<f32>;
@@ -1646,7 +1652,7 @@ fn main(
 "#;
 
 const ATTENTION_BWD_B: &str = r#"
-struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32 }
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
 @group(0) @binding(1) var<storage, read> dout: array<f32>;
 @group(0) @binding(2) var<storage, read> probs: array<f32>;
@@ -2866,7 +2872,31 @@ impl TrainOps {
         block_size: u32,
     ) -> Result<()> {
         self.attention_forward_block_lse_inner(
-            enc, q, k, v, out, None, seq, heads, head_dim, scale, block_size,
+            enc, q, k, v, out, None, seq, heads, head_dim, scale, block_size, heads,
+        )?;
+        Ok(())
+    }
+
+    /// Attention forward that reads K/V directly in GQA layout `[seq, kv_heads,
+    /// head_dim]` instead of pre-expanded `[seq, heads, head_dim]`, mapping head
+    /// `h` to KV head `h / (heads / kv_heads)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_forward_block_kv(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<()> {
+        self.attention_forward_block_lse_inner(
+            enc, q, k, v, out, None, seq, heads, head_dim, scale, block_size, kv_heads,
         )?;
         Ok(())
     }
@@ -2904,6 +2934,41 @@ impl TrainOps {
             head_dim,
             scale,
             block_size,
+            heads,
+        )
+    }
+
+    /// Same as [`Self::attention_forward_block_lse`], with K/V in direct GQA
+    /// layout `[seq, kv_heads, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_forward_block_lse_kv(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        out: &GpuBuffer,
+        lse: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<bool> {
+        self.attention_forward_block_lse_inner(
+            enc,
+            q,
+            k,
+            v,
+            out,
+            Some(lse),
+            seq,
+            heads,
+            head_dim,
+            scale,
+            block_size,
+            kv_heads,
         )
     }
 
@@ -2952,7 +3017,7 @@ impl TrainOps {
         block_size: u32,
     ) -> Result<()> {
         self.attention_forward_row_dispatch(
-            enc, q, k, v, out, seq, heads, head_dim, scale, block_size,
+            enc, q, k, v, out, seq, heads, head_dim, scale, block_size, heads,
         )
     }
 
@@ -2970,16 +3035,22 @@ impl TrainOps {
         head_dim: u32,
         scale: f32,
         block_size: u32,
+        kv_heads: u32,
     ) -> Result<bool> {
         if head_dim > 256 {
             return Err(crate::error::FerrisResError::Device(format!(
                 "attention head_dim {head_dim} exceeds the 256 accumulator slots"
             )));
         }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention heads {heads} must be a positive multiple of kv_heads {kv_heads}"
+            )));
+        }
         let use_tiled = self.tiled_attention_eligible(block_size, head_dim);
         if !use_tiled {
             self.attention_forward_row_dispatch(
-                enc, q, k, v, out, seq, heads, head_dim, scale, block_size,
+                enc, q, k, v, out, seq, heads, head_dim, scale, block_size, kv_heads,
             )?;
             return Ok(false);
         }
@@ -2997,7 +3068,7 @@ impl TrainOps {
             None
         };
         let lse_buf = lse.unwrap_or_else(|| scratch.as_ref().expect("lse scratch"));
-        let p = params_attn(seq, heads, head_dim, scale, 0, 0);
+        let p = params_attn(seq, heads, head_dim, scale, 0, 0, kv_heads);
         let elements = seq * heads * head_dim;
         let blocks = groups(seq, 16);
         self.dispatch(
@@ -3024,13 +3095,14 @@ impl TrainOps {
         head_dim: u32,
         scale: f32,
         block_size: u32,
+        kv_heads: u32,
     ) -> Result<()> {
         if head_dim > 256 {
             return Err(crate::error::FerrisResError::Device(format!(
                 "attention head_dim {head_dim} exceeds the 256 accumulator slots"
             )));
         }
-        let p = params_attn(seq, heads, head_dim, scale, block_size, 0);
+        let p = params_attn(seq, heads, head_dim, scale, block_size, 0, kv_heads);
         let elements = seq * heads * head_dim;
         self.dispatch(
             &self.attention_fwd,
@@ -3102,7 +3174,41 @@ impl TrainOps {
     ) -> Result<()> {
         self.attention_backward_block_lse_inner(
             enc, dout, q, k, v, dq, dk, dv, probs, ds, None, None, seq, heads, head_dim, scale,
-            block_size, head_chunk,
+            block_size, head_chunk, heads,
+        )?;
+        Ok(())
+    }
+
+    /// Same as [`Self::attention_backward_block`] with K/V read directly in GQA
+    /// layout `[seq, kv_heads, head_dim]`.
+    ///
+    /// `dk`/`dv` are still written in expanded `[seq, heads, head_dim]` layout;
+    /// the caller reduces them to `[seq, kv_heads, head_dim]` (for example with
+    /// [`Self::gqa_expand_backward`]) when `kv_heads < heads`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_backward_block_kv(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        dq: &GpuBuffer,
+        dk: &GpuBuffer,
+        dv: &GpuBuffer,
+        probs: &GpuBuffer,
+        ds: &GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+        head_chunk: u32,
+    ) -> Result<()> {
+        self.attention_backward_block_lse_inner(
+            enc, dout, q, k, v, dq, dk, dv, probs, ds, None, None, seq, heads, head_dim, scale,
+            block_size, head_chunk, kv_heads,
         )?;
         Ok(())
     }
@@ -3136,7 +3242,39 @@ impl TrainOps {
     ) -> Result<bool> {
         self.attention_backward_block_lse_inner(
             enc, dout, q, k, v, dq, dk, dv, probs, ds, lse, out, seq, heads, head_dim, scale,
-            block_size, head_chunk,
+            block_size, head_chunk, heads,
+        )
+    }
+
+    /// Same as [`Self::attention_backward_block_lse`] with K/V read directly in
+    /// GQA layout `[seq, kv_heads, head_dim]`; `dk`/`dv` are expanded output
+    /// buffers, to be reduced by the caller when `kv_heads < heads`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_backward_block_lse_kv(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        dout: &GpuBuffer,
+        q: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        dq: &GpuBuffer,
+        dk: &GpuBuffer,
+        dv: &GpuBuffer,
+        probs: &GpuBuffer,
+        ds: &GpuBuffer,
+        lse: Option<&GpuBuffer>,
+        out: Option<&GpuBuffer>,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+        head_chunk: u32,
+    ) -> Result<bool> {
+        self.attention_backward_block_lse_inner(
+            enc, dout, q, k, v, dq, dk, dv, probs, ds, lse, out, seq, heads, head_dim, scale,
+            block_size, head_chunk, kv_heads,
         )
     }
 
@@ -3161,11 +3299,17 @@ impl TrainOps {
         scale: f32,
         block_size: u32,
         head_chunk: u32,
+        kv_heads: u32,
     ) -> Result<bool> {
         if head_dim == 0 {
             return Err(crate::error::FerrisResError::Device(
                 "attention head_dim must be non-zero".into(),
             ));
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            return Err(crate::error::FerrisResError::Device(format!(
+                "attention heads {heads} must be a positive multiple of kv_heads {kv_heads}"
+            )));
         }
         let use_tiled_a =
             lse.is_some() && out.is_some() && self.tiled_backward_a_eligible(block_size, head_dim);
@@ -3174,7 +3318,15 @@ impl TrainOps {
         let mut head_offset = 0;
         while head_offset < heads {
             let this_chunk = chunk.min(heads - head_offset);
-            let p = params_attn(seq, heads, head_dim, scale, block_size, head_offset);
+            let p = params_attn(
+                seq,
+                heads,
+                head_dim,
+                scale,
+                block_size,
+                head_offset,
+                kv_heads,
+            );
             let elements = seq * this_chunk * head_dim;
             if use_tiled_a {
                 let tiled = self
@@ -3730,6 +3882,7 @@ fn params_attn(
     scale: f32,
     block_size: u32,
     head_offset: u32,
+    kv_heads: u32,
 ) -> Vec<u8> {
     [
         seq.to_le_bytes(),
@@ -3738,7 +3891,7 @@ fn params_attn(
         scale.to_bits().to_le_bytes(),
         block_size.to_le_bytes(),
         head_offset.to_le_bytes(),
-        0u32.to_le_bytes(),
+        kv_heads.to_le_bytes(),
         0u32.to_le_bytes(),
     ]
     .concat()

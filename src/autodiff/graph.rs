@@ -110,15 +110,21 @@ pub enum NodeKind {
         kv_heads: u32,
         head_dim: u32,
     },
-    /// Causal multi-head attention over pre-expanded K/V.
+    /// Causal multi-head attention over K/V.
     ///
     /// The causal mask is folded into the softmax as an additive bias, so
     /// masked positions get probability zero and their gradient is zero by
     /// construction. Scaling is a parameter because the reference model uses
     /// `scale = 1` (its per-head Q/K RMSNorm fixes the score scale).
+    ///
+    /// `kv_heads` is the number of KV heads in the K/V input. When it is less
+    /// than `heads`, K/V are in direct GQA layout `[seq, kv_heads, head_dim]`
+    /// and head `h` reads KV head `h / (heads / kv_heads)`; otherwise K/V are
+    /// pre-expanded to `[seq, heads, head_dim]`.
     Attention {
         seq: u32,
         heads: u32,
+        kv_heads: u32,
         head_dim: u32,
         scale: f32,
         /// 0 = plain causal; >0 = block-local (RiRoPE): query `t` only sees
@@ -1055,10 +1061,33 @@ impl ComputationGraph {
         scale: f32,
         block_size: u32,
     ) -> Result<NodeId> {
+        self.record_attention_block_kv(
+            q_id, k_id, v_id, output_buf, seq, heads, heads, head_dim, scale, block_size,
+        )
+    }
+
+    /// Record attention with K/V in direct GQA layout `[seq, kv_heads,
+    /// head_dim]`. Backward writes expanded dK/dV scratch and reduces it to
+    /// `kv_heads` before accumulating into the K/V gradient buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_attention_block_kv(
+        &mut self,
+        q_id: NodeId,
+        k_id: NodeId,
+        v_id: NodeId,
+        output_buf: GpuBuffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        scale: f32,
+        block_size: u32,
+    ) -> Result<NodeId> {
         self.record_op(
             NodeKind::Attention {
                 seq,
                 heads,
+                kv_heads,
                 head_dim,
                 scale,
                 block_size,

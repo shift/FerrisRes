@@ -322,6 +322,10 @@ pub struct BackwardPass {
     /// `[heads, seq, seq]` block is 1 GiB, and 16 layer applications would
     /// otherwise keep 16 pairs alive until the encoder is submitted.
     attention_scratch: std::sync::Mutex<Option<(GpuBuffer, GpuBuffer, usize)>>,
+    /// Expanded-layout dK/dV scratch for direct-GQA attention backward. The
+    /// kernels write `[seq, heads, head_dim]`; `gqa_expand_backward` then
+    /// reduces it into the `[seq, kv_heads, head_dim]` K/V gradient buffers.
+    attention_gqa_grad_scratch: std::sync::Mutex<Option<(GpuBuffer, GpuBuffer, usize)>>,
     /// Transformer ops (RoPE, attention, SwiGLU, GQA, norms) added for the GPU
     /// training loop. Constructing them here keeps one set of pipelines per
     /// model, and the graph arms below just dispatch.
@@ -647,6 +651,7 @@ impl BackwardPass {
             loss_stats_pipeline,
             loss_stats_layout,
             attention_scratch: std::sync::Mutex::new(None),
+            attention_gqa_grad_scratch: std::sync::Mutex::new(None),
             ops,
         }
     }
@@ -1776,6 +1781,7 @@ impl BackwardPass {
             NodeKind::Attention {
                 seq,
                 heads,
+                kv_heads,
                 head_dim,
                 scale,
                 block_size,
@@ -1832,26 +1838,73 @@ impl BackwardPass {
 
                 let lse = graph.attention_lse(output_id).cloned();
                 let (out, out_size) = Self::node_buf_info(graph, output_id)?;
-                self.ops.attention_backward_block_lse(
+                let direct_gqa = *kv_heads < *heads;
+                let dk_grad = GpuBuffer::from_existing(dk, dk_size);
+                let dv_grad = GpuBuffer::from_existing(dv, dv_size);
+                // Direct-GQA attention kernels still write per-query-head dK/dV;
+                // reduce those into the KV-head gradient buffers afterwards.
+                let (dk_target, dv_target) = if direct_gqa {
+                    let expanded_bytes = *seq as usize * *heads as usize * *head_dim as usize * 4;
+                    let mut slot = self
+                        .attention_gqa_grad_scratch
+                        .lock()
+                        .expect("attention gqa grad scratch mutex");
+                    let grow = slot
+                        .as_ref()
+                        .map_or(true, |(_, _, allocated)| *allocated < expanded_bytes);
+                    if grow {
+                        *slot = Some((
+                            GpuBuffer::zeros(
+                                &self.device,
+                                &self.queue,
+                                expanded_bytes,
+                                Some("attn_dk_expanded"),
+                            )?,
+                            GpuBuffer::zeros(
+                                &self.device,
+                                &self.queue,
+                                expanded_bytes,
+                                Some("attn_dv_expanded"),
+                            )?,
+                            expanded_bytes,
+                        ));
+                    }
+                    let (dk_scratch, dv_scratch, _) = slot.as_ref().expect("gqa grad scratch");
+                    encoder.clear_buffer(dk_scratch.buffer(), 0, Some(expanded_bytes as u64));
+                    encoder.clear_buffer(dv_scratch.buffer(), 0, Some(expanded_bytes as u64));
+                    (dk_scratch.clone(), dv_scratch.clone())
+                } else {
+                    (dk_grad.clone(), dv_grad.clone())
+                };
+                self.ops.attention_backward_block_lse_kv(
                     encoder,
                     &GpuBuffer::from_existing(dout, dout_size),
                     &GpuBuffer::from_existing(q, q_size),
                     &GpuBuffer::from_existing(k, k_size),
                     &GpuBuffer::from_existing(v, v_size),
                     &GpuBuffer::from_existing(dq, dq_size),
-                    &GpuBuffer::from_existing(dk, dk_size),
-                    &GpuBuffer::from_existing(dv, dv_size),
+                    &dk_target,
+                    &dv_target,
                     &probs,
                     &ds,
                     lse.as_ref(),
                     Some(&GpuBuffer::from_existing(out, out_size)),
                     *seq,
                     *heads,
+                    *kv_heads,
                     *head_dim,
                     *scale,
                     *block_size,
                     head_chunk,
                 )?;
+                if direct_gqa {
+                    self.ops.gqa_expand_backward(
+                        encoder, &dk_target, &dk_grad, *seq, *heads, *kv_heads, *head_dim,
+                    )?;
+                    self.ops.gqa_expand_backward(
+                        encoder, &dv_target, &dv_grad, *seq, *heads, *kv_heads, *head_dim,
+                    )?;
+                }
             }
 
             NodeKind::EmbeddingGather { vocab, hidden } => {

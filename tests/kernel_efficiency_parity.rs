@@ -1309,3 +1309,249 @@ fn attention_tiled_backward_b_chunked_heads_matches_row() {
         assert!(e <= 1e-5, "chunked backward {name} mismatch {e:.3e}");
     }
 }
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device"]
+fn attention_direct_gqa_matches_expanded() {
+    let Some((device, queue)) = setup() else {
+        return;
+    };
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+
+    // Tiled causal path (block_size=0, head_dim=48), plus a block-local case
+    // that forces the row kernels (block_size=8) so both GQA index paths run.
+    for block_size in [0u32, 8] {
+        let (seq, heads, kv_heads, head_dim) = (96usize, 4usize, 2usize, 48usize);
+        let q_dim = seq * heads * head_dim;
+        let kv_dim = seq * kv_heads * head_dim;
+        let q = values(q_dim, 911);
+        let k = values(kv_dim, 912);
+        let v = values(kv_dim, 913);
+        let dout = values(q_dim, 914);
+        let scale = 1.0f32;
+        let qb = buf(&device, &queue, &q);
+        let kb = buf(&device, &queue, &k);
+        let vb = buf(&device, &queue, &v);
+        let doutb = buf(&device, &queue, &dout);
+        let scratch = heads * seq * seq * 4;
+
+        let out_d = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("out_d")).unwrap();
+        let dq_d = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("dq_d")).unwrap();
+        let dk_exp = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("dk_exp")).unwrap();
+        let dv_exp = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("dv_exp")).unwrap();
+        let dk_d = GpuBuffer::zeros(&device, &queue, kv_dim * 4, Some("dk_d")).unwrap();
+        let dv_d = GpuBuffer::zeros(&device, &queue, kv_dim * 4, Some("dv_d")).unwrap();
+        let lse_d = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse_d")).unwrap();
+        let probs_d = GpuBuffer::zeros(&device, &queue, scratch, Some("p_d")).unwrap();
+        let ds_d = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_d")).unwrap();
+
+        let out_r = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("out_r")).unwrap();
+        let dq_r = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("dq_r")).unwrap();
+        let dk_r = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("dk_r")).unwrap();
+        let dv_r = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("dv_r")).unwrap();
+        let lse_r = GpuBuffer::zeros(&device, &queue, heads * seq * 4, Some("lse_r")).unwrap();
+        let probs_r = GpuBuffer::zeros(&device, &queue, scratch, Some("p_r")).unwrap();
+        let ds_r = GpuBuffer::zeros(&device, &queue, scratch, Some("ds_r")).unwrap();
+        let k_exp = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("k_exp")).unwrap();
+        let v_exp = GpuBuffer::zeros(&device, &queue, q_dim * 4, Some("v_exp")).unwrap();
+        let dk_r_kv = GpuBuffer::zeros(&device, &queue, kv_dim * 4, Some("dk_r_kv")).unwrap();
+        let dv_r_kv = GpuBuffer::zeros(&device, &queue, kv_dim * 4, Some("dv_r_kv")).unwrap();
+
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // Direct path.
+        let fwd_ran = if block_size == 0 {
+            ops.attention_forward_block_lse_kv(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &out_d,
+                &lse_d,
+                seq as u32,
+                heads as u32,
+                kv_heads as u32,
+                head_dim as u32,
+                scale,
+                block_size,
+            )
+            .unwrap()
+        } else {
+            ops.attention_forward_block_kv(
+                &mut enc,
+                &qb,
+                &kb,
+                &vb,
+                &out_d,
+                seq as u32,
+                heads as u32,
+                kv_heads as u32,
+                head_dim as u32,
+                scale,
+                block_size,
+            )
+            .unwrap();
+            false
+        };
+        ops.attention_backward_block_lse_kv(
+            &mut enc,
+            &doutb,
+            &qb,
+            &kb,
+            &vb,
+            &dq_d,
+            &dk_exp,
+            &dv_exp,
+            &probs_d,
+            &ds_d,
+            (block_size == 0 && fwd_ran).then_some(&lse_d),
+            (block_size == 0 && fwd_ran).then_some(&out_d),
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            scale,
+            block_size,
+            heads as u32,
+        )
+        .unwrap();
+        ops.gqa_expand_backward(
+            &mut enc,
+            &dk_exp,
+            &dk_d,
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+        )
+        .unwrap();
+        ops.gqa_expand_backward(
+            &mut enc,
+            &dv_exp,
+            &dv_d,
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+        )
+        .unwrap();
+
+        // Expanded reference path.
+        ops.gqa_expand_forward(
+            &mut enc,
+            &kb,
+            &k_exp,
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+        )
+        .unwrap();
+        ops.gqa_expand_forward(
+            &mut enc,
+            &vb,
+            &v_exp,
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+        )
+        .unwrap();
+        let ref_tiled = if block_size == 0 {
+            ops.attention_forward_block_lse(
+                &mut enc,
+                &qb,
+                &k_exp,
+                &v_exp,
+                &out_r,
+                &lse_r,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                block_size,
+            )
+            .unwrap()
+        } else {
+            ops.attention_forward_block_row(
+                &mut enc,
+                &qb,
+                &k_exp,
+                &v_exp,
+                &out_r,
+                seq as u32,
+                heads as u32,
+                head_dim as u32,
+                scale,
+                block_size,
+            )
+            .unwrap();
+            false
+        };
+        ops.attention_backward_block_lse(
+            &mut enc,
+            &doutb,
+            &qb,
+            &k_exp,
+            &v_exp,
+            &dq_r,
+            &dk_r,
+            &dv_r,
+            &probs_r,
+            &ds_r,
+            (block_size == 0 && ref_tiled).then_some(&lse_r),
+            (block_size == 0 && ref_tiled).then_some(&out_r),
+            seq as u32,
+            heads as u32,
+            head_dim as u32,
+            scale,
+            block_size,
+            heads as u32,
+        )
+        .unwrap();
+        ops.gqa_expand_backward(
+            &mut enc,
+            &dk_r,
+            &dk_r_kv,
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+        )
+        .unwrap();
+        ops.gqa_expand_backward(
+            &mut enc,
+            &dv_r,
+            &dv_r_kv,
+            seq as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+        )
+        .unwrap();
+        queue.submit([enc.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+        let got_out = read(&device, &queue, &out_d, q_dim);
+        let want_out = read(&device, &queue, &out_r, q_dim);
+        let got_dq = read(&device, &queue, &dq_d, q_dim);
+        let want_dq = read(&device, &queue, &dq_r, q_dim);
+        let got_dk = read(&device, &queue, &dk_d, kv_dim);
+        let want_dk = read(&device, &queue, &dk_r_kv, kv_dim);
+        let got_dv = read(&device, &queue, &dv_d, kv_dim);
+        let want_dv = read(&device, &queue, &dv_r_kv, kv_dim);
+        for (name, got, want) in [
+            ("out", &got_out, &want_out),
+            ("dq", &got_dq, &want_dq),
+            ("dk", &got_dk, &want_dk),
+            ("dv", &got_dv, &want_dv),
+        ] {
+            let e = rel_err(got, want);
+            eprintln!("direct GQA block_size={block_size} {name}: {e:.3e}");
+            assert!(
+                e <= 1e-5,
+                "direct GQA block_size={block_size} {name} mismatch {e:.3e}"
+            );
+        }
+    }
+}
