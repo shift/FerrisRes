@@ -105,7 +105,7 @@ fn scalar_fallback() -> bool {
 /// applies, so an unsupported device never runs the tiled shader).
 fn attention_tiled_enabled() -> bool {
     match std::env::var_os("FERRISRES_ATTN_TILED") {
-        None => true,
+        None => false,
         Some(v) => v != "0" && v != "false" && v != "off",
     }
 }
