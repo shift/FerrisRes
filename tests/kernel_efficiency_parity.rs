@@ -406,9 +406,17 @@ fn attention_forward_lse_ref(
     (out, lse)
 }
 
+/// Opt into the tiled kernels for the tests in this binary: they are off by
+/// default, and these tests exercise the shape/device gates on top of that.
+fn enable_tiled_for_test() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("FERRISRES_ATTN_TILED", "1"));
+}
+
 #[test]
 #[ignore = "needs a Vulkan/WGPU device"]
 fn attention_tiled_forward_matches_row_kernel_and_cpu() {
+    enable_tiled_for_test();
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -525,6 +533,7 @@ fn attention_tiled_forward_matches_row_kernel_and_cpu() {
 #[test]
 #[ignore = "needs a Vulkan/WGPU device"]
 fn attention_tiled_forward_boundary_rows_and_block_mask() {
+    enable_tiled_for_test();
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -857,6 +866,7 @@ fn attention_grads_ref(
 #[test]
 #[ignore = "needs a Vulkan/WGPU device"]
 fn attention_tiled_backward_matches_row_and_cpu() {
+    enable_tiled_for_test();
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -1005,6 +1015,7 @@ fn attention_tiled_backward_matches_row_and_cpu() {
 #[test]
 #[ignore = "needs a Vulkan/WGPU device"]
 fn attention_tiled_backward_boundary_rows_and_fallbacks() {
+    enable_tiled_for_test();
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -1344,6 +1355,7 @@ fn attention_tiled_backward_boundary_rows_and_fallbacks() {
 #[test]
 #[ignore = "needs a Vulkan/WGPU device"]
 fn attention_tiled_backward_uses_lse_and_overwrites_scratch() {
+    enable_tiled_for_test();
     let Some((device, queue)) = setup() else {
         return;
     };
@@ -1451,6 +1463,7 @@ fn attention_tiled_backward_uses_lse_and_overwrites_scratch() {
 #[test]
 #[ignore = "needs a Vulkan/WGPU device"]
 fn attention_tiled_backward_b_causal_mask_and_head_chunks() {
+    enable_tiled_for_test();
     let Some((device, queue)) = setup() else {
         return;
     };
