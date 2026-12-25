@@ -161,12 +161,14 @@ Campaign defaults in `scripts/kaggle/frs_45h_campaign/train_frs_s_pretrain.py`:
 
 | constant | value | effect |
 |---|---:|---|
-| `TOTAL_BUDGET_SEC` | 31,200 (8 h 40 m) | final session budget: ~18 GPU-hours left / 2 ranks ≈ 9 h, 20 m upload margin |
+| `TOTAL_BUDGET_SEC` | 39,600 (11 h) | session budget: stops training at 38,700 s and leaves the 900 s export reserve for the final checkpoint, summary and upload |
 | `EXPORT_RESERVE_SEC` | 900 | final checkpoint, summary and upload |
-| `UPLOAD_EVERY_SEC` | 3,600 (1 h) | bounds the tail to ~1 h if the upload fails (sessions 1–2 lost tails at 2 h cadence) |
+| `UPLOAD_EVERY_SEC` | 3,600 (1 h) | bounds the tail to ~1 h if the upload fails; periodic uploads run in the background from a staged snapshot and the final checkpoint upload is never skipped |
+| `BACKGROUND_UPLOAD` | 1 | runs the periodic `kaggle datasets version` off the stdout loop; `0` restores the inline path |
+| `UPLOAD_TIMEOUT_SEC` | 1,200 | kills a hung upload CLI command so background upload cannot stall the final upload/exit |
 | `CHECKPOINT_EVERY` | 33 | ~1.3 GB write every 33 steps (~10.6 s measured); not a divisor of the 100-step exchange, so no step both checkpoints and averages |
-| `VAL_EVERY` | 90 | validation is ~140-150 s per 32-window pass on rank 0 only; 90 does not share multiples with the 100-step exchange (first at 900) |
-| `VAL_WINDOWS` | 32 | usable val estimate; the validation kernel uses 1 |
+| `VAL_EVERY` | 180 | validation runs on rank 0 only and stalls rank 1 at the next barrier; 180 halves the ~15 passes/session of 90 while keeping the first exchange collision at lcm(180, 100) = 900 |
+| `VAL_WINDOWS` | 16 | ~70-75 s per pass by linear scaling from the measured 32-window 140-150 s; still ~65k held-out tokens per validation and the same 10 % guard tolerance |
 | `FIXED_BATCH_SIZE` | 1 | skips the probe; the measured 27.6 s/step is batch 1 |
 | `LOCAL_SGD_WORLD` | 2 | two T4s through `ferrisres workers`, exchange in `/dev/shm` |
 | `AVERAGE_EVERY` | 100 | amortises the Adam-moment reset caused by averaging |

@@ -775,8 +775,15 @@ impl QuantTensor {
         if m > MULTIROW_TILE {
             for t0 in (0..m).step_by(MULTIROW_TILE) {
                 let t = (m - t0).min(MULTIROW_TILE);
-                let tile = self.matmul_row_outer(&a[t0 * cols..(t0 + t) * cols], t);
-                out[t0 * rows..(t0 + t) * rows].copy_from_slice(&tile);
+                let out_slice = &mut out[t0 * rows..(t0 + t) * rows];
+                if t == 1 {
+                    // The last tile of m = 8k + 1 is a single token; the
+                    // multi-row kernels are only valid for 2..=8 tokens.
+                    self.gemv_into(&a[t0 * cols..(t0 + 1) * cols], out_slice);
+                } else {
+                    let tile = self.matmul_row_outer(&a[t0 * cols..(t0 + t) * cols], t);
+                    out_slice.copy_from_slice(&tile);
+                }
             }
             return out;
         }
@@ -3355,6 +3362,54 @@ mod tests {
             );
         }
         eprintln!("q8 integer kernels: worst |err| = {:.3e}", worst);
+    }
+
+    /// A tiled prefill whose last tile is one token (m = 8k + 1, e.g. a
+    /// 9-token prompt) must use GEMV for that tail, not the 2..=8 token
+    /// multi-row kernels.
+    #[test]
+    fn tiled_matmul_handles_single_token_tail_tile() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        for ty in [GgmlType::Q4K, GgmlType::Q6K] {
+            let bs = ty.bytes_per_block();
+            let block_elems = ty.block_size();
+            let cols = block_elems * 2;
+            let rows = 128usize;
+            let mut data = Vec::new();
+            for _ in 0..rows * 2 {
+                let mut blk = vec![0u8; bs];
+                rng.fill(&mut blk);
+                blk[0..2].copy_from_slice(&D_BITS);
+                if ty == GgmlType::Q6K {
+                    blk[bs - 2..].copy_from_slice(&D_BITS);
+                } else {
+                    blk[2..4].copy_from_slice(&DMIN_BITS);
+                }
+                data.extend(blk);
+            }
+            let t = QuantTensor::from_owned(data, ty, rows, cols).unwrap();
+            let deq = t.dequantize();
+            for m in [9usize, 17] {
+                let a: Vec<f32> = (0..m * cols).map(|_| rng.f32()).collect();
+                let got = t.matmul(&a, m);
+                for tok in 0..m {
+                    let xt = &a[tok * cols..(tok + 1) * cols];
+                    for r in 0..rows {
+                        let want = dot_f32(&deq[r * cols..(r + 1) * cols], xt, cols);
+                        assert!(
+                            (got[tok * rows + r] - want).abs() <= 5e-3,
+                            "{:?} tiled m={} tok {} row {}: got {} want {}",
+                            ty,
+                            m,
+                            tok,
+                            r,
+                            got[tok * rows + r],
+                            want
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Multi-row prefill path must match the dequantise-then-dot reference for

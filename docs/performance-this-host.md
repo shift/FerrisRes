@@ -70,6 +70,103 @@ Notes:
   correctness record and a recorded throughput row. No Qwen2.5-7B throughput
   number is recorded, so none is quoted.
 
+## MiniCPM5-1B standalone + RAG (measured, `gw`, 2026-12-24)
+
+Verification build: branch `fix/quant-matmul-tail-tile`, deployed as
+`/home/shift/ferrisres-tailfix`; built with `cargo build --bin ferrisres`
+(the workspace dev profile sets `opt-level = 3` for the binary package, but this
+is not the release profile). Checkpoint
+`/home/shift/models/MiniCPM5-1B-Q4_K_M.gguf`, `--config minicpm5-1b
+--model-format gguf --no-default-persona`, greedy (`--temperature 0.0`), 32
+generated tokens, serial runs, `--threads 5`.
+
+Prompt: `"What is the FerrisRes validation codename?"`. RAG top-k uses
+`--rag-file`: top-1 is `/home/shift/nemochonk_rag.txt` (1 doc); top-2 is
+`/home/shift/nemochonk_calib_broad.txt` (4 docs).
+
+| run | retrieved | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS | output |
+|---|---|---:|---:|---:|---:|---:|---|
+| no RAG | — | 9 | 767 (11.72) | 5,871 (5.45) | 7,084 | 645 MiB | degenerate multilingual text, no codename |
+| RAG top-1 | `doc-0` 1.0524 (50 chars) | 52 | 3,973 (13.09) | 6,514 (4.91) | 10,993 | 645 MiB | ` BLUE-LANTERN` + correct explanation |
+| RAG top-2 | `doc-1` 1.0230 (50 chars), `doc-0` 0.2914 (113 chars) | 96 | 7,755 (12.38) | 6,137 (5.21) | 14,285 | 646 MiB | ` BLUE-LANTERN`, then repetitive but correct |
+
+Default `--threads 0` (all 6 cores) gave the same prefill/wall within ~1% and
+decode 5.22–5.82 tok/s; the spread is the 35 W package window. These are
+dev-profile numbers from the verification build; compare within this section,
+not with the release-binary rows above.
+
+RAG increases prompt length (9 → 52 → 96 tokens) and therefore prefill/wall
+time, while decode stays ~5–6 tok/s and peak RSS is unchanged at ~645 MiB.
+Top-1 was the best of these runs: exact codename and a non-repetitive answer.
+
+### Release-profile comparison (measured, `gw`, 2026-12-24)
+
+Same prompt, checkpoint, and flags, but built with
+`cargo build --release --bin ferrisres` and deployed as
+`/home/shift/ferrisres-release`. All benchmark numbers in this repository must
+use release binaries; the dev-profile rows above are kept for comparison only.
+
+| run | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS | dev→release speedup |
+|---|---:|---:|---:|---:|---:|---|
+| no RAG | 9 | 451 (19.93) | 3,505 (9.13) | 4,356 | 636 MiB | decode 1.7×, prefill 1.7× |
+| RAG top-1 | 52 | 2,293 (22.67) | 3,660 (8.74) | 6,368 | 637 MiB | decode 1.8×, prefill 1.7× |
+| RAG top-2 | 96 | 4,780 (20.08) | 2,789 (11.47) | 8,009 | 638 MiB | decode 2.2×, prefill 1.6× |
+
+Budget enforcement on release (`--rag-max-context-tokens 50`, `long300` doc):
+prompt_len 28, prefill 895 ms (31.3 tok/s), decode 1,631 ms (9.8 tok/s),
+wall 2,867 ms, peak RSS ~4.8 MiB above baseline — matches the dev-profile
+behavior (prompt_len 28) at ~2× the throughput. Release decode (~8.7–11.5
+tok/s) matches the documented release-binary context-curve row (9.89 tok/s
+at 116 tokens).
+
+Budget enforcement on release with the 74,549-char single-paragraph file
+(`/tmp/nemochonk_long_ctx.txt`, 120 paragraphs, top-1 retrieval): retrieved
+doc-0 score=0.1078 (74,549 chars); with `--rag-max-context-tokens 50`
+(≈200 chars) the prompt is capped to prompt_len 28 tokens, prefill 1,153 ms
+(24.3 tok/s), decode 1,593 ms (10.0 tok/s), wall ~2.9 s — the full doc would
+have added ~18k prompt tokens and dominated prefill.
+
+### Document/context size effect (measured, `gw`, 2026-12-24)
+
+Same binary and flags, 16 generated tokens, `--rag-top-k 1`, single prompt.
+`corpus500` is a 49 KB file with 501 blank-line paragraphs (short relevant
+`doc-0` + 500 unrelated notes); `long300`/`long1000` are one unbroken relevant
+paragraph of 1,250 / 4,050 chars (the CLI splits only on blank lines and does
+not enforce `RagConfig::max_context_tokens`).
+
+| case | retrieved | prompt tokens | prefill ms (tok/s) | decode ms (tok/s) | wall ms | peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| corpus500 | `doc-0` 4.6610 (50 chars) | 52 | 4,099 (12.69) | 3,097 (5.16) | 7,698 | 645 MiB |
+| long300 | `doc-0` 0.1271 (1,250 chars) | 268 | 23,438 (11.43) | 2,845 (5.62) | 26,695 | 663 MiB |
+| long1000 | `doc-0` 0.1107 (4,050 chars) | 772 | 109,006 (7.08) | 8,973 (1.78) | 118,400 | 726 MiB |
+
+Corpus file size alone (49 KB / 501 paragraphs) left the prompt at 52 tokens
+and inference cost near the one-doc run; only an index-time/retrieval difference
+was not separately isolated. Paragraph length drove the cost: 52 → 268 → 772
+tokens raised prefill 4.1 → 23.4 → 109.0 s, increased peak RSS 645 → 663 →
+726 MiB, and at 772 tokens cut decode from ~5.2 to 1.78 tok/s (the 16-token
+output still began ` BLUE-LANTERN` but then began echoing context formatting).
+The nested model sees the same prompt after re-tokenization; MiniCPM5-1B's
+nested KV cache is calculated at ~48 KiB/token (24 layers × 2 KV heads × 128
+head dim × K+V × 4 bytes), plus host cache, so long retrieved paragraphs grow
+both memory and per-token attention cost. `long-document RAG inside the full
+NemoChonk nested path` was not timed here (host load/prefill cost); these rows
+measure the nested model itself standalone.
+
+**Budget enforcement (new):** the CLI now exposes `--rag-max-context-tokens`
+(default 2048 tokens ≈ 8192 chars). Retrieved context is capped at that
+character budget: documents are added in score order until adding the next
+block would overflow; blocks are never partially truncated. On gw, the
+1,250-char `long300` doc with `--rag-max-context-tokens 50` (≈200 chars)
+dropped the prompt from 268 to 28 tokens (prefill 23.4s → 1.9s, decode
+~5.6 tok/s). Default (8192 chars) keeps the full prompt for these docs.
+
+**Bug exposed and fixed:** the 9-token no-RAG prompt entered tiled matmul
+(`m > 8`) and sent its 1-token tail tile into the 2..=8-token multi-row
+kernels, panicking at `quant_gemv.rs:868`. `QuantTensor::matmul` now routes a
+`t == 1` tile to `gemv_into`; regression test
+`tiled_matmul_handles_single_token_tail_tile` covers `m=9`/`17` for Q4K/Q6K.
+
 ## Vulkan vs CPU (measured, local dev host — noisy)
 
 Intel HD 530, release binary, MiniCPM5-1B Q4_K_M, `temperature=0`. Other agents

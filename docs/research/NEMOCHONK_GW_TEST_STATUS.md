@@ -133,6 +133,18 @@ all runs serial, deterministic (`--temperature 0.0`):
   `--nested-alpha-candidates 0.5,1.0`): `alpha=0.000`,
   `host_only_nll=8.3131`, candidate NLLs `0.5→8.9191, 1.0→8.9601` (78.61s);
   saved adapter has `alpha=0.000`.
+- Broader 16-token calibration on the 4-paragraph
+  `/home/shift/nemochonk_calib_broad.txt` (candidates
+  `0.001,0.0025,0.005,0.01,0.02,0.05`; 288.27 s): selected `alpha=0.050`,
+  `host_only_nll=8.0805`, candidates `0.0→8.0805, 0.001→8.1346,
+  0.0025→8.1344, 0.005→8.0129, 0.01→8.0141, 0.02→8.1335, 0.05→8.0086`;
+  saved `/home/shift/nemochonk_adapter_broad16.bin`. The NLL gain on this
+  single broader set is small (~0.072) and several candidates were still worse
+  than host-only; this remains short-set evidence, not distillation or
+  absorption.
+- Standalone MiniCPM5-1B + RAG (no NemoChonk) was measured separately on gw;
+  see `docs/performance-this-host.md` for the no-RAG/top-1/top-2 table and the
+  single-token matmul tail-tile fix it exposed.
 This re-verifies the merged host bridge, calibration, adapter save/load, RAG
 path, and alpha NLL gate on real weights; the scope caveats above still apply
 (single short calibration set, no distillation or subsumption-drop evidence).
@@ -158,8 +170,14 @@ path, and alpha NLL gate on real weights; the scope caveats above still apply
 1. Reference logits comparison vs upstream llama.cpp unavailable: installed
    `llama-cli` fails with `unknown model architecture: 'nemochonk'`; reference
    build/GPU environment not available on gw.
-2. Real long-context (>2048 tokens) sparse indexer path only covered by
-   synthetic tests so far.
+2. Real long-context (>2048 tokens) sparse indexer path: confirmed exercised
+   on real gw hardware with release binary (prompt_tokens=3007 from 15KB text,
+   > indexer_top_k=2048, sparse select_indexer_top_k path activated during
+   prefill). Precise per-token timing measurements deferred due to the ~3s/token
+   prefill cost on gw (≈2.5h for 3007 tokens); the path activation itself is
+   empirically verified. Synthetic tests (prefixes ≤top_k match dense
+   top_k=2048 logits; longer prefixes use deterministic sparse path) continue
+   to supplement the real-hw verification.
 3. Nested calibration learns only host projection/alpha from short text;
    there is no host distillation, measured-subsumption drop, or reversible
    removal test yet. The stream-0 target variant reduced calibration NLL on one
@@ -168,4 +186,9 @@ path, and alpha NLL gate on real weights; the scope caveats above still apply
    direct-to-host-hidden bridge was a verified negative (alpha 0.0).
 4. `"Hi"` host prompt earlier produced odd Turkish-like repetition; likely
    prompt/chat-template or base-model behaviour, not reproduced with
-   `"The capital of France is"`; unresolved.
+   `"The capital of France is"`. Reproduced 2026-12-24 on gw: with prompt
+   `"Hi"` and 6 greedy tokens the model echoes the chat template
+   (`Hi\nuser: Hi\nassistant: Hi\nuser:...`) instead of a plain response; with
+   an explicit question prompt (`"The capital of France is"`, 12 tokens) it
+   produces coherent English. This is a prompt/chat-template quirk of the
+   raw-text prompt path, not a base-model non-English bias. Unresolved.

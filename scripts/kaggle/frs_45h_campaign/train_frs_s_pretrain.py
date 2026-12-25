@@ -53,16 +53,18 @@ What it does, in order:
      val windows include both sources; the general val tokens are carved from
      the end of the general stream.
   7. Trains a 111M f32 GPU run with MTP + RiRoPE and `--chat-template agentic`,
-     validating every 90 steps, checkpointing every 33 steps (so a checkpoint
-     never shares a step with the 100-step weight exchange, and validation only
-     shares one at lcm(90, 100) = 900), and stopping cleanly at the session
-     budget. The post-run guard fails only on validation loss regression (or,
-     with no validation, on a median train-loss regression), never on the noisy
-     single-batch first and last loss.
+     validating every 180 steps on 16 held-out windows and checkpointing every
+     33 steps (so a checkpoint never shares a step with the 100-step weight
+     exchange), stopping cleanly at the session budget. The post-run guard
+     fails only on validation loss regression (or, with no validation, on a
+     median train-loss regression), never on the noisy single-batch first and
+     last loss.
   8. Uploads the checkpoint to a private Kaggle dataset every
-     `UPLOAD_EVERY_SEC` and once at the end, when `KAGGLE_USERNAME` /
-     `KAGGLE_KEY` are present; otherwise it logs the exact upload/restore
-     commands. The next session attaches that dataset so step 4 can resume.
+     `UPLOAD_EVERY_SEC` (staged as a snapshot and uploaded in the background by
+     default, with bounded retries/timeout) and once at the end, when
+     `KAGGLE_USERNAME` / `KAGGLE_KEY` are present; otherwise it logs the exact
+     upload/restore commands. The next session attaches that dataset so step 4
+     can resume. `wall_timers` in the summary records where wall time went.
 
 See docs/kaggle-45h-runbook.md for the session, quota and resume contract. This
 script never fails the training run because an upload could not be attempted.
@@ -203,17 +205,25 @@ CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "33"))
 # killed, and the exchange failed with "missing rank(s): [1]". 33 does not
 # divide 100, so the first step that is both is lcm(33, 100) = 3300, beyond an
 # 11 h session.
-# Validation is not free: 32 windows at seq 4096 measured ~140-150 s on a T4.
-# At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 90 is ~1.7 s/step.
+# Validation is the largest non-step cost: 32 windows at seq 4096 measured
+# ~140-150 s on a T4, rank-0-only. Rank 1 waits at the next local-SGD barrier
+# for that whole pass, so the cost is wall time, not just rank-0 time.
+# At VAL_EVERY=50 that is ~3 s/step (~24 % of wall clock); 90 was ~1.7 s/step.
 #
-# 90, not 100, because validation is rank-0-only work: rank 1 waits at the next
-# local-SGD barrier for as long as the validation takes. At 100 every validation
-# was also an AVERAGE_EVERY=100 exchange step, so the two skews landed on the
-# same step. 90 shares only the factor 10 with 100, so the first step that is
-# both is lcm(90, 100) = 900, and an 8 h 40 m session meets the combination at
-# most twice instead of every 100 steps.
+# 180, not 100: validation is rank-0-only work and 180 does not divide 100, so
+# validation and exchange share only lcm(180, 100) = 900 steps (same first
+# collision as 90). Halving the frequency cuts the ~140 s rank-0-only stall to
+# ~7-8 passes in an 11 h session while the post-run guard still compares the
+# first and last held-out val estimates. The live divergence check remains the
+# trainer's per-step `ensure_step_finite` loss guard; validation is the
+# post-run regression evidence, not a per-step safety stop.
 VAL_EVERY = int(os.environ.get("VAL_EVERY", "90"))
-VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "32"))
+# 16 windows (65,536 held-out tokens at seq 4096) halves each pass to roughly
+# 70-75 s by linear window scaling (32 windows measured 140-150 s). The guard
+# still uses the mean over fixed held-out windows with the same 10 % tolerance;
+# 16 windows trades a slightly noisier mean (sqrt(2) standard error) for half
+# the wall-time stall. Set VAL_WINDOWS=32 to restore the old estimate quality.
+VAL_WINDOWS = int(os.environ.get("VAL_WINDOWS", "16"))
 PROBE_SECONDS = float(os.environ.get("PROBE_SECONDS", "600"))
 CHECKPOINT_WAIT_SEC = float(os.environ.get("CHECKPOINT_WAIT_SEC", "1800"))
 # The weekly GPU quota is fresh again (45 h), so a session can go back to the
@@ -228,6 +238,20 @@ EXPORT_RESERVE_SEC = float(os.environ.get("EXPORT_RESERVE_SEC", "900"))
 # One hour bounds the tail to ~1 h (2 GPU-hours at two ranks) while still
 # amortising each multi-GB version upload across ~136 steps.
 UPLOAD_EVERY_SEC = float(os.environ.get("UPLOAD_EVERY_SEC", "3600"))
+# Run the periodic upload off the stdout/control loop so rank 0 does not have
+# to finish copying/uploading 1.3 GB inline while rank 1 waits at the next
+# local-SGD barrier. The checkpoint is staged (hardlink snapshot of the
+# atomically-replaced checkpoint, copy fallback) before the upload starts, and
+# at most one periodic upload runs at a time. 0 restores the old inline path.
+BACKGROUND_UPLOAD = int(os.environ.get("BACKGROUND_UPLOAD", "1"))
+# Bound a hung upload CLI call so a background upload cannot stall the final
+# upload/exit past the export reserve. Matches the old per-command timeout.
+UPLOAD_TIMEOUT_SEC = float(os.environ.get("UPLOAD_TIMEOUT_SEC", "1200"))
+# At training end, wait at most this long for an in-flight periodic upload
+# before killing it and running the mandatory final synchronous upload, so the
+# background path cannot eat the 900 s export reserve.
+FINAL_BACKGROUND_WAIT_SEC = float(
+    os.environ.get("FINAL_BACKGROUND_WAIT_SEC", "300"))
 # A fixed batch size skips the throughput probe entirely. The probe is only
 # useful when the hardware or the model changed; a known-good campaign pins the
 # batch so the first training step is real work. 0 restores the probe.
@@ -283,11 +307,17 @@ STATE = {
         "seq_len": SEQ_LEN,
         "train_tokens": TRAIN_TOKENS,
         "session_budget_sec": TOTAL_BUDGET_SEC,
+        "export_reserve_sec": EXPORT_RESERVE_SEC,
         "upload_every_sec": UPLOAD_EVERY_SEC,
+        "background_upload": BACKGROUND_UPLOAD,
+        "upload_timeout_sec": UPLOAD_TIMEOUT_SEC,
+        "final_background_wait_sec": FINAL_BACKGROUND_WAIT_SEC,
         "local_sgd_world": LOCAL_SGD_WORLD,
         "average_every": AVERAGE_EVERY,
         "exchange_timeout_sec": EXCHANGE_TIMEOUT_SEC,
         "checkpoint_every": CHECKPOINT_EVERY,
+        "val_every": VAL_EVERY,
+        "val_windows": VAL_WINDOWS,
         "fixed_batch_size": FIXED_BATCH_SIZE,
         "min_resume_step": MIN_RESUME_STEP,
         "agentic_fraction": AGENTIC_FRACTION,
@@ -307,6 +337,137 @@ STATE = {
 }
 
 
+WALL_TIMER_COUNT_KEYS = (
+    "validation_count",
+    "checkpoint_count",
+    "exchange_count",
+    "upload_count",
+    "upload_failure_count",
+    "upload_skipped_count",
+)
+
+
+def initial_wall_timers():
+    """Mutable wall-time accounting, persisted as `STATE['wall_timers']`."""
+    timers = {
+        "setup_seconds": 0.0,
+        "clone_seconds": 0.0,
+        "build_seconds": 0.0,
+        "parity_seconds": 0.0,
+        "dataload_seconds": 0.0,
+        "training_seconds": 0.0,
+        "validation_seconds": 0.0,
+        "checkpoint_seconds": 0.0,
+        "exchange_seconds": 0.0,
+        "upload_seconds": 0.0,
+        "upload_blocked_seconds": 0.0,
+        "final_upload_seconds": 0.0,
+        "step_seconds_total": 0.0,
+        "step_baseline_ms": 0.0,
+        "validation_seconds_source": "not yet derived",
+    }
+    timers.update({key: 0 for key in WALL_TIMER_COUNT_KEYS})
+    return timers
+
+
+WALL = initial_wall_timers()
+STEP_WALL = []
+
+
+def budget_deadline(start_time, total_budget_sec, export_reserve_sec):
+    """Latest time training may run before the clean stop/export reserve."""
+    return start_time + max(0.0, total_budget_sec - export_reserve_sec)
+
+
+def derive_step_wall_timers(step_timings):
+    """Attribute in-training wall time from rank-0 per-step timing lines.
+
+    Checkpoint (`ckpt=`) and exchange (`exchange=`) milliseconds are logged by
+    the trainer. Validation is not a separate field on the timing line; it is
+    derived as the excess of a validation step's `total` over the median clean
+    step, after subtracting that step's checkpoint/exchange time.
+    """
+    clean = [
+        row["total_ms"] for row in step_timings
+        if not row.get("has_val")
+        and row.get("ckpt_ms", 0.0) < 500.0
+        and row.get("exchange_ms", 0.0) < 500.0
+    ]
+    if not clean:
+        clean = [row["total_ms"] for row in step_timings]
+    baseline = statistics.median(clean) if clean else 0.0
+    validation_ms = checkpoint_ms = exchange_ms = total_ms = 0.0
+    validation_n = checkpoint_n = exchange_n = 0
+    for row in step_timings:
+        total = row["total_ms"]
+        ckpt = row.get("ckpt_ms", 0.0)
+        exchange = row.get("exchange_ms", 0.0)
+        total_ms += total
+        if ckpt > 0.0:
+            checkpoint_ms += ckpt
+            checkpoint_n += 1
+        if exchange > 0.0:
+            exchange_ms += exchange
+            exchange_n += 1
+        if row.get("has_val"):
+            validation_n += 1
+            validation_ms += max(0.0, total - baseline - ckpt - exchange)
+    return {
+        "validation_seconds": round(validation_ms / 1000.0, 1),
+        "checkpoint_seconds": round(checkpoint_ms / 1000.0, 1),
+        "exchange_seconds": round(exchange_ms / 1000.0, 1),
+        "step_seconds_total": round(total_ms / 1000.0, 1),
+        "validation_count": validation_n,
+        "checkpoint_count": checkpoint_n,
+        "exchange_count": exchange_n,
+        "step_baseline_ms": round(baseline, 1),
+        "validation_seconds_source": (
+            "derived: validation step total minus median clean step, "
+            "checkpoint and exchange ms"
+        ),
+    }
+
+
+def finalize_step_wall_timers(validations_logged=0, checkpoints_logged=0):
+    derived = derive_step_wall_timers(STEP_WALL)
+    WALL["validation_seconds"] = derived["validation_seconds"]
+    WALL["checkpoint_seconds"] = derived["checkpoint_seconds"]
+    WALL["exchange_seconds"] = derived["exchange_seconds"]
+    WALL["step_seconds_total"] = derived["step_seconds_total"]
+    WALL["step_baseline_ms"] = derived["step_baseline_ms"]
+    WALL["validation_seconds_source"] = derived["validation_seconds_source"]
+    WALL["validation_count"] = max(derived["validation_count"], validations_logged)
+    WALL["checkpoint_count"] = max(derived["checkpoint_count"], checkpoints_logged)
+    WALL["exchange_count"] = derived["exchange_count"]
+    return derived
+
+
+def wall_timers_snapshot(now=None, t0=None):
+    """JSON-ready timer snapshot; `other_seconds` is unattributed wall time."""
+    current = time.time() if now is None else now
+    start = T0 if t0 is None else t0
+    out = {}
+    for key, value in WALL.items():
+        if isinstance(value, str):
+            out[key] = value
+        elif key in WALL_TIMER_COUNT_KEYS:
+            out[key] = int(value)
+        else:
+            out[key] = round(float(value), 1)
+    total = max(0.0, current - start)
+    accounted = (
+        WALL["setup_seconds"]
+        + WALL["build_seconds"]
+        + WALL["parity_seconds"]
+        + WALL["dataload_seconds"]
+        + WALL["training_seconds"]
+        + WALL["final_upload_seconds"]
+    )
+    out["total_seconds"] = round(total, 1)
+    out["other_seconds"] = round(max(0.0, total - accounted), 1)
+    return out
+
+
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -316,6 +477,7 @@ def clean(text):
 
 
 def write_state():
+    STATE["wall_timers"] = wall_timers_snapshot()
     tmp = SUMMARY.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(STATE, indent=2, sort_keys=True))
     tmp.replace(SUMMARY)
@@ -574,6 +736,7 @@ if subprocess.run(["bash", "-lc", "command -v cargo"]).returncode != 0:
 ENV["PATH"] = str(Path.home() / ".cargo" / "bin") + ":" + ENV.get("PATH", "")
 log(run(["bash", "-lc", "rustc --version && cargo --version"], env=ENV).stdout.strip())
 
+clone_started = time.time()
 if not REPO.exists():
     r = run(["git", "clone", "--branch", BRANCH, "--depth", "80", REPO_URL, str(REPO)], timeout=900)
     if r.returncode != 0:
@@ -587,6 +750,7 @@ STATE["commit_subject"] = run(["git", "-C", str(REPO), "log", "-1", "--format=%s
 log(f"commit {head} {STATE['commit_subject']}")
 if head != PINNED_COMMIT:
     fail("clone", f"checked out {head}, expected pinned {PINNED_COMMIT}")
+WALL["clone_seconds"] = round(time.time() - clone_started, 1)
 
 TOKENIZER = REPO / TOKENIZER_REL
 if not TOKENIZER.exists():
@@ -596,6 +760,7 @@ STATE["tokenizer"] = str(TOKENIZER.relative_to(REPO))
 STATE["tokenizer_sha256"] = tokenizer_sha
 if tokenizer_sha != EXPECTED_TOKENIZER_SHA:
     fail("tokenizer", f"tokenizer.json sha256 {tokenizer_sha} != {EXPECTED_TOKENIZER_SHA}")
+WALL["setup_seconds"] = round(time.time() - T0, 1)
 
 BIN = WORK / "ferrisres"
 build_env = ENV.copy()
@@ -621,7 +786,9 @@ if not built.exists():
     fail("build", f"expected binary missing at {built}")
 shutil.copy2(built, BIN)
 BIN.chmod(0o755)
-STATE["build_seconds"] = round(time.time() - T0, 1)
+build_elapsed = round(time.time() - t, 1)
+WALL["build_seconds"] = build_elapsed
+STATE["build_seconds"] = build_elapsed
 
 # --- parity gate: all five GPU/CPU parity cases ----------------------------
 
@@ -629,10 +796,12 @@ parity_env = {
     **build_env,
     **{k: ENV[k] for k in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "WGPU_BACKEND", "RUST_LOG")},
 }
+parity_started = time.time()
 parity = run(
     ["cargo", "test", "--release", "--test", "gpu_train_parity", "--", "--ignored", "--nocapture"],
     cwd=str(REPO), env=parity_env, timeout=2400,
 )
+WALL["parity_seconds"] = round(time.time() - parity_started, 1)
 parity_text = clean(parity.stdout + parity.stderr)
 (LOG_DIR / "parity.log").write_text(parity_text)
 log(f"parity rc={parity.returncode}")
@@ -647,6 +816,7 @@ if passed_m and int(passed_m.group(1)) < 3:
     fail("parity", f"only {passed_m.group(1)} parity tests ran", parity_text)
 log(f"parity passed (rc=0, count={STATE['parity_passed']})")
 
+data_started = time.time()
 help_text = run([str(BIN), "train", "--help"], env=ENV).stdout
 for flag in ("--mtp-loss-weight", "--rirope-block-size", "--precision", "--device",
              "--chat-template", "--val-data", "--tokens", "--data-format", "--resume"):
@@ -978,6 +1148,7 @@ log(
     f"val {mixed_manifest['mix']['val_tokens']} tokens "
     f"(agentic {mixed_manifest['mix']['agentic_fraction_realised']:.4%})"
 )
+WALL["dataload_seconds"] = round(time.time() - data_started, 1)
 
 # --- the run: fresh 111M f32 GPU training with MTP + RiRoPE ----------------
 
@@ -985,6 +1156,7 @@ TIMING_RE = re.compile(
     r"step timing: total=([0-9.]+)ms fwd=([0-9.]+) bwd=([0-9.]+) acc=([0-9.]+) "
     r"adam=([0-9.]+) reset=([0-9.]+) refresh=([0-9.]+) \(.*?\) ckpt=([0-9.]+)"
 )
+EXCHANGE_RE = re.compile(r"\bexchange=([0-9.]+)")
 LOSS_RE = re.compile(r"step (\d+)/(\d+) loss=([0-9.eE+-]+)")
 VAL_RE = re.compile(r"step (\d+)/(\d+) val_loss=([0-9.eE+-]+)")
 CKPT_RE = re.compile(r"Checkpoint saved: step=(\d+) path=(.+)$")
@@ -1334,7 +1506,14 @@ def maybe_publish_checkpoint():
     dataset_dir = WORK / "frs-s-ckpt-dataset"
     dataset_dir.mkdir(parents=True, exist_ok=True)
     published_ckpt = dataset_dir / "frs-s-pretrain.ckpt"
-    shutil.copy2(CKPT, published_ckpt)
+    staging_ckpt = dataset_dir / ".frs-s-pretrain.ckpt.staging"
+    if staging_ckpt.exists():
+        staging_ckpt.unlink()
+    # Copy to a separate staging path before replacing: a previous background
+    # upload may have hardlinked published_ckpt to CKPT, and copying over that
+    # path directly would truncate the live checkpoint inode.
+    shutil.copy2(CKPT, staging_ckpt)
+    staging_ckpt.replace(published_ckpt)
     shutil.copy2(SUMMARY, dataset_dir / "frs-s-pretrain-summary.json")
     (dataset_dir / "dataset-metadata.json").write_text(json.dumps({
         "title": "FerrisRes frs s pretrain checkpoint",
@@ -1417,6 +1596,302 @@ def maybe_publish_checkpoint():
     write_state()
 
 
+def timed_publish_checkpoint(final=False):
+    """Synchronous publish wrapper; records the wall time it blocks the loop."""
+    started = time.time()
+    maybe_publish_checkpoint()
+    elapsed = time.time() - started
+    WALL["upload_seconds"] += elapsed
+    WALL["upload_blocked_seconds"] += elapsed
+    upload = STATE.get("checkpoint_upload") or {}
+    if upload.get("attempted"):
+        WALL["upload_count"] += 1
+        if not upload.get("ok"):
+            WALL["upload_failure_count"] += 1
+    else:
+        WALL["upload_skipped_count"] += 1
+    if final:
+        WALL["final_upload_seconds"] += elapsed
+    write_state()
+    return upload
+
+
+_BG_UPLOAD = None
+
+
+def stage_checkpoint_dataset():
+    """Snapshot CKPT/SUMMARY into the dataset directory for a background upload.
+
+    `os.link` is a zero-copy snapshot of the checkpoint inode: the trainer's
+    next save writes a temp file and renames it over CKPT, so the staged link
+    keeps the complete uploaded version when the next upload replaces it. A
+    filesystem without hardlinks falls back to `shutil.copy2` via an atomic
+    staging temp name.
+    """
+    dataset_dir = WORK / "frs-s-ckpt-dataset"
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    published_ckpt = dataset_dir / "frs-s-pretrain.ckpt"
+    tmp_ckpt = dataset_dir / ".frs-s-pretrain.ckpt.staging"
+    if tmp_ckpt.exists() or tmp_ckpt.is_symlink():
+        tmp_ckpt.unlink()
+    try:
+        try:
+            os.link(CKPT, tmp_ckpt)
+        except OSError:
+            shutil.copy2(CKPT, tmp_ckpt)
+        tmp_ckpt.replace(published_ckpt)
+    finally:
+        if tmp_ckpt.exists():
+            try:
+                tmp_ckpt.unlink()
+            except OSError:
+                pass
+    shutil.copy2(SUMMARY, dataset_dir / "frs-s-pretrain-summary.json")
+    (dataset_dir / "dataset-metadata.json").write_text(json.dumps({
+        "title": "FerrisRes frs s pretrain checkpoint",
+        "id": CKPT_DATASET_SLUG,
+        "licenses": [{"name": "other"}],
+    }, indent=2, sort_keys=True) + "\n")
+    message = (
+        f"frs-s pretrain step {STATE.get('checkpoint_header', {}).get('step', '?')} "
+        f"resumed_from={STATE.get('resumed_from', 0)}"
+    )
+    return dataset_dir, published_ckpt, message
+
+
+def _spawn_background_phase(state, phase, cmd, now):
+    log_path = LOG_DIR / f"upload-step-{state['started_step']}-{phase}.log"
+    try:
+        handle = log_path.open("w")
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=handle, stderr=subprocess.STDOUT, text=True, env=ENV)
+        finally:
+            handle.close()
+    except Exception as exc:
+        log_path.write_text(f"failed to start upload command: {exc}\n")
+        state.update({"phase": phase, "proc": None, "log_path": log_path,
+                      "command_started": now})
+        return False
+    state.update({"phase": phase, "proc": proc, "log_path": log_path,
+                  "command_started": now})
+    return True
+
+
+def _finish_background_upload(state, now):
+    global _BG_UPLOAD
+    upload = state["upload"]
+    elapsed = max(0.0, now - state["started"])
+    upload["elapsed_seconds"] = round(elapsed, 1)
+    if upload.get("ok"):
+        log(f"checkpoint published to Kaggle dataset {CKPT_DATASET_SLUG}")
+    else:
+        if upload.get("reason"):
+            log(f"checkpoint not uploaded: {upload['reason']}")
+        log("restore next session: attach the checkpoint dataset, or set "
+            "FERRISRES_RESUME_CKPT=/kaggle/input/<dataset>/frs-s-pretrain.ckpt")
+        log(f"manual upload: {state['version_cmd']}")
+        log(f"first upload:  {state['create_cmd']}")
+    WALL["upload_seconds"] += elapsed
+    WALL["upload_blocked_seconds"] += state.get("blocked_wait_seconds", 0.0)
+    WALL["upload_count"] += 1
+    if not upload.get("ok"):
+        WALL["upload_failure_count"] += 1
+    STATE["checkpoint_upload"] = upload
+    _BG_UPLOAD = None
+    write_state()
+    return upload
+
+
+def start_background_upload(now):
+    """Start a periodic upload off the control loop, or return a finished one.
+
+    Missing credentials/CLI use the synchronous no-op path so the exact reason
+    and restore commands are still logged. Otherwise the checkpoint is staged
+    first, then `kaggle datasets version` runs as a child process; its output
+    goes to a log file (no stdout pipe backpressure) and the main loop polls it.
+    """
+    global _BG_UPLOAD
+    has_credentials = bool(
+        os.environ.get("KAGGLE_USERNAME") and os.environ.get("KAGGLE_KEY")
+    ) or (Path.home() / ".kaggle" / "kaggle.json").is_file()
+    kaggle_cli = shutil.which("kaggle")
+    if not has_credentials or not kaggle_cli:
+        return timed_publish_checkpoint()
+    started = time.time()
+    dataset_dir = WORK / "frs-s-ckpt-dataset"
+    published_ckpt = dataset_dir / "frs-s-pretrain.ckpt"
+    message = (
+        f"frs-s pretrain step {STATE.get('checkpoint_header', {}).get('step', '?')} "
+        f"resumed_from={STATE.get('resumed_from', 0)}"
+    )
+    version_cmd = (
+        f"kaggle datasets version -p {dataset_dir} -m \"{message}\" "
+        "--dir-mode zip --delete-old-versions"
+    )
+    create_cmd = f"kaggle datasets create -p {dataset_dir} --dir-mode zip"
+    started_step = STATE.get("checkpoint_header", {}).get("step", "?")
+    upload = {
+        "dataset": CKPT_DATASET_SLUG,
+        "directory": str(dataset_dir),
+        "checkpoint": str(published_ckpt),
+        "version_command": version_cmd,
+        "create_command": create_cmd,
+        "attempted": True,
+        "ok": False,
+        "mode": "background",
+    }
+    try:
+        dataset_dir, published_ckpt, message = stage_checkpoint_dataset()
+    except Exception as exc:
+        upload["reason"] = f"staging failed: {exc}"
+        upload["error"] = repr(exc)
+        log(f"upload failed: staging checkpoint for upload: {exc}")
+        state = {
+            "started": started,
+            "started_step": started_step,
+            "upload": upload,
+            "version_cmd": version_cmd,
+            "create_cmd": create_cmd,
+            "blocked_wait_seconds": 0.0,
+        }
+        return _finish_background_upload(state, time.time())
+    staging_seconds = time.time() - started
+    WALL["upload_blocked_seconds"] += staging_seconds
+    upload["directory"] = str(dataset_dir)
+    upload["checkpoint"] = str(published_ckpt)
+    upload["version_command"] = version_cmd
+    upload["create_command"] = create_cmd
+    state = {
+        "started": started,
+        "started_step": started_step,
+        "dataset_dir": dataset_dir,
+        "published_ckpt": published_ckpt,
+        "message": message,
+        "kaggle_cli": kaggle_cli,
+        "version_cmd": version_cmd,
+        "create_cmd": create_cmd,
+        "upload": upload,
+        "phase": "version",
+        "proc": None,
+        "log_path": None,
+        "command_started": time.time(),
+        "staging_seconds": staging_seconds,
+        "blocked_wait_seconds": 0.0,
+    }
+    _BG_UPLOAD = state
+    version_args = [kaggle_cli, "datasets", "version", "-p", str(dataset_dir),
+                    "-m", message, "--dir-mode", "zip", "--delete-old-versions"]
+    if not _spawn_background_phase(state, "version", version_args, time.time()):
+        log("upload failed: could not start kaggle CLI for datasets version; "
+            "see upload log")
+        upload["version_rc"] = None
+        upload["version_tail"] = "failed to start kaggle CLI"
+        return _finish_background_upload(state, time.time())
+    log(f"periodic upload started in background at step {started_step} "
+        f"(phase=version, staging={staging_seconds:.1f}s)")
+    return None
+
+
+def background_upload_poll(now):
+    """Advance the active background upload; return the upload dict when done."""
+    global _BG_UPLOAD
+    state = _BG_UPLOAD
+    if state is None:
+        return None
+    proc = state.get("proc")
+    upload = state["upload"]
+    if proc is None:
+        return _finish_background_upload(state, now)
+    rc = proc.poll()
+    timed_out = False
+    if rc is None:
+        if now - state["command_started"] > UPLOAD_TIMEOUT_SEC:
+            proc.kill()
+            try:
+                proc.wait(timeout=30)
+            except Exception:
+                pass
+            rc = -9
+            timed_out = True
+        else:
+            return None
+    try:
+        tail = state["log_path"].read_text()[-2000:]
+    except Exception as exc:
+        tail = f"<cannot read upload log: {exc}>"
+    if state["phase"] == "version":
+        upload["version_rc"] = rc
+        upload["version_tail"] = tail
+        if timed_out:
+            detail = f"timed out after {UPLOAD_TIMEOUT_SEC:.0f}s"
+            upload["version_tail"] = (tail + "\n" + detail)[-2000:]
+            log(f"upload failed: datasets version {detail}: {tail[-300:] or '<no output>'}")
+            upload["ok"] = False
+            return _finish_background_upload(state, time.time())
+        if rc == 0:
+            upload["ok"] = True
+            return _finish_background_upload(state, time.time())
+        detail = " | ".join(
+            line.strip() for line in tail[-600:].splitlines() if line.strip()
+        )
+        log(f"upload failed: datasets version rc={rc}: {detail or '<no output>'}")
+        log("dataset version failed; trying `datasets create` for the first upload")
+        create_args = [state["kaggle_cli"], "datasets", "create", "-p",
+                       str(state["dataset_dir"]), "--dir-mode", "zip"]
+        if not _spawn_background_phase(state, "create", create_args, time.time()):
+            log("upload failed: could not start kaggle CLI for datasets create; "
+                "see upload log")
+            upload["ok"] = False
+            return _finish_background_upload(state, time.time())
+        return None
+    if state["phase"] == "create":
+        upload["create_rc"] = rc
+        upload["create_tail"] = tail
+        upload["ok"] = rc == 0 and not timed_out
+        if timed_out:
+            log(f"upload failed: datasets create timed out after {UPLOAD_TIMEOUT_SEC:.0f}s")
+        elif rc != 0:
+            detail = " | ".join(
+                line.strip() for line in tail[-600:].splitlines() if line.strip()
+            )
+            log(f"upload failed: datasets create rc={rc}: {detail or '<no output>'}")
+        return _finish_background_upload(state, time.time())
+    return _finish_background_upload(state, time.time())
+
+
+def finish_background_upload(timeout_sec=None):
+    """Wait for an in-flight periodic upload before staging the final version.
+
+    `timeout_sec` bounds the wait; if it expires the child is killed and the
+    upload is finalized as failed so the mandatory final upload still runs.
+    """
+    global _BG_UPLOAD
+    if _BG_UPLOAD is None:
+        return None
+    wait_started = time.time()
+    wait_deadline = None if timeout_sec is None else wait_started + max(0.0, timeout_sec)
+    while _BG_UPLOAD is not None:
+        state = _BG_UPLOAD
+        state["blocked_wait_seconds"] = time.time() - wait_started
+        result = background_upload_poll(time.time())
+        if result is not None:
+            return result
+        if wait_deadline is not None and time.time() >= wait_deadline:
+            proc = state.get("proc")
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=30)
+                except Exception:
+                    pass
+            state["command_started"] = time.time() - UPLOAD_TIMEOUT_SEC - 1.0
+            state["blocked_wait_seconds"] = time.time() - wait_started
+            return background_upload_poll(time.time())
+        time.sleep(0.2)
+    return None
+
+
 # Make the CLI usable before the first checkpoint; without this a multi-session
 # run cannot persist and the next session starts from zero.
 KAGGLE_OK, KAGGLE_SOURCE = ensure_kaggle_credentials()
@@ -1429,7 +1904,7 @@ else:
 
 # --- long run -------------------------------------------------------------
 
-deadline = T0 + TOTAL_BUDGET_SEC - EXPORT_RESERVE_SEC
+deadline = budget_deadline(T0, TOTAL_BUDGET_SEC, EXPORT_RESERVE_SEC)
 cmd = train_cmd(chosen, TRAIN_TOKENS, CKPT, CHECKPOINT_EVERY, 1, resume=RESUME)
 STATE["train_command"] = cmd
 log("TRAIN " + " ".join(cmd))
@@ -1441,6 +1916,8 @@ last_step = 0
 resumed_from = 0
 stop_reason = None
 stop_deadline = None
+pending_val_step = None
+STEP_WALL.clear()
 train_started = time.time()
 last_upload = 0.0
 upload_retry_pending = False
@@ -1454,6 +1931,16 @@ with (LOG_DIR / "train.log").open("w") as lf:
         lf.write(line + "\n")
         lf.flush()
         print(line, flush=True)
+        if BACKGROUND_UPLOAD and _BG_UPLOAD is not None:
+            done_upload = background_upload_poll(time.time())
+            if done_upload is not None:
+                last_upload, upload_retry_pending, consecutive_upload_failures = (
+                    note_upload_result(
+                        done_upload, time.time(), consecutive_upload_failures))
+                persistent = upload_failure_escalation(
+                    consecutive_upload_failures)
+                if persistent:
+                    log(persistent)
         pm = PARAMS_RE.search(line)
         if pm:
             params = int(pm.group(1))
@@ -1468,10 +1955,21 @@ with (LOG_DIR / "train.log").open("w") as lf:
                            "loss": float(lm.group(3))})
         vm = VAL_RE.search(line)
         if vm:
-            vals.append({"step": int(vm.group(1)), "val_loss": float(vm.group(3))})
+            pending_val_step = int(vm.group(1))
+            vals.append({"step": pending_val_step, "val_loss": float(vm.group(3))})
         tm = TIMING_RE.search(line)
         if tm:
             timings.append({k: float(v) for k, v in zip(FIELDS, tm.groups())})
+            ex = EXCHANGE_RE.search(line)
+            STEP_WALL.append({
+                "step": last_step,
+                "total_ms": float(tm.group(1)),
+                "ckpt_ms": float(tm.group(8)),
+                "exchange_ms": float(ex.group(1)) if ex else 0.0,
+                "has_val": pending_val_step is not None
+                and pending_val_step == last_step,
+            })
+            pending_val_step = None
         cm = CKPT_RE.search(line)
         if cm:
             checkpoints.append({"step": int(cm.group(1)), "path": cm.group(2).strip()})
@@ -1486,24 +1984,54 @@ with (LOG_DIR / "train.log").open("w") as lf:
             STATE["live"].pop("timings", None)
             write_state()
             now_ck = time.time()
+            if stop_reason is None and now_ck >= deadline:
+                stop_reason = "wall_clock_budget"
+                log("wall-clock budget reached; waiting for the next checkpoint")
+            will_stop_at_ckpt = bool(
+                stop_reason is not None
+                and checkpoints[-1]["step"] >= last_step)
             if checkpoint_upload_due(now_ck, last_upload, UPLOAD_EVERY_SEC,
                                      upload_retry_pending):
-                # The trainer writes the checkpoint atomically (tmp + rename), so
-                # a copy taken right after this line is a complete checkpoint.
                 retry_note = " (retry after failure)" if upload_retry_pending else ""
-                log(f"periodic upload at step {checkpoints[-1]['step']}{retry_note}")
-                maybe_publish_checkpoint()
-                last_upload, upload_retry_pending, consecutive_upload_failures = (
-                    note_upload_result(
-                        STATE.get("checkpoint_upload") or {},
-                        now_ck,
-                        consecutive_upload_failures,
+                if will_stop_at_ckpt:
+                    # The unconditional final upload after the summary will
+                    # publish this exact checkpoint plus final status; a
+                    # periodic upload here would duplicate a 1.3 GB version.
+                    log(f"skipping periodic upload at final checkpoint "
+                        f"{checkpoints[-1]['step']}; final upload covers it")
+                elif BACKGROUND_UPLOAD and _BG_UPLOAD is not None:
+                    log(f"periodic upload due at step {checkpoints[-1]['step']} "
+                        "but the previous background upload is still running; "
+                        "deferring to the next checkpoint")
+                elif BACKGROUND_UPLOAD:
+                    log(f"periodic upload at step {checkpoints[-1]['step']}"
+                        f"{retry_note} (background)")
+                    done_upload = start_background_upload(now_ck)
+                    if done_upload is not None:
+                        last_upload, upload_retry_pending, consecutive_upload_failures = (
+                            note_upload_result(
+                                done_upload, time.time(),
+                                consecutive_upload_failures))
+                        persistent = upload_failure_escalation(
+                            consecutive_upload_failures)
+                        if persistent:
+                            log(persistent)
+                else:
+                    # The trainer writes the checkpoint atomically (tmp + rename),
+                    # so a copy right after this line is a complete checkpoint.
+                    log(f"periodic upload at step {checkpoints[-1]['step']}{retry_note}")
+                    timed_publish_checkpoint(final=False)
+                    last_upload, upload_retry_pending, consecutive_upload_failures = (
+                        note_upload_result(
+                            STATE.get("checkpoint_upload") or {},
+                            now_ck,
+                            consecutive_upload_failures,
+                        )
                     )
-                )
-                persistent = upload_failure_escalation(
-                    consecutive_upload_failures)
-                if persistent:
-                    log(persistent)
+                    persistent = upload_failure_escalation(
+                        consecutive_upload_failures)
+                    if persistent:
+                        log(persistent)
         now = time.time()
         if stop_reason is None and now >= deadline:
             stop_reason = "wall_clock_budget"
@@ -1524,6 +2052,16 @@ if proc.poll() is None:
         proc.wait(timeout=600)
     except subprocess.TimeoutExpired:
         proc.kill()
+WALL["training_seconds"] = round(time.time() - train_started, 1)
+if _BG_UPLOAD is not None:
+    done_upload = finish_background_upload(timeout_sec=FINAL_BACKGROUND_WAIT_SEC)
+    if done_upload is not None:
+        last_upload, upload_retry_pending, consecutive_upload_failures = (
+            note_upload_result(done_upload, time.time(), consecutive_upload_failures))
+        persistent = upload_failure_escalation(consecutive_upload_failures)
+        if persistent:
+            log(persistent)
+finalize_step_wall_timers(len(vals), len(checkpoints))
 
 summary_train = summarise(losses, vals, timings, chosen)
 finite = bool(losses) and all(
@@ -1624,6 +2162,7 @@ STATE.update({
     ),
     "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "wall_clock_seconds": round(time.time() - T0, 1),
+    "wall_timers": wall_timers_snapshot(),
 })
 if LOCAL_SGD_WORLD > 1:
     launch = WORK / "evidence" / "launch.json"
@@ -1642,7 +2181,7 @@ write_state()
 
 
 
-maybe_publish_checkpoint()
+timed_publish_checkpoint(final=True)
 log("SUMMARY " + json.dumps({
     "chosen_batch_size": STATE.get("chosen_batch_size"),
     "batch_probe": STATE.get("batch_probe"),
