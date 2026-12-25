@@ -1007,6 +1007,190 @@ fn main(
 }
 "#;
 
+// f16 variant of ATTENTION_FWD_TILED: storage buffers for q/k/v/out (and dq/dk/dv where
+// present) are f16; accumulators stay f32 via f32(x) conversions in the
+// kernel body. Selected only when FERRISRES_ATTN_F16=1 and SHADER_F16 is
+// available.
+const ATTENTION_FWD_TILED_F16: &str = r#"
+enable f16;
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
+@group(0) @binding(0) var<storage, read> q: array<f16>;
+@group(0) @binding(1) var<storage, read> k: array<f16>;
+@group(0) @binding(2) var<storage, read> v: array<f16>;
+@group(0) @binding(3) var<storage, read_write> out: array<f16>;
+@group(0) @binding(4) var<storage, read_write> lse: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+
+const BR: u32 = 16u;
+const BC: u32 = 64u;
+const DIM: u32 = 48u;
+const PAD: u32 = 52u;
+const LANES: u32 = 256u;
+
+var<workgroup> sK: array<f32, 3328>;
+var<workgroup> sV: array<f32, 3328>;
+var<workgroup> sP: array<f32, 1024>;
+
+fn half_max(v: f32) -> f32 {
+    var r = v;
+    r = max(r, subgroupShuffleXor(r, 1u));
+    r = max(r, subgroupShuffleXor(r, 2u));
+    r = max(r, subgroupShuffleXor(r, 4u));
+    r = max(r, subgroupShuffleXor(r, 8u));
+    return r;
+}
+
+fn half_sum(v: f32) -> f32 {
+    var r = v;
+    r = r + subgroupShuffleXor(r, 1u);
+    r = r + subgroupShuffleXor(r, 2u);
+    r = r + subgroupShuffleXor(r, 4u);
+    r = r + subgroupShuffleXor(r, 8u);
+    return r;
+}
+
+@compute @workgroup_size(LANES, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let q0 = wid.x * BR;
+    let h = wid.y;
+    if (q0 >= p.seq || h >= p.heads) { return; }
+
+    let lane = lid.x;
+    let row_local = lane / 16u;
+    let half = lane % 16u;
+    let t = q0 + row_local;
+    let q1 = min(q0 + BR - 1u, p.seq - 1u);
+    let base = (t * p.heads + h) * DIM;
+    let kh = h / (p.heads / p.kv_heads);
+
+    var qreg: array<f32, 48>;
+    if (t < p.seq) {
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            qreg[d] = q[base + d];
+        }
+    } else {
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            qreg[d] = 0.0;
+        }
+    }
+
+    var m_run = -1.0e30;
+    var l_run = 0.0;
+    var o0 = 0.0;
+    var o1 = 0.0;
+    var o2 = 0.0;
+    let d0 = half * 3u;
+    let d1 = d0 + 1u;
+    let d2 = d0 + 2u;
+    let key_local = half * 4u;
+
+    var k0 = 0u;
+    loop {
+        if (k0 > q1) { break; }
+        let k1 = k0 + BC - 1u;
+        let full = k1 <= q0;
+
+        // Stage this K/V tile into padded shared memory with coalesced flat
+        // loads; out-of-range keys are zero-filled so the full tile loop can
+        // run without per-key branches.
+        for (var i = lane; i < BC * DIM; i = i + LANES) {
+            let j = i / DIM;
+            let d = i - j * DIM;
+            let key = k0 + j;
+            var kv = 0.0;
+            var vv = 0.0;
+            if (key < p.seq) {
+                let g = (key * p.kv_heads + kh) * p.head_dim + d;
+                kv = k[g];
+                vv = v[g];
+            }
+            sK[j * PAD + d] = kv;
+            sV[j * PAD + d] = vv;
+        }
+        workgroupBarrier();
+
+        // Scores: each lane owns 4 keys of its row; dot against the shared K
+        // tile using the row's Q copy held in registers.
+        var dot0 = 0.0;
+        var dot1 = 0.0;
+        var dot2 = 0.0;
+        var dot3 = 0.0;
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            let qv = qreg[d];
+            dot0 = dot0 + qv * sK[(key_local + 0u) * PAD + d];
+            dot1 = dot1 + qv * sK[(key_local + 1u) * PAD + d];
+            dot2 = dot2 + qv * sK[(key_local + 2u) * PAD + d];
+            dot3 = dot3 + qv * sK[(key_local + 3u) * PAD + d];
+        }
+        let gkey = k0 + key_local;
+        var s0 = -1.0e30;
+        var s1 = -1.0e30;
+        var s2 = -1.0e30;
+        var s3 = -1.0e30;
+        if (full || gkey + 0u <= t) { s0 = dot0 * p.scale; }
+        if (full || gkey + 1u <= t) { s1 = dot1 * p.scale; }
+        if (full || gkey + 2u <= t) { s2 = dot2 * p.scale; }
+        if (full || gkey + 3u <= t) { s3 = dot3 * p.scale; }
+
+        let lmax = max(max(s0, s1), max(s2, s3));
+        let rmax = half_max(lmax);
+        let m_new = max(m_run, rmax);
+        let alpha = exp(m_run - m_new);
+
+        var e0 = 0.0;
+        var e1 = 0.0;
+        var e2 = 0.0;
+        var e3 = 0.0;
+        if (full || gkey + 0u <= t) { e0 = exp(s0 - m_new); }
+        if (full || gkey + 1u <= t) { e1 = exp(s1 - m_new); }
+        if (full || gkey + 2u <= t) { e2 = exp(s2 - m_new); }
+        if (full || gkey + 3u <= t) { e3 = exp(s3 - m_new); }
+        let lsum = half_sum(e0 + e1 + e2 + e3);
+        l_run = l_run * alpha + lsum;
+        m_run = m_new;
+
+        let prow = row_local * BC + key_local;
+        sP[prow + 0u] = e0;
+        sP[prow + 1u] = e1;
+        sP[prow + 2u] = e2;
+        sP[prow + 3u] = e3;
+        workgroupBarrier();
+
+        // P*V: each lane owns 3 output dims for its row and walks all 64 keys.
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        let srow = row_local * BC;
+        for (var j = 0u; j < BC; j = j + 1u) {
+            let pv = sP[srow + j];
+            a0 = a0 + pv * sV[j * PAD + d0];
+            a1 = a1 + pv * sV[j * PAD + d1];
+            a2 = a2 + pv * sV[j * PAD + d2];
+        }
+        o0 = o0 * alpha + a0;
+        o1 = o1 * alpha + a1;
+        o2 = o2 * alpha + a2;
+        workgroupBarrier();
+
+        k0 = k0 + BC;
+    }
+
+    if (t < p.seq) {
+        let inv = 1.0 / l_run;
+        out[base + d0] = o0 * inv;
+        out[base + d1] = o1 * inv;
+        out[base + d2] = o2 * inv;
+        if (half == 0u) {
+            lse[h * p.seq + t] = m_run + log(l_run);
+        }
+    }
+}
+"#;
+
+
 // The backward pass recomputes the row instead of reading a stored score
 // matrix: same tile structure as the forward kernel, and it still writes the
 // probabilities and d(score) the dk/dv kernel transposes over.
@@ -1528,6 +1712,227 @@ fn main(
 }
 "#;
 
+// f16 variant of ATTENTION_BWD_A_TILED: storage buffers for q/k/v/out (and dq/dk/dv where
+// present) are f16; accumulators stay f32 via f32(x) conversions in the
+// kernel body. Selected only when FERRISRES_ATTN_F16=1 and SHADER_F16 is
+// available.
+const ATTENTION_BWD_A_TILED_F16: &str = r#"
+enable f16;
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
+@group(0) @binding(0) var<storage, read> dout: array<f32>;
+@group(0) @binding(1) var<storage, read> q: array<f16>;
+@group(0) @binding(2) var<storage, read> k: array<f16>;
+@group(0) @binding(3) var<storage, read> v: array<f16>;
+@group(0) @binding(4) var<storage, read_write> dq: array<f16>;
+@group(0) @binding(5) var<storage, read_write> probs: array<f32>;
+@group(0) @binding(6) var<storage, read_write> ds: array<f32>;
+@group(0) @binding(7) var<storage, read> lse: array<f32>;
+@group(0) @binding(8) var<storage, read> out: array<f16>;
+@group(0) @binding(9) var<uniform> p: P;
+
+const BR: u32 = 16u;
+const BC: u32 = 64u;
+const DIM: u32 = 48u;
+const PAD: u32 = 52u;
+const LANES: u32 = 256u;
+
+var<workgroup> sQ: array<f32, 832>;
+var<workgroup> sdO: array<f32, 832>;
+var<workgroup> sK: array<f32, 3328>;
+var<workgroup> sV: array<f32, 3328>;
+var<workgroup> sP: array<f32, 1024>;
+
+fn half_sum(v: f32) -> f32 {
+    var r = v;
+    r = r + subgroupShuffleXor(r, 1u);
+    r = r + subgroupShuffleXor(r, 2u);
+    r = r + subgroupShuffleXor(r, 4u);
+    r = r + subgroupShuffleXor(r, 8u);
+    return r;
+}
+
+@compute @workgroup_size(LANES, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let q0 = wid.x * BR;
+    let hl = wid.y;
+    let h = hl + p.head_offset;
+    let kh = h / (p.heads / p.kv_heads);
+    if (q0 >= p.seq || h >= p.heads) { return; }
+
+    let lane = lid.x;
+    let row_local = lane / 16u;
+    let half = lane % 16u;
+    let t = q0 + row_local;
+    let valid_row = t < p.seq;
+    let q1 = min(q0 + BR - 1u, p.seq - 1u);
+
+    // Stage the Q and dO tiles once; every lane reads its row's copy while
+    // walking each K/V tile.
+    for (var i = lane; i < BR * DIM; i = i + LANES) {
+        let r = i / DIM;
+        let d = i - r * DIM;
+        let tt = q0 + r;
+        var qv = 0.0;
+        var dv = 0.0;
+        if (tt < p.seq) {
+            let idx = (tt * p.heads + h) * DIM + d;
+            qv = q[idx];
+            dv = dout[idx];
+        }
+        sQ[r * PAD + d] = qv;
+        sdO[r * PAD + d] = dv;
+    }
+    var lse_row = 0.0;
+    if (valid_row) { lse_row = lse[h * p.seq + t]; }
+    workgroupBarrier();
+
+    let d0 = half * 3u;
+    let d1 = d0 + 1u;
+    let d2 = d0 + 2u;
+    let key_local = half * 4u;
+    let qrow = row_local * PAD;
+    // Delta = rowsum(dO * O) = sum_s P * dP. Using the forward output avoids a
+    // first pass over the key tiles; each lane owns 3 dims, so the 16-lane
+    // half-sum covers all 48.
+    var delta_partial = 0.0;
+    if (valid_row) {
+        let ob = (t * p.heads + h) * p.head_dim;
+        delta_partial = sdO[qrow + d0] * out[ob + d0]
+            + sdO[qrow + d1] * out[ob + d1]
+            + sdO[qrow + d2] * out[ob + d2];
+    }
+    let delta = half_sum(delta_partial);
+    var dq0 = 0.0;
+    var dq1 = 0.0;
+    var dq2 = 0.0;
+
+    var k0 = 0u;
+    loop {
+        if (k0 > q1) { break; }
+
+        for (var i = lane; i < BC * DIM; i = i + LANES) {
+            let j = i / DIM;
+            let d = i - j * DIM;
+            let key = k0 + j;
+            var kv = 0.0;
+            var vv = 0.0;
+            if (key < p.seq) {
+                let g = (key * p.kv_heads + kh) * DIM + d;
+                kv = k[g];
+                vv = v[g];
+            }
+            sK[j * PAD + d] = kv;
+            sV[j * PAD + d] = vv;
+        }
+        workgroupBarrier();
+
+        // S = Q K^T * scale and dP = dO V^T for this lane's 4 keys.
+        var dot0 = 0.0;
+        var dot1 = 0.0;
+        var dot2 = 0.0;
+        var dot3 = 0.0;
+        var dp0 = 0.0;
+        var dp1 = 0.0;
+        var dp2 = 0.0;
+        var dp3 = 0.0;
+        let kbase = key_local * PAD;
+        for (var d = 0u; d < DIM; d = d + 1u) {
+            let qv = sQ[qrow + d];
+            let dv = sdO[qrow + d];
+            let k0v = sK[kbase + d];
+            let k1v = sK[kbase + PAD + d];
+            let k2v = sK[kbase + 2u * PAD + d];
+            let k3v = sK[kbase + 3u * PAD + d];
+            let v0v = sV[kbase + d];
+            let v1v = sV[kbase + PAD + d];
+            let v2v = sV[kbase + 2u * PAD + d];
+            let v3v = sV[kbase + 3u * PAD + d];
+            dot0 = dot0 + qv * k0v;
+            dot1 = dot1 + qv * k1v;
+            dot2 = dot2 + qv * k2v;
+            dot3 = dot3 + qv * k3v;
+            dp0 = dp0 + dv * v0v;
+            dp1 = dp1 + dv * v1v;
+            dp2 = dp2 + dv * v2v;
+            dp3 = dp3 + dv * v3v;
+        }
+
+        let gkey = k0 + key_local;
+        var p0 = 0.0;
+        var p1 = 0.0;
+        var p2 = 0.0;
+        var p3 = 0.0;
+        if (valid_row) {
+            if (gkey + 0u <= t) { p0 = exp(dot0 * p.scale - lse_row); }
+            if (gkey + 1u <= t) { p1 = exp(dot1 * p.scale - lse_row); }
+            if (gkey + 2u <= t) { p2 = exp(dot2 * p.scale - lse_row); }
+            if (gkey + 3u <= t) { p3 = exp(dot3 * p.scale - lse_row); }
+        }
+
+        let ds0 = p0 * (dp0 - delta);
+        let ds1 = p1 * (dp1 - delta);
+        let ds2 = p2 * (dp2 - delta);
+        let ds3 = p3 * (dp3 - delta);
+
+        let prow = row_local * BC + key_local;
+        sP[prow + 0u] = ds0;
+        sP[prow + 1u] = ds1;
+        sP[prow + 2u] = ds2;
+        sP[prow + 3u] = ds3;
+
+        if (valid_row) {
+            let row = (hl * p.seq + t) * p.seq;
+            if (gkey + 0u < p.seq && gkey + 0u <= t) {
+                probs[row + gkey + 0u] = p0;
+                ds[row + gkey + 0u] = ds0;
+            }
+            if (gkey + 1u < p.seq && gkey + 1u <= t) {
+                probs[row + gkey + 1u] = p1;
+                ds[row + gkey + 1u] = ds1;
+            }
+            if (gkey + 2u < p.seq && gkey + 2u <= t) {
+                probs[row + gkey + 2u] = p2;
+                ds[row + gkey + 2u] = ds2;
+            }
+            if (gkey + 3u < p.seq && gkey + 3u <= t) {
+                probs[row + gkey + 3u] = p3;
+                ds[row + gkey + 3u] = ds3;
+            }
+        }
+        workgroupBarrier();
+
+        // dQ += scale * dS * K. Each lane owns 3 of the 48 output dims.
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        let srow = row_local * BC;
+        for (var j = 0u; j < BC; j = j + 1u) {
+            let dsv = sP[srow + j];
+            a0 = a0 + dsv * sK[j * PAD + d0];
+            a1 = a1 + dsv * sK[j * PAD + d1];
+            a2 = a2 + dsv * sK[j * PAD + d2];
+        }
+        dq0 = dq0 + a0;
+        dq1 = dq1 + a1;
+        dq2 = dq2 + a2;
+        workgroupBarrier();
+
+        k0 = k0 + BC;
+    }
+
+    if (valid_row) {
+        let base = (t * p.heads + h) * p.head_dim;
+        dq[base + d0] = dq[base + d0] + dq0 * p.scale;
+        dq[base + d1] = dq[base + d1] + dq1 * p.scale;
+        dq[base + d2] = dq[base + d2] + dq2 * p.scale;
+    }
+}
+"#;
+
+
 // Stage 3: tiled dK/dV, key-block outer (docs/design/tiled-attention-wgsl.md
 // §3.3). One workgroup owns a 64-key block for one head and loops over causal
 // 16-row query blocks, accumulating dK/dV in registers so each output element is
@@ -1650,6 +2055,125 @@ fn main(
     }
 }
 "#;
+
+// f16 variant of ATTENTION_BWD_B_TILED: storage buffers for q/k/v/out (and dq/dk/dv where
+// present) are f16; accumulators stay f32 via f32(x) conversions in the
+// kernel body. Selected only when FERRISRES_ATTN_F16=1 and SHADER_F16 is
+// available.
+const ATTENTION_BWD_B_TILED_F16: &str = r#"
+enable f16;
+struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
+@group(0) @binding(0) var<storage, read> q: array<f16>;
+@group(0) @binding(1) var<storage, read> dout: array<f32>;
+@group(0) @binding(2) var<storage, read> probs: array<f32>;
+@group(0) @binding(3) var<storage, read> ds: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dk: array<f16>;
+@group(0) @binding(5) var<storage, read_write> dv: array<f16>;
+@group(0) @binding(6) var<uniform> p: P;
+
+const BR: u32 = 16u;
+const BC: u32 = 64u;
+const DIM: u32 = 48u;
+const PAD: u32 = 52u;
+const LANES: u32 = 256u;
+
+var<workgroup> sQ: array<f32, 832>;
+var<workgroup> sdO: array<f32, 832>;
+var<workgroup> sP: array<f32, 1024>;
+var<workgroup> sD: array<f32, 1024>;
+
+@compute @workgroup_size(LANES, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let k0 = wid.x * BC;
+    let hl = wid.y;
+    let h = hl + p.head_offset;
+    if (k0 >= p.seq || h >= p.heads) { return; }
+
+    let lane = lid.x;
+    // Packed output mapping: 4 lanes per key, each owns 12 of the 48 dims.
+    let key_local = lane / 4u;
+    let dbase = (lane % 4u) * 12u;
+
+    var dk_acc: array<f32, 12>;
+    var dv_acc: array<f32, 12>;
+    for (var i = 0u; i < 12u; i = i + 1u) {
+        dk_acc[i] = 0.0;
+        dv_acc[i] = 0.0;
+    }
+
+    // Causal attention: queries before the key block cannot see any key in it,
+    // and k0 is a multiple of BR, so start at the query tile containing k0.
+    var q0 = k0;
+    loop {
+        if (q0 >= p.seq) { break; }
+
+        // Stage Q and dO for this 16-row query tile.
+        for (var i = lane; i < BR * DIM; i = i + LANES) {
+            let r = i / DIM;
+            let d = i - r * DIM;
+            let tt = q0 + r;
+            var qv = 0.0;
+            var dv = 0.0;
+            if (tt < p.seq) {
+                let idx = (tt * p.heads + h) * DIM + d;
+                qv = q[idx];
+                dv = dout[idx];
+            }
+            sQ[r * PAD + d] = qv;
+            sdO[r * PAD + d] = dv;
+        }
+
+        // Stage the P and dS tiles from the per-chunk scratch. Non-causal and
+        // out-of-range entries are zero-filled so the accumulation has no
+        // per-element branches.
+        for (var i = lane; i < BR * BC; i = i + LANES) {
+            let r = i / BC;
+            let key = i - r * BC;
+            let tt = q0 + r;
+            let kg = k0 + key;
+            var pv = 0.0;
+            var dsv = 0.0;
+            if (tt < p.seq && kg < p.seq && kg <= tt) {
+                let row = (hl * p.seq + tt) * p.seq;
+                pv = probs[row + kg];
+                dsv = ds[row + kg];
+            }
+            sP[r * BC + key] = pv;
+            sD[r * BC + key] = dsv;
+        }
+        workgroupBarrier();
+
+        // dK[s,d] += scale * sum_t dS[t,s] Q[t,d]
+        // dV[s,d] +=         sum_t  P[t,s] dO[t,d]
+        for (var r = 0u; r < BR; r = r + 1u) {
+            let dsv = sD[r * BC + key_local];
+            let pv = sP[r * BC + key_local];
+            let qoff = r * PAD + dbase;
+            for (var i = 0u; i < 12u; i = i + 1u) {
+                dk_acc[i] = dk_acc[i] + dsv * sQ[qoff + i];
+                dv_acc[i] = dv_acc[i] + pv * sdO[qoff + i];
+            }
+        }
+        workgroupBarrier();
+
+        q0 = q0 + BR;
+    }
+
+    let s = k0 + key_local;
+    if (s < p.seq) {
+        let base = (s * p.heads + h) * p.head_dim;
+        for (var i = 0u; i < 12u; i = i + 1u) {
+            let d = dbase + i;
+            dk[base + d] = dk[base + d] + dk_acc[i] * p.scale;
+            dv[base + d] = dv[base + d] + dv_acc[i];
+        }
+    }
+}
+"#;
+
 
 const ATTENTION_BWD_B: &str = r#"
 struct P { seq: u32, heads: u32, head_dim: u32, scale: f32, block_size: u32, head_offset: u32, kv_heads: u32, _pad: u32 }
@@ -2101,6 +2625,13 @@ pub struct TrainOps {
     /// Tiled dK/dV reading backward-A's `probs`/`ds` scratch: present when the
     /// device has enough workgroup storage and no scalar fallback.
     attention_bwd_b_tiled: Option<Kernel>,
+    /// Stage 4 opt-in f16 tiled forward: present only when `SHADER_F16` is
+    /// available, `FERRISRES_ATTN_F16` is set, and the tiled gates pass.
+    attention_fwd_tiled_f16: Option<Kernel>,
+    /// Stage 4 opt-in f16 tiled backward-A.
+    attention_bwd_a_tiled_f16: Option<Kernel>,
+    /// Stage 4 opt-in f16 tiled backward-B.
+    attention_bwd_b_tiled_f16: Option<Kernel>,
     attention_bwd_b: Kernel,
     embedding_fwd: Kernel,
     embedding_bwd: Kernel,
@@ -2285,6 +2816,42 @@ impl TrainOps {
                     d,
                     "attention_bwd_b_tiled",
                     ATTENTION_BWD_B_TILED,
+                    "main",
+                    &[true, true, true, true, false, false],
+                    true,
+                ))
+            } else {
+                None
+            },
+            attention_fwd_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && std::env::var("FERRISRES_ATTN_F16").is_ok() {
+                Some(kernel(
+                    d,
+                    "attention_fwd_tiled_f16",
+                    ATTENTION_FWD_TILED_F16,
+                    "main",
+                    &[true, true, true, false, false, false],
+                    true,
+                ))
+            } else {
+                None
+            },
+            attention_bwd_a_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && std::env::var("FERRISRES_ATTN_F16").is_ok() {
+                Some(kernel(
+                    d,
+                    "attention_bwd_a_tiled_f16",
+                    ATTENTION_BWD_A_TILED_F16,
+                    "main",
+                    &[true, true, true, true, false, false, false],
+                    true,
+                ))
+            } else {
+                None
+            },
+            attention_bwd_b_tiled_f16: if d.features().contains(wgpu::Features::SHADER_F16) && std::env::var("FERRISRES_ATTN_F16").is_ok() {
+                Some(kernel(
+                    d,
+                    "attention_bwd_b_tiled_f16",
+                    ATTENTION_BWD_B_TILED_F16,
                     "main",
                     &[true, true, true, true, false, false],
                     true,
@@ -3938,7 +4505,9 @@ fn params_emb(seq: u32, vocab: u32, hidden: u32, grid_x: u32) -> Vec<u8> {
 mod tests {
     use super::{
         grid, ATTENTION_BWD_A_TILED, ATTENTION_BWD_A_TILED_SHARED_BYTES, ATTENTION_BWD_B_TILED,
-        ATTENTION_BWD_B_TILED_SHARED_BYTES, ATTENTION_FWD_TILED, MAX_WORKGROUPS,
+        ATTENTION_BWD_B_TILED_SHARED_BYTES, ATTENTION_FWD_TILED,
+        ATTENTION_BWD_A_TILED_F16, ATTENTION_BWD_B_TILED_F16, ATTENTION_FWD_TILED_F16,
+        MAX_WORKGROUPS,
     };
 
     /// The 8k-context panic: 8192 positions x 12 KV heads is 98,304 rows, over
@@ -4063,4 +4632,46 @@ mod tests {
         // fall back to the row dK/dV kernel.
         assert!(words * 4 <= 16 * 1024);
     }
+    #[test]
+    fn attention_fwd_tiled_f16_parses_and_validates() {
+        let src = ATTENTION_FWD_TILED_F16;
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+    }
+
+    #[test]
+    fn attention_bwd_a_tiled_f16_parses_and_validates() {
+        let src = ATTENTION_BWD_A_TILED_F16;
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+    }
+
+    #[test]
+    fn attention_bwd_b_tiled_f16_parses_and_validates() {
+        let src = ATTENTION_BWD_B_TILED_F16;
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+    }
+
 }

@@ -204,6 +204,10 @@ pub struct GpuModel {
     /// Enable visit-level checkpointing. Set from `visits` at construction and
     /// overridable by tests.
     checkpoint_visits: bool,
+    /// Stage 4 opt-in f16 attention kernels. Selected by
+    /// `FERRISRES_ATTN_F16=1` when the device exposes `SHADER_F16`; the graph
+    /// path stays f32 and the attention kernels convert at their boundaries.
+    f16_attention: bool,
     /// Weight of the auxiliary MTP (DMTP) loss. `0.0` means the MTP module is
     /// absent; the forward records the MTP subgraph only when this is non-zero
     /// *and* the `mtp.norm`/`mtp.proj` parameters were uploaded. The main LM
@@ -476,6 +480,7 @@ impl GpuModel {
             param_nodes,
             param_order,
             profile_bwd_split: std::env::var_os("FERRISRES_PROFILE_BWD_SPLIT").is_some(),
+            f16_attention: std::env::var_os("FERRISRES_ATTN_F16").is_some(),
             grad_acc: BTreeMap::new(),
             windows_accumulated: 0,
             trace: BTreeMap::new(),
