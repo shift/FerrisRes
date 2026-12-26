@@ -1,6 +1,8 @@
 # M1.1 — Ternary Artefact Export (design)
 
-Status: **Designed** (no code yet). Target: `~36 MB`, loadable by `infer`.
+Status: **Implemented** — PR #264 added `export_checkpoint_ternary` + `GgmlType::Ternary`;
+PR #268 proved the artefact is loadable by the inference path (`load_gguf_model` emits
+finite, correlated logits; test `ternary_export_round_trips_and_loads`). Target: `~36 MB`.
 
 ## Goal
 
@@ -32,43 +34,68 @@ loader for one.
 ## Format choice
 
 Reuse the existing **GGUF** container (already parsed by `model::gguf` and loaded
-by `infer` via `load_gguf_model`). Add two new GGUF tensor types:
+by `infer` via `load_gguf_model`). Add **one** new GGUF tensor type:
 
-- `FRS_TERNARY` — packed 2-bit ternary words (4 weights per byte) plus a sidecar
-  scale block, stored as a single tensor blob with a documented layout, **or**
-- store weights as `Q8_0`-style but with a ternary codebook (simpler, but wastes
-  bits and breaks the 36 MB target).
+- `GgmlType::Ternary = 31` (canonical name `TQ1_0`) — a single tensor blob per
+  linear holding, for each 128-element group, an f32 scale followed by 32 packed
+  bytes (128 two-bit codes, 4 per byte, LSB-first). That is 36 bytes per 128
+  elements, i.e. ~2.25 bits/weight including the scale.
 
-Decision: **packed 2-bit with per-group f32 (or f16) scales**, layout identical to
-`PackedTernary` (`packed: &[u32]` words, `scales: &[f32]`, `rows`, `cols`,
-`group_size`). Serialise `packed` and `scales` as two GGUF tensors per linear
-(`blk.N.attn_q.weight.packed`, `blk.N.attn_q.weight.scales`), with `group_size`
-in metadata.
+This is a deliberate deviation from the earlier two-tensor sketch
+(`.packed` + `.scales`): one tensor per linear is simpler, keeps the scale and
+codes adjacent (better locality on load), and lands the same size budget. The
+on-disk layout is `f32 scale | 32 code bytes` repeated per group; the trailing
+partial group is zero-padded by the writer and truncated by the reader.
 
-Embedding and (when not tied) LM head are **not** ternary in v1: keep them f16
-to avoid quality collapse on the first/last transform. This costs ~0.5 MB and is
-the single biggest quality lever.
+Scale rule: `α = mean(|w|) / sqrt(2/π)` per group — the **same AbsMean rule
+`CpuLinear::from_weight` uses at training time** — so a model loaded from the
+artefact reproduces the training-time ternary weights. (An earlier draft used
+`mean(|w|)`, which desynchronised the codes from the training-time quantiser and
+cost ~0.15 of logit cosine; fixed in PR #268.)
+
+Embedding and (when not tied) LM head **are** ternary: under `--quant ternary`
+every 2-D tensor is ternarised. f16 embeddings at vocab 32768 would cost ~50 MB
+and blow the ~36 MB budget, so ternary (2-bit) is the only way to hit the target.
+1-D tensors (norms, scalars) stay f32.
 
 ## Loader changes (`infer`)
 
-1. `load_gguf_model` detects `*.packed` tensors and reconstructs a
-   `CpuLinear`-compatible ternary linear that dequantises on demand into the
-   existing f32 matmul path (no new kernel needed for v1).
-2. Config gains `ternary: bool` + `ternary_group_size: usize` metadata.
+1. `load_gguf_model` dequantises `GgmlType::Ternary` tensors to f32 (per-group
+   scale × code) and feeds the existing `CpuLinear::from_weight` path — no new
+   kernel needed for v1. `load_tensor` already derives the byte size from
+   `block_size()`/`bytes_per_block()`, so no reader-side size logic changed.
+2. Config metadata `ferrisres.ternary` (Bool) + `ferrisres.ternary_group_size`
+   (U64) mark the file; `general.file_type = 31`.
 3. `is_native_gguf` / `model_format` handling unchanged.
+
+Known limitation: `CpuLinear` stores one scale per tensor while the format stores
+one per 128-element group, so loading round-trips through f32 and re-quantises,
+rescaling each tensor by its own non-zero-code fraction (`p / sqrt(2/π)`). On the
+3-step tiny model this leaves loaded-vs-reference logit cosine at ~0.77. Closing
+the gap needs the loader to consume the codes/scales directly
+(`CpuLinear::from_ternary`); tracked separately. The `looped_not_supported` /
+`moe_not_supported` / `eps_not_representable` guards in `load_gguf_model` still
+refuse visits>1 / experts>1 artefacts, so the looped-MoE 111M model is not yet
+loadable by `infer`.
 
 ## Export path (`export` module)
 
-Add `export_checkpoint_ternary(checkpoint, output, group_size)`:
+Add `export_checkpoint_ternary(checkpoint_path, output_prefix, tokenizer)`
+(alongside, not replacing, `export_checkpoint_gguf`, whose f32/f16/q8_0 paths and
+`ternary_not_supported` refusal are left intact):
 
-1. Load `FRTRAIN1` checkpoint (reuse `TrainedCheckpoint`).
-2. For every trained linear (q/k/v/o, gate/up/down, experts): quantise f32
-   master → `TernaryTensor::quantise` → `PackedTernary`.
+1. Load the `FRTRAIN1` checkpoint and map tensors to GGUF names (same mapping as
+   the f32 export: `embed_tokens`→`token_embd.weight`, `lm_head`→`output.weight`,
+   `layers.N.<suffix>`→`blk.N.<gguf_suffix>`).
+2. Quantise every 2-D tensor (q/k/v/o, gate/up/down, experts, embedding, head)
+   with the AbsMean rule into the `GgmlType::Ternary` blob; 1-D tensors stay f32.
 3. Transpose to loader layout (same as f32 export).
-4. Write embedding + head as f16.
-5. Write config JSON with `ternary=true`.
-6. Refuse RiRoPE / non-Full-attention / block-boundary checkpoints by name
-   (same rules as f32 export).
+4. Write `ferrisres.ternary` + `ferrisres.ternary_group_size` metadata.
+
+Note: `export_checkpoint_ternary` deliberately does **not** call
+`validate_gguf_checkpoint` (which would refuse ternary/looped/MoE checkpoints);
+the validation that remains is the per-tensor shape/unmapped checks in
+`build_export_tensors`.
 
 ## Validation (M1.4 gate)
 
@@ -84,11 +111,13 @@ Add `export_checkpoint_ternary(checkpoint, output, group_size)`:
 - Device-side dequant (M2.3).
 - Master-free / adapter variants (M3).
 
-## Open questions
+## Resolved questions
 
-1. Should scales be f16 or f32? f16 halves scale bytes (~1.7 MB) but may hurt
-   the 0.25 zero-fraction target. Measure both in the first run.
-2. Group size 128 (matches training default) vs 64. 128 keeps the budget; 64 may
-   improve quality. Default 128, expose `--ternary-group-size`.
-3. Does `infer` need a `--ternary` flag, or is it auto-detected from GGUF
-   metadata? Auto-detect preferred.
+1. **Scale dtype**: f32 (4 bytes per 128-element group). f16 would save ~1.7 MB
+   but the f32 scale is cheap and avoids a second dequant path; kept f32.
+2. **Group size**: `quantize_ternary` accepts 64 or 128; the on-disk GGUF format
+   is fixed at 128 (`block_size() == 128`, 36 bytes/block). Group 64 is an
+   in-memory-only alternative (pack size 20 bytes/64 elements), not a file format.
+3. **`infer` flag**: none needed — the loader auto-detects ternary from
+   `GgmlType::Ternary` tensors (and the `ferrisres.ternary` metadata is
+   informational). `--quant ternary` is an *export*-side flag only.
