@@ -346,8 +346,10 @@ enum Commands {
         /// Output format: `safetensors` (default) or `gguf`.
         #[arg(long, default_value = "safetensors")]
         format: String,
-        /// Tensor storage: `f32` (default), `f16` or `q8_0`. GGUF only;
-        /// `q4_k_m` and ternary are not implemented and are refused by name.
+        /// Tensor storage: `f32` (default), `f16`, `q8_0` or `ternary`.
+        /// GGUF only; `q4_k_m` is not implemented and is refused by name.
+        /// `ternary` writes 2-bit weights (f32 scale per 128-element group)
+        /// via `export_checkpoint_ternary`.
         #[arg(long, default_value = "f32")]
         quant: String,
         /// Optional `tokenizer.json` (or its artefact directory) to record
@@ -2871,7 +2873,6 @@ async fn cmd_export(
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        _ => unreachable!("format handled above"),
         other => anyhow::bail!(
             "export: format_not_supported: format `{}` is not supported; use `safetensors` or `gguf`",
             other
