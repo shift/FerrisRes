@@ -16,7 +16,6 @@
 //! finite difference of the same loss. A correct implementation returns a value
 //! below `1e-2`; the old surrogate measured `4.89`.
 
-
 use crate::model::cpu_block_attn_res::{BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel};
 use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use crate::training::block_backward::BackwardExtras;
@@ -98,9 +97,7 @@ pub fn blocked_lora_model() -> CpuBlockAttnResModel {
         layers.push(l);
     }
 
-    let boundary_layers = (0..NUM_BLOCKS)
-        .map(|b| (b + 1) * BLOCK_SIZE - 1)
-        .collect();
+    let boundary_layers = (0..NUM_BLOCKS).map(|b| (b + 1) * BLOCK_SIZE - 1).collect();
     let mut model = CpuBlockAttnResModel {
         layers,
         embed_tokens: rng.vec(VOCAB * HIDDEN, 0.5),
@@ -190,10 +187,7 @@ fn set_adapter_elem(model: &mut CpuBlockAttnResModel, is_a: bool, index: usize, 
 /// adapter, through the reference reverse pass
 /// ([`CpuBlockAttnResModel::compute_distill_gradients`]), then
 /// `LoraLayer::backward(grad_output, cached_input)`.
-fn surrogate_gradient(
-    model: &mut CpuBlockAttnResModel,
-    r: &[f32],
-) -> (Vec<f32>, Vec<f32>) {
+fn surrogate_gradient(model: &mut CpuBlockAttnResModel, r: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let seq = TOKENS.len();
     let fwd = model.forward_train(&TOKENS);
     let grads = model

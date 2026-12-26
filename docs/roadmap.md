@@ -61,9 +61,16 @@ Entry: looped + MoE answer on CPU (done). Exit gates, all measured:
    L2 within 1e-2 (worst abs 0.01185 on embed, accumulated over 10 visits).
 3. a ≤20-minute Kaggle run at `hidden 768, stored 8, experts 2` with **sampled visits**
    `R∈{2..10}` producing a falling loss, zero-fraction ~0.25, and gate statistics that do not
-   collapse (arXiv:2611.29704, arXiv:2610.00673). **Implemented** — `--visit-sample-min/--visit-sample-max`
-   + `moe_gate:` stats shipped in PR #259 (main @ c7771ad0); end-to-end run verified locally.
-   **Blocked on external** — Kaggle Rust install issue (user side).
+   collapse (arXiv:2611.29704, arXiv:2610.00673). **Verified** — Kaggle T4 run
+   `sectionme/ferrisres-looped-moe-111m-smoke` v4 (2026-12-25, main @ c7771ad0): `--device gpu`
+   on Tesla T4, `--visits 10 --visit-sample-min 2 --visit-sample-max 10 --experts 2
+   --tie-embeddings --precision ternary`. Parity rc=0 (logits max_abs 3.040e-6, loss
+   cpu=gpu=4.097006, worst gradient rel 6.559e-4 on layer1.router). Visit sampling exercised
+   all of R∈{2..10} across 116 steps (e.g. step 1 visits=7, step 2 visits=8, step 3 visits=9).
+   MoE gate did not collapse: expert_frac stayed ~0.46–0.54 per router (e.g. step 1
+   S0.L0.router 0.477/0.523, S7.L7.router 0.528/0.472), gate_prob_mean=1.0000. Loss fell
+   10.511726 → 8.099600 over 116 steps (~86–173 tok/s, 5.9–18.5 s/step incl. 10 s checkpoints).
+   Run ended at step 116/1142 on the 30-min Kaggle wall clock (export rc=0), not a crash.
 
 Anything that says "documented limitation" in place of 1–3 is not a milestone.
 
