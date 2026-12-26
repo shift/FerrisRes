@@ -93,6 +93,7 @@ fn train_with(
         exchange_timeout: std::time::Duration::from_secs(300),
         grad_clip: 0.0,
         visit_sample: None,
+        latent_bf16: false,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);
