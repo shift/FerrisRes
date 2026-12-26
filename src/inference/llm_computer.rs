@@ -58,59 +58,48 @@ pub enum CalmOp {
 }
 
 impl CalmOp {
-    /// Execute the operation on two values.
-    pub fn execute(&self, a: i32, b: i32) -> i32 {
+    /// Execute the operation on two values. Overflow and division by zero
+    /// are checked errors (M3.1), not wrapped values.
+    pub fn execute(&self, a: i32, b: i32) -> Result<i32, &'static str> {
         match self {
-            CalmOp::Add => a.wrapping_add(b),
-            CalmOp::Sub => a.wrapping_sub(b),
-            CalmOp::Mul => a.wrapping_mul(b),
+            CalmOp::Add => a.checked_add(b).ok_or("overflow in add"),
+            CalmOp::Sub => a.checked_sub(b).ok_or("overflow in sub"),
+            CalmOp::Mul => a.checked_mul(b).ok_or("overflow in mul"),
             CalmOp::Div => {
-                if b != 0 {
-                    a / b
+                if b == 0 {
+                    Err("division by zero")
                 } else {
-                    0
+                    a.checked_div(b).ok_or("overflow in div")
                 }
             }
             CalmOp::Mod => {
-                if b != 0 {
-                    a % b
+                if b == 0 {
+                    Err("modulo by zero")
                 } else {
-                    0
+                    a.checked_rem(b).ok_or("overflow in mod")
                 }
             }
-            CalmOp::And => a & b,
-            CalmOp::Or => a | b,
-            CalmOp::Xor => a ^ b,
-            CalmOp::Shl => a.wrapping_shl(b as u32),
-            CalmOp::Shr => a.wrapping_shr(b as u32),
-            CalmOp::Eq => {
-                if a == b {
-                    1
+            CalmOp::And => Ok(a & b),
+            CalmOp::Or => Ok(a | b),
+            CalmOp::Xor => Ok(a ^ b),
+            CalmOp::Shl => {
+                if b < 0 || b >= 32 {
+                    Err("invalid shift amount")
                 } else {
-                    0
+                    Ok(a.wrapping_shl(b as u32))
                 }
             }
-            CalmOp::Ne => {
-                if a != b {
-                    1
+            CalmOp::Shr => {
+                if b < 0 || b >= 32 {
+                    Err("invalid shift amount")
                 } else {
-                    0
+                    Ok(a.wrapping_shr(b as u32))
                 }
             }
-            CalmOp::Lt => {
-                if a < b {
-                    1
-                } else {
-                    0
-                }
-            }
-            CalmOp::Gt => {
-                if a > b {
-                    1
-                } else {
-                    0
-                }
-            }
+            CalmOp::Eq => Ok(if a == b { 1 } else { 0 }),
+            CalmOp::Ne => Ok(if a != b { 1 } else { 0 }),
+            CalmOp::Lt => Ok(if a < b { 1 } else { 0 }),
+            CalmOp::Gt => Ok(if a > b { 1 } else { 0 }),
         }
     }
 
@@ -179,6 +168,8 @@ pub struct VmState {
     steps: usize,
     /// Maximum steps before forced halt.
     max_steps: usize,
+    /// Checked-arithmetic error, if any (M3.1). `Some` halts the VM.
+    error: Option<String>,
 }
 
 impl VmState {
@@ -192,6 +183,7 @@ impl VmState {
             halted: false,
             steps: 0,
             max_steps: config.max_program_length * 10,
+            error: None,
         }
     }
 
@@ -256,6 +248,16 @@ impl VmState {
     /// Get step count.
     pub fn steps(&self) -> usize {
         self.steps
+    }
+
+    /// Checked-arithmetic error (M3.1), if any.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// True if a checked-arithmetic error occurred.
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
     }
 }
 
@@ -339,8 +341,13 @@ impl LlmComputer {
             } => {
                 let a = state.read_reg(a_reg);
                 let b = state.read_reg(b_reg);
-                let result = op.execute(a, b);
-                state.write_reg(output_reg, result);
+                match op.execute(a, b) {
+                    Ok(result) => state.write_reg(output_reg, result),
+                    Err(e) => {
+                        state.error = Some(e.to_string());
+                        state.halted = true;
+                    }
+                }
             }
             CalmInstruction::BranchIf {
                 condition_reg,
@@ -584,6 +591,7 @@ impl VmState {
             halted,
             steps,
             max_steps: steps * 10 + 1000,
+            error: None,
         })
     }
 
@@ -917,6 +925,7 @@ impl VmState {
             halted: snapshot.halted,
             steps: snapshot.steps,
             max_steps: snapshot.max_steps,
+            error: None,
         }
     }
 }
@@ -1334,32 +1343,32 @@ mod tests {
 
     #[test]
     fn test_calm_op_arithmetic() {
-        assert_eq!(CalmOp::Add.execute(3, 4), 7);
-        assert_eq!(CalmOp::Sub.execute(10, 3), 7);
-        assert_eq!(CalmOp::Mul.execute(3, 4), 12);
-        assert_eq!(CalmOp::Div.execute(10, 3), 3);
-        assert_eq!(CalmOp::Mod.execute(10, 3), 1);
+        assert_eq!(CalmOp::Add.execute(3, 4).unwrap(), 7);
+        assert_eq!(CalmOp::Sub.execute(10, 3).unwrap(), 7);
+        assert_eq!(CalmOp::Mul.execute(3, 4).unwrap(), 12);
+        assert_eq!(CalmOp::Div.execute(10, 3).unwrap(), 3);
+        assert_eq!(CalmOp::Mod.execute(10, 3).unwrap(), 1);
     }
 
     #[test]
     fn test_calm_op_bitwise() {
-        assert_eq!(CalmOp::And.execute(0b1100, 0b1010), 0b1000);
-        assert_eq!(CalmOp::Or.execute(0b1100, 0b1010), 0b1110);
-        assert_eq!(CalmOp::Xor.execute(0b1100, 0b1010), 0b0110);
+        assert_eq!(CalmOp::And.execute(0b1100, 0b1010).unwrap(), 0b1000);
+        assert_eq!(CalmOp::Or.execute(0b1100, 0b1010).unwrap(), 0b1110);
+        assert_eq!(CalmOp::Xor.execute(0b1100, 0b1010).unwrap(), 0b0110);
     }
 
     #[test]
     fn test_calm_op_comparison() {
-        assert_eq!(CalmOp::Eq.execute(3, 3), 1);
-        assert_eq!(CalmOp::Eq.execute(3, 4), 0);
-        assert_eq!(CalmOp::Lt.execute(3, 4), 1);
-        assert_eq!(CalmOp::Gt.execute(4, 3), 1);
+        assert_eq!(CalmOp::Eq.execute(3, 3).unwrap(), 1);
+        assert_eq!(CalmOp::Eq.execute(3, 4).unwrap(), 0);
+        assert_eq!(CalmOp::Lt.execute(3, 4).unwrap(), 1);
+        assert_eq!(CalmOp::Gt.execute(4, 3).unwrap(), 1);
     }
 
     #[test]
     fn test_div_by_zero() {
-        assert_eq!(CalmOp::Div.execute(10, 0), 0);
-        assert_eq!(CalmOp::Mod.execute(10, 0), 0);
+        assert!(CalmOp::Div.execute(10, 0).is_err());
+        assert!(CalmOp::Mod.execute(10, 0).is_err());
     }
 
     #[test]
@@ -1532,9 +1541,8 @@ mod tests {
     #[test]
     fn test_all_ops_execute() {
         for op in CalmOp::all() {
-            let result = op.execute(10, 5);
             // Just ensure no panic — value validation is in specific tests
-            let _ = result;
+            let _ = op.execute(10, 5);
         }
     }
 
