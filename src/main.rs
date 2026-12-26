@@ -311,6 +311,9 @@ enum Commands {
         /// `0` (default) disables clipping; the GPU step is unchanged.
         #[arg(long, default_value_t = 0.0)]
         grad_clip: f32,
+        /// Store the latent master weights as bf16 in the checkpoint (M1.2).
+        #[arg(long)]
+        latent_bf16: bool,
         /// Lower bound of the per-step looped-depth sample. With
         /// `--visit-sample-max`, each optimizer step draws its visit count
         /// uniformly from `min..=max` instead of always applying `--visits`.
@@ -1404,6 +1407,7 @@ async fn main() -> anyhow::Result<()> {
             average_every,
             exchange_timeout,
             grad_clip,
+            latent_bf16,
             visit_sample_min,
             visit_sample_max,
         } => {
@@ -1456,6 +1460,7 @@ async fn main() -> anyhow::Result<()> {
                 average_every,
                 exchange_timeout,
                 grad_clip,
+                latent_bf16,
                 visit_sample_min,
                 visit_sample_max,
             )
@@ -2402,6 +2407,7 @@ async fn cmd_train(
     average_every: u64,
     exchange_timeout: u64,
     grad_clip: f32,
+    latent_bf16: bool,
     visit_sample_min: Option<usize>,
     visit_sample_max: Option<usize>,
 ) -> anyhow::Result<()> {
@@ -2781,6 +2787,7 @@ async fn cmd_train(
         exchange_timeout: std::time::Duration::from_secs(exchange_timeout),
         grad_clip,
         visit_sample,
+        latent_bf16,
     };
 
     let report = match device.as_str() {
