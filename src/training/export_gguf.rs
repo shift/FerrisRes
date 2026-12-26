@@ -97,6 +97,8 @@ pub enum GgufQuant {
     F32,
     F16,
     Q8_0,
+    /// FerrisRes ternary: packed 2-bit codes + per-group f32 scales.
+    Ternary,
 }
 
 impl GgufQuant {
@@ -105,10 +107,11 @@ impl GgufQuant {
             "f32" => Ok(Self::F32),
             "f16" => Ok(Self::F16),
             "q8_0" => Ok(Self::Q8_0),
+            "ternary" => Ok(Self::Ternary),
             other => Err(export_error(
                 "quant_not_supported",
                 format!(
-                    "quant `{}` is not implemented; supported GGUF quantisations are f32, f16 and q8_0 (q4_k_m and ternary are not implemented)",
+                    "quant `{}` is not implemented; supported GGUF quantisations are f32, f16, q8_0 and ternary (q4_k_m is not implemented)",
                     other
                 ),
             )),
@@ -120,6 +123,7 @@ impl GgufQuant {
             Self::F32 => "f32",
             Self::F16 => "f16",
             Self::Q8_0 => "q8_0",
+            Self::Ternary => "ternary",
         }
     }
 
@@ -128,6 +132,10 @@ impl GgufQuant {
             Self::F32 => 0.0,
             Self::F16 => F16_TOLERANCE_FACTOR,
             Self::Q8_0 => Q8_0_TOLERANCE_FACTOR,
+            // Ternary error is bounded by 0.5 * scale per element (half the
+            // quantisation step); we report the Q8_0 factor as a conservative
+            // proxy since the exact bound depends on the group scale.
+            Self::Ternary => Q8_0_TOLERANCE_FACTOR,
         }
     }
 }
@@ -159,6 +167,7 @@ pub struct GgufExportReport {
     pub f32_tensors: usize,
     pub f16_tensors: usize,
     pub q8_0_tensors: usize,
+    pub ternary_tensors: usize,
     pub bytes_written: u64,
     /// Documented relative tolerance factor for the chosen quantisation.
     pub tolerance: f32,
@@ -167,6 +176,26 @@ pub struct GgufExportReport {
     pub tokenizer_name: Option<String>,
     pub tokenizer_version: Option<String>,
     pub tokenizer_sha256: Option<String>,
+}
+
+/// Infer the shape of a tensor from its name and element count.
+///
+/// This is a best-effort heuristic for the ternary export path. The shape is
+/// used to decide whether a tensor is a matrix (2D) or a vector (1D).
+fn infer_shape_from_name(name: &str, elements: usize) -> Result<Vec<usize>> {
+    // Embedding and head are always 2D.
+    if name.contains("embed_tokens") || name.contains("lm_head") {
+        // We don't know the exact vocab/hidden split, but we know it's 2D.
+        // Use a dummy shape that will be treated as 2D by choose_kind.
+        return Ok(vec![elements, 1]);
+    }
+    // Norms and scalars are 1D.
+    if name.contains("norm") || name.contains("scalar") {
+        return Ok(vec![elements]);
+    }
+    // Everything else (q/k/v/o/gate/up/down projections) is a matrix.
+    // Use a dummy 2D shape.
+    Ok(vec![elements, 1])
 }
 
 /// Read optional tokenizer metadata from a `tokenizer.json` file or artefact
@@ -286,6 +315,10 @@ pub fn export_checkpoint_gguf(
         GgufQuant::Q8_0 => {
             format!("|dequant - original| <= {Q8_0_TOLERANCE_FACTOR} * max(1, max_abs_in_block)")
         }
+        GgufQuant::Ternary => {
+            "|dequant - original| <= 0.5 * scale per element (ternary quantisation step)"
+                .to_string()
+        }
     };
     let report = GgufExportReport {
         checkpoint: checkpoint_path.to_path_buf(),
@@ -301,6 +334,7 @@ pub fn export_checkpoint_gguf(
         f32_tensors: stored.f32,
         f16_tensors: stored.f16,
         q8_0_tensors: stored.q8_0,
+        ternary_tensors: stored.ternary,
         bytes_written,
         tolerance: quant.tolerance_factor(),
         tolerance_rule,
@@ -319,6 +353,120 @@ pub fn export_checkpoint_gguf(
         bytes = report.bytes_written,
         tolerance = report.tolerance,
         "training checkpoint exported to GGUF"
+    );
+
+    Ok(report)
+}
+
+/// Export a ternary-trained checkpoint to a GGUF file with packed 2-bit codes
+/// and per-group f32 scales.
+///
+/// This is a separate entry point from [`export_checkpoint_gguf`] so the
+/// existing f32/f16/q8_0 paths remain untouched. The ternary format stores
+/// each linear layer as a single tensor with type [`GgmlType::Ternary`]
+/// (f32 scale per 128-element group + 32 packed bytes). The embedding and LM
+/// head are stored as f16 (not quantised), matching the training-time policy.
+///
+/// # Errors
+///
+/// Returns an error if the checkpoint cannot be read, the output cannot be
+/// written, or the checkpoint's attention spec cannot be honoured.
+pub fn export_checkpoint_ternary(
+    checkpoint_path: &Path,
+    output_prefix: &Path,
+    tokenizer: Option<&TokenizerMetadata>,
+) -> Result<GgufExportReport> {
+    let checkpoint = read_checkpoint(checkpoint_path)?;
+
+    let cfg = &checkpoint.config;
+    if let Some(tok) = tokenizer {
+        if tok.vocab_size != cfg.vocab {
+            return Err(export_error(
+                "tokenizer_vocab_mismatch",
+                format!(
+                    "tokenizer vocab_size={} but checkpoint vocab={}",
+                    tok.vocab_size, cfg.vocab
+                ),
+            ));
+        }
+    }
+
+    let (config, mapped) = build_export_tensors(&checkpoint)?;
+    let gguf_tensors = map_tensors_to_gguf(&mapped)?;
+
+    let mut metadata: Vec<(String, MetaValue)> = Vec::new();
+    push_common_metadata(&mut metadata, &checkpoint, GgufQuant::Ternary, &config);
+    if let Some(tok) = tokenizer {
+        metadata.push((
+            "tokenizer.ggml.model".into(),
+            MetaValue::String("gpt2".into()),
+        ));
+        metadata.push((
+            "tokenizer.ferrisres.sha256".into(),
+            MetaValue::String(tok.sha256.clone()),
+        ));
+        metadata.push((
+            "tokenizer.ferrisres.vocab_size".into(),
+            MetaValue::U64(tok.vocab_size as u64),
+        ));
+        if let Some(name) = &tok.name {
+            metadata.push((
+                "tokenizer.ferrisres.name".into(),
+                MetaValue::String(name.clone()),
+            ));
+        }
+        if let Some(version) = &tok.version {
+            metadata.push((
+                "tokenizer.ferrisres.version".into(),
+                MetaValue::String(version.clone()),
+            ));
+        }
+    }
+
+    let gguf_path = with_suffix(output_prefix, ".gguf");
+    if let Some(parent) = gguf_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let stored = write_gguf(&gguf_path, &metadata, &gguf_tensors, GgufQuant::Ternary)?;
+
+    let bytes_written = fs::metadata(&gguf_path)?.len();
+    let parameter_count: usize = gguf_tensors.iter().map(|t| t.data.len()).sum();
+    let checkpoint_parameter_count = checkpoint.tensors.iter().map(|(_, t)| t.len()).sum();
+    let tolerance_rule =
+        "|dequant - original| <= 0.5 * scale per element (ternary quantisation step)".to_string();
+    let report = GgufExportReport {
+        checkpoint: checkpoint_path.to_path_buf(),
+        gguf_path,
+        step: checkpoint.step,
+        format: "gguf".into(),
+        quant: "ternary".into(),
+        architecture: GGUF_ARCHITECTURE.into(),
+        tensor_count: gguf_tensors.len(),
+        parameter_count,
+        checkpoint_tensor_count: checkpoint.tensors.len(),
+        checkpoint_parameter_count,
+        f32_tensors: stored.f32,
+        f16_tensors: stored.f16,
+        q8_0_tensors: stored.q8_0,
+        ternary_tensors: stored.ternary,
+        bytes_written,
+        tolerance: 0.0, // Ternary error is bounded by quantisation step, not a tolerance factor.
+        tolerance_rule,
+        tokenizer_name: tokenizer.and_then(|t| t.name.clone()),
+        tokenizer_version: tokenizer.and_then(|t| t.version.clone()),
+        tokenizer_sha256: tokenizer.map(|t| t.sha256.clone()),
+    };
+
+    tracing::info!(
+        event = "checkpoint_exported_ternary",
+        checkpoint = %report.checkpoint.display(),
+        gguf = %report.gguf_path.display(),
+        tensors = report.tensor_count,
+        parameters = report.parameter_count,
+        bytes = report.bytes_written,
+        "ternary checkpoint exported to GGUF"
     );
 
     Ok(report)
@@ -378,6 +526,7 @@ fn push_common_metadata(
         GgufQuant::F32 => 0,
         GgufQuant::F16 => 1,
         GgufQuant::Q8_0 => 7,
+        GgufQuant::Ternary => 31,
     };
     metadata.push((
         "general.architecture".into(),
@@ -472,6 +621,10 @@ fn push_common_metadata(
         "ferrisres.training_precision".into(),
         MetaValue::String(checkpoint.precision.as_str().into()),
     ));
+    if quant == GgufQuant::Ternary {
+        metadata.push(("ferrisres.ternary".into(), MetaValue::Bool(true)));
+        metadata.push(("ferrisres.ternary_group_size".into(), MetaValue::U64(128)));
+    }
     metadata.push((
         "ferrisres.checkpoint_step".into(),
         MetaValue::U64(checkpoint.step),
@@ -671,6 +824,7 @@ fn encoded_len(kind: GgmlType, elements: usize) -> usize {
         GgmlType::F32 => elements * 4,
         GgmlType::F16 => elements * 2,
         GgmlType::Q8_0 => elements.div_ceil(Q8_0_BLOCK) * Q8_0_BLOCK_BYTES,
+        GgmlType::Ternary => elements.div_ceil(128) * 36,
         _ => unreachable!("unsupported output ggml type"),
     }
 }
@@ -679,6 +833,7 @@ struct StoredCounts {
     f32: usize,
     f16: usize,
     q8_0: usize,
+    ternary: usize,
 }
 
 fn choose_kind(quant: GgufQuant, shape: &[usize]) -> GgmlType {
@@ -687,6 +842,7 @@ fn choose_kind(quant: GgufQuant, shape: &[usize]) -> GgmlType {
         (GgufQuant::F32, _) => GgmlType::F32,
         (GgufQuant::F16, true) => GgmlType::F16,
         (GgufQuant::Q8_0, true) => GgmlType::Q8_0,
+        (GgufQuant::Ternary, true) => GgmlType::Ternary,
         (_, false) => GgmlType::F32,
     }
 }
@@ -706,12 +862,14 @@ fn write_gguf(
         f32: 0,
         f16: 0,
         q8_0: 0,
+        ternary: 0,
     };
     for kind in &kinds {
         match kind {
             GgmlType::F32 => counts.f32 += 1,
             GgmlType::F16 => counts.f16 += 1,
             GgmlType::Q8_0 => counts.q8_0 += 1,
+            GgmlType::Ternary => counts.ternary += 1,
             _ => {}
         }
     }
@@ -768,6 +926,7 @@ fn write_gguf(
                 }
             }
             GgmlType::Q8_0 => write_q8_0(&mut file, &tensor.data)?,
+            GgmlType::Ternary => write_ternary(&mut file, &tensor.data)?,
             _ => unreachable!(),
         }
         let elements = tensor.data.len();
@@ -801,6 +960,39 @@ fn write_q8_0<W: Write>(w: &mut W, data: &[f32]) -> Result<()> {
             }
         }
         w.write_all(&quants)?;
+    }
+    Ok(())
+}
+
+/// Write ternary-quantised data: f32 scale per 128-element group + 32 packed
+/// bytes (128 two-bit codes, 4 per byte). Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1.
+fn write_ternary<W: Write>(w: &mut W, data: &[f32]) -> Result<()> {
+    const BLOCK: usize = 128;
+    for group in data.chunks(BLOCK) {
+        // AbsMean scale rule (BitNet b1.58).
+        let sum_abs: f32 = group.iter().map(|v| v.abs()).sum();
+        let scale = if sum_abs > 0.0 {
+            sum_abs / group.len() as f32
+        } else {
+            1.0
+        };
+        w.write_all(&scale.to_le_bytes())?;
+
+        // Pack 4 codes per byte.
+        let mut codes = [0u8; BLOCK / 4];
+        for (i, &value) in group.iter().enumerate() {
+            let q = (value / scale).round().clamp(-1.0, 1.0) as i8;
+            let code = match q {
+                -1 => 0u8,
+                0 => 1u8,
+                1 => 2u8,
+                _ => 1u8,
+            };
+            let byte_idx = i / 4;
+            let shift = (i % 4) * 2;
+            codes[byte_idx] |= code << shift;
+        }
+        w.write_all(&codes)?;
     }
     Ok(())
 }

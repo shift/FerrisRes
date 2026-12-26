@@ -85,6 +85,9 @@ pub enum GgmlType {
     F64 = 28,
     IQ1m = 29,
     Bf16 = 30,
+    /// FerrisRes ternary: packed 2-bit codes (4 per byte) plus a sidecar
+    /// scale block. Type id 31 is FerrisRes-private (not a GGUF standard).
+    Ternary = 31,
     Unknown = 255,
 }
 
@@ -121,6 +124,7 @@ impl GgmlType {
             Self::F64 => "F64",
             Self::IQ1m => "IQ1_M",
             Self::Bf16 => "BF16",
+            Self::Ternary => "TQ1_0",
             Self::Unknown => "UNKNOWN",
         }
     }
@@ -156,6 +160,7 @@ impl GgmlType {
             28 => Self::F64,
             29 => Self::IQ1m,
             30 => Self::Bf16,
+            31 => Self::Ternary,
             _ => Self::Unknown,
         }
     }
@@ -188,6 +193,9 @@ impl GgmlType {
             Self::IQ3xxxs => 256,
             Self::IQ3s => 256,
             Self::IQ4xs => 256,
+            // Ternary: one f32 scale per group of 128 weights (4 bytes) plus
+            // 128/4 = 32 packed bytes = 36 bytes per block.
+            Self::Ternary => 128,
             _ => 1,
         }
     }
@@ -239,6 +247,8 @@ impl GgmlType {
             Self::IQ3s => 110,
             // IQ4_XS: d(2) + scales_h(2) + scales_l[4] + qs[128] = 136.
             Self::IQ4xs => 136,
+            // Ternary: f32 scale (4) + 128/4 packed bytes (32) = 36 per block.
+            Self::Ternary => 36,
             _ => 4,
         }
     }
@@ -264,6 +274,7 @@ impl GgmlType {
                 | Self::IQ3xxxs
                 | Self::IQ3s
                 | Self::IQ4xs
+                | Self::Ternary
         )
     }
 
@@ -292,6 +303,7 @@ impl GgmlType {
                 | Self::IQ1s
                 | Self::IQ4nl
                 | Self::IQ1m
+                | Self::Ternary
         )
     }
 }
@@ -1350,11 +1362,121 @@ pub fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<
             }
             Ok(dequantize_iq4_xs(raw, n_elements))
         }
+        GgmlType::Ternary => {
+            if n_elements % 128 != 0 {
+                return Err(FerrisResError::Shape(format!(
+                    "Ternary tensor: element count {} is not a multiple of 128",
+                    n_elements
+                )));
+            }
+            Ok(dequantize_ternary(raw, n_elements))
+        }
         other => Err(FerrisResError::Unsupported(format!(
             "Cannot dequantize GGML type {:?}",
             other
         ))),
     }
+}
+
+/// Dequantize a FerrisRes ternary block: f32 scale (4 bytes) + 32 packed
+/// bytes (128 two-bit codes, 4 per byte). Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1.
+fn dequantize_ternary(raw: &[u8], n_elements: usize) -> Vec<f32> {
+    const BLOCK: usize = 128;
+    const BLOCK_BYTES: usize = 36; // 4 (f32 scale) + 32 (packed codes)
+    let n_blocks = (n_elements + BLOCK - 1) / BLOCK;
+    let mut out = Vec::with_capacity(n_elements);
+
+    for b in 0..n_blocks {
+        let block_start = b * BLOCK_BYTES;
+        if block_start + 4 > raw.len() {
+            break;
+        }
+        let scale = f32::from_le_bytes([
+            raw[block_start],
+            raw[block_start + 1],
+            raw[block_start + 2],
+            raw[block_start + 3],
+        ]);
+        let codes_start = block_start + 4;
+        for i in 0..BLOCK {
+            let idx = b * BLOCK + i;
+            if idx >= n_elements {
+                break;
+            }
+            let byte_idx = codes_start + i / 4;
+            if byte_idx < raw.len() {
+                let byte = raw[byte_idx];
+                let shift = (i % 4) * 2;
+                let code = (byte >> shift) & 3;
+                let value = match code {
+                    0 => -1.0,
+                    1 => 0.0,
+                    2 => 1.0,
+                    _ => 0.0, // 0b11 is unused; treat as 0
+                };
+                out.push(value * scale);
+            } else {
+                out.push(0.0);
+            }
+        }
+    }
+    out
+}
+
+/// Quantise f32 data to FerrisRes ternary format: f32 scale per 128-element
+/// group + 32 packed bytes (128 two-bit codes, 4 per byte).
+///
+/// Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1. The scale is `mean(|w|)` over the
+/// group (BitNet b1.58 AbsMean rule), stored as f32. Each value is
+/// `clamp(round(w / scale), -1, 1)`.
+pub fn quantize_ternary(data: &[f32], group_size: usize) -> Result<Vec<u8>> {
+    if data.is_empty() {
+        return Err(FerrisResError::Shape(
+            "Ternary quantise: empty tensor".into(),
+        ));
+    }
+    if group_size != 64 && group_size != 128 {
+        return Err(FerrisResError::Shape(format!(
+            "Ternary quantise: group_size must be 64 or 128, got {}",
+            group_size
+        )));
+    }
+    if data.len() % group_size != 0 {
+        return Err(FerrisResError::Shape(format!(
+            "Ternary quantise: {} elements is not a multiple of {}",
+            data.len(),
+            group_size
+        )));
+    }
+
+    let mut out = Vec::with_capacity((data.len() / group_size) * (4 + group_size / 4));
+    for group in data.chunks_exact(group_size) {
+        // AbsMean scale rule (BitNet b1.58).
+        let sum_abs: f32 = group.iter().map(|v| v.abs()).sum();
+        let scale = if sum_abs > 0.0 {
+            sum_abs / group.len() as f32
+        } else {
+            1.0 // Avoid division by zero for all-zero groups.
+        };
+        out.extend_from_slice(&scale.to_le_bytes());
+
+        // Pack 4 codes per byte.
+        let mut codes = vec![0u8; group_size / 4];
+        for (i, &value) in group.iter().enumerate() {
+            let q = (value / scale).round().clamp(-1.0, 1.0) as i8;
+            let code = match q {
+                -1 => 0u8,
+                0 => 1u8,
+                1 => 2u8,
+                _ => 1u8,
+            };
+            let byte_idx = i / 4;
+            let shift = (i % 4) * 2;
+            codes[byte_idx] |= code << shift;
+        }
+        out.extend_from_slice(&codes);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
