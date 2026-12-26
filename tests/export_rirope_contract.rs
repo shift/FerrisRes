@@ -81,6 +81,7 @@ fn train_tiny(dir: &Path, rirope: Option<RopeReindexSpec>) -> PathBuf {
         grad_clip: 0.0,
         visit_sample: None,
         latent_bf16: false,
+        adam_int8: false,
     };
     let report = train_loop::run(&options, &tokens).expect("tiny training run");
     assert!(report.steps_run > 0);

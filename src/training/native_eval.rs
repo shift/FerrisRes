@@ -342,7 +342,7 @@ mod tests {
         let model = F32Model::new_random(tiny_config(), 1234);
         let adam = Adam::new(&model);
         let path = dir.join(name);
-        save_checkpoint(&path, &model, &adam, step, 1.0, Precision::F32, 1234, 1, false).unwrap();
+        save_checkpoint(&path, &model, &adam, step, 1.0, Precision::F32, 1234, 1, false, false).unwrap();
         path
     }
 
@@ -509,7 +509,7 @@ mod tests {
         // The writer accepts this; training would not produce it, which is
         // exactly why the reader must refuse it rather than evaluate MTP on a
         // graph that cannot run it.
-        save_checkpoint(&checkpoint, &model, &adam, 1, 1.0, Precision::Bf16, 9, 1, false).unwrap();
+        save_checkpoint(&checkpoint, &model, &adam, 1, 1.0, Precision::Bf16, 9, 1, false, false).unwrap();
         let data = token_shard(&dir, "tokens.bin");
 
         let error = evaluate(&options(checkpoint, data))
@@ -527,7 +527,7 @@ mod tests {
         let model = F32Model::new_random(tiny_config(), 5);
         let adam = Adam::new(&model);
         let checkpoint = dir.join("world2.bin");
-        save_checkpoint(&checkpoint, &model, &adam, 1, 1.0, Precision::F32, 5, 2, false).unwrap();
+        save_checkpoint(&checkpoint, &model, &adam, 1, 1.0, Precision::F32, 5, 2, false, false).unwrap();
         let data = token_shard(&dir, "tokens.bin");
 
         let error = evaluate(&options(checkpoint, data))

@@ -783,6 +783,7 @@ fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
         grad_clip: 0.0,
         visit_sample: None,
         latent_bf16: false,
+        adam_int8: false,
     };
 
     let first = cpu_run(&options(first_path.clone()), &toks).expect("seed run");

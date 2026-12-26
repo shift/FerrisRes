@@ -75,6 +75,7 @@ fn options(epochs: u32, output: PathBuf) -> TrainOptions {
         grad_clip: 0.0,
         visit_sample: None,
         latent_bf16: false,
+        adam_int8: false,
     }
 }
 
