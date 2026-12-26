@@ -43,7 +43,7 @@ ordered the way they are.
 | looped depth + top-1 MoE, CPU | 1 707 tests; 20-step run loss 5.73 → 0.51 | Verified |
 | documented Small parameter count | 110 729 480 (tied head) | Verified (unit test) |
 | GPU support for visits / experts / tied head | accepts `--visits 10 --experts 2 --tie-embeddings` | **Verified** (M0 gate 1, local Vulkan run, no Unsupported) |
-| ternary artefact export | refuses looped/MoE/tied checkpoints | **Not implemented** |
+| ternary artefact export | refuses looped/MoE/tied checkpoints | **Implemented** — PR #264, `export_checkpoint_ternary` + `GgmlType::Ternary` |
 | master-free training | adapter ~4.6 % worse, discrete 0.72 nats worse (3 seeds, tiny) | Verified on tiny config only |
 | corpus | 81.8 M-token-scale plan; measured gaps in the Pile source | In progress |
 
@@ -77,7 +77,9 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 ## M1 — a real `frs-s` checkpoint
 
 1. **Export** a ternary artefact: ternary weights + scales + embedding/head, no f32 latent,
-   ~36 MB, loadable by `infer`. Today this is impossible, which is why no 36 MB model exists.
+   ~36 MB, loadable by `infer`. **Implemented** — PR #264 adds `export_checkpoint_ternary`,
+   `GgmlType::Ternary` (type id 31), and `--quant ternary` CLI flag. Format: f32 scale per
+   128-element group + 32 packed bytes (2-bit codes). Target size ~31.5 MB for 111M model.
 2. **Shrink training state**: latent in bf16, 8-bit optimiser state → checkpoint ~250 MB
    instead of 1.51 GB.
 3. **Train to the plan**: 20 284 steps with resume across the 9 h session limit; record steps,
