@@ -840,8 +840,7 @@ pub fn write_converted_checkpoint(
     let adam = Adam::new(&converted);
     // Step 0, loss 0: a freshly converted checkpoint has no optimizer history.
     // F32 precision because the tensors are the trainer's plain f32 weights.
-    save_checkpoint(output, &converted, &adam, 0, 0.0, Precision::F32, 0, 1)?;
-    Ok(converted.config)
+    save_checkpoint(output, &converted, &adam, 0, 0.0, Precision::F32, 0, 1, false)?;    Ok(converted.config)
 }
 
 /// Read an `FRTRAIN1` checkpoint and rebuild the CPU inference model.

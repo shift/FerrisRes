@@ -311,6 +311,9 @@ enum Commands {
         /// `0` (default) disables clipping; the GPU step is unchanged.
         #[arg(long, default_value_t = 0.0)]
         grad_clip: f32,
+        /// Store the latent master weights as bf16 in the checkpoint (M1.2).
+        #[arg(long)]
+        latent_bf16: bool,
         /// Lower bound of the per-step looped-depth sample. With
         /// `--visit-sample-max`, each optimizer step draws its visit count
         /// uniformly from `min..=max` instead of always applying `--visits`.
@@ -427,6 +430,13 @@ enum Commands {
         /// 1.0 = nested-only. Defaults to 0.5.
         #[arg(long, default_value_t = 0.5)]
         nested_alpha: f32,
+        /// Inference-time loop count for the nested model: re-runs the nested
+        /// layer stack N times over the carried residual stream, so a dense
+        /// (non-loop-trained) model can be decoded at arbitrary depth for
+        /// experimentation. 1 = standard single pass. The KV cache is written
+        /// on the first visit only; later visits read it back.
+        #[arg(long, default_value_t = 1)]
+        nested_visits: usize,
         /// Optional text file of paragraphs to retrieve as RAG context. The
         /// prompt is used as a sparse query and matching paragraphs are
         /// prepended to the model prompt.
@@ -1404,6 +1414,7 @@ async fn main() -> anyhow::Result<()> {
             average_every,
             exchange_timeout,
             grad_clip,
+            latent_bf16,
             visit_sample_min,
             visit_sample_max,
         } => {
@@ -1456,6 +1467,7 @@ async fn main() -> anyhow::Result<()> {
                 average_every,
                 exchange_timeout,
                 grad_clip,
+                latent_bf16,
                 visit_sample_min,
                 visit_sample_max,
             )
@@ -1504,6 +1516,7 @@ async fn main() -> anyhow::Result<()> {
             nested_model_path,
             nested_config,
             nested_alpha,
+            nested_visits,
             rag_file,
             rag_top_k,
             rag_max_context_tokens,
@@ -1582,6 +1595,7 @@ async fn main() -> anyhow::Result<()> {
                 nested_model_path,
                 nested_config,
                 nested_alpha,
+                nested_visits,
                 rag_file,
                 rag_top_k,
                 rag_max_context_tokens,
@@ -2402,6 +2416,7 @@ async fn cmd_train(
     average_every: u64,
     exchange_timeout: u64,
     grad_clip: f32,
+    latent_bf16: bool,
     visit_sample_min: Option<usize>,
     visit_sample_max: Option<usize>,
 ) -> anyhow::Result<()> {
@@ -2781,6 +2796,7 @@ async fn cmd_train(
         exchange_timeout: std::time::Duration::from_secs(exchange_timeout),
         grad_clip,
         visit_sample,
+        latent_bf16,
     };
 
     let report = match device.as_str() {
@@ -3371,6 +3387,7 @@ async fn run_nemochonk_infer(
     nested_model_path: Option<&str>,
     nested_config: Option<&str>,
     nested_alpha: f32,
+    nested_visits: usize,
     nested_learn_file: Option<&str>,
     nested_learn_tokens: usize,
     nested_adapter_out: Option<&str>,
@@ -3410,8 +3427,19 @@ async fn run_nemochonk_infer(
                 "--nested-config is required with --nested-model-path (e.g. minicpm5-1b)"
             )
         })?;
+        if nested_visits < 1 {
+            anyhow::bail!("--nested-visits must be >= 1 (got {})", nested_visits);
+        }
         let nested_start = Instant::now();
         let nested = ferrisres::model::nested::MappedNestedModel::from_gguf(nested_path, preset)?;
+        if nested_visits > 1 {
+            eprintln!(
+                "nemochonk: nested looped decoding: {} visits per block \
+                 (experimental; KV cache written on the first visit only)",
+                nested_visits
+            );
+        }
+        nested.set_loop_visits(nested_visits);
         let nested_dim = ferrisres::model::nested::NestedModel::dim(&nested);
         model = model.with_nested(Box::new(nested), nested_alpha)?;
         tracing::info!(
