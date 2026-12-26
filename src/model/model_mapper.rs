@@ -10717,8 +10717,6 @@ pub(crate) mod test_support {
             loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             lora_sidecar: None,
             sparse_overlay: None,
-            loop_visits: std::sync::atomic::AtomicUsize::new(1),
-            loop_plan: std::sync::RwLock::new(Vec::new()),
         };
         ModelTeacher::new(model)
     }
@@ -10727,6 +10725,82 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_loop_plan_valid() {
+        // Single block.
+        let p = parse_loop_plan("12-17x3", 24).unwrap();
+        assert_eq!(p, vec![(12, 17, 3)]);
+        // Multiple blocks.
+        let p = parse_loop_plan("6-11x2,12-17x3", 24).unwrap();
+        assert_eq!(p, vec![(6, 11, 2), (12, 17, 3)]);
+        // Single layer (degenerate block).
+        let p = parse_loop_plan("5x2", 24).unwrap();
+        assert_eq!(p, vec![(5, 5, 2)]);
+        // Whitespace tolerated.
+        let p = parse_loop_plan(" 6-11x2 , 12-17x3 ", 24).unwrap();
+        assert_eq!(p, vec![(6, 11, 2), (12, 17, 3)]);
+    }
+
+    #[test]
+    fn test_parse_loop_plan_invalid() {
+        // Missing visit count.
+        assert!(parse_loop_plan("12-17", 24).is_err());
+        // Non-numeric visits.
+        assert!(parse_loop_plan("12-17xabc", 24).is_err());
+        // Zero visits.
+        assert!(parse_loop_plan("12-17x0", 24).is_err());
+        // START > END.
+        assert!(parse_loop_plan("17-12x2", 24).is_err());
+        // Out of range.
+        assert!(parse_loop_plan("12-30x2", 24).is_err());
+        // Overlapping groups.
+        assert!(parse_loop_plan("6-11x2,10-17x3", 24).is_err());
+    }
+
+    #[test]
+    fn test_layer_schedule_default_single_pass() {
+        let teacher = test_support::tiny_llama_teacher();
+        let model = &teacher.model;
+        assert_eq!(model.loop_visits(), 1);
+        assert_eq!(model.layer_schedule(), vec![0, 1]);
+    }
+
+    #[test]
+    fn test_layer_schedule_uniform_visits() {
+        let teacher = test_support::tiny_llama_teacher();
+        teacher.model.set_loop_visits(3);
+        assert_eq!(teacher.model.layer_schedule(), vec![0, 1, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn test_layer_schedule_plan() {
+        let teacher = test_support::tiny_llama_teacher();
+        // Whole 2-layer stack cycled twice.
+        teacher.model.set_loop_plan("0-1x2").unwrap();
+        assert_eq!(teacher.model.layer_schedule(), vec![0, 1, 0, 1]);
+        // Only layer 0 looped; layer 1 runs once.
+        teacher.model.set_loop_plan("0x3").unwrap();
+        assert_eq!(teacher.model.layer_schedule(), vec![0, 0, 0, 1]);
+        // Out-of-range layer rejected.
+        assert!(teacher.model.set_loop_plan("0-5x2").is_err());
+    }
+
+    #[test]
+    fn test_looped_decode_runs() {
+        // A dense (visits=1) model can be decoded at arbitrary depth without
+        // crashing; the looped schedule produces logits of the right shape.
+        let teacher = test_support::tiny_llama_teacher();
+        let tokens = vec![1u32, 2, 3, 4];
+        let base = teacher.forward(&tokens);
+        assert!(!base.is_empty(), "base forward produced no logits");
+
+        teacher.model.set_loop_visits(4);
+        let looped = teacher.forward(&tokens);
+        assert!(!looped.is_empty(), "looped forward produced no logits");
+        // Looped decode stays finite (deeper computation, no NaN/inf).
+        assert!(looped.iter().all(|x| x.is_finite()));
+    }
 
     #[test]
     fn test_cpu_moe_creation() {
