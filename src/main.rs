@@ -2848,22 +2848,30 @@ async fn cmd_export(
         }
         "gguf" => {
             use ferrisres::training::export_gguf::{
-                export_checkpoint_gguf, read_tokenizer_metadata, GgufQuant,
+                export_checkpoint_gguf, export_checkpoint_ternary, read_tokenizer_metadata, GgufQuant,
             };
             let quant = GgufQuant::parse(quant)?;
             let tokenizer_meta = match tokenizer {
                 Some(path) => Some(read_tokenizer_metadata(std::path::Path::new(path))?),
                 None => None,
             };
-            let report = export_checkpoint_gguf(
-                std::path::Path::new(checkpoint),
-                std::path::Path::new(output),
-                quant,
-                tokenizer_meta.as_ref(),
-            )?;
+            let report = match quant {
+                GgufQuant::Ternary => export_checkpoint_ternary(
+                    std::path::Path::new(checkpoint),
+                    std::path::Path::new(output),
+                    tokenizer_meta.as_ref(),
+                )?,
+                _ => export_checkpoint_gguf(
+                    std::path::Path::new(checkpoint),
+                    std::path::Path::new(output),
+                    quant,
+                    tokenizer_meta.as_ref(),
+                )?,
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        _ => unreachable!("format handled above"),
         other => anyhow::bail!(
             "export: format_not_supported: format `{}` is not supported; use `safetensors` or `gguf`",
             other
