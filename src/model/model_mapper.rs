@@ -3501,9 +3501,162 @@ pub struct MappedModel {
     /// PLE per-layer token embeddings: [vocab_size × (num_layers × ple_dim)].
     /// Token-level per-layer embeddings added to context projection in PLE.
     pub embed_tokens_per_layer: Option<Vec<f32>>,
+    /// Inference-time loop (visit) count. 1 = the standard single pass.
+    /// N > 1 re-runs the layer stack N times over the carried residual
+    /// stream, so a dense (non-loop-trained) model can be decoded at
+    /// arbitrary depth as an experiment. On the quantised decode path the
+    /// KV cache is written on the first visit only (FirstVisitShared
+    /// semantics); later visits read it back. On the f32 path each visit
+    /// recomputes its own K/V. Wrapped in `Arc` so the `Clone` derive on
+    /// `MappedModel` still works; clones share the same loop configuration.
+    pub loop_visits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Inference-time loop plan: `(start, end_inclusive, visits)` layer
+    /// groups. Each group is cycled `visits` times as a block (e.g.
+    /// `(12, 17, 3)` runs layers 12..=17 three times before moving on).
+    /// Empty = no plan; the uniform `loop_visits` count applies instead.
+    /// Only some layers need to be looped — the plan selects which.
+    pub loop_plan: std::sync::Arc<std::sync::RwLock<Vec<(usize, usize, usize)>>>,
+}
+
+/// Parse an inference-time loop plan spec like `"12-17x3"` or
+/// `"6-11x2,12-17x3"`.
+///
+/// Each comma-separated term is `START[-END]xVISITS`: layers `START..=END`
+/// form a block that is cycled `VISITS` times as a unit. A single layer may
+/// be given as `NxV` (a degenerate block). Returns non-overlapping groups
+/// sorted by start.
+pub fn parse_loop_plan(
+    spec: &str,
+    num_layers: usize,
+) -> Result<Vec<(usize, usize, usize)>, String> {
+    if num_layers == 0 {
+        return Err("model has no layers".into());
+    }
+    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+    for term in spec.split(',') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let (range, visits) = term.split_once('x').ok_or_else(|| {
+            format!("invalid loop plan term '{term}': expected START[-END]xVISITS")
+        })?;
+        let visits: usize = visits.trim().parse().map_err(|_| {
+            format!("invalid visit count in '{term}': expected a positive integer")
+        })?;
+        if visits < 1 {
+            return Err(format!("visit count in '{term}' must be >= 1"));
+        }
+        let (start_s, end_s) = match range.split_once('-') {
+            Some((a, b)) => (a, b),
+            None => (range, range),
+        };
+        let start: usize = start_s.trim().parse().map_err(|_| {
+            format!("invalid layer range in '{term}': expected START or START-END")
+        })?;
+        let end: usize = end_s.trim().parse().map_err(|_| {
+            format!("invalid layer range in '{term}': expected START or START-END")
+        })?;
+        if start > end {
+            return Err(format!("invalid layer range '{range}' in '{term}': START > END"));
+        }
+        if end >= num_layers {
+            return Err(format!(
+                "layer {} in '{term}' is out of range (model has {} layers, 0..={})",
+                end,
+                num_layers,
+                num_layers - 1
+            ));
+        }
+        groups.push((start, end, visits));
+    }
+    groups.sort_by_key(|&(start, _, _)| start);
+    for w in groups.windows(2) {
+        let (_, end_a, _) = w[0];
+        let (start_b, end_b, _) = w[1];
+        if start_b <= end_a {
+            return Err(format!(
+                "overlapping loop plan groups: {}-{} and {}-{}",
+                w[0].0, end_a, start_b, end_b
+            ));
+        }
+    }
+    Ok(groups)
 }
 
 impl MappedModel {
+    /// Set the inference-time loop count (clamped to at least 1).
+    pub fn set_loop_visits(&self, visits: usize) {
+        self.loop_visits
+            .store(visits.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Current inference-time loop count (always >= 1).
+    pub fn loop_visits(&self) -> usize {
+        self.loop_visits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1)
+    }
+
+    /// Install a loop plan parsed from a spec like `"12-17x3"`.
+    /// Replaces any previous plan; an empty spec clears it.
+    pub fn set_loop_plan(&self, spec: &str) -> Result<(), String> {
+        let plan = if spec.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_loop_plan(spec, self.layers.len())?
+        };
+        *self
+            .loop_plan
+            .write()
+            .map_err(|e| format!("loop plan lock poisoned: {e}"))? = plan;
+        Ok(())
+    }
+
+    /// The layer execution schedule for inference-time looping.
+    ///
+    /// With no plan: every layer runs `loop_visits()` times (the whole stack
+    /// is cycled). With a plan: each group is cycled its visit count as a
+    /// block; layers outside every group run exactly once. With neither, the
+    /// schedule is `0, 1, ..., n-1` — the standard single pass.
+    pub fn layer_schedule(&self) -> Vec<usize> {
+        let n = self.layers.len();
+        let plan = self
+            .loop_plan
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        if plan.is_empty() {
+            let v = self.loop_visits();
+            if v <= 1 {
+                return (0..n).collect();
+            }
+            let mut s = Vec::with_capacity(n * v);
+            for _ in 0..v {
+                for i in 0..n {
+                    s.push(i);
+                }
+            }
+            return s;
+        }
+        let mut s = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if let Some(&(_, end, v)) = plan.iter().find(|&&(start, _, _)| start == i) {
+                for _ in 0..v.max(1) {
+                    for l in i..=end {
+                        s.push(l);
+                    }
+                }
+                i = end + 1;
+            } else {
+                s.push(i);
+                i += 1;
+            }
+        }
+        s
+    }
+
     /// Attach a reversible LoRA sidecar to the LLaMA/quantised decode path.
     /// Base weights are not modified.
     pub fn attach_lora_sidecar(&mut self, sidecar: LoraSidecar) {
@@ -3866,6 +4019,8 @@ impl MappedModel {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             quant_weights: None,
             lora_sidecar: None,
             sparse_overlay: None,
@@ -3937,6 +4092,8 @@ impl MappedModel {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             quant_weights: None,
             lora_sidecar: None,
             sparse_overlay: None,
@@ -4145,6 +4302,8 @@ impl MappedModel {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             quant_weights: None,
             lora_sidecar: None,
             sparse_overlay: None,
@@ -4407,6 +4566,8 @@ impl MappedModel {
             ple_model_projection,
             ple_projection_norm,
             embed_tokens_per_layer,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             quant_weights: None,
             lora_sidecar: None,
             sparse_overlay: None,
@@ -5091,7 +5252,13 @@ impl ModelTeacher {
             layer_states.push(hidden.clone());
         }
 
-        for (layer_idx, layer) in self.model.layers.iter().enumerate() {
+        // Inference-time looping: execute the layer schedule (built from
+        // --loop-visits / --loop-plan) over the carried residual stream.
+        // Default schedule = each layer exactly once.
+        let schedule = self.model.layer_schedule();
+        let mut first_exec = vec![true; self.model.layers.len()];
+        for &layer_idx in &schedule {
+            let layer = &self.model.layers[layer_idx];
             let layer_head_dim = layer.attn.head_dim;
             let layer_q_dim = layer.attn.q_dim;
             let layer_kv_dim = layer.attn.kv_dim;
@@ -5192,9 +5359,16 @@ impl ModelTeacher {
                 config.rope_interleaved,
             );
 
-            // Append the new K/V to the cache, then prefer a zero-copy view.
-            // Compressed backends dequantise the prefix through `get_range`.
-            cache.append(layer_idx, &k, &v);
+            // Append the new K/V to the cache, then prefer a zero-copy
+            // view. Compressed backends dequantise the prefix through
+            // `get_range`. Looped re-executions of the same layer skip the
+            // append: the first execution's K/V is shared (FirstVisitShared
+            // semantics), so later visits read the same cache rows instead
+            // of extending the sequence.
+            if first_exec[layer_idx] {
+                cache.append(layer_idx, &k, &v);
+                first_exec[layer_idx] = false;
+            }
             let fallback = if cache.keys(layer_idx).is_none() || cache.values(layer_idx).is_none() {
                 let mut kb = vec![0.0f32; end * layer_kv_dim];
                 let mut vb = vec![0.0f32; end * layer_kv_dim];
@@ -5597,7 +5771,13 @@ impl ModelTeacher {
         //    hidden = residual + hidden
         //    hidden = per_layer_input_gate + per_layer_projection (PLE)
         //    hidden *= layer_scalar
-        for (layer_idx, layer) in self.model.layers.iter().enumerate() {
+        // Inference-time looping: execute the layer schedule (built from
+        // --loop-visits / --loop-plan) over the carried residual stream.
+        // Default schedule = each layer exactly once.
+        let schedule = self.model.layer_schedule();
+        let mut first_exec = vec![true; self.model.layers.len()];
+        for &layer_idx in &schedule {
+            let layer = &self.model.layers[layer_idx];
             // Per-layer head_dim and dimensions (varies: 256 for sliding, 512 for full attention)
             let layer_head_dim = layer.attn.head_dim;
             let layer_q_dim = layer.attn.q_dim;
@@ -9865,6 +10045,8 @@ fn load_gguf_model_quant(
         ple_model_projection: None,
         ple_projection_norm: None,
         embed_tokens_per_layer: None,
+        loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
     })
 }
 
@@ -10421,6 +10603,8 @@ impl MappedModel {
             ple_model_projection,
             ple_projection_norm,
             embed_tokens_per_layer,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             quant_weights: None,
             lora_sidecar: None,
             sparse_overlay: None,
@@ -10529,8 +10713,12 @@ pub(crate) mod test_support {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
             lora_sidecar: None,
             sparse_overlay: None,
+            loop_visits: std::sync::atomic::AtomicUsize::new(1),
+            loop_plan: std::sync::RwLock::new(Vec::new()),
         };
         ModelTeacher::new(model)
     }
