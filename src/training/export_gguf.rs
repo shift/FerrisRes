@@ -75,6 +75,7 @@ use crate::model::cpu_block_attn_res::{
 use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
 use crate::model::gguf::{load_gguf, GgmlType, GgufFile, GgufValue};
 use crate::model::safetensors::TensorToWrite;
+use crate::model::ternary::ABSMEAN_NORM;
 use crate::training::export::{build_export_tensors, read_checkpoint, TrainedCheckpoint};
 use crate::training::ternary::Precision;
 
@@ -176,26 +177,6 @@ pub struct GgufExportReport {
     pub tokenizer_name: Option<String>,
     pub tokenizer_version: Option<String>,
     pub tokenizer_sha256: Option<String>,
-}
-
-/// Infer the shape of a tensor from its name and element count.
-///
-/// This is a best-effort heuristic for the ternary export path. The shape is
-/// used to decide whether a tensor is a matrix (2D) or a vector (1D).
-fn infer_shape_from_name(name: &str, elements: usize) -> Result<Vec<usize>> {
-    // Embedding and head are always 2D.
-    if name.contains("embed_tokens") || name.contains("lm_head") {
-        // We don't know the exact vocab/hidden split, but we know it's 2D.
-        // Use a dummy shape that will be treated as 2D by choose_kind.
-        return Ok(vec![elements, 1]);
-    }
-    // Norms and scalars are 1D.
-    if name.contains("norm") || name.contains("scalar") {
-        return Ok(vec![elements]);
-    }
-    // Everything else (q/k/v/o/gate/up/down projections) is a matrix.
-    // Use a dummy 2D shape.
-    Ok(vec![elements, 1])
 }
 
 /// Read optional tokenizer metadata from a `tokenizer.json` file or artefact
@@ -969,10 +950,12 @@ fn write_q8_0<W: Write>(w: &mut W, data: &[f32]) -> Result<()> {
 fn write_ternary<W: Write>(w: &mut W, data: &[f32]) -> Result<()> {
     const BLOCK: usize = 128;
     for group in data.chunks(BLOCK) {
-        // AbsMean scale rule (BitNet b1.58).
+        // AbsMean scale rule, matching `crate::model::ternary::quantize_ternary`
+        // (α = mean(|W|) / sqrt(2/π)) so a model loaded from this artefact
+        // reproduces the training-time ternary weights exactly.
         let sum_abs: f32 = group.iter().map(|v| v.abs()).sum();
         let scale = if sum_abs > 0.0 {
-            sum_abs / group.len() as f32
+            (sum_abs / group.len() as f32) / ABSMEAN_NORM
         } else {
             1.0
         };

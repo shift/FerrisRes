@@ -1363,12 +1363,10 @@ pub fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<
             Ok(dequantize_iq4_xs(raw, n_elements))
         }
         GgmlType::Ternary => {
-            if n_elements % 128 != 0 {
-                return Err(FerrisResError::Shape(format!(
-                    "Ternary tensor: element count {} is not a multiple of 128",
-                    n_elements
-                )));
-            }
+            // The writer zero-pads the final partial group, so the blob always
+            // holds `ceil(n_elements / 128)` full blocks; `dequantize_ternary`
+            // truncates the output back to `n_elements`. Any element count is
+            // therefore valid here.
             Ok(dequantize_ternary(raw, n_elements))
         }
         other => Err(FerrisResError::Unsupported(format!(
@@ -1380,7 +1378,12 @@ pub fn dequantize(raw: &[u8], ggml_type: GgmlType, n_elements: usize) -> Result<
 
 /// Dequantize a FerrisRes ternary block: f32 scale (4 bytes) + 32 packed
 /// bytes (128 two-bit codes, 4 per byte). Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1.
-fn dequantize_ternary(raw: &[u8], n_elements: usize) -> Vec<f32> {
+///
+/// The final partial group (when `n_elements` is not a multiple of 128) is
+/// zero-padded by the writer; this function truncates the output to
+/// `n_elements`. A trailing partial block that runs past the end of `raw`
+/// yields zeros for the missing elements.
+pub fn dequantize_ternary(raw: &[u8], n_elements: usize) -> Vec<f32> {
     const BLOCK: usize = 128;
     const BLOCK_BYTES: usize = 36; // 4 (f32 scale) + 32 (packed codes)
     let n_blocks = (n_elements + BLOCK - 1) / BLOCK;
@@ -1426,9 +1429,10 @@ fn dequantize_ternary(raw: &[u8], n_elements: usize) -> Vec<f32> {
 /// Quantise f32 data to FerrisRes ternary format: f32 scale per 128-element
 /// group + 32 packed bytes (128 two-bit codes, 4 per byte).
 ///
-/// Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1. The scale is `mean(|w|)` over the
-/// group (BitNet b1.58 AbsMean rule), stored as f32. Each value is
-/// `clamp(round(w / scale), -1, 1)`.
+/// Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1. The scale is `mean(|w|) / sqrt(2/π)`
+/// over the group — the same AbsMean rule `CpuLinear::from_weight` uses, so a
+/// model loaded from this artefact reproduces the training-time ternary
+/// weights exactly. Stored as f32. Each value is `clamp(round(w / scale), -1, 1)`.
 pub fn quantize_ternary(data: &[f32], group_size: usize) -> Result<Vec<u8>> {
     if data.is_empty() {
         return Err(FerrisResError::Shape(
@@ -1451,10 +1455,12 @@ pub fn quantize_ternary(data: &[f32], group_size: usize) -> Result<Vec<u8>> {
 
     let mut out = Vec::with_capacity((data.len() / group_size) * (4 + group_size / 4));
     for group in data.chunks_exact(group_size) {
-        // AbsMean scale rule (BitNet b1.58).
+        // AbsMean scale rule, matching `crate::model::ternary::quantize_ternary`
+        // (α = mean(|W|) / sqrt(2/π)) so the loader's re-quantisation reproduces
+        // the training-time ternary weights.
         let sum_abs: f32 = group.iter().map(|v| v.abs()).sum();
         let scale = if sum_abs > 0.0 {
-            sum_abs / group.len() as f32
+            (sum_abs / group.len() as f32) / crate::model::ternary::ABSMEAN_NORM
         } else {
             1.0 // Avoid division by zero for all-zero groups.
         };

@@ -15,10 +15,11 @@ use ferrisres::model::checkpoint::{self, BlockMoeResConfig};
 use ferrisres::model::cpu_block_attn_res::CpuBlockAttnResModel;
 use ferrisres::model::gguf::{load_gguf, GgmlType, GgufValue};
 use ferrisres::model::safetensors::MmapedSafetensors;
+use ferrisres::model::ternary::ABSMEAN_NORM;
 use ferrisres::training::export::{export_checkpoint, read_checkpoint};
 use ferrisres::training::export_gguf::{
-    export_checkpoint_gguf, gguf_config_from_metadata, load_gguf_model, read_tokenizer_metadata,
-    GgufQuant, F16_TOLERANCE_FACTOR, Q8_0_TOLERANCE_FACTOR,
+    export_checkpoint_gguf, export_checkpoint_ternary, gguf_config_from_metadata, load_gguf_model,
+    read_tokenizer_metadata, GgufQuant, F16_TOLERANCE_FACTOR, Q8_0_TOLERANCE_FACTOR,
 };
 use ferrisres::training::f32_trainer::F32Config;
 use ferrisres::training::train_loop::{self, TrainOptions};
@@ -244,6 +245,7 @@ fn compare_gguf_against_safetensors(
             GgufQuant::F32 => GgmlType::F32,
             GgufQuant::F16 if expected_shape.len() >= 2 => GgmlType::F16,
             GgufQuant::Q8_0 if expected_shape.len() >= 2 => GgmlType::Q8_0,
+            GgufQuant::Ternary if expected_shape.len() >= 2 => GgmlType::Ternary,
             _ => GgmlType::F32, // 1D norms stay F32
         };
         assert_eq!(info.ggml_type, want_kind, "storage type for `{name}`");
@@ -279,6 +281,31 @@ fn compare_gguf_against_safetensors(
                         assert!(
                             err <= tol,
                             "q8_0 `{name}[{start}+{j}]`: got {got}, orig {orig}, err {err} > tol {tol}"
+                        );
+                    }
+                }
+            }
+            GgmlType::Ternary => {
+                // Every dequantised value must be one of {-scale, 0, +scale}
+                // for its 128-element group's AbsMean scale, and must equal
+                // `clamp(round(w / scale), -1, 1) * scale`. The scale rule
+                // matches `CpuLinear::from_weight` (α = mean(|W|)/sqrt(2/π)).
+                for (block_idx, orig_block) in expected.chunks(128).enumerate() {
+                    let sum_abs: f32 = orig_block.iter().map(|v| v.abs()).sum();
+                    let scale = if sum_abs > 0.0 {
+                        (sum_abs / orig_block.len() as f32) / ABSMEAN_NORM
+                    } else {
+                        1.0
+                    };
+                    let start = block_idx * 128;
+                    for (j, &orig) in orig_block.iter().enumerate() {
+                        let got = loaded.data[start + j];
+                        let expected_q = (orig / scale).round().clamp(-1.0, 1.0) * scale;
+                        let err = (got - expected_q).abs();
+                        max_abs_error = max_abs_error.max(err);
+                        assert!(
+                            err <= 1e-6,
+                            "ternary `{name}[{start}+{j}]`: got {got}, expected {expected_q} (scale {scale})"
                         );
                     }
                 }
@@ -597,12 +624,121 @@ fn gguf_tied_head_omits_output_and_loads() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// M1.1 gate: a `--quant ternary` GGUF artefact must be loadable by the
+/// inference path and produce logits close to the safetensors reference.
+///
+/// Both models go through `CpuLinear::from_weight` (ternary), so the only
+/// extra loss in the GGUF path is the 2-bit storage step plus the per-group ->
+/// per-tensor scale collapse at load time. The fidelity check is therefore a
+/// scale-invariant cosine similarity, not an absolute-distance bound.
+#[test]
+fn ternary_export_round_trips_and_loads() {
+    let dir = scratch_dir("ternary_e2e");
+    let checkpoint_path = train_tiny(&dir);
+
+    // Reference: safetensors round-trip.
+    let st_prefix = dir.join("st");
+    export_checkpoint(&checkpoint_path, &st_prefix).expect("safetensors export");
+    let f32_model =
+        checkpoint::load_model(&st_prefix.to_string_lossy()).expect("load safetensors model");
+
+    // The artefact under test.
+    let gguf_prefix = dir.join("ternary");
+    let report = export_checkpoint_ternary(&checkpoint_path, &gguf_prefix, None)
+        .expect("ternary GGUF export");
+
+    // Report shape: 2-D tensors are ternary, 1-D norms stay f32.
+    assert_eq!(report.quant, "ternary");
+    assert!(report.ternary_tensors > 0, "expected ternary tensors");
+    assert!(report.f32_tensors > 0, "expected f32 tensors for norms");
+    assert_eq!(report.tolerance, 0.0);
+
+    // Per-tensor: every value must be exactly {-scale, 0, +scale}.
+    compare_gguf_against_safetensors(&report.gguf_path, &st_prefix, GgufQuant::Ternary);
+
+    // Metadata marks the file as ternary.
+    let gguf = load_gguf(&report.gguf_path).unwrap();
+    assert_eq!(meta_u64(&gguf.metadata, "general.file_type"), 31);
+    assert!(meta_bool(&gguf.metadata, "ferrisres.ternary"));
+    assert_eq!(
+        meta_u64(&gguf.metadata, "ferrisres.ternary_group_size"),
+        128
+    );
+
+    // THE GATE: the inference path loads the artefact and emits finite logits.
+    let model = load_gguf_model(&report.gguf_path).expect("load ternary GGUF model");
+    let logits = logits_for(&model);
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "ternary GGUF logits must be finite, got {logits:?}"
+    );
+
+    // Fidelity signal: the loaded model's logits must be *correlated* with the
+    // safetensors reference. We use cosine similarity rather than absolute
+    // distance because `CpuLinear` stores a single per-tensor scale, while the
+    // GGUF format stores one scale per 128-element group. At load time the
+    // per-group scales are dequantised to f32 and re-quantised into that single
+    // per-tensor scale, so each tensor's weights are rescaled by its own
+    // non-zero-code fraction (`p / sqrt(2/π)`). That rescale is near-uniform
+    // within a tensor but varies across tensors, so it is *not* a single global
+    // factor and cosine similarity does not fully cancel it. The measured
+    // cosine on this 3-step tiny model is ~0.77; the threshold below is a
+    // regression guard, not a fidelity target. Closing the remaining gap
+    // requires the loader to consume the ternary codes/scales directly
+    // (`CpuLinear::from_ternary`) instead of round-tripping through f32, which
+    // is tracked separately. Exact logit parity is an M1.4 (trained-model)
+    // concern, not a loadability-gate concern.
+    let reference = logits_for(&f32_model);
+    let dot: f64 = logits
+        .iter()
+        .zip(&reference)
+        .map(|(a, b)| (*a as f64) * (*b as f64))
+        .sum();
+    let norm_a: f64 = logits
+        .iter()
+        .map(|v| (*v as f64) * (*v as f64))
+        .sum::<f64>()
+        .sqrt();
+    let norm_b: f64 = reference
+        .iter()
+        .map(|v| (*v as f64) * (*v as f64))
+        .sum::<f64>()
+        .sqrt();
+    let cosine = dot / (norm_a * norm_b).max(1e-12);
+    let diff = max_abs_diff(&logits, &reference);
+    eprintln!("ternary GGUF logits: cosine={cosine:.6} max_abs_diff={diff:.6}");
+    assert!(
+        cosine >= 0.7,
+        "ternary GGUF logits are not correlated with safetensors: cosine {cosine} < 0.7"
+    );
+
+    // Ternary must actually be smaller than the f32 artefact.
+    let f32_prefix = dir.join("f32");
+    let f32_report = export_checkpoint_gguf(&checkpoint_path, &f32_prefix, GgufQuant::F32, None)
+        .expect("f32 GGUF export");
+    assert!(
+        report.bytes_written < f32_report.bytes_written,
+        "ternary ({} bytes) should be smaller than f32 ({} bytes)",
+        report.bytes_written,
+        f32_report.bytes_written
+    );
+    eprintln!(
+        "ternary GGUF size: {} bytes vs f32 {} bytes ({:.1}x smaller)",
+        report.bytes_written,
+        f32_report.bytes_written,
+        f32_report.bytes_written as f64 / report.bytes_written as f64
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn gguf_refuses_unimplemented_shapes_and_quants_by_name() {
     let dir = scratch_dir("refusals");
 
-    // Quantisation spellings.
-    for bad in ["q4_k_m", "q4_k", "q5_k", "ternary", "bf16"] {
+    // Quantisation spellings. `ternary` is now supported (see
+    // `ternary_export_round_trips_and_loads`); the rest are refused by name.
+    for bad in ["q4_k_m", "q4_k", "q5_k", "bf16"] {
         let err = GgufQuant::parse(bad).unwrap_err().to_string();
         assert!(
             err.contains("export: quant_not_supported"),
