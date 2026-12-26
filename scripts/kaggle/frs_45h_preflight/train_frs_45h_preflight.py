@@ -34,7 +34,7 @@ from pathlib import Path
 REPO_URL = "https://github.com/shift/ferrisres.git"
 BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
 # Set by editing this constant in the pushed copy, or by FERRISRES_COMMIT.
-DEFAULT_COMMIT = "0000000000000000000000000000000000000000"
+DEFAULT_COMMIT = "6b1c0bb100b8eec0afee0fe2d1808fdec0e735a2"
 PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
 if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
         PINNED_COMMIT == "0000000000000000000000000000000000000000":

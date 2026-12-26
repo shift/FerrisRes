@@ -29,7 +29,7 @@ from pathlib import Path
 REPO_URL = "https://github.com/shift/ferrisres"
 BRANCH = "int/looped-perf"
 # The exact commit this kernel trains. The clone is refused if HEAD differs.
-EXPECTED_COMMIT = os.environ.get("FERRISRES_COMMIT", "62b3f67da5c555a54aff4f0ab383ff076dad25a0")
+EXPECTED_COMMIT = os.environ.get("FERRISRES_COMMIT", "6b1c0bb100b8eec0afee0fe2d1808fdec0e735a2")
 
 WORK = Path("/kaggle/working")
 REPO = WORK / "ferrisres-src"
