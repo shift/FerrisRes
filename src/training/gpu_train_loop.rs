@@ -458,6 +458,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                 sampler.seed(),
                 options.world_size,
                 options.latent_bf16,
+                options.adam_int8,
             ) {
                 note_last_finite_checkpoint(&options.output);
                 return Err(error);
@@ -576,6 +577,7 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             sampler.seed(),
             options.world_size,
             options.latent_bf16,
+            options.adam_int8,
         ) {
             note_last_finite_checkpoint(&options.output);
             return Err(error);
@@ -694,6 +696,7 @@ fn save_gpu_checkpoint(
     sampler_seed: u64,
     world_size: usize,
     latent_bf16: bool,
+    adam_int8: bool,
 ) -> Result<()> {
     let cpu = model.to_f32_model()?;
     let mut m = Vec::with_capacity(cpu.param_count());
@@ -718,6 +721,7 @@ fn save_gpu_checkpoint(
         sampler_seed,
         world_size,
         latent_bf16,
+        adam_int8,
     )?;
     tracing::info!(
         event = "checkpoint_saved_step_path",
@@ -925,6 +929,7 @@ mod tests {
             grad_clip: 0.0,
             visit_sample: None,
             latent_bf16: false,
+            adam_int8: false,
         }
     }
 
