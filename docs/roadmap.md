@@ -84,7 +84,10 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
    `ternary_export_round_trips_and_loads`, logit cosine 0.77 vs the safetensors reference).
    Still to demonstrate: the ~36 MB budget at 111M scale and looped/MoE inference.
 2. **Shrink training state**: latent in bf16, 8-bit optimiser state → checkpoint ~250 MB
-   instead of 1.51 GB.
+   instead of 1.51 GB. **Implemented** — PR #271 adds bf16 latent storage (`--latent-bf16`,
+   FRTRAIN1 v9, halves latent bytes); PR #272 adds 8-bit blockwise Adam state
+   (`--adam-int8`, per-256-block f32 scale). Combined shrink verified locally:
+   111M-class test checkpoint 1.58 MB → 0.78 MB. Resume-to-same-loss verified.
 3. **Train to the plan**: 20 284 steps with resume across the 9 h session limit; record steps,
    tokens/s, loss, zero-fraction, and the wall clock.
 4. **Gate**: the exported artefact answers a fixed prompt set coherently enough to beat
