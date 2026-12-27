@@ -265,6 +265,13 @@ then trial Loo-P coefficients and the RLD modulator as the two training-side
 upgrades. Entry gate: the conversion round-trips a small external model and the
 looped fine-tune recovers most of the baseline PPL.
 
+**Follow-up: loop scope.** Only some layers are good loop candidates (ends run
+once, middle loops — see `papers_research/layer_loop_research.md` and R5 in
+`docs/looped-model-recipes.md`). The config that expresses this — per-group
+layer ranges with per-group visit count, KV mode and step embedding — is
+designed in `docs/loop-scope-config.md`; implement it alongside the convert
+spike (`convert --loop-range`) and run R5's loss acceptance on the 111M smoke.
+
 ## Queued: external experts as swappable competence sockets
 
 Train the Ferris model with one or more frozen external models registered as
