@@ -362,6 +362,21 @@ enum Commands {
         /// tokenizer name/version/sha256 metadata in a GGUF export.
         #[arg(long)]
         tokenizer: Option<String>,
+        /// Activation-aware (AWQ-lite) saliency strength for ternary export,
+        /// in [0, 1]. `0` (default) disables it; `> 0` requires
+        /// `--calibration-data`.
+        #[arg(long, default_value_t = 0.0)]
+        awq_alpha: f32,
+        /// Packed `u16` token shard used to collect per-channel activation
+        /// saliency for `--awq-alpha`.
+        #[arg(long)]
+        calibration_data: Option<String>,
+        /// Whole non-overlapping calibration windows to run (default 8).
+        #[arg(long, default_value_t = 8)]
+        calibration_windows: usize,
+        /// Calibration window length. Defaults to `min(max_seq, 256)`.
+        #[arg(long)]
+        calibration_seq_len: Option<usize>,
     },
 
     /// Convert a model into a native FRTRAIN1 checkpoint with looped depth.
@@ -1494,6 +1509,10 @@ async fn main() -> anyhow::Result<()> {
             format,
             quant,
             tokenizer,
+            awq_alpha,
+            calibration_data,
+            calibration_windows,
+            calibration_seq_len,
         } => {
             cmd_export(
                 &checkpoint,
@@ -1502,6 +1521,10 @@ async fn main() -> anyhow::Result<()> {
                 &format,
                 &quant,
                 tokenizer.as_deref(),
+                awq_alpha,
+                calibration_data.as_deref(),
+                calibration_windows,
+                calibration_seq_len,
             )
             .await
         }
@@ -2858,7 +2881,25 @@ async fn cmd_export(
     format: &str,
     quant: &str,
     tokenizer: Option<&str>,
+    awq_alpha: f32,
+    calibration_data: Option<&str>,
+    calibration_windows: usize,
+    calibration_seq_len: Option<usize>,
 ) -> anyhow::Result<()> {
+    if !awq_alpha.is_finite() || !(0.0..=1.0).contains(&awq_alpha) {
+        anyhow::bail!("export: awq_alpha_range: --awq-alpha must be in [0, 1], got {awq_alpha}");
+    }
+    if awq_alpha > 0.0 && !quant.eq_ignore_ascii_case("ternary") {
+        anyhow::bail!("export: awq_requires_ternary: --awq-alpha only applies to --quant ternary");
+    }
+    if awq_alpha > 0.0 && calibration_data.is_none() {
+        anyhow::bail!(
+            "export: awq_calibration_missing: --awq-alpha requires --calibration-data <token shard>"
+        );
+    }
+    if awq_alpha == 0.0 && calibration_data.is_some() {
+        anyhow::bail!("export: awq_alpha_zero: --calibration-data requires --awq-alpha > 0");
+    }
     match format {
         "safetensors" => {
             if !quant.eq_ignore_ascii_case("f32") {
@@ -2884,7 +2925,9 @@ async fn cmd_export(
         }
         "gguf" => {
             use ferrisres::training::export_gguf::{
-                export_checkpoint_gguf, export_checkpoint_ternary, read_tokenizer_metadata, GgufQuant,
+                calibration_saliency_from_checkpoint, export_checkpoint_gguf,
+                export_checkpoint_ternary, export_checkpoint_ternary_with_awq,
+                read_tokenizer_metadata, GgufQuant,
             };
             let quant = GgufQuant::parse(quant)?;
             let tokenizer_meta = match tokenizer {
@@ -2892,11 +2935,29 @@ async fn cmd_export(
                 None => None,
             };
             let report = match quant {
-                GgufQuant::Ternary => export_checkpoint_ternary(
-                    std::path::Path::new(checkpoint),
-                    std::path::Path::new(output),
-                    tokenizer_meta.as_ref(),
-                )?,
+                GgufQuant::Ternary => {
+                    if let Some(data) = calibration_data {
+                        let saliency = calibration_saliency_from_checkpoint(
+                            std::path::Path::new(checkpoint),
+                            std::path::Path::new(data),
+                            calibration_windows,
+                            calibration_seq_len,
+                        )?;
+                        export_checkpoint_ternary_with_awq(
+                            std::path::Path::new(checkpoint),
+                            std::path::Path::new(output),
+                            tokenizer_meta.as_ref(),
+                            Some(&saliency),
+                            awq_alpha,
+                        )?
+                    } else {
+                        export_checkpoint_ternary(
+                            std::path::Path::new(checkpoint),
+                            std::path::Path::new(output),
+                            tokenizer_meta.as_ref(),
+                        )?
+                    }
+                }
                 _ => export_checkpoint_gguf(
                     std::path::Path::new(checkpoint),
                     std::path::Path::new(output),

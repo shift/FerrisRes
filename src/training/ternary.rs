@@ -205,9 +205,7 @@ impl TernaryTensor {
         for group_idx in 0..num_groups {
             let start = group_idx * group_size;
             let end = (start + group_size).min(values.len());
-            let s: f32 = (start..end)
-                .map(|i| saliency[i] * values[i].abs())
-                .sum();
+            let s: f32 = (start..end).map(|i| saliency[i] * values[i].abs()).sum();
             group_saliencies.push(s);
         }
         let mean_saliency = if group_saliencies.is_empty() {
@@ -764,6 +762,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn awq_saliency_alpha_zero_matches_plain_quantise() {
+        let values: Vec<f32> = (0..256)
+            .map(|i| ((i * 17) % 23) as f32 / 10.0 - 1.1)
+            .collect();
+        let saliency: Vec<f32> = (0..256).map(|i| 1.0 + (i % 7) as f32).collect();
+        let config = TernaryConfig::with_group_size(64);
+        let plain = TernaryTensor::quantise(&values, config);
+        let awq = TernaryTensor::quantise_with_saliency(&values, &saliency, config, 0.0);
+        assert_eq!(plain.values, awq.values);
+        assert_eq!(plain.scales, awq.scales);
+    }
+
+    #[test]
+    fn awq_saliency_protects_high_saliency_group() {
+        // Two groups with identical weights; give the second group a larger
+        // saliency and check only its scale grows.
+        let values: Vec<f32> = vec![1.0, -0.5, 0.25, -1.0]
+            .into_iter()
+            .cycle()
+            .take(128)
+            .collect();
+        let mut saliency = vec![1.0f32; 128];
+        saliency[64..].fill(4.0);
+        let config = TernaryConfig::with_group_size(64);
+        let plain = TernaryTensor::quantise(&values, config);
+        let awq = TernaryTensor::quantise_with_saliency(&values, &saliency, config, 0.5);
+        assert_eq!(plain.scales.len(), 2);
+        // The two groups have identical weights, so plain scales are equal;
+        // AWQ keeps the ratio between them in favour of the salient group.
+        assert!((plain.scales[0] - plain.scales[1]).abs() < 1e-6);
+        let ratio = awq.scales[1] / awq.scales[0];
+        let expected = (4.0f32).powf(0.5);
+        assert!(
+            (ratio - expected).abs() < 1e-4,
+            "expected saliency ratio {expected}, got {ratio}"
+        );
     }
 
     #[test]
