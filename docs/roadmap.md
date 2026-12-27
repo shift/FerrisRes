@@ -107,6 +107,10 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 
 1. Checked CALM arithmetic (overflow and division-by-zero become errors, not values).
 2. Activation-aware group scales (AWQ-lite) as a fourth arm of the master-free experiment.
+   **Implemented** — PR #278 adds `TernaryTensor::quantise_with_saliency(values, saliency, config, alpha)`.
+   Per-group scale rescaled by saliency ratio raised to alpha (0.0 reproduces abs-mean).
+   Design: `docs/awq-lite-design.md`. Wiring into `export_checkpoint_ternary` (--awq-alpha)
+   and calibration data collection remain.
 3. Decide master-free: adopt `adapter` if the rank sweep closes the 4.6 % gap at hidden ≥ 256;
    otherwise keep the latent and never ship it.
 4. Gate: `docs/numerics.md` updated with measured numbers, not bounds.
