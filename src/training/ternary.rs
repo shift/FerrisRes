@@ -174,14 +174,74 @@ impl TernaryTensor {
     /// result is exactly zero rather than NaN. The scale is never zero, which
     /// is what keeps `w / scale` finite.
     pub fn quantise(values: &[f32], config: TernaryConfig) -> Self {
+        Self::quantise_with_saliency(values, &vec![1.0; values.len()], config, 0.0)
+    }
+
+    /// Activation-aware (AWQ-lite) quantisation (M3.2).
+    ///
+    /// `saliency` must have the same length as `values` and holds a per-element
+    /// importance weight (typically the mean activation magnitude seen during
+    /// calibration). `alpha` controls how much the saliency rescales each
+    /// group's scale: `0.0` reproduces `quantise` (uniform saliency), `1.0`
+    /// fully protects salient groups. Values outside `[0, 1]` are clamped.
+    pub fn quantise_with_saliency(
+        values: &[f32],
+        saliency: &[f32],
+        config: TernaryConfig,
+        alpha: f32,
+    ) -> Self {
         assert!(config.group_size > 0, "ternary group size must be > 0");
+        assert_eq!(
+            values.len(),
+            saliency.len(),
+            "saliency must match values length"
+        );
         let group_size = config.group_size;
+        let alpha = alpha.clamp(0.0, 1.0);
         let num_groups = values.len().div_ceil(group_size);
+
+        // Per-group saliency: sum of saliency[i] * |values[i]|.
+        let mut group_saliencies = Vec::with_capacity(num_groups);
+        for group_idx in 0..num_groups {
+            let start = group_idx * group_size;
+            let end = (start + group_size).min(values.len());
+            let s: f32 = (start..end)
+                .map(|i| saliency[i] * values[i].abs())
+                .sum();
+            group_saliencies.push(s);
+        }
+        let mean_saliency = if group_saliencies.is_empty() {
+            1.0
+        } else {
+            let s: f32 = group_saliencies.iter().sum();
+            if s > 0.0 && s.is_finite() {
+                s / group_saliencies.len() as f32
+            } else {
+                1.0
+            }
+        };
+
         let mut quantised = Vec::with_capacity(values.len());
         let mut scales = Vec::with_capacity(num_groups);
 
-        for group in values.chunks(group_size) {
-            let scale = group_scale(group, config.scale_rule);
+        for (group_idx, group) in values.chunks(group_size).enumerate() {
+            let base = group_scale(group, config.scale_rule);
+            let gs = group_saliencies[group_idx];
+            let factor = if mean_saliency > 0.0 && gs.is_finite() {
+                (gs / mean_saliency).powf(alpha)
+            } else {
+                1.0
+            };
+            let scale = if base.is_finite() && base > 0.0 {
+                base * factor
+            } else {
+                1.0
+            };
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
             scales.push(scale);
             for &value in group {
                 let q = if value.is_finite() {
