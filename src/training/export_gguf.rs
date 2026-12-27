@@ -73,6 +73,7 @@ use crate::model::cpu_block_attn_res::{
     BlockConfig, CpuBlockAttnResLayer, CpuBlockAttnResModel, KvSharing,
 };
 use crate::model::cpu_linear::{CpuLinear, CpuRmsNorm};
+use crate::model::cpu_moe::{CpuMoELayer, TernaryExpert};
 use crate::model::gguf::{load_gguf, GgmlType, GgufFile, GgufValue};
 use crate::model::safetensors::TensorToWrite;
 use crate::model::ternary::ABSMEAN_NORM;
@@ -465,16 +466,9 @@ fn validate_gguf_checkpoint(checkpoint: &TrainedCheckpoint) -> Result<()> {
         ));
     }
     let cfg = &checkpoint.config;
-    if cfg.visits > 1 {
-        return Err(export_error(
-            "looped_not_supported",
-            format!(
-                "checkpoint has visits={}; GGUF export implements only single-visit checkpoints \
-                 (the looped KV/block layout is not implemented)",
-                cfg.visits
-            ),
-        ));
-    }
+    // Looped checkpoints (visits > 1) are supported: the GGUF records
+    // `ferrisres.visits`, and the loader's CpuBlockAttnResModel runs the visit
+    // loop at decode time, so no special export-side layout is needed.
     if checkpoint.halting.is_some() || checkpoint.halting_head.is_some() {
         return Err(export_error(
             "halting_not_supported",
@@ -483,16 +477,9 @@ fn validate_gguf_checkpoint(checkpoint: &TrainedCheckpoint) -> Result<()> {
                 .into(),
         ));
     }
-    if cfg.experts > 1 {
-        return Err(export_error(
-            "moe_not_supported",
-            format!(
-                "checkpoint has experts={}; GGUF export implements only dense checkpoints \
-                 (MoE tensor layout/quantisation is not implemented)",
-                cfg.experts
-            ),
-        ));
-    }
+    // MoE checkpoints (experts > 1) are supported: build_export_tensors emits
+    // the router and per-expert tensors, and map_tensors_to_gguf names them
+    // `blk.N.moe.router.weight` / `blk.N.moe.expert.{e}.{gate,up,down}.weight`.
     Ok(())
 }
 
@@ -561,6 +548,9 @@ fn push_common_metadata(
     ));
     a("visits", cfg.visits as u64, metadata);
     a("experts", cfg.experts as u64, metadata);
+    // Top-1 MoE: the trainer selects a single expert per token, scaled by its
+    // raw softmax probability. Recorded so the loader does not have to guess.
+    a("moe_top_k", 1, metadata);
     metadata.push((
         "ferrisres.tie_embeddings".into(),
         MetaValue::Bool(cfg.tie_embeddings),
@@ -676,32 +666,36 @@ fn map_tensors_to_gguf(mapped: &[TensorToWrite]) -> Result<Vec<GgufTensorOut>> {
                         format!("no GGUF name mapping for `{}`", other),
                     )
                 })?;
-                let gguf_suffix = match suffix {
-                    "attn_norm" => "attn_norm.weight",
-                    "q_proj" => "attn_q.weight",
-                    "k_proj" => "attn_k.weight",
-                    "v_proj" => "attn_v.weight",
-                    "out_proj" => "attn_output.weight",
-                    "q_norm" => "attn_q_norm.weight",
-                    "k_norm" => "attn_k_norm.weight",
-                    "post_attn_norm" => "post_attention_norm.weight",
-                    "pre_ffn_norm" => "pre_ffw_norm.weight",
-                    "post_ffn_norm" => "post_ffw_norm.weight",
-                    "ffn_gate" => "ffn_gate.weight",
-                    "ffn_up" => "ffn_up.weight",
-                    "ffn_down" => "ffn_down.weight",
-                    other => {
-                        return Err(export_error(
-                            "tensor_unmapped",
-                            format!("no GGUF name mapping for `{}`", other),
-                        ))
-                    }
+                // MoE tensors keep their checkpoint suffix (`moe.router`,
+                // `moe.expert.{e}.{gate,up,down}`) and gain a `.weight`
+                // suffix, matching the dense convention.
+                let gguf_name = if suffix == "moe.router" || suffix.starts_with("moe.expert.") {
+                    format!("blk.{}.{}.weight", pfx, suffix)
+                } else {
+                    let gguf_suffix = match suffix {
+                        "attn_norm" => "attn_norm.weight",
+                        "q_proj" => "attn_q.weight",
+                        "k_proj" => "attn_k.weight",
+                        "v_proj" => "attn_v.weight",
+                        "out_proj" => "attn_output.weight",
+                        "q_norm" => "attn_q_norm.weight",
+                        "k_norm" => "attn_k_norm.weight",
+                        "post_attn_norm" => "post_attention_norm.weight",
+                        "pre_ffn_norm" => "pre_ffw_norm.weight",
+                        "post_ffn_norm" => "post_ffw_norm.weight",
+                        "ffn_gate" => "ffn_gate.weight",
+                        "ffn_up" => "ffn_up.weight",
+                        "ffn_down" => "ffn_down.weight",
+                        other => {
+                            return Err(export_error(
+                                "tensor_unmapped",
+                                format!("no GGUF name mapping for `{}`", other),
+                            ))
+                        }
+                    };
+                    format!("blk.{}.{}", pfx, gguf_suffix)
                 };
-                (
-                    format!("blk.{}.{}", pfx, gguf_suffix),
-                    tensor.shape.clone(),
-                    tensor.data_f32.clone(),
-                )
+                (gguf_name, tensor.shape.clone(), tensor.data_f32.clone())
             }
         };
         if shape.is_empty() {
@@ -1184,24 +1178,10 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
     })?;
     let partial_rotary_factor = meta_f32(&gguf, "ferrisres.partial_rotary_factor").unwrap_or(1.0);
     let use_gelu = meta_bool(&gguf, "ferrisres.use_gelu").unwrap_or(false);
-    if visits != 1 {
-        return Err(loader_error(
-            "looped_not_supported",
-            format!(
-                "visits={} is not supported by the native GGUF loader",
-                visits
-            ),
-        ));
-    }
-    if experts != 1 {
-        return Err(loader_error(
-            "moe_not_supported",
-            format!(
-                "experts={} is not supported by the native GGUF loader",
-                experts
-            ),
-        ));
-    }
+    // Looped depth (visits > 1) and MoE (experts > 1) are both supported now:
+    // the visit loops live in CpuBlockAttnResModel (visits is a clamp ceiling),
+    // and expert tensors are read per layer below when experts > 1.
+    let moe_top_k = meta_u64(&gguf, "ferrisres.moe_top_k").unwrap_or(1).max(1) as usize;
     if layer_scalars.len() != num_layers {
         return Err(loader_error(
             "layer_scalar_count",
@@ -1291,33 +1271,93 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
             1e-6,
         );
         let v_norm = CpuRmsNorm::from_weight(vec![1.0f32; kv_dim], 1e-6);
-        let ffn_gate = CpuLinear::from_weight(
-            load_named_tensor(
+        let (ffn_gate, ffn_up, ffn_down, moe) = if experts > 1 {
+            // MoE layer: FP32 router [hidden, experts] + ternary experts.
+            let gate_weights = load_named_tensor(
                 &gguf,
-                &format!("{}.ffn_gate.weight", pfx),
-                &[intermediate, hidden],
-            )?,
-            hidden,
-            intermediate,
-        );
-        let ffn_up = CpuLinear::from_weight(
-            load_named_tensor(
-                &gguf,
-                &format!("{}.ffn_up.weight", pfx),
-                &[intermediate, hidden],
-            )?,
-            hidden,
-            intermediate,
-        );
-        let ffn_down = CpuLinear::from_weight(
-            load_named_tensor(
-                &gguf,
-                &format!("{}.ffn_down.weight", pfx),
-                &[hidden, intermediate],
-            )?,
-            intermediate,
-            hidden,
-        );
+                &format!("{}.moe.router.weight", pfx),
+                &[hidden, experts],
+            )?;
+            let mut expert_gate = Vec::with_capacity(experts);
+            let mut expert_up = Vec::with_capacity(experts);
+            let mut expert_down = Vec::with_capacity(experts);
+            for e in 0..experts {
+                expert_gate.push(TernaryExpert::from_fp32(
+                    &load_named_tensor(
+                        &gguf,
+                        &format!("{}.moe.expert.{}.gate.weight", pfx, e),
+                        &[intermediate, hidden],
+                    )?,
+                    intermediate,
+                    hidden,
+                ));
+                expert_up.push(TernaryExpert::from_fp32(
+                    &load_named_tensor(
+                        &gguf,
+                        &format!("{}.moe.expert.{}.up.weight", pfx, e),
+                        &[intermediate, hidden],
+                    )?,
+                    intermediate,
+                    hidden,
+                ));
+                expert_down.push(TernaryExpert::from_fp32(
+                    &load_named_tensor(
+                        &gguf,
+                        &format!("{}.moe.expert.{}.down.weight", pfx, e),
+                        &[hidden, intermediate],
+                    )?,
+                    hidden,
+                    intermediate,
+                ));
+            }
+            let moe_layer = CpuMoELayer {
+                gate_weights,
+                expert_gate,
+                expert_up,
+                expert_down,
+                hidden_dim: hidden,
+                intermediate_dim: intermediate,
+                num_experts: experts,
+                top_k: moe_top_k,
+                // Trainer checkpoints scale the top-1 expert by its raw softmax
+                // probability, so renormalisation is off for exported models.
+                renormalize_topk: false,
+                use_gelu,
+                packed_experts: None,
+                skip_bias: None,
+                eda_router: None,
+            };
+            (None, None, None, Some(moe_layer))
+        } else {
+            let ffn_gate = CpuLinear::from_weight(
+                load_named_tensor(
+                    &gguf,
+                    &format!("{}.ffn_gate.weight", pfx),
+                    &[intermediate, hidden],
+                )?,
+                hidden,
+                intermediate,
+            );
+            let ffn_up = CpuLinear::from_weight(
+                load_named_tensor(
+                    &gguf,
+                    &format!("{}.ffn_up.weight", pfx),
+                    &[intermediate, hidden],
+                )?,
+                hidden,
+                intermediate,
+            );
+            let ffn_down = CpuLinear::from_weight(
+                load_named_tensor(
+                    &gguf,
+                    &format!("{}.ffn_down.weight", pfx),
+                    &[hidden, intermediate],
+                )?,
+                intermediate,
+                hidden,
+            );
+            (Some(ffn_gate), Some(ffn_up), Some(ffn_down), None)
+        };
         layers.push(CpuBlockAttnResLayer {
             layer_number: i,
             hidden_dim: hidden,
@@ -1335,10 +1375,10 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
             v_norm,
             post_attn_norm,
             pre_ffn_norm,
-            ffn_gate: Some(ffn_gate),
-            ffn_up: Some(ffn_up),
-            ffn_down: Some(ffn_down),
-            moe: None,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+            moe,
             post_ffn_norm,
             layer_scalar: layer_scalars[i],
             ple_input_gate: None,

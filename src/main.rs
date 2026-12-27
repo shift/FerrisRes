@@ -433,6 +433,22 @@ enum Commands {
         /// 1.0 = nested-only. Defaults to 0.5.
         #[arg(long, default_value_t = 0.5)]
         nested_alpha: f32,
+        /// Inference-time loop count for the loaded model (dense-teacher path):
+        /// re-runs the layer stack N times over the carried residual stream so
+        /// a dense (non-loop-trained) model can be decoded at arbitrary depth
+        /// as an experiment. 1 = the standard single pass. Honoured on the
+        /// MappedModel (GGUF/safetensors) decode path; ignored on the
+        /// NemoChonk and native-checkpoint paths. There is no upper bound —
+        /// visit counts beyond the trained range are the point.
+        #[arg(long, default_value_t = 1)]
+        loop_visits: usize,
+        /// Inference-time loop plan: which layers to loop and how, e.g.
+        /// `"12-17x3"` cycles layers 12..=17 three times as a block before
+        /// moving on; `"6-11x2,12-17x3"` cycles two blocks. Overrides
+        /// --loop-visits when set. Only some layers need to be looped — the
+        /// plan selects which. Honoured on the MappedModel decode path.
+        #[arg(long)]
+        loop_plan: Option<String>,
         /// Optional text file of paragraphs to retrieve as RAG context. The
         /// prompt is used as a sparse query and matching paragraphs are
         /// prepended to the model prompt.
@@ -1514,6 +1530,8 @@ async fn main() -> anyhow::Result<()> {
             nested_model_path,
             nested_config,
             nested_alpha,
+            loop_visits,
+            loop_plan,
             rag_file,
             rag_top_k,
             rag_max_context_tokens,
@@ -1592,6 +1610,8 @@ async fn main() -> anyhow::Result<()> {
                 nested_model_path,
                 nested_config,
                 nested_alpha,
+                loop_visits,
+                loop_plan,
                 rag_file,
                 rag_top_k,
                 rag_max_context_tokens,
@@ -3878,6 +3898,8 @@ async fn cmd_infer(
     nested_model_path: Option<String>,
     nested_config: Option<String>,
     nested_alpha: f32,
+    loop_visits: usize,
+    loop_plan: Option<String>,
     rag_file: Option<String>,
     rag_top_k: usize,
     rag_max_context_tokens: usize,
@@ -4590,6 +4612,33 @@ async fn cmd_infer(
             loaded_model.layers.len(),
             loaded_model.config.vocab_size
         );
+
+        // Inference-time looping (dense-teacher path): re-run the layer stack
+        // N times over the carried residual stream, or cycle a configured
+        // group of layers. This is a decode-time experiment knob — a dense
+        // (visits=1) model can be decoded at arbitrary depth, with no upper
+        // bound on the visit count. The KV cache is written on the first
+        // execution of each layer (FirstVisitShared semantics); later visits
+        // read the same rows.
+        if let Some(ref plan) = loop_plan {
+            loaded_model
+                .set_loop_plan(plan)
+                .map_err(|e| anyhow::anyhow!("invalid --loop-plan: {}", e))?;
+            info!(
+                event = "loop_plan_applied",
+                plan = %plan,
+                schedule_len = loaded_model.layer_schedule().len(),
+                "Inference-time loop plan applied"
+            );
+        } else if loop_visits > 1 {
+            loaded_model.set_loop_visits(loop_visits);
+            info!(
+                event = "loop_visits_applied",
+                visits = loop_visits,
+                schedule_len = loaded_model.layer_schedule().len(),
+                "Inference-time looping enabled"
+            );
+        }
 
         // Sparse-delta overlay (diffset): runtime output-space correction over
         // the unchanged fused quant GEMV. The base is never mutated; entry

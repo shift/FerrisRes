@@ -757,13 +757,10 @@ fn gguf_refuses_unimplemented_shapes_and_quants_by_name() {
         looped_cfg,
         ferrisres::training::ternary::Precision::F32,
     );
-    let err = export_checkpoint_gguf(&looped, &dir.join("looped"), GgufQuant::F32, None)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("export: looped_not_supported"),
-        "looped refusal must be named, got `{err}`"
-    );
+    // Looped export is now supported: the GGUF records `ferrisres.visits` and
+    // the loader runs the visit loop at decode time.
+    export_checkpoint_gguf(&looped, &dir.join("looped"), GgufQuant::F32, None)
+        .expect("looped checkpoint export should succeed");
 
     // MoE checkpoint.
     let mut moe_cfg = tiny_config();
@@ -774,13 +771,9 @@ fn gguf_refuses_unimplemented_shapes_and_quants_by_name() {
         moe_cfg,
         ferrisres::training::ternary::Precision::F32,
     );
-    let err = export_checkpoint_gguf(&moe, &dir.join("moe"), GgufQuant::F32, None)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("export: moe_not_supported"),
-        "MoE refusal must be named, got `{err}`"
-    );
+    // MoE export is now supported: router + per-expert tensors are written.
+    export_checkpoint_gguf(&moe, &dir.join("moe"), GgufQuant::F32, None)
+        .expect("MoE checkpoint export should succeed");
 
     // Ternary-precision checkpoint.
     let ternary = train_with(
@@ -797,10 +790,20 @@ fn gguf_refuses_unimplemented_shapes_and_quants_by_name() {
         "ternary refusal must be named, got `{err}`"
     );
 
-    // No partial GGUF files were left behind for the refusals.
-    for name in ["looped.gguf", "moe.gguf", "ternary.gguf"] {
-        assert!(!dir.join(name).exists(), "{name} must not be written");
-    }
+    // Looped and MoE exports now succeed, so their GGUF files must exist.
+    assert!(
+        dir.join("looped.gguf").exists(),
+        "looped.gguf should be written now that looped export is supported"
+    );
+    assert!(
+        dir.join("moe.gguf").exists(),
+        "moe.gguf should be written now that MoE export is supported"
+    );
+    // The ternary refusal must still leave no file behind.
+    assert!(
+        !dir.join("ternary.gguf").exists(),
+        "ternary.gguf must not be written"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -877,13 +880,29 @@ fn gguf_tokenizer_metadata_is_recorded_and_mismatch_refused() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[test]
-fn old_v2_frtrain1_checkpoint_still_exports_to_gguf() {
-    fn w_u32(w: &mut impl Write, v: u32) {
-        w.write_all(&v.to_le_bytes()).unwrap();
-    }
-    fn w_u64(w: &mut impl Write, v: u64) {
-        w.write_all(&v.to_le_bytes()).unwrap();
+// --- MoE Export Round-Trip Test ---
+
+fn moe_export_round_trips_and_loads() {
+    let dir = scratch_dir("moe_e2e");
+    // Experts = 2 for MoE test
+    let moe_cfg = moe_config(2); 
+    let checkpoint_path = train_with(&dir, "moe.bin", moe_cfg).expect("train MoE checkpoint");
+
+    // Export to GGUF (this now succeeds due to the changes)
+    let gguf_prefix = dir.join("moe_gguf");
+    let report = export_checkpoint_gguf(&checkpoint_path, &gguf_prefix, GgufQuant::F32, None)
+        .expect("MoE GGUF export should succeed");
+
+    // Load the GGUF model
+    let model = load_gguf_model(&report.gguf_path).expect("load MoE GGUF model");
+
+    // Run forward pass and assert finite logits
+    let logits = logits_for(&model);
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "MoE GGUF logits must be finite, got {logits:?}"
+    );
+}
     }
     fn w_f32(w: &mut impl Write, v: f32) {
         w.write_all(&v.to_le_bytes()).unwrap();

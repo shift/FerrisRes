@@ -227,6 +227,25 @@ impl MappedNestedModel {
     pub fn teacher(&self) -> &ModelTeacher {
         &self.teacher
     }
+
+    /// Set the nested model's inference-time loop count (clamped to >= 1).
+    /// The nested model is a plain `MappedModel`, so it supports the same
+    /// inference-time looping as any other model: re-running its layer stack
+    /// N times over the carried residual stream. This is independent of any
+    /// host model — a nested model can be looped on its own.
+    pub fn set_loop_visits(&self, visits: usize) {
+        self.teacher.model.set_loop_visits(visits);
+    }
+
+    /// Current nested-model loop count (always >= 1).
+    pub fn loop_visits(&self) -> usize {
+        self.teacher.model.loop_visits()
+    }
+
+    /// Install a loop plan (e.g. `"12-17x3"`) on the nested model.
+    pub fn set_loop_plan(&self, spec: &str) -> std::result::Result<(), String> {
+        self.teacher.model.set_loop_plan(spec)
+    }
 }
 
 impl MappedNestedModel {

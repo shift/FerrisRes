@@ -2355,6 +2355,8 @@ mod tests {
             ple_model_projection: None,
             ple_projection_norm: None,
             embed_tokens_per_layer: None,
+            loop_visits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            loop_plan: std::sync::Arc::new(std::sync::RwLock::new(Vec::new())),
         }
     }
 
