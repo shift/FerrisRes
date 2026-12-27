@@ -61,6 +61,7 @@
 //!
 //! Tied embeddings are supported (no `output.weight` tensor is written).
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -78,7 +79,7 @@ use crate::model::gguf::{load_gguf, GgmlType, GgufFile, GgufValue};
 use crate::model::safetensors::TensorToWrite;
 use crate::model::ternary::ABSMEAN_NORM;
 use crate::training::export::{build_export_tensors, read_checkpoint, TrainedCheckpoint};
-use crate::training::ternary::Precision;
+use crate::training::ternary::{Precision, ScaleRule, TernaryConfig, TernaryTensor};
 
 /// GGUF architecture name written to `general.architecture`.
 pub const GGUF_ARCHITECTURE: &str = "ferrisres";
@@ -284,7 +285,7 @@ pub fn export_checkpoint_gguf(
             fs::create_dir_all(parent)?;
         }
     }
-    let stored = write_gguf(&gguf_path, &metadata, &gguf_tensors, quant)?;
+    let stored = write_gguf(&gguf_path, &metadata, &gguf_tensors, quant, None)?;
 
     let bytes_written = fs::metadata(&gguf_path)?.len();
     let parameter_count: usize = gguf_tensors.iter().map(|t| t.data.len()).sum();
@@ -358,6 +359,29 @@ pub fn export_checkpoint_ternary(
     output_prefix: &Path,
     tokenizer: Option<&TokenizerMetadata>,
 ) -> Result<GgufExportReport> {
+    export_checkpoint_ternary_with_awq(checkpoint_path, output_prefix, tokenizer, None, 0.0)
+}
+
+/// Export a ternary GGUF with activation-aware (AWQ-lite) group scales (M3.2).
+///
+/// `saliency` is the per-tensor mean-absolute input activation map keyed by
+/// checkpoint tensor name (`layer0.q`, ...) as produced by
+/// [`crate::training::f32_trainer::calibrate_activation_saliency`] or
+/// [`calibration_saliency_from_checkpoint`]. `awq_alpha == 0.0` (or `None`)
+/// reproduces [`export_checkpoint_ternary`] exactly.
+pub fn export_checkpoint_ternary_with_awq(
+    checkpoint_path: &Path,
+    output_prefix: &Path,
+    tokenizer: Option<&TokenizerMetadata>,
+    saliency: Option<&HashMap<String, Vec<f32>>>,
+    awq_alpha: f32,
+) -> Result<GgufExportReport> {
+    if !awq_alpha.is_finite() || !(0.0..=1.0).contains(&awq_alpha) {
+        return Err(export_error(
+            "awq_alpha_range",
+            format!("--awq-alpha must be in [0, 1], got {awq_alpha}"),
+        ));
+    }
     let checkpoint = read_checkpoint(checkpoint_path)?;
 
     let cfg = &checkpoint.config;
@@ -375,6 +399,10 @@ pub fn export_checkpoint_ternary(
 
     let (config, mapped) = build_export_tensors(&checkpoint)?;
     let gguf_tensors = map_tensors_to_gguf(&mapped)?;
+    let awq_map = match saliency {
+        Some(saliency) if awq_alpha > 0.0 => Some(awq_saliency_by_gguf(&checkpoint, saliency)?),
+        _ => None,
+    };
 
     let mut metadata: Vec<(String, MetaValue)> = Vec::new();
     push_common_metadata(&mut metadata, &checkpoint, GgufQuant::Ternary, &config);
@@ -411,7 +439,13 @@ pub fn export_checkpoint_ternary(
             fs::create_dir_all(parent)?;
         }
     }
-    let stored = write_gguf(&gguf_path, &metadata, &gguf_tensors, GgufQuant::Ternary)?;
+    let stored = write_gguf(
+        &gguf_path,
+        &metadata,
+        &gguf_tensors,
+        GgufQuant::Ternary,
+        awq_map.as_ref().map(|map| (map, awq_alpha)),
+    )?;
 
     let bytes_written = fs::metadata(&gguf_path)?.len();
     let parameter_count: usize = gguf_tensors.iter().map(|t| t.data.len()).sum();
@@ -452,6 +486,191 @@ pub fn export_checkpoint_ternary(
     );
 
     Ok(report)
+}
+
+/// Map checkpoint-named per-input-channel saliency vectors to GGUF tensor
+/// names, expanded to one weight per stored element in tensor layout order.
+fn awq_saliency_by_gguf(
+    checkpoint: &TrainedCheckpoint,
+    saliency: &HashMap<String, Vec<f32>>,
+) -> Result<HashMap<String, Vec<f32>>> {
+    let cfg = &checkpoint.config;
+    let mut out = HashMap::new();
+    let mut push = |gguf: String,
+                    src: String,
+                    in_dim: usize,
+                    out_dim: usize,
+                    transposed: bool|
+     -> Result<()> {
+        let Some(raw) = saliency.get(&src) else {
+            return Ok(());
+        };
+        if raw.len() != in_dim {
+            return Err(export_error(
+                "awq_saliency_shape",
+                format!(
+                    "saliency for `{src}` has {} entries, expected in_dim={in_dim}",
+                    raw.len()
+                ),
+            ));
+        }
+        let total = in_dim * out_dim;
+        let expanded: Vec<f32> = if transposed {
+            // Exported layout is [out_dim, in_dim].
+            (0..total).map(|idx| raw[idx % in_dim]).collect()
+        } else {
+            // Kept layout is [in_dim, out_dim].
+            (0..total).map(|idx| raw[idx / out_dim]).collect()
+        };
+        out.insert(gguf, expanded);
+        Ok(())
+    };
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+    for layer in 0..cfg.num_layers {
+        let pfx = format!("blk.{layer}");
+        let src = |suffix: &str| format!("layer{layer}.{suffix}");
+        push(
+            format!("{pfx}.attn_q.weight"),
+            src("q"),
+            cfg.hidden,
+            q_dim,
+            true,
+        )?;
+        push(
+            format!("{pfx}.attn_k.weight"),
+            src("k"),
+            cfg.hidden,
+            kv_dim,
+            true,
+        )?;
+        push(
+            format!("{pfx}.attn_v.weight"),
+            src("v"),
+            cfg.hidden,
+            kv_dim,
+            true,
+        )?;
+        push(
+            format!("{pfx}.attn_output.weight"),
+            src("o"),
+            q_dim,
+            cfg.hidden,
+            true,
+        )?;
+        if cfg.experts > 1 {
+            push(
+                format!("{pfx}.moe.router.weight"),
+                src("router"),
+                cfg.hidden,
+                cfg.experts,
+                false,
+            )?;
+            for e in 0..cfg.experts {
+                let esrc = |suffix: &str| {
+                    if e == 0 {
+                        format!("layer{layer}.{suffix}")
+                    } else {
+                        format!("layer{layer}.expert{e}.{suffix}")
+                    }
+                };
+                let base = format!("{pfx}.moe.expert.{e}");
+                push(
+                    format!("{base}.gate.weight"),
+                    esrc("gate"),
+                    cfg.hidden,
+                    cfg.intermediate,
+                    true,
+                )?;
+                push(
+                    format!("{base}.up.weight"),
+                    esrc("up"),
+                    cfg.hidden,
+                    cfg.intermediate,
+                    true,
+                )?;
+                push(
+                    format!("{base}.down.weight"),
+                    esrc("down"),
+                    cfg.intermediate,
+                    cfg.hidden,
+                    true,
+                )?;
+            }
+        } else {
+            push(
+                format!("{pfx}.ffn_gate.weight"),
+                src("gate"),
+                cfg.hidden,
+                cfg.intermediate,
+                true,
+            )?;
+            push(
+                format!("{pfx}.ffn_up.weight"),
+                src("up"),
+                cfg.hidden,
+                cfg.intermediate,
+                true,
+            )?;
+            push(
+                format!("{pfx}.ffn_down.weight"),
+                src("down"),
+                cfg.intermediate,
+                cfg.hidden,
+                true,
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+/// Compute activation saliency for a checkpoint from a packed `u16` token shard.
+///
+/// Non-overlapping windows of `seq_len` tokens are run through the checkpoint's
+/// CPU forward; `seq_len` defaults to `min(max_seq, 256)`. At most `windows`
+/// whole windows are scored.
+pub fn calibration_saliency_from_checkpoint(
+    checkpoint_path: &Path,
+    data_path: &Path,
+    windows: usize,
+    seq_len: Option<usize>,
+) -> Result<HashMap<String, Vec<f32>>> {
+    let (model, _adam, _step, _precision, _seed, world_size) =
+        crate::training::train_loop::load_checkpoint(checkpoint_path)?;
+    if world_size != 1 {
+        return Err(export_error(
+            "awq_calibration_sharded",
+            format!(
+                "checkpoint {} was written by a world_size={world_size} run; calibration needs one complete model",
+                checkpoint_path.display()
+            ),
+        ));
+    }
+    let tokens = crate::training::validation::read_packed_tokens(data_path, model.config.vocab)?;
+    let seq_len = seq_len.unwrap_or_else(|| model.config.max_seq.min(256));
+    let seq_len = seq_len.min(model.config.max_seq);
+    if seq_len == 0 || tokens.len() < seq_len {
+        return Err(export_error(
+            "awq_calibration_data_short",
+            format!(
+                "token shard {} has {} tokens, need at least one window of seq_len={seq_len}",
+                data_path.display(),
+                tokens.len()
+            ),
+        ));
+    }
+    let windows = windows.max(1);
+    let mut inputs = Vec::new();
+    for w in 0..windows {
+        let start = w * seq_len;
+        if start + seq_len > tokens.len() {
+            break;
+        }
+        inputs.push(tokens[start..start + seq_len].to_vec());
+    }
+    Ok(crate::training::f32_trainer::calibrate_activation_saliency(
+        &model, &inputs,
+    ))
 }
 
 fn validate_gguf_checkpoint(checkpoint: &TrainedCheckpoint) -> Result<()> {
@@ -827,6 +1046,7 @@ fn write_gguf(
     metadata: &[(String, MetaValue)],
     tensors: &[GgufTensorOut],
     quant: GgufQuant,
+    awq: Option<(&HashMap<String, Vec<f32>>, f32)>,
 ) -> Result<StoredCounts> {
     let alignment = GGUF_ALIGNMENT as u64;
     let kinds: Vec<GgmlType> = tensors
@@ -901,7 +1121,17 @@ fn write_gguf(
                 }
             }
             GgmlType::Q8_0 => write_q8_0(&mut file, &tensor.data)?,
-            GgmlType::Ternary => write_ternary(&mut file, &tensor.data)?,
+            GgmlType::Ternary => {
+                let saliency = awq.and_then(|(map, alpha)| {
+                    if alpha > 0.0 {
+                        map.get(&tensor.name).map(|v| v.as_slice())
+                    } else {
+                        None
+                    }
+                });
+                let alpha = awq.map(|(_, alpha)| alpha).unwrap_or(0.0);
+                write_ternary(&mut file, &tensor.data, saliency, alpha)?;
+            }
             _ => unreachable!(),
         }
         let elements = tensor.data.len();
@@ -941,8 +1171,65 @@ fn write_q8_0<W: Write>(w: &mut W, data: &[f32]) -> Result<()> {
 
 /// Write ternary-quantised data: f32 scale per 128-element group + 32 packed
 /// bytes (128 two-bit codes, 4 per byte). Codes: 0b00 = -1, 0b01 = 0, 0b10 = +1.
-fn write_ternary<W: Write>(w: &mut W, data: &[f32]) -> Result<()> {
+///
+/// When `saliency` is supplied with `alpha > 0`, per-group scales are rescaled
+/// by activation saliency exactly as
+/// [`TernaryTensor::quantise_with_saliency`] defines (M3.2 AWQ-lite).
+fn write_ternary<W: Write>(
+    w: &mut W,
+    data: &[f32],
+    saliency: Option<&[f32]>,
+    alpha: f32,
+) -> Result<()> {
     const BLOCK: usize = 128;
+    if let Some(saliency) = saliency.filter(|_| alpha > 0.0) {
+        if saliency.len() != data.len() {
+            return Err(export_error(
+                "awq_saliency_length",
+                format!(
+                    "saliency has {} entries for {} weights",
+                    saliency.len(),
+                    data.len()
+                ),
+            ));
+        }
+        let config = TernaryConfig {
+            group_size: BLOCK,
+            scale_rule: ScaleRule::AbsMean,
+        };
+        let quantised = TernaryTensor::quantise_with_saliency(data, saliency, config, alpha);
+        for (group_idx, group) in data.chunks(BLOCK).enumerate() {
+            // quantise_with_saliency returns raw mean(|w|)*factor; the GGUF
+            // format stores mean(|w|)/sqrt(2/pi)*factor.
+            let sum_abs: f32 = group.iter().map(|v| v.abs()).sum();
+            let scale = if sum_abs > 0.0 {
+                quantised.scales[group_idx] / ABSMEAN_NORM
+            } else {
+                1.0
+            };
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            w.write_all(&scale.to_le_bytes())?;
+            let mut codes = [0u8; BLOCK / 4];
+            for (i, _) in group.iter().enumerate() {
+                let q = quantised.values[group_idx * BLOCK + i];
+                let code = match q {
+                    -1 => 0u8,
+                    0 => 1u8,
+                    1 => 2u8,
+                    _ => 1u8,
+                };
+                let byte_idx = i / 4;
+                let shift = (i % 4) * 2;
+                codes[byte_idx] |= code << shift;
+            }
+            w.write_all(&codes)?;
+        }
+        return Ok(());
+    }
     for group in data.chunks(BLOCK) {
         // AbsMean scale rule, matching `crate::model::ternary::quantize_ternary`
         // (α = mean(|W|) / sqrt(2/π)) so a model loaded from this artefact

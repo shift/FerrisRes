@@ -2746,11 +2746,99 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
+struct CalibrationState {
+    /// Weight data pointer → checkpoint tensor name.
+    weights: std::collections::HashMap<usize, String>,
+    /// Tensor name → sum of |input channel| over every calibrated row.
+    sums: std::collections::HashMap<String, Vec<f64>>,
+    /// Tensor name → number of rows accumulated.
+    rows: std::collections::HashMap<String, usize>,
+}
+
+thread_local! {
+    static CALIBRATION: std::cell::RefCell<Option<CalibrationState>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Record input activations for AWQ-lite calibration when a recorder is armed.
+/// Called from every forward `matmul`; a no-op outside calibration.
+fn calibration_note_input(w: &[f32], x: &[f32], rows: usize, in_dim: usize) {
+    CALIBRATION.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let Some(name) = state.weights.get(&(w.as_ptr() as usize)).cloned() else {
+            return;
+        };
+        let sums = state
+            .sums
+            .entry(name.clone())
+            .or_insert_with(|| vec![0.0f64; in_dim]);
+        if sums.len() != in_dim {
+            return;
+        }
+        for t in 0..rows {
+            let row = &x[t * in_dim..(t + 1) * in_dim];
+            for i in 0..in_dim {
+                sums[i] += row[i].abs() as f64;
+            }
+        }
+        *state.rows.entry(name).or_insert(0) += rows;
+    });
+}
+
+/// Mean absolute input activation per input channel for every linear weight
+/// that ran during a forward pass over `windows` (M3.2 AWQ-lite calibration).
+///
+/// Keys are the checkpoint tensor names from [`F32Model::tensors`] and each
+/// vector has one entry per input channel (`in_dim`). Tensors never reached
+/// by the calibration windows (for example inactive MoE experts) are omitted
+/// and fall back to uniform saliency at export.
+pub fn calibrate_activation_saliency(
+    model: &F32Model,
+    windows: &[Vec<u32>],
+) -> std::collections::HashMap<String, Vec<f32>> {
+    let mut weights = std::collections::HashMap::new();
+    for (name, data) in model.tensors() {
+        if !data.is_empty() {
+            weights.insert(data.as_ptr() as usize, name);
+        }
+    }
+    CALIBRATION.with(|cell| {
+        *cell.borrow_mut() = Some(CalibrationState {
+            weights,
+            sums: std::collections::HashMap::new(),
+            rows: std::collections::HashMap::new(),
+        });
+    });
+    for window in windows {
+        if !window.is_empty() {
+            let _ = model.forward(window);
+        }
+    }
+    let state = CALIBRATION.with(|cell| cell.borrow_mut().take());
+    let Some(state) = state else {
+        return std::collections::HashMap::new();
+    };
+    let rows_map = state.rows;
+    state
+        .sums
+        .into_iter()
+        .map(|(name, sums)| {
+            let rows = rows_map.get(&name).copied().unwrap_or(1).max(1);
+            let mean = sums.into_iter().map(|s| (s / rows as f64) as f32).collect();
+            (name, mean)
+        })
+        .collect()
+}
+
 /// `y[t, o] = sum_i x[t, i] * w[i*out_dim + o]`.
 fn matmul(x: &[f32], w: &[f32], rows: usize, in_dim: usize, out_dim: usize, y: &mut [f32]) {
     debug_assert_eq!(x.len(), rows * in_dim);
     debug_assert_eq!(w.len(), in_dim * out_dim);
     debug_assert_eq!(y.len(), rows * out_dim);
+    calibration_note_input(w, x, rows, in_dim);
     for t in 0..rows {
         let xr = &x[t * in_dim..(t + 1) * in_dim];
         let yr = &mut y[t * out_dim..(t + 1) * out_dim];

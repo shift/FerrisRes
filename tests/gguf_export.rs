@@ -1042,6 +1042,71 @@ fn cli_export_gguf_writes_file_and_refuses_q4_k_m_by_name() {
 }
 
 #[test]
+fn awq_ternary_export_uses_calibration_and_loads() {
+    use ferrisres::training::export_gguf::{
+        calibration_saliency_from_checkpoint, export_checkpoint_ternary_with_awq,
+    };
+    let dir = scratch_dir("awq_ternary");
+    let checkpoint_path = train_tiny(&dir);
+
+    // Packed u16 token shard for calibration.
+    let data_path = dir.join("calib.tokens");
+    let mut bytes = Vec::new();
+    for i in 0..64u32 {
+        let id = ((i * 11) % 32) as u16;
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    std::fs::write(&data_path, bytes).unwrap();
+
+    let saliency = calibration_saliency_from_checkpoint(&checkpoint_path, &data_path, 2, Some(16))
+        .expect("calibration saliency");
+    assert!(
+        saliency.contains_key("layer0.q"),
+        "expected q_proj saliency, got keys {:?}",
+        saliency.keys().collect::<Vec<_>>()
+    );
+    let q_sal = &saliency["layer0.q"];
+    assert_eq!(q_sal.len(), tiny_config().hidden);
+    assert!(q_sal.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    let base_prefix = dir.join("base");
+    let base = export_checkpoint_ternary(&checkpoint_path, &base_prefix, None).unwrap();
+    let awq_prefix = dir.join("awq");
+    let awq = export_checkpoint_ternary_with_awq(
+        &checkpoint_path,
+        &awq_prefix,
+        None,
+        Some(&saliency),
+        0.5,
+    )
+    .expect("AWQ ternary export");
+    assert!(awq.ternary_tensors > 0);
+    let base_bytes = std::fs::read(&base.gguf_path).unwrap();
+    let awq_bytes = std::fs::read(&awq.gguf_path).unwrap();
+    assert_ne!(
+        base_bytes, awq_bytes,
+        "AWQ slopes must change the exported scales"
+    );
+
+    // alpha=0 must reproduce the plain artefact byte for byte.
+    let zero_prefix = dir.join("awq_zero");
+    let zero = export_checkpoint_ternary_with_awq(
+        &checkpoint_path,
+        &zero_prefix,
+        None,
+        Some(&saliency),
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&zero.gguf_path).unwrap(), base_bytes);
+
+    let model = load_gguf_model(&awq.gguf_path).expect("load AWQ ternary GGUF");
+    let logits = logits_for(&model);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn moe_export_round_trips_and_loads() {
     let dir = scratch_dir("moe_e2e");
     let mut moe_cfg = tiny_config();
