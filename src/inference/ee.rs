@@ -132,6 +132,23 @@ const VERILOG_KEYWORDS: &[&str] = &[
 
 /// Valid Verilog identifier pattern: starts with letter or _, followed by
 /// alphanumeric or _ or $.
+/// Parse a Verilog port width token such as `[7:0]`, `[3:0]` or `[8]`.
+/// Returns the number of bits; malformed or missing widths default to 1.
+fn parse_port_width(tok: &str) -> usize {
+    let inner = tok.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Some((msb, lsb)) = inner.split_once(':') {
+        let msb = msb.trim().parse::<usize>().unwrap_or(0);
+        let lsb = lsb.trim().parse::<usize>().unwrap_or(0);
+        if msb >= lsb {
+            msb - lsb + 1
+        } else {
+            1
+        }
+    } else {
+        inner.trim().parse::<usize>().unwrap_or(1).max(1)
+    }
+}
+
 fn is_valid_verilog_ident(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -336,16 +353,23 @@ impl HdlValidator {
                         "inout" => HdlNetType::Inout,
                         _ => unreachable!(),
                     };
-                    // Parse port name(s)
+                    // Parse optional bit-width (`[7:0]`, `[3:0]`, `[8]`) and the
+                    // port name(s). A width token applies to every name in this
+                    // declaration, matching Verilog semantics.
+                    let mut width = 1usize;
+                    let mut name_tokens: Vec<&str> = Vec::new();
                     for &tok in &tokens[1..] {
+                        let trimmed = tok.trim();
+                        if trimmed.starts_with('[') {
+                            width = parse_port_width(trimmed);
+                        } else if !trimmed.is_empty() {
+                            name_tokens.push(tok);
+                        }
+                    }
+                    // Parse port name(s)
+                    for &tok in &name_tokens {
                         let name = tok.trim_end_matches(',').trim_end_matches(';').to_string();
                         if !name.is_empty() {
-                            let width = if tokens.len() > 1 && tokens[1].starts_with('[') {
-                                // Simplified: just note it's multi-bit
-                                1 // TODO: parse actual width
-                            } else {
-                                1
-                            };
                             if self.keywords.contains(name.as_str()) {
                                 errors.push(HdlError {
                                     line: line_num,
