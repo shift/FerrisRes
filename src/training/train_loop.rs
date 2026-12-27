@@ -122,6 +122,10 @@ pub struct TrainOptions {
     /// `config.visits`. `None` (the default) keeps the fixed depth. Only the
     /// GPU path consumes this today; the CPU path refuses it by name.
     pub visit_sample: Option<(usize, usize)>,
+    /// Store the latent master weights as bf16 in the checkpoint (M1.2).
+    pub latent_bf16: bool,
+    /// Store Adam m/v moments as 8-bit blockwise (M1.2).
+    pub adam_int8: bool,
 }
 
 /// Deterministic per-step visit count for `--visit-sample-min/--visit-sample-max`.
@@ -181,7 +185,8 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
 /// Version 8 appends the adaptive-halting configuration after the RiRoPE spec
 /// (the head parameters ride in the normal tensor section); its header is only
 /// written when the model has halting enabled.
-const CHECKPOINT_VERSION: u32 = 8;
+/// Version 9 appends the latent/Adam storage dtypes.
+const CHECKPOINT_VERSION: u32 = 9;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -420,6 +425,8 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                 options.precision,
                 sampler.seed(),
                 options.world_size,
+                options.latent_bf16,
+                options.adam_int8,
             )?;
             ms_checkpoint += t.elapsed().as_secs_f64() * 1e3;
             tracing::info!(
@@ -478,6 +485,8 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         options.precision,
         sampler.seed(),
         options.world_size,
+        options.latent_bf16,
+        options.adam_int8,
     )?;
     write_loss_csv(&options.output, &loss_rows)?;
 
@@ -920,6 +929,8 @@ pub(crate) fn save_checkpoint(
     precision: Precision,
     sampler_seed: u64,
     world_size: usize,
+    latent_bf16: bool,
+    adam_int8: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -940,8 +951,10 @@ pub(crate) fn save_checkpoint(
         let mut w = BufWriter::new(file);
 
         w.write_all(CHECKPOINT_MAGIC)?;
-        let version = if model.halting.is_some() {
+        let version = if latent_bf16 || adam_int8 {
             CHECKPOINT_VERSION
+        } else if model.halting.is_some() {
+            CHECKPOINT_VERSION - 1
         } else if world_size > 1 {
             7
         } else {
@@ -1004,17 +1017,52 @@ pub(crate) fn save_checkpoint(
                 None => write_u32(&mut w, 0)?,
             }
         }
+        if version >= 9 {
+            write_u32(&mut w, if latent_bf16 { 1 } else { 0 })?;
+            write_u32(&mut w, if adam_int8 { 1 } else { 0 })?;
+        }
 
         write_u64(&mut w, tensors.len() as u64)?;
         for (name, values) in &tensors {
             write_u64(&mut w, name.len() as u64)?;
             w.write_all(name.as_bytes())?;
-            write_f32_slice(&mut w, values)?;
+            if latent_bf16 {
+                write_u64(&mut w, values.len() as u64)?;
+                let mut buf = Vec::with_capacity(values.len() * 2);
+                for v in values.iter() {
+                    buf.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+                }
+                w.write_all(&buf)?;
+            } else {
+                write_f32_slice(&mut w, values)?;
+            }
         }
 
         write_u32(&mut w, adam.t)?;
-        write_f32_slice(&mut w, &adam.m)?;
-        write_f32_slice(&mut w, &adam.v)?;
+        if adam_int8 {
+            // Blockwise 8-bit: per-block f32 scale + i8 values.
+            let block = 256usize;
+            for data in [&adam.m, &adam.v] {
+                let nblocks = (data.len() + block - 1) / block;
+                write_u64(&mut w, nblocks as u64)?;
+                write_u64(&mut w, block as u64)?;
+                for b in 0..nblocks {
+                    let start = b * block;
+                    let end = (start + block).min(data.len());
+                    let slice = &data[start..end];
+                    let amax = slice.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                    let scale = if amax == 0.0 { 1.0 } else { amax / 127.0 };
+                    write_f32(&mut w, scale)?;
+                    for &x in slice {
+                        let q = (x / scale).round().clamp(-127.0, 127.0) as i8;
+                        w.write_all(&[q as u8])?;
+                    }
+                }
+            }
+        } else {
+            write_f32_slice(&mut w, &adam.m)?;
+            write_f32_slice(&mut w, &adam.v)?;
+        }
         write_u64(&mut w, sampler_seed)?;
         if version >= 7 {
             write_u64(&mut w, world_size as u64)?;
@@ -1226,6 +1274,13 @@ pub(crate) fn load_checkpoint(
         model.set_halting(config, 0);
     }
     model.set_rope_reindex(rirope);
+    let (latent_bf16, adam_int8) = if version >= 9 {
+        let l = read_u32(&mut r)? == 1;
+        let a = read_u32(&mut r)? == 1;
+        (l, a)
+    } else {
+        (false, false)
+    };
     let tensor_count = read_u64(&mut r)? as usize;
     {
         let mut tensors = model.tensors_mut();
@@ -1248,15 +1303,49 @@ pub(crate) fn load_checkpoint(
                     name, expected_name
                 )));
             }
-            read_f32_slice(&mut r, values, &name)?;
+            if latent_bf16 {
+                let count = read_u64(&mut r)? as usize;
+                if count != values.len() {
+                    return Err(FerrisResError::Shape(format!(
+                        "tensor `{}` has {} elements, model expects {}",
+                        name, count, values.len()
+                    )));
+                }
+                let mut buf = vec![0u8; values.len() * 2];
+                r.read_exact(&mut buf)?;
+                for (i, v) in values.iter_mut().enumerate() {
+                    let bits = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) as u32;
+                    *v = f32::from_bits(bits << 16);
+                }
+            } else {
+                read_f32_slice(&mut r, values, &name)?;
+            }
         }
     }
 
     let adam_t = read_u32(&mut r)?;
     let mut m = vec![0.0f32; model.param_count()];
     let mut v = vec![0.0f32; model.param_count()];
-    read_f32_slice(&mut r, &mut m, "adam.m")?;
-    read_f32_slice(&mut r, &mut v, "adam.v")?;
+    if adam_int8 {
+        for data in [&mut m, &mut v] {
+            let nblocks = read_u64(&mut r)? as usize;
+            let block = read_u64(&mut r)? as usize;
+            let mut off = 0usize;
+            for _ in 0..nblocks {
+                let scale = read_f32(&mut r)?;
+                let n = block.min(data.len() - off);
+                let mut buf = vec![0u8; n];
+                r.read_exact(&mut buf)?;
+                for i in 0..n {
+                    data[off + i] = buf[i] as i8 as f32 * scale;
+                }
+                off += n;
+            }
+        }
+    } else {
+        read_f32_slice(&mut r, &mut m, "adam.m")?;
+        read_f32_slice(&mut r, &mut v, "adam.v")?;
+    }
 
     let adam = Adam { m, v, t: adam_t };
     // Version 5 stores the sampler seed after the Adam state. Older
@@ -1441,6 +1530,8 @@ mod schedule_tests {
             exchange_timeout: std::time::Duration::from_secs(60),
             grad_clip: 0.0,
             visit_sample: None,
+            latent_bf16: false,
+            adam_int8: false,
         }
     }
 
@@ -1488,7 +1579,7 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-hybrid-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32, 0x5EED, 1)
+        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32, 0x5EED, 1, false, false)
             .expect("hybrid checkpoint saves");
         let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 1);
@@ -1526,7 +1617,7 @@ mod schedule_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let single = dir.join("single.bin");
-        save_checkpoint(&single, &model, &adam, 1, 1.0, Precision::F32, 1, 1).unwrap();
+        save_checkpoint(&single, &model, &adam, 1, 1.0, Precision::F32, 1, 1, false, false).unwrap();
         let bytes = std::fs::read(&single).unwrap();
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         assert_eq!(version, 6, "single-rank keeps the historic format");
@@ -1534,7 +1625,7 @@ mod schedule_tests {
         assert_eq!(world, 1);
 
         let multi = dir.join("multi.bin");
-        save_checkpoint(&multi, &model, &adam, 1, 1.0, Precision::F32, 1, 2).unwrap();
+        save_checkpoint(&multi, &model, &adam, 1, 1.0, Precision::F32, 1, 2, false, false).unwrap();
         let bytes = std::fs::read(&multi).unwrap();
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         assert_eq!(version, 7);
@@ -1577,7 +1668,7 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-feature-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1)
+        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1, false, false)
             .expect("feature checkpoint saves");
 
         let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
@@ -1624,7 +1715,7 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-halting-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 4, 1.0, Precision::F32, 0x5EED, 1)
+        save_checkpoint(&path, &model, &adam, 4, 1.0, Precision::F32, 0x5EED, 1, false, false)
             .expect("halting checkpoint saves");
         let bytes = std::fs::read(&path).unwrap();
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -1672,7 +1763,7 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-v6-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1)
+        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1, false, false)
             .expect("checkpoint saves");
         let bytes = std::fs::read(&path).unwrap();
 

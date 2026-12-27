@@ -67,6 +67,8 @@ fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
         exchange_timeout: std::time::Duration::from_secs(60),
         grad_clip: 0.0,
         visit_sample: None,
+        latent_bf16: false,
+        adam_int8: false,
     }
 }
 
