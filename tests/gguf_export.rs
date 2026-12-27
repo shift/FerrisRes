@@ -880,29 +880,13 @@ fn gguf_tokenizer_metadata_is_recorded_and_mismatch_refused() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// --- MoE Export Round-Trip Test ---
-
-fn moe_export_round_trips_and_loads() {
-    let dir = scratch_dir("moe_e2e");
-    // Experts = 2 for MoE test
-    let moe_cfg = moe_config(2); 
-    let checkpoint_path = train_with(&dir, "moe.bin", moe_cfg).expect("train MoE checkpoint");
-
-    // Export to GGUF (this now succeeds due to the changes)
-    let gguf_prefix = dir.join("moe_gguf");
-    let report = export_checkpoint_gguf(&checkpoint_path, &gguf_prefix, GgufQuant::F32, None)
-        .expect("MoE GGUF export should succeed");
-
-    // Load the GGUF model
-    let model = load_gguf_model(&report.gguf_path).expect("load MoE GGUF model");
-
-    // Run forward pass and assert finite logits
-    let logits = logits_for(&model);
-    assert!(
-        logits.iter().all(|v| v.is_finite()),
-        "MoE GGUF logits must be finite, got {logits:?}"
-    );
-}
+#[test]
+fn old_v2_frtrain1_checkpoint_still_exports_to_gguf() {
+    fn w_u32(w: &mut impl Write, v: u32) {
+        w.write_all(&v.to_le_bytes()).unwrap();
+    }
+    fn w_u64(w: &mut impl Write, v: u64) {
+        w.write_all(&v.to_le_bytes()).unwrap();
     }
     fn w_f32(w: &mut impl Write, v: f32) {
         w.write_all(&v.to_le_bytes()).unwrap();
@@ -1053,6 +1037,34 @@ fn cli_export_gguf_writes_file_and_refuses_q4_k_m_by_name() {
         "CLI refusal must be named, got: {stderr}"
     );
     assert!(!dir.join("cli-refused.gguf").exists());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn moe_export_round_trips_and_loads() {
+    let dir = scratch_dir("moe_e2e");
+    let mut moe_cfg = tiny_config();
+    moe_cfg.experts = 2;
+    let checkpoint_path = train_with(
+        &dir,
+        "moe.bin",
+        moe_cfg,
+        ferrisres::training::ternary::Precision::F32,
+    );
+
+    let report = export_checkpoint_gguf(&checkpoint_path, &dir.join("moe"), GgufQuant::F32, None)
+        .expect("MoE checkpoint export should succeed");
+    assert!(dir.join("moe.gguf").exists());
+
+    // THE GATE: the inference path loads the MoE artefact and emits finite logits.
+    let model = load_gguf_model(&report.gguf_path).expect("load MoE GGUF model");
+    let logits = logits_for(&model);
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "MoE GGUF logits must be finite, got {logits:?}"
+    );
+    assert!(!logits.is_empty());
 
     std::fs::remove_dir_all(&dir).ok();
 }
