@@ -4763,27 +4763,112 @@ impl TernaryBlockAttnResLayer {
         }
 
         // Q/K/V ternary matmul
-        let q = self.q_proj.forward(&normed, seq);
-        let (k, v) = match shared_kv {
-            Some((sk, sv)) => (sk.to_vec(), sv.to_vec()),
+        let q_raw = self.q_proj.forward(&normed, seq);
+        let (k_raw, v_raw, shared) = match shared_kv {
+            Some((sk, sv)) => (sk.to_vec(), sv.to_vec(), true),
             None => {
                 let k = self.k_proj.forward(&normed, seq);
                 let v = self.v_proj.forward(&normed, seq);
-                (k, v)
+                (k, v, false)
             }
         };
 
-        // Attention (FP32 — activation-bound, not weight-bound)
-        // Simplified: just do standard attention
-        // TODO: wire through full GQA + RoPE + sliding window
+        let nh = self.num_heads;
+        let nkv = self.num_kv_heads;
+        let head_d = self.head_dim;
+        let q_dim = nh * head_d;
+        let kv_dim = nkv * head_d;
+
+        // Per-head Q/K norms + RoPE
+        let mut q = crate::model::model_mapper::per_head_rms_norm(
+            &q_raw,
+            &self.q_norm,
+            seq,
+            nh,
+            head_d,
+        );
+        crate::model::model_mapper::apply_rope(
+            &mut q,
+            seq,
+            nh,
+            head_d,
+            0,
+            self.rope_theta,
+            self.partial_rotary_factor,
+        );
+
+        let mut k = if shared {
+            k_raw.clone()
+        } else {
+            crate::model::model_mapper::per_head_rms_norm(
+                &k_raw,
+                &self.k_norm,
+                seq,
+                nkv,
+                head_d,
+            )
+        };
+        if !shared {
+            crate::model::model_mapper::apply_rope_gqa(
+                &mut k,
+                seq,
+                nkv,
+                head_d,
+                0,
+                self.rope_theta,
+                self.partial_rotary_factor,
+            );
+        }
+        let v = if shared {
+            v_raw.clone()
+        } else {
+            crate::model::model_mapper::per_head_rms_norm_no_scale(&v_raw, seq, nkv, head_d)
+        };
+
+        // GQA causal attention, scale 1.0
+        let mut attn_out = vec![0.0f32; seq * q_dim];
+        let heads_per_kv = nh / nkv.max(1);
+        for h in 0..nh {
+            let kv_h = h / heads_per_kv;
+            for t in 0..seq {
+                let q_pos = t;
+                let mut max_score = f32::NEG_INFINITY;
+                let mut scores = vec![0.0f32; q_pos + 1];
+                for s in 0..=q_pos {
+                    let mut dot = 0.0f32;
+                    for d in 0..head_d {
+                        dot += q[t * q_dim + h * head_d + d]
+                            * k[s * kv_dim + kv_h * head_d + d];
+                    }
+                    scores[s] = dot;
+                    if scores[s] > max_score {
+                        max_score = scores[s];
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for s in 0..=q_pos {
+                    scores[s] = (scores[s] - max_score).exp();
+                    sum_exp += scores[s];
+                }
+                for s in 0..=q_pos {
+                    scores[s] /= sum_exp;
+                }
+                for d in 0..head_d {
+                    let mut sum = 0.0f32;
+                    for s in 0..=q_pos {
+                        sum += scores[s] * v[s * kv_dim + kv_h * head_d + d];
+                    }
+                    attn_out[t * q_dim + h * head_d + d] = sum;
+                }
+            }
+        }
 
         // Output projection: ternary
-        // Placeholder: use out_proj ternary matmul on residual
-        let mut attn_out = self.out_proj.forward(&q, seq); // simplified
+        let mut attn_proj = self.out_proj.forward(&attn_out, seq);
 
         // Post-attention norm
         for s in 0..seq {
-            let row = &mut attn_out[s * hd..(s + 1) * hd];
+            let row = &mut attn_proj[s * hd..(s + 1) * hd];
             let mean_sq: f32 = row.iter().map(|x| x * x).sum::<f32>() / hd as f32;
             let inv_rms = 1.0 / (mean_sq + eps).sqrt();
             for j in 0..hd {
@@ -4793,7 +4878,7 @@ impl TernaryBlockAttnResLayer {
 
         // Residual
         for i in 0..hidden.len() {
-            hidden[i] = residual[i] + attn_out[i];
+            hidden[i] = residual[i] + attn_proj[i];
         }
 
         if shared_kv.is_some() {
