@@ -766,6 +766,17 @@ fn push_common_metadata(
         MetaValue::Bool(config.layer_configs.first().is_some_and(|lc| lc.use_gelu)),
     ));
     a("visits", cfg.visits as u64, metadata);
+    if !checkpoint.loop_groups.is_empty() {
+        // Loop groups ride as flat (start, end, visits) triples so the
+        // existing u64-array metadata carries them.
+        let mut triples = Vec::with_capacity(checkpoint.loop_groups.len() * 3);
+        for group in &checkpoint.loop_groups {
+            triples.push(group.start as u64);
+            triples.push(group.end as u64);
+            triples.push(group.visits as u64);
+        }
+        metadata.push(("ferrisres.loop_groups".into(), MetaValue::ArrU64(triples)));
+    }
     a("experts", cfg.experts as u64, metadata);
     // Top-1 MoE: the trainer selects a single expert per token, scaled by its
     // raw softmax probability. Recorded so the loader does not have to guess.
@@ -1286,6 +1297,40 @@ pub fn is_native_gguf(path: &Path) -> bool {
 // Native loader
 // ---------------------------------------------------------------------------
 
+/// Parse `ferrisres.loop_groups` (flat start/end/visits triples) into groups.
+/// Absent metadata means whole-stack `visits`, i.e. no groups.
+fn meta_loop_groups(
+    gguf: &GgufFile,
+    num_layers: usize,
+    visits: usize,
+) -> Result<Vec<crate::model::cpu_block_attn_res::LoopGroup>> {
+    let items = match meta_arr_u64(gguf, "ferrisres.loop_groups")? {
+        Some(items) => items,
+        None => return Ok(Vec::new()),
+    };
+    if items.len() % 3 != 0 {
+        return Err(export_error(
+            "loop_groups_metadata",
+            format!(
+                "ferrisres.loop_groups has {} values; expected triples of (start, end, visits)",
+                items.len()
+            ),
+        ));
+    }
+    let groups = items
+        .chunks(3)
+        .map(|trip| crate::model::cpu_block_attn_res::LoopGroup {
+            start: trip[0] as usize,
+            end: trip[1] as usize,
+            visits: trip[2] as usize,
+            step_embedding: false,
+            exit: false,
+        })
+        .collect::<Vec<_>>();
+    crate::model::cpu_block_attn_res::validate_loop_groups(&groups, num_layers, visits)?;
+    Ok(groups)
+}
+
 fn meta_u64(gguf: &GgufFile, key: &str) -> Result<u64> {
     match gguf.metadata.get(key) {
         Some(GgufValue::UInt64(v)) => Ok(*v),
@@ -1688,6 +1733,7 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
         vocab_size: vocab,
         num_layers,
         visits,
+        loop_groups: meta_loop_groups(&gguf, num_layers, visits)?,
         attention: crate::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
@@ -1785,6 +1831,7 @@ pub fn gguf_config_from_metadata(gguf: &GgufFile) -> Result<BlockMoeResConfig> {
         layers_per_block,
         boundary_layers,
         visits,
+        loop_groups: meta_loop_groups(gguf, num_layers, visits)?,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
         rirope: None,

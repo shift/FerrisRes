@@ -53,6 +53,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
 fn train_tiny(dir: &Path, rirope: Option<RopeReindexSpec>) -> PathBuf {
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 7) % 32).collect();
     let options = TrainOptions {
+        loop_range: None,
         config: tiny_config(),
         seq_len: 8,
         batch_size: 1,

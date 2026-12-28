@@ -755,6 +755,7 @@ fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
     let gpu_path = dir.join("gpu.bin");
 
     let options = |output: std::path::PathBuf| TrainOptions {
+        loop_range: None,
         config: cfg,
         seq_len: cfg.max_seq,
         batch_size: 1,

@@ -1128,6 +1128,7 @@ mod tests {
             vocab_size: vocab,
             num_layers: layers,
             visits: 1,
+            loop_groups: Vec::new(),
             attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
             local_window: 0,

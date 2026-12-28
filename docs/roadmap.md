@@ -269,8 +269,9 @@ looped fine-tune recovers most of the baseline PPL.
 once, middle loops — see `papers_research/layer_loop_research.md` and R5 in
 `docs/looped-model-recipes.md`). The config that expresses this — per-group
 layer ranges with per-group visit count, KV mode and step embedding — is
-designed in `docs/loop-scope-config.md`; implement it alongside the convert
-spike (`convert --loop-range`) and run R5's loss acceptance on the 111M smoke.
+designed and implemented in `docs/loop-scope-config.md` (`convert --loop-range`
+and `train --loop-range` both land, with gradient/parity/learning tests). What
+remains is R5's loss acceptance on the 111M smoke run.
 
 ## Queued: external experts as swappable competence sockets
 

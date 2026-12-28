@@ -573,6 +573,9 @@ pub fn f32_model_from_cpu(
             }),
             _ => None,
         },
+        // Carry the source's loop scope through; `write_converted_checkpoint`
+        // replaces it when `--loop-range` asks for a specific range.
+        loop_groups: model.loop_groups.clone(),
     })
 }
 
@@ -781,6 +784,7 @@ pub fn cpu_model_from_f32(model: &F32Model) -> Result<CpuBlockAttnResModel> {
         vocab_size: cfg.vocab,
         num_layers: cfg.num_layers,
         visits: cfg.visits,
+        loop_groups: model.loop_groups.clone(),
         attention: AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
@@ -821,6 +825,21 @@ pub fn write_converted_checkpoint(
     visits: usize,
     max_seq: usize,
 ) -> Result<F32Config> {
+    write_converted_checkpoint_with_loop_range(model, output, visits, max_seq, None)
+}
+
+/// [`write_converted_checkpoint`] with an optional loop range: `Some((start,
+/// end))` records a single loop group covering layers `start..end` that runs
+/// `visits` times, replacing whatever scope the source model carried. The
+/// range is validated against the layer count and the whole-stack `visits`
+/// before anything is written.
+pub fn write_converted_checkpoint_with_loop_range(
+    model: &CpuBlockAttnResModel,
+    output: &Path,
+    visits: usize,
+    max_seq: usize,
+    loop_range: Option<(usize, usize)>,
+) -> Result<F32Config> {
     if visits == 0 {
         return Err(conversion_error(
             "visits_zero".into(),
@@ -836,11 +855,43 @@ pub fn write_converted_checkpoint(
             ),
         ));
     }
-    let converted = f32_model_from_cpu(model, visits, max_seq)?;
+    let mut converted = f32_model_from_cpu(model, visits, max_seq)?;
+    if let Some((start, end)) = loop_range {
+        let group = crate::model::cpu_block_attn_res::LoopGroup {
+            start,
+            end,
+            visits,
+            step_embedding: false,
+            exit: false,
+        };
+        crate::model::cpu_block_attn_res::validate_loop_groups(
+            std::slice::from_ref(&group),
+            converted.config.num_layers,
+            converted.config.visits,
+        )?;
+        converted.loop_groups = vec![group];
+    }
+    crate::model::cpu_block_attn_res::validate_loop_groups(
+        &converted.loop_groups,
+        converted.config.num_layers,
+        converted.config.visits,
+    )?;
     let adam = Adam::new(&converted);
     // Step 0, loss 0: a freshly converted checkpoint has no optimizer history.
     // F32 precision because the tensors are the trainer's plain f32 weights.
-    save_checkpoint(output, &converted, &adam, 0, 0.0, Precision::F32, 0, 1, false, false)?;    Ok(converted.config)
+    save_checkpoint(
+        output,
+        &converted,
+        &adam,
+        0,
+        0.0,
+        Precision::F32,
+        0,
+        1,
+        false,
+        false,
+    )?;
+    Ok(converted.config)
 }
 
 /// Read an `FRTRAIN1` checkpoint and rebuild the CPU inference model.
@@ -943,6 +994,7 @@ mod tests {
             vocab_size: VOCAB,
             num_layers,
             visits,
+            loop_groups: Vec::new(),
             attention: AttentionPattern::Full,
             kv_sharing: KvSharing::PerVisit,
             local_window: 0,
@@ -1049,6 +1101,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `--loop-range` records a single group covering `START..END` that runs
+    /// `visits` times; the group survives the checkpoint round trip and the
+    /// loaded model computes with the grouped scope (docs/loop-scope-config.md
+    /// acceptance #5).
+    #[test]
+    fn convert_loop_range_round_trip() {
+        let dir = test_dir("loop-range");
+        let checkpoint = dir.join("looped.frs");
+        let model = tiny_model(1);
+
+        let written = write_converted_checkpoint_with_loop_range(
+            &model,
+            &checkpoint,
+            3,
+            MAX_SEQ,
+            Some((1, 2)),
+        )
+        .expect("convert with loop range");
+        assert_eq!(written.visits, 3);
+
+        let (f32_model, _, _, _, _, _) = load_checkpoint(&checkpoint).expect("load");
+        assert_eq!(f32_model.loop_groups.len(), 1);
+        assert_eq!(f32_model.loop_groups[0].start, 1);
+        assert_eq!(f32_model.loop_groups[0].end, 2);
+        assert_eq!(f32_model.loop_groups[0].visits, 3);
+
+        let cpu = load_checkpoint_as_cpu_model(&checkpoint).expect("load as cpu");
+        assert_eq!(cpu.loop_groups.len(), 1);
+        assert_eq!(cpu.layer_visit_budgets(), vec![1, 3]);
+        // Layer 0 runs once, layer 1 three times: fewer KV slots than the
+        // whole-stack loop would need.
+        assert_eq!(cpu.kv_cache_slots(), 1 + 3);
+        let logits = cpu.forward(&[2, 4, 6]);
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "grouped checkpoint produced non-finite logits"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A loop range that does not fit the stored layers is refused by name
+    /// before anything is written.
+    #[test]
+    fn convert_loop_range_out_of_bounds_is_refused() {
+        let dir = test_dir("loop-range-oob");
+        let checkpoint = dir.join("looped.frs");
+        let model = tiny_model(1);
+        let error = write_converted_checkpoint_with_loop_range(
+            &model,
+            &checkpoint,
+            3,
+            MAX_SEQ,
+            Some((0, 5)),
+        )
+        .expect_err("out-of-bounds range must be refused");
+        assert!(
+            format!("{error}").contains("exceeds"),
+            "error must name the problem: {error}"
+        );
+        assert!(!checkpoint.exists(), "nothing may be written on refusal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn convert_looped_smoke_runs_two_visits() {
         let dir = test_dir("looped-smoke");
@@ -1080,6 +1195,7 @@ mod tests {
         let (converted, _, _, _, _, _) = load_checkpoint(&checkpoint).expect("load");
 
         let options = TrainOptions {
+            loop_range: None,
             config: converted.config,
             seq_len: 4,
             batch_size: 1,
@@ -1108,7 +1224,7 @@ mod tests {
             grad_clip: 0.0,
             visit_sample: None,
             latent_bf16: false,
-        adam_int8: false,
+            adam_int8: false,
         };
         let report = run(&options, &[1, 2, 3, 4, 5]).expect("resume from a converted checkpoint");
         assert_eq!(report.resumed_from, 0, "a converted checkpoint is step 0");
@@ -1220,6 +1336,40 @@ mod tests {
             greedy(&original, VOCAB),
             greedy(&loaded.forward(&tokens), VOCAB)
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Loop groups survive the GGUF round trip: the export records them as
+    /// `ferrisres.loop_groups` u64 triples and the loader rebuilds them, so a
+    /// grouped checkpoint exported to GGUF keeps its per-layer scope.
+    #[test]
+    fn convert_gguf_round_trip_preserves_loop_groups() {
+        let dir = test_dir("gguf-loop-groups");
+        let checkpoint = dir.join("model.frs");
+        let gguf_prefix = dir.join("model");
+        let model = tiny_model(1);
+
+        write_converted_checkpoint_with_loop_range(&model, &checkpoint, 3, MAX_SEQ, Some((1, 2)))
+            .expect("convert with loop range");
+        export_checkpoint_gguf(&checkpoint, &gguf_prefix, GgufQuant::F32, None)
+            .expect("export gguf");
+        let gguf_path = gguf_prefix.with_extension("gguf");
+        let from_gguf =
+            crate::training::export_gguf::load_gguf_model(&gguf_path).expect("load gguf");
+
+        assert_eq!(from_gguf.loop_groups.len(), 1);
+        assert_eq!(from_gguf.loop_groups[0].start, 1);
+        assert_eq!(from_gguf.loop_groups[0].end, 2);
+        assert_eq!(from_gguf.loop_groups[0].visits, 3);
+        assert_eq!(from_gguf.layer_visit_budgets(), vec![1, 3]);
+
+        // And the GGUF can be converted back to a native checkpoint without
+        // losing the scope.
+        let second = dir.join("second.frs");
+        write_converted_checkpoint(&from_gguf, &second, 1, MAX_SEQ).expect("re-convert");
+        let loaded = load_checkpoint_as_cpu_model(&second).expect("load");
+        assert_eq!(loaded.loop_groups.len(), 1);
+        assert_eq!(loaded.layer_visit_budgets(), vec![1, 3]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

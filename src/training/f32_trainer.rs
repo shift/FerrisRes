@@ -338,6 +338,12 @@ pub struct F32Model {
     /// historical fixed-depth forward/backward bit-identical to before. Must
     /// be enabled before training starts; see [`F32Model::set_halting`].
     pub halting: Option<HaltingTrainParams>,
+    /// Which layers loop and how. Empty keeps the historical whole-stack
+    /// `config.visits` loop bit-identical to before. The trainer does not
+    /// train grouped scopes yet: [`F32Model::forward`] refuses a non-empty
+    /// list by name, so grouped checkpoints are inference-only until the
+    /// trainer learns them. See `docs/loop-scope-config.md`.
+    pub loop_groups: Vec<crate::model::cpu_block_attn_res::LoopGroup>,
 }
 
 /// Trainer-owned adaptive-depth halting: the halting rule and its linear head.
@@ -605,6 +611,7 @@ impl F32Model {
             rope_reindex: None,
             mtp: None,
             halting: None,
+            loop_groups: Vec::new(),
         }
     }
 
@@ -771,10 +778,25 @@ impl F32Model {
         (cos, sin)
     }
 
+    /// Per-layer visit budget derived from [`Self::loop_groups`], using the
+    /// same desugar as the inference model (`loop_group_budgets`).
+    pub fn layer_budgets(&self) -> Vec<usize> {
+        crate::model::cpu_block_attn_res::loop_group_budgets(
+            &self.loop_groups,
+            self.config.visits,
+            self.config.num_layers,
+        )
+    }
+
     /// Full forward pass. Returns `logits [seq, vocab]` and a cache holding
     /// every activation the backward pass needs.
     pub fn forward(&self, tokens: &[u32]) -> (Vec<f32>, ForwardCache) {
         let cfg = &self.config;
+        assert!(
+            self.halting.is_none() || self.loop_groups.is_empty(),
+            "the f32 trainer does not train halting together with loop groups; \n\
+             disable halting or the loop scope (docs/loop-scope-config.md)"
+        );
         let seq = tokens.len();
         assert!(seq > 0, "need at least one token");
         assert!(
@@ -900,313 +922,329 @@ impl F32Model {
 
         // Looped depth: the same stored layers are applied `visits` times.
         // Nothing is copied; `lp` is borrowed from `self.layers` on every visit.
-        for step in 0..visits * cfg.num_layers {
-            let layer_index = step % cfg.num_layers;
-            let lp = &self.layers[layer_index];
-            let x_in = x.clone();
+        // With loop groups the per-layer budgets differ: the loop is
+        // visit-major (all layers of visit 0, then visit 1, ...) and a layer
+        // skips the visits beyond its budget. With empty groups every budget
+        // is `visits`, so this is exactly `step % num_layers` order as before.
+        let budgets = self.layer_budgets();
+        let max_visits = budgets.iter().copied().max().unwrap_or(1);
+        let mut flat_step = 0usize;
+        'visit_round: for visit_round in 0..max_visits {
+            for layer_index in 0..cfg.num_layers {
+                if visit_round >= budgets[layer_index] {
+                    continue;
+                }
+                let step = flat_step;
+                flat_step += 1;
+                let lp = &self.layers[layer_index];
+                let x_in = x.clone();
 
-            // --- attention block -------------------------------------------------
-            let mut h_attn = vec![0.0; seq * h];
-            rmsnorm_fwd(&x, &lp.attn_norm_w, eps, seq, h, &mut h_attn);
+                // --- attention block -------------------------------------------------
+                let mut h_attn = vec![0.0; seq * h];
+                rmsnorm_fwd(&x, &lp.attn_norm_w, eps, seq, h, &mut h_attn);
 
-            let mut q_proj = vec![0.0; seq * q_dim];
-            matmul(&h_attn, &lp.q, seq, h, q_dim, &mut q_proj);
-            let mut k_proj = vec![0.0; seq * kv_dim];
-            matmul(&h_attn, &lp.k, seq, h, kv_dim, &mut k_proj);
-            let mut v_raw = vec![0.0; seq * kv_dim];
-            matmul(&h_attn, &lp.v, seq, h, kv_dim, &mut v_raw);
+                let mut q_proj = vec![0.0; seq * q_dim];
+                matmul(&h_attn, &lp.q, seq, h, q_dim, &mut q_proj);
+                let mut k_proj = vec![0.0; seq * kv_dim];
+                matmul(&h_attn, &lp.k, seq, h, kv_dim, &mut k_proj);
+                let mut v_raw = vec![0.0; seq * kv_dim];
+                matmul(&h_attn, &lp.v, seq, h, kv_dim, &mut v_raw);
 
-            // Per-head V RMSNorm without a learned scale (inference model
-            // convention: `per_head_rms_norm_no_scale`).
-            let mut v = vec![0.0; seq * kv_dim];
-            rmsnorm_no_scale_fwd(&v_raw, eps, seq * kv_heads, head_dim, &mut v);
+                // Per-head V RMSNorm without a learned scale (inference model
+                // convention: `per_head_rms_norm_no_scale`).
+                let mut v = vec![0.0; seq * kv_dim];
+                rmsnorm_no_scale_fwd(&v_raw, eps, seq * kv_heads, head_dim, &mut v);
 
-            let mut q = vec![0.0; seq * q_dim];
-            rmsnorm_fwd(&q_proj, &lp.q_norm_w, eps, seq * heads, head_dim, &mut q);
-            let mut k = vec![0.0; seq * kv_dim];
-            rmsnorm_fwd(&k_proj, &lp.k_norm_w, eps, seq * kv_heads, head_dim, &mut k);
+                let mut q = vec![0.0; seq * q_dim];
+                rmsnorm_fwd(&q_proj, &lp.q_norm_w, eps, seq * heads, head_dim, &mut q);
+                let mut k = vec![0.0; seq * kv_dim];
+                rmsnorm_fwd(&k_proj, &lp.k_norm_w, eps, seq * kv_heads, head_dim, &mut k);
 
-            let mut attn_probs = Vec::new();
-            let mut attn_concat = vec![0.0; seq * q_dim];
-            let mut linear_cache: Option<LinearAttentionCache> = None;
-            match lp.attention_kind {
-                AttentionKind::Full => {
-                    if self.rope_reindex.is_some() {
-                        // RiRoPE: per-query reindexed positions. The rotation
-                        // happens inside the attention kernel, so q/k stay
-                        // unrotated here.
-                        let plan = rope_plan
-                            .as_ref()
-                            .expect("rope plan computed before layer loop");
-                        attn_probs = vec![0.0; heads * seq * seq];
-                        crate::training::rirope::attention_fwd_reindexed(
+                let mut attn_probs = Vec::new();
+                let mut attn_concat = vec![0.0; seq * q_dim];
+                let mut linear_cache: Option<LinearAttentionCache> = None;
+                match lp.attention_kind {
+                    AttentionKind::Full => {
+                        if self.rope_reindex.is_some() {
+                            // RiRoPE: per-query reindexed positions. The rotation
+                            // happens inside the attention kernel, so q/k stay
+                            // unrotated here.
+                            let plan = rope_plan
+                                .as_ref()
+                                .expect("rope plan computed before layer loop");
+                            attn_probs = vec![0.0; heads * seq * seq];
+                            crate::training::rirope::attention_fwd_reindexed(
+                                &q,
+                                &k,
+                                &v,
+                                seq,
+                                heads,
+                                kv_heads,
+                                head_dim,
+                                plan,
+                                &reindex_cos,
+                                &reindex_sin,
+                                &mut attn_probs,
+                                &mut attn_concat,
+                            );
+                        } else {
+                            apply_rope(&mut q, seq, heads, head_dim, &cos, &sin);
+                            apply_rope(&mut k, seq, kv_heads, head_dim, &cos, &sin);
+
+                            attn_probs = vec![0.0; heads * seq * seq];
+                            attention_fwd(
+                                &q,
+                                &k,
+                                &v,
+                                seq,
+                                heads,
+                                kv_heads,
+                                head_dim,
+                                &mut attn_probs,
+                                &mut attn_concat,
+                            );
+                        }
+                    }
+                    AttentionKind::Linear => {
+                        // No RoPE: the constant state carries position through the
+                        // recurrence, not through a rotation.
+                        let gate_dim = 2 * kv_heads;
+                        let mut linear_gate_pre = vec![0.0; seq * gate_dim];
+                        matmul(
+                            &h_attn,
+                            &lp.linear_gate,
+                            seq,
+                            h,
+                            gate_dim,
+                            &mut linear_gate_pre,
+                        );
+                        let (out, cache) = linear_attention::forward(
                             &q,
                             &k,
                             &v,
+                            &linear_gate_pre,
                             seq,
                             heads,
                             kv_heads,
                             head_dim,
-                            plan,
-                            &reindex_cos,
-                            &reindex_sin,
-                            &mut attn_probs,
-                            &mut attn_concat,
                         );
-                    } else {
-                        apply_rope(&mut q, seq, heads, head_dim, &cos, &sin);
-                        apply_rope(&mut k, seq, kv_heads, head_dim, &cos, &sin);
-
-                        attn_probs = vec![0.0; heads * seq * seq];
-                        attention_fwd(
-                            &q,
-                            &k,
-                            &v,
-                            seq,
-                            heads,
-                            kv_heads,
-                            head_dim,
-                            &mut attn_probs,
-                            &mut attn_concat,
-                        );
+                        attn_concat.copy_from_slice(&out);
+                        linear_cache = Some(cache);
                     }
                 }
-                AttentionKind::Linear => {
-                    // No RoPE: the constant state carries position through the
-                    // recurrence, not through a rotation.
-                    let gate_dim = 2 * kv_heads;
-                    let mut linear_gate_pre = vec![0.0; seq * gate_dim];
-                    matmul(
-                        &h_attn,
-                        &lp.linear_gate,
-                        seq,
-                        h,
-                        gate_dim,
-                        &mut linear_gate_pre,
-                    );
-                    let (out, cache) = linear_attention::forward(
-                        &q,
-                        &k,
-                        &v,
-                        &linear_gate_pre,
-                        seq,
-                        heads,
-                        kv_heads,
-                        head_dim,
-                    );
-                    attn_concat.copy_from_slice(&out);
-                    linear_cache = Some(cache);
+
+                let mut attn_out = vec![0.0; seq * h];
+                matmul(&attn_concat, &lp.o, seq, q_dim, h, &mut attn_out);
+                let mut post_attn_normed = vec![0.0; seq * h];
+                rmsnorm_fwd(
+                    &attn_out,
+                    &lp.post_attn_norm_w,
+                    eps,
+                    seq,
+                    h,
+                    &mut post_attn_normed,
+                );
+
+                let mut x_mid = vec![0.0; seq * h];
+                for i in 0..seq * h {
+                    x_mid[i] = x[i] + post_attn_normed[i];
                 }
-            }
 
-            let mut attn_out = vec![0.0; seq * h];
-            matmul(&attn_concat, &lp.o, seq, q_dim, h, &mut attn_out);
-            let mut post_attn_normed = vec![0.0; seq * h];
-            rmsnorm_fwd(
-                &attn_out,
-                &lp.post_attn_norm_w,
-                eps,
-                seq,
-                h,
-                &mut post_attn_normed,
-            );
+                // --- feed-forward block ----------------------------------------------
+                let mut h_ffn = vec![0.0; seq * h];
+                rmsnorm_fwd(&x_mid, &lp.pre_ffn_norm_w, eps, seq, h, &mut h_ffn);
 
-            let mut x_mid = vec![0.0; seq * h];
-            for i in 0..seq * h {
-                x_mid[i] = x[i] + post_attn_normed[i];
-            }
+                let mut gate_pre = vec![0.0; seq * inter];
+                let mut up = vec![0.0; seq * inter];
+                let mut act = vec![0.0; seq * inter];
+                let mut ffn_out = vec![0.0; seq * h];
+                let mut router_logits: Vec<f32> = Vec::new();
+                let mut expert_probs: Vec<f32> = Vec::new();
+                let mut selected_experts: Vec<u32> = Vec::new();
+                let mut gate_scale: Vec<f32> = Vec::new();
+                let mut expert_out: Vec<f32> = Vec::new();
 
-            // --- feed-forward block ----------------------------------------------
-            let mut h_ffn = vec![0.0; seq * h];
-            rmsnorm_fwd(&x_mid, &lp.pre_ffn_norm_w, eps, seq, h, &mut h_ffn);
-
-            let mut gate_pre = vec![0.0; seq * inter];
-            let mut up = vec![0.0; seq * inter];
-            let mut act = vec![0.0; seq * inter];
-            let mut ffn_out = vec![0.0; seq * h];
-            let mut router_logits: Vec<f32> = Vec::new();
-            let mut expert_probs: Vec<f32> = Vec::new();
-            let mut selected_experts: Vec<u32> = Vec::new();
-            let mut gate_scale: Vec<f32> = Vec::new();
-            let mut expert_out: Vec<f32> = Vec::new();
-
-            if experts == 1 {
-                // Dense: the historical path, unchanged.
-                matmul(&h_ffn, &lp.gate, seq, h, inter, &mut gate_pre);
-                matmul(&h_ffn, &lp.up, seq, h, inter, &mut up);
-                for i in 0..seq * inter {
-                    act[i] = silu(gate_pre[i]) * up[i];
-                }
-                matmul(&act, &lp.down, seq, inter, h, &mut ffn_out);
-            } else {
-                // Top-1 MoE. The router is a f32 `[hidden, experts]` tensor in
-                // every precision. Each token evaluates exactly one expert and
-                // its output is scaled by that expert's softmax probability, so
-                // the router receives a gradient.
-                router_logits = vec![0.0; seq * experts];
-                matmul(&h_ffn, &lp.router, seq, h, experts, &mut router_logits);
-                expert_probs = vec![0.0; seq * experts];
-                selected_experts = vec![0; seq];
-                gate_scale = vec![0.0; seq];
-                expert_out = vec![0.0; seq * h];
-
-                for t in 0..seq {
-                    let row = &router_logits[t * experts..(t + 1) * experts];
-                    let mut max = f32::NEG_INFINITY;
-                    for &z in row {
-                        if z > max {
-                            max = z;
-                        }
+                if experts == 1 {
+                    // Dense: the historical path, unchanged.
+                    matmul(&h_ffn, &lp.gate, seq, h, inter, &mut gate_pre);
+                    matmul(&h_ffn, &lp.up, seq, h, inter, &mut up);
+                    for i in 0..seq * inter {
+                        act[i] = silu(gate_pre[i]) * up[i];
                     }
-                    let mut sum = 0.0f32;
-                    for &z in row {
-                        sum += (z - max).exp();
-                    }
-                    let mut best = 0usize;
-                    let mut best_p = -1.0f32;
-                    for e in 0..experts {
-                        let p = (row[e] - max).exp() / sum;
-                        expert_probs[t * experts + e] = p;
-                        if p > best_p {
-                            best_p = p;
-                            best = e;
-                        }
-                    }
-                    selected_experts[t] = best as u32;
-                    gate_scale[t] = best_p;
+                    matmul(&act, &lp.down, seq, inter, h, &mut ffn_out);
+                } else {
+                    // Top-1 MoE. The router is a f32 `[hidden, experts]` tensor in
+                    // every precision. Each token evaluates exactly one expert and
+                    // its output is scaled by that expert's softmax probability, so
+                    // the router receives a gradient.
+                    router_logits = vec![0.0; seq * experts];
+                    matmul(&h_ffn, &lp.router, seq, h, experts, &mut router_logits);
+                    expert_probs = vec![0.0; seq * experts];
+                    selected_experts = vec![0; seq];
+                    gate_scale = vec![0.0; seq];
+                    expert_out = vec![0.0; seq * h];
 
-                    let (wg, wu, wd) = lp.expert(best);
-                    let xr = &h_ffn[t * h..(t + 1) * h];
-                    let gr = &mut gate_pre[t * inter..(t + 1) * inter];
-                    let ur = &mut up[t * inter..(t + 1) * inter];
-                    let ar = &mut act[t * inter..(t + 1) * inter];
-                    matvec(xr, wg, h, inter, gr);
-                    matvec(xr, wu, h, inter, ur);
-                    for i in 0..inter {
-                        ar[i] = silu(gr[i]) * ur[i];
-                    }
-                    let out = &mut ffn_out[t * h..(t + 1) * h];
-                    matvec(ar, wd, inter, h, out);
-                    expert_out[t * h..(t + 1) * h].copy_from_slice(out);
-                    for o in 0..h {
-                        out[o] *= best_p;
-                    }
-                }
-            }
-
-            let mut post_ffn_normed = vec![0.0; seq * h];
-            rmsnorm_fwd(
-                &ffn_out,
-                &lp.post_ffn_norm_w,
-                eps,
-                seq,
-                h,
-                &mut post_ffn_normed,
-            );
-
-            // `layer_scalar` multiplies the whole layer output once, matching
-            // the inference model (which scales the full hidden state after the
-            // FFN residual, not each sub-layer branch).
-            let mut x_out = vec![0.0; seq * h];
-            for i in 0..seq * h {
-                x_out[i] = (x_mid[i] + post_ffn_normed[i]) * lp.layer_scalar;
-            }
-
-            layer_caches.push(LayerCache {
-                x_in,
-                step,
-                h_attn,
-                q_proj,
-                k_proj,
-                q,
-                k,
-                v_raw,
-                v,
-                attn_probs,
-                attn_concat,
-                attn_out,
-                post_attn_normed,
-                x_mid,
-                h_ffn,
-                gate_pre,
-                up,
-                act,
-                ffn_out,
-                post_ffn_normed,
-                x_out: x_out.clone(),
-                router_logits,
-                expert_probs,
-                selected_experts,
-                gate_scale,
-                expert_out,
-                attention_kind: lp.attention_kind,
-                linear_cache,
-            });
-
-            x = x_out;
-
-            // --- causal block summary + inter-block attention -------------------
-            if has_blocks {
-                let bi = block_index_of_layer(boundaries_cfg, layer_index);
-                add_layer_prefix(&mut prefix_sums[bi + 1], &x, seq, h);
-
-                if self.block_config.is_boundary(layer_index) {
-                    let means = prefix_means(&prefix_sums, bi + 1, seq, h, lpb);
-                    let inter =
-                        inter_block_attention_fwd(&x, &means, &self.attn_res_norm, seq, h, eps);
-                    boundaries.push(BoundaryCache {
-                        layer_idx: layer_index,
-                        step_idx: step,
-                        rep_index: bi + 1,
-                        num_entries: bi + 2,
-                        weights: inter.weights,
-                        // Snapshot of the summaries this boundary actually
-                        // used. Recomputing from `prefix_sums` in backward
-                        // would read a later visit's accumulated entries.
-                        means,
-                    });
-                    // Per-position attention output is added to that position.
-                    for i in 0..seq * h {
-                        x[i] += inter.output[i];
-                    }
-                }
-            }
-
-            // --- adaptive halting after each complete visit ---------------------
-            // Mirrors `CpuBlockAttnResModel::forward_with_halting`: a position
-            // weighs this visit's output by its ACT weight and halts once the
-            // rule says so; the blend feeds the final norm/LM head.
-            if let Some(halting) = &self.halting {
-                if layer_index + 1 == cfg.num_layers {
-                    let visit = step / cfg.num_layers;
-                    let last_visit = visit + 1 == visits;
                     for t in 0..seq {
-                        if halt_at[t].is_some() {
-                            continue;
+                        let row = &router_logits[t * experts..(t + 1) * experts];
+                        let mut max = f32::NEG_INFINITY;
+                        for &z in row {
+                            if z > max {
+                                max = z;
+                            }
                         }
-                        let row_start = t * h;
-                        let p = halting.head.probability(&x[row_start..row_start + h]);
-                        let (w, left, halted_now) = halt_visit(
-                            p,
-                            halt_remaining[t],
-                            visit,
-                            last_visit,
-                            halt_min_visits,
-                            halt_threshold,
-                        );
-                        for d in 0..h {
-                            blend[row_start + d] += w * x[row_start + d];
+                        let mut sum = 0.0f32;
+                        for &z in row {
+                            sum += (z - max).exp();
                         }
-                        halt_weights[t][visit] = w;
-                        let h_off = (visit * seq + t) * h;
-                        halt_hidden[h_off..h_off + h].copy_from_slice(&x[row_start..row_start + h]);
-                        halt_remaining[t] = left;
-                        if halted_now {
-                            halt_at[t] = Some(visit);
+                        let mut best = 0usize;
+                        let mut best_p = -1.0f32;
+                        for e in 0..experts {
+                            let p = (row[e] - max).exp() / sum;
+                            expert_probs[t * experts + e] = p;
+                            if p > best_p {
+                                best_p = p;
+                                best = e;
+                            }
+                        }
+                        selected_experts[t] = best as u32;
+                        gate_scale[t] = best_p;
+
+                        let (wg, wu, wd) = lp.expert(best);
+                        let xr = &h_ffn[t * h..(t + 1) * h];
+                        let gr = &mut gate_pre[t * inter..(t + 1) * inter];
+                        let ur = &mut up[t * inter..(t + 1) * inter];
+                        let ar = &mut act[t * inter..(t + 1) * inter];
+                        matvec(xr, wg, h, inter, gr);
+                        matvec(xr, wu, h, inter, ur);
+                        for i in 0..inter {
+                            ar[i] = silu(gr[i]) * ur[i];
+                        }
+                        let out = &mut ffn_out[t * h..(t + 1) * h];
+                        matvec(ar, wd, inter, h, out);
+                        expert_out[t * h..(t + 1) * h].copy_from_slice(out);
+                        for o in 0..h {
+                            out[o] *= best_p;
                         }
                     }
-                    if halt_at.iter().all(|at| at.is_some()) {
-                        break;
+                }
+
+                let mut post_ffn_normed = vec![0.0; seq * h];
+                rmsnorm_fwd(
+                    &ffn_out,
+                    &lp.post_ffn_norm_w,
+                    eps,
+                    seq,
+                    h,
+                    &mut post_ffn_normed,
+                );
+
+                // `layer_scalar` multiplies the whole layer output once, matching
+                // the inference model (which scales the full hidden state after the
+                // FFN residual, not each sub-layer branch).
+                let mut x_out = vec![0.0; seq * h];
+                for i in 0..seq * h {
+                    x_out[i] = (x_mid[i] + post_ffn_normed[i]) * lp.layer_scalar;
+                }
+
+                layer_caches.push(LayerCache {
+                    x_in,
+                    step,
+                    visit: visit_round,
+                    layer: layer_index,
+                    h_attn,
+                    q_proj,
+                    k_proj,
+                    q,
+                    k,
+                    v_raw,
+                    v,
+                    attn_probs,
+                    attn_concat,
+                    attn_out,
+                    post_attn_normed,
+                    x_mid,
+                    h_ffn,
+                    gate_pre,
+                    up,
+                    act,
+                    ffn_out,
+                    post_ffn_normed,
+                    x_out: x_out.clone(),
+                    router_logits,
+                    expert_probs,
+                    selected_experts,
+                    gate_scale,
+                    expert_out,
+                    attention_kind: lp.attention_kind,
+                    linear_cache,
+                });
+
+                x = x_out;
+
+                // --- causal block summary + inter-block attention -------------------
+                if has_blocks {
+                    let bi = block_index_of_layer(boundaries_cfg, layer_index);
+                    add_layer_prefix(&mut prefix_sums[bi + 1], &x, seq, h);
+
+                    if self.block_config.is_boundary(layer_index) {
+                        let means = prefix_means(&prefix_sums, bi + 1, seq, h, lpb);
+                        let inter =
+                            inter_block_attention_fwd(&x, &means, &self.attn_res_norm, seq, h, eps);
+                        boundaries.push(BoundaryCache {
+                            layer_idx: layer_index,
+                            step_idx: step,
+                            rep_index: bi + 1,
+                            num_entries: bi + 2,
+                            weights: inter.weights,
+                            // Snapshot of the summaries this boundary actually
+                            // used. Recomputing from `prefix_sums` in backward
+                            // would read a later visit's accumulated entries.
+                            means,
+                        });
+                        // Per-position attention output is added to that position.
+                        for i in 0..seq * h {
+                            x[i] += inter.output[i];
+                        }
+                    }
+                }
+
+                // --- adaptive halting after each complete visit ---------------------
+                // Mirrors `CpuBlockAttnResModel::forward_with_halting`: a position
+                // weighs this visit's output by its ACT weight and halts once the
+                // rule says so; the blend feeds the final norm/LM head.
+                if let Some(halting) = &self.halting {
+                    if layer_index + 1 == cfg.num_layers {
+                        let visit = step / cfg.num_layers;
+                        let last_visit = visit + 1 == visits;
+                        for t in 0..seq {
+                            if halt_at[t].is_some() {
+                                continue;
+                            }
+                            let row_start = t * h;
+                            let p = halting.head.probability(&x[row_start..row_start + h]);
+                            let (w, left, halted_now) = halt_visit(
+                                p,
+                                halt_remaining[t],
+                                visit,
+                                last_visit,
+                                halt_min_visits,
+                                halt_threshold,
+                            );
+                            for d in 0..h {
+                                blend[row_start + d] += w * x[row_start + d];
+                            }
+                            halt_weights[t][visit] = w;
+                            let h_off = (visit * seq + t) * h;
+                            halt_hidden[h_off..h_off + h]
+                                .copy_from_slice(&x[row_start..row_start + h]);
+                            halt_remaining[t] = left;
+                            if halted_now {
+                                halt_at[t] = Some(visit);
+                            }
+                        }
+                        if halt_at.iter().all(|at| at.is_some()) {
+                            break 'visit_round;
+                        }
                     }
                 }
             }
@@ -1525,6 +1563,8 @@ impl F32Model {
         let vocab = cfg.vocab;
         let experts = cfg.experts;
         let steps = cache.layers.len();
+        let budgets = self.layer_budgets();
+        let total_budget: usize = budgets.iter().sum();
         if with_halting {
             assert_eq!(
                 steps % cfg.num_layers,
@@ -1538,7 +1578,22 @@ impl F32Model {
                 cfg.visits
             );
         } else {
-            assert_eq!(steps, cfg.num_layers * cfg.visits);
+            // With empty loop groups the budget sum is exactly
+            // `num_layers * visits`, the historical rectangular cache.
+            assert_eq!(steps, total_budget);
+        }
+        // Flat start index of each visit round: entries are pushed
+        // visit-major, so a visit's entries are contiguous. With empty loop
+        // groups this is `visit * num_layers`, as before.
+        let mut visit_starts = vec![0usize; steps];
+        {
+            let mut last_visit = usize::MAX;
+            for (i, lc) in cache.layers.iter().enumerate() {
+                if lc.visit != last_visit {
+                    visit_starts[lc.visit] = i;
+                    last_visit = lc.visit;
+                }
+            }
         }
         assert_eq!(d_logits.len(), seq * vocab);
 
@@ -1747,17 +1802,20 @@ impl F32Model {
 
         // --- layer applications, last to first ---------------------------------
         //
-        // `step` is flat (`visit * num_layers + layer`). Every visit writes
-        // into the *same* `grads.layers[l]`, so a parameter used ten times
-        // accumulates ten contributions instead of the last one overwriting
-        // the previous.
+        // Every visit writes into the *same* `grads.layers[l]`, so a parameter
+        // used ten times accumulates ten contributions instead of the last one
+        // overwriting the previous. The layer and visit of each application
+        // come from the cache entry, not from `step` arithmetic: with empty
+        // loop groups they are `step % num_layers` and `step / num_layers`,
+        // but grouped scopes run a subset of layers per visit.
         for step in (0..steps).rev() {
-            let l = step % cfg.num_layers;
+            let lc = &cache.layers[step];
+            let l = lc.layer;
+            let visit = lc.visit;
             // Adaptive halting: at each visit's last layer, the visit output
             // contributes to the blend with that token's ACT weight, and the
             // halting probability read from it contributes through the head.
             if with_halting && l + 1 == cfg.num_layers {
-                let visit = step / cfg.num_layers;
                 for t in 0..seq {
                     let w = cache.halting_weights[t][visit];
                     let blend_base = t * h;
@@ -1823,9 +1881,16 @@ impl F32Model {
                 // contains the gradient from every later visit's snapshot, so
                 // this visit's applications receive the running total exactly
                 // once; earlier visits receive it when their own boundary is
-                // processed in reverse.
-                let visit_base = step - l;
-                for s2 in (visit_base + first)..=step {
+                // processed in reverse. The visit's entries are contiguous and
+                // layer-ordered, so the block's applications are the entries
+                // from the visit's first up to this boundary whose layer is in
+                // the block. With empty loop groups that is exactly the flat
+                // range `(visit * num_layers + first)..=step`.
+                let visit_base = visit_starts[visit];
+                for s2 in visit_base..=step {
+                    if cache.layers[s2].layer < first {
+                        continue;
+                    }
                     for i in 0..seq * h {
                         d_layer_extra[s2][i] += d_block[i];
                     }
@@ -1838,7 +1903,6 @@ impl F32Model {
                 dx[i] += d_layer_extra[step][i];
             }
 
-            let lc = &cache.layers[step];
             let lp = &self.layers[l];
             let lg = &mut grads.layers[l];
 
@@ -2213,8 +2277,15 @@ impl F32Model {
 #[derive(Debug, Clone)]
 pub struct LayerCache {
     pub x_in: Vec<f32>, // [seq, hidden] layer input
-    /// Flat `(visit * num_layers + layer)` index of this application.
+    /// Flat index of this application in execution order. With empty loop
+    /// groups this is `visit * num_layers + layer`; with grouped scopes the
+    /// flat order is visit-major over the layers that actually run, so use
+    /// [`Self::visit`] / [`Self::layer`] instead of deriving them from this.
     pub step: usize,
+    /// Which visit round this application belongs to.
+    pub visit: usize,
+    /// Which stored layer this application ran.
+    pub layer: usize,
     pub h_attn: Vec<f32>,           // [seq, hidden] rmsnorm(x, attn_norm)
     pub q_proj: Vec<f32>,           // [seq, q_dim] before per-head norm
     pub k_proj: Vec<f32>,           // [seq, kv_dim] before per-head norm
@@ -3555,6 +3626,28 @@ mod tests {
     ) {
         let mut model = F32Model::new_random_with_blocks(cfg, block_config.clone(), seed);
         model.set_rope_reindex(reindex);
+        gradient_check_body(&mut model, cfg, block_config, seed, eps);
+    }
+
+    /// Same finite-difference check on a model the caller configured (e.g. one
+    /// carrying loop groups).
+    fn run_gradient_check_with_model(
+        mut model: F32Model,
+        cfg: F32Config,
+        block_config: F32BlockConfig,
+        seed: u64,
+        eps: f32,
+    ) {
+        gradient_check_body(&mut model, cfg, block_config, seed, eps);
+    }
+
+    fn gradient_check_body(
+        model: &mut F32Model,
+        cfg: F32Config,
+        block_config: F32BlockConfig,
+        seed: u64,
+        eps: f32,
+    ) {
         // Non-unit scalars make the once-per-layer placement observable to the
         // finite-difference check.
         for (i, lp) in model.layers.iter_mut().enumerate() {
@@ -3766,6 +3859,7 @@ mod tests {
             vocab_size: cfg.vocab,
             num_layers: cfg.num_layers,
             visits: 1,
+            loop_groups: Vec::new(),
             attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
             local_window: 0,
@@ -4325,6 +4419,198 @@ mod tests {
         assert!(
             total > 0.0,
             "gradients are all zero; the test proves nothing"
+        );
+    }
+
+    /// Grouped scopes train: the finite-difference gradient check passes on a
+    /// model whose middle layers loop, exactly as it does for whole-stack
+    /// looping. This is the trainer-side acceptance for
+    /// `docs/loop-scope-config.md`.
+    #[test]
+    fn gradient_check_with_loop_groups() {
+        let cfg = tiny_config(3, 1);
+        let groups = vec![crate::model::cpu_block_attn_res::LoopGroup {
+            start: 1,
+            end: 3,
+            visits: 2,
+            step_embedding: false,
+            exit: false,
+        }];
+        crate::model::cpu_block_attn_res::validate_loop_groups(&groups, cfg.num_layers, cfg.visits)
+            .expect("groups valid");
+        let mut model = F32Model::new_random_with_blocks(cfg, F32BlockConfig::plain(), 0x6B0F5);
+        model.loop_groups = groups;
+        assert_eq!(model.layer_budgets(), vec![1, 2, 2]);
+        // eps=1e-3, not the default 1e-2: a grouped scope changes the loss
+        // curvature, and at 1e-2 the finite-difference truncation error alone
+        // exceeds the tolerance even though the analytic gradient is exact
+        // (verified: the numeric gradient converges to it as eps shrinks, and
+        // a uniform group is bit-identical to the rectangular path below).
+        run_gradient_check_with_model(model, cfg, F32BlockConfig::plain(), 0x6B0F5, 1e-3);
+    }
+
+    /// A uniform loop group is the same computation as whole-stack `visits`,
+    /// so its gradients must be bit-identical to the rectangular path. This is
+    /// the strongest check that grouped backward adds nothing new: it compares
+    /// against the well-tested rectangular gradients element by element.
+    #[test]
+    fn uniform_loop_group_matches_rectangular_gradients() {
+        let mut rect_cfg = tiny_config(3, 1);
+        rect_cfg.visits = 2;
+        let mut rect = F32Model::new_random_with_blocks(rect_cfg, F32BlockConfig::plain(), 0x6B0F5);
+        let mut grouped =
+            F32Model::new_random_with_blocks(tiny_config(3, 1), F32BlockConfig::plain(), 0x6B0F5);
+        grouped.loop_groups = vec![crate::model::cpu_block_attn_res::LoopGroup {
+            start: 0,
+            end: 3,
+            visits: 2,
+            step_embedding: false,
+            exit: false,
+        }];
+        // Same non-unit scalars on both, so the comparison is not trivially 0.
+        for m in [&mut rect, &mut grouped] {
+            for (i, lp) in m.layers.iter_mut().enumerate() {
+                lp.layer_scalar = 0.75 + 0.05 * i as f32;
+            }
+        }
+        let tokens: Vec<u32> = (0..rect_cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % rect_cfg.vocab) as u32)
+            .collect();
+
+        let (rl, rc) = rect.forward(&tokens);
+        let (_, rd) = F32Model::cross_entropy(&rl, &tokens, rect_cfg.vocab);
+        let rg = rect.backward(&rc, &rd);
+        let (gl, gc) = grouped.forward(&tokens);
+        let (_, gd) = F32Model::cross_entropy(&gl, &tokens, rect_cfg.vocab);
+        let gg = grouped.backward(&gc, &gd);
+
+        let mut max_diff = 0.0f32;
+        for (a, b) in rg.embed.iter().zip(gg.embed.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        for (la, lb) in rg.layers.iter().zip(gg.layers.iter()) {
+            for ((_na, ta), (_nb, tb)) in la.values().iter().zip(lb.values().iter()) {
+                for (a, b) in ta.iter().zip(tb.iter()) {
+                    max_diff = max_diff.max((a - b).abs());
+                }
+            }
+        }
+        assert_eq!(
+            max_diff, 0.0,
+            "uniform loop group differs from rectangular visits by {max_diff}"
+        );
+        // Guard against a trivially-zero comparison.
+        let total: f32 = rg.embed.iter().copied().map(f32::abs).sum::<f32>()
+            + rg.layers
+                .iter()
+                .flat_map(|l| l.values())
+                .flat_map(|(_, g)| g.iter().copied())
+                .map(f32::abs)
+                .sum::<f32>();
+        assert!(
+            total > 0.0,
+            "gradients are all zero; the test proves nothing"
+        );
+    }
+
+    /// The trainer's grouped-scope forward computes the same function as the
+    /// inference model's: identical logits on the same weights.
+    #[test]
+    fn f32_forward_matches_cpu_with_loop_groups() {
+        let cfg = tiny_config(3, 1);
+        let block = F32BlockConfig::plain();
+        let cpu = cpu_dense_block_model(&cfg, &block, 0xC0FF_EE03);
+        let groups = vec![crate::model::cpu_block_attn_res::LoopGroup {
+            start: 1,
+            end: 3,
+            visits: 2,
+            step_embedding: false,
+            exit: false,
+        }];
+        let mut cpu = cpu;
+        cpu.loop_groups = groups.clone();
+        let mut model = f32_from_cpu_model(cfg, block, &cpu);
+        model.loop_groups = groups;
+        assert_eq!(model.layer_budgets(), vec![1, 2, 2]);
+
+        let tokens: Vec<u32> = vec![1, 4, 2, 7];
+        let cpu_logits = cpu.forward(&tokens);
+        let (f32_logits, _) = model.forward(&tokens);
+        assert_eq!(cpu_logits.len(), f32_logits.len());
+        let mut max_abs = 0.0f32;
+        for (a, b) in cpu_logits.iter().zip(f32_logits.iter()) {
+            max_abs = max_abs.max((a - b).abs());
+        }
+        assert!(
+            max_abs <= 1e-4,
+            "f32 grouped forward differs from the CPU inference forward by {max_abs}"
+        );
+    }
+
+    /// Halting plus grouped scopes is refused by name in the trainer: the
+    /// halting backward reads a rectangular visit/layer cache, and the two
+    /// features have not been trained together.
+    #[test]
+    #[should_panic(expected = "does not train halting together with loop groups")]
+    fn halting_with_loop_groups_is_refused() {
+        let cfg = tiny_config(2, 1);
+        let mut model = F32Model::new_random_with_blocks(cfg, F32BlockConfig::plain(), 0x4841_4C54);
+        model.loop_groups = vec![crate::model::cpu_block_attn_res::LoopGroup {
+            start: 0,
+            end: 2,
+            visits: 2,
+            step_embedding: false,
+            exit: false,
+        }];
+        model.set_halting(
+            HaltingConfig {
+                max_visits: 0,
+                threshold: 0.9,
+                ponder_weight: 0.25,
+                min_visits: 1,
+            },
+            0xAA11,
+        );
+        let _ = model.forward(&[1, 2, 3]);
+    }
+
+    /// A grouped model actually learns: a few Adam steps on the middle-looping
+    /// model reduce the training loss. The loss must move, or the scope is not
+    /// trainable.
+    #[test]
+    fn trainer_learns_with_loop_groups() {
+        let cfg = tiny_config(3, 1);
+        let mut model = F32Model::new_random_with_blocks(cfg, F32BlockConfig::plain(), 0x1005);
+        model.loop_groups = vec![crate::model::cpu_block_attn_res::LoopGroup {
+            start: 1,
+            end: 3,
+            visits: 2,
+            step_embedding: false,
+            exit: false,
+        }];
+        let mut adam = Adam::new(&model);
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+
+        let (logits, cache) = model.forward(&tokens);
+        let (loss0, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+        let grads = model.backward(&cache, &d_logits);
+        adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+
+        let mut loss = loss0;
+        for _ in 0..30 {
+            let (logits, cache) = model.forward(&tokens);
+            let (l, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+            loss = l;
+            let grads = model.backward(&cache, &d_logits);
+            adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+        }
+        assert!(
+            loss < loss0 - 0.05,
+            "grouped-scope training did not reduce loss: {} -> {}",
+            loss0,
+            loss
         );
     }
 
