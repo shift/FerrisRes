@@ -91,8 +91,15 @@ pub struct BlockMoeResConfig {
     pub boundary_layers: Vec<usize>,
     /// How many times the stored layer stack is applied (looped depth).
     /// `1` is a plain transformer; the weights are shared, never copied.
+    /// Used only when `loop_groups` is empty.
     #[serde(default = "default_visits")]
     pub visits: usize,
+    /// Which layers loop and how: contiguous, non-overlapping layer ranges
+    /// with per-group visit counts. Empty desugars to the whole-stack
+    /// `visits` above, so old configs load unchanged. See
+    /// `docs/loop-scope-config.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_groups: Vec<crate::model::cpu_block_attn_res::LoopGroup>,
     /// How loop visits share the KV cache. Persisted because it is learned
     /// behaviour: a per-visit model must not be decoded shared, and the reverse
     /// is equally wrong.
@@ -885,6 +892,12 @@ fn load_model_impl(
         }
     };
 
+    crate::model::cpu_block_attn_res::validate_loop_groups(
+        &config.loop_groups,
+        config.num_layers,
+        config.visits,
+    )?;
+
     let model = CpuBlockAttnResModel {
         halting: config.halting.clone(),
         halting_head: config.halting_head.clone(),
@@ -895,6 +908,7 @@ fn load_model_impl(
         vocab_size: config.vocab_size,
         num_layers: config.num_layers,
         visits: config.visits.max(1),
+        loop_groups: config.loop_groups.clone(),
         attention: crate::model::linear_attention::AttentionPattern::Full,
         kv_sharing: config.kv_sharing,
         local_window: config.local_window,
@@ -970,6 +984,7 @@ fn serialize_config(model: &CpuBlockAttnResModel) -> BlockMoeResConfig {
         layers_per_block: model.block_config.layers_per_block,
         boundary_layers: model.block_config.boundary_layers.clone(),
         visits: model.visits,
+        loop_groups: model.loop_groups.clone(),
         kv_sharing: model.kv_sharing,
         local_window: model.local_window,
         // The CPU model has no reindexed decode, so it cannot have been trained
@@ -1058,6 +1073,7 @@ mod tests {
             layers_per_block: 5,
             boundary_layers: vec![4, 9, 14, 19, 24, 29, 34],
             visits: 1,
+            loop_groups: Vec::new(),
             kv_sharing: KvSharing::PerVisit,
             local_window: 0,
             rirope: None,

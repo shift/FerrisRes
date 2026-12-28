@@ -36,6 +36,11 @@ use crate::model::halting::HaltingConfig;
 #[derive(Debug, Clone)]
 pub struct TrainOptions {
     pub config: F32Config,
+    /// Loop only this layer range, e.g. `(2, 6)`, `config.visits` times;
+    /// layers outside the range run once. `None` (the default) loops the whole
+    /// stack (the historical behaviour). The scope is stored in the checkpoint
+    /// and must match on resume. CPU trainer only.
+    pub loop_range: Option<(usize, usize)>,
     /// Window length in tokens. One step predicts `tokens[i + 1]` from
     /// `tokens[..=i]` inside the window.
     pub seq_len: usize,
@@ -187,6 +192,10 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
 /// written when the model has halting enabled.
 /// Version 9 appends the latent/Adam storage dtypes.
 const CHECKPOINT_VERSION: u32 = 9;
+/// Version 10 appends the per-group loop scope (`loop_groups`). Written only
+/// when the model declares loop groups; readers accept it and treat its
+/// absence as "whole-stack `visits`".
+const LOOP_GROUPS_VERSION: u32 = 10;
 const ADAM_BETA1: f32 = 0.9;
 const ADAM_BETA2: f32 = 0.999;
 const ADAM_EPS: f32 = 1e-8;
@@ -223,6 +232,25 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                     path.display()
                 )));
             }
+            // Loop scope: the checkpoint is authoritative. A repeated
+            // --loop-range must match what was stored; omitting it keeps the
+            // stored scope. Changing the scope mid-run is refused by name.
+            if let Some((start, end)) = options.loop_range {
+                let stored = &model.loop_groups;
+                let matches = stored.len() == 1
+                    && stored[0].start == start
+                    && stored[0].end == end
+                    && stored[0].visits == cfg.visits;
+                if !matches {
+                    return Err(FerrisResError::Unsupported(format!(
+                        "checkpoint {} stores loop scope {:?} but --loop-range {}..{} was given; \n                         resume with the stored scope or start a fresh run",
+                        path.display(),
+                        stored,
+                        start,
+                        end
+                    )));
+                }
+            }
             ensure_checkpoint_features(path, &model, options)?;
             ensure_mtp_precision(path, &model, options.precision)?;
             tracing::info!(
@@ -235,6 +263,24 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
         }
         None => {
             let mut model = F32Model::new_random(cfg, options.seed);
+            // Loop scope: a grouped scope loops only the given layer range.
+            // Validated here so a bad range fails before the first step, and
+            // stored in the checkpoint (version 10) so a resume keeps it.
+            if let Some((start, end)) = options.loop_range {
+                let group = crate::model::cpu_block_attn_res::LoopGroup {
+                    start,
+                    end,
+                    visits: cfg.visits,
+                    step_embedding: false,
+                    exit: false,
+                };
+                crate::model::cpu_block_attn_res::validate_loop_groups(
+                    std::slice::from_ref(&group),
+                    cfg.num_layers,
+                    cfg.visits,
+                )?;
+                model.loop_groups = vec![group];
+            }
             // RiRoPE: reindexing must be native, so the model learns the
             // compressed phase geometry it will use at inference
             // (arXiv 2611.37952). Inference-only reindexing of an
@@ -960,6 +1006,13 @@ pub(crate) fn save_checkpoint(
         } else {
             6
         };
+        // Loop groups need the version-10 block; the version-9 dtype block is
+        // written too (as all-f32 flags) so readers stay order-consistent.
+        let version = if model.loop_groups.is_empty() {
+            version
+        } else {
+            version.max(LOOP_GROUPS_VERSION)
+        };
         write_u32(&mut w, version)?;
         write_u64(&mut w, step)?;
         write_u32(&mut w, precision.code())?;
@@ -1020,6 +1073,16 @@ pub(crate) fn save_checkpoint(
         if version >= 9 {
             write_u32(&mut w, if latent_bf16 { 1 } else { 0 })?;
             write_u32(&mut w, if adam_int8 { 1 } else { 0 })?;
+        }
+        if version >= 10 {
+            write_u32(&mut w, model.loop_groups.len() as u32)?;
+            for group in &model.loop_groups {
+                write_u64(&mut w, group.start as u64)?;
+                write_u64(&mut w, group.end as u64)?;
+                write_u64(&mut w, group.visits as u64)?;
+                write_u32(&mut w, u32::from(group.step_embedding))?;
+                write_u32(&mut w, u32::from(group.exit))?;
+            }
         }
 
         write_u64(&mut w, tensors.len() as u64)?;
@@ -1095,10 +1158,10 @@ pub(crate) fn load_checkpoint(
         )));
     }
     let version = read_u32(&mut r)?;
-    if !(1..=CHECKPOINT_VERSION).contains(&version) {
+    if !(1..=LOOP_GROUPS_VERSION).contains(&version) {
         return Err(FerrisResError::Unsupported(format!(
             "checkpoint version {} is not supported (expected 1, 2 or {})",
-            version, CHECKPOINT_VERSION
+            version, LOOP_GROUPS_VERSION
         )));
     }
     let step = read_u64(&mut r)?;
@@ -1281,6 +1344,33 @@ pub(crate) fn load_checkpoint(
     } else {
         (false, false)
     };
+    let loop_groups = if version >= 10 {
+        let count = read_u32(&mut r)? as usize;
+        let mut groups = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = read_u64(&mut r)? as usize;
+            let end = read_u64(&mut r)? as usize;
+            let visits = read_u64(&mut r)? as usize;
+            let step_embedding = read_u32(&mut r)? != 0;
+            let exit = read_u32(&mut r)? != 0;
+            groups.push(crate::model::cpu_block_attn_res::LoopGroup {
+                start,
+                end,
+                visits,
+                step_embedding,
+                exit,
+            });
+        }
+        groups
+    } else {
+        Vec::new()
+    };
+    crate::model::cpu_block_attn_res::validate_loop_groups(
+        &loop_groups,
+        model.config.num_layers,
+        model.config.visits,
+    )?;
+    model.loop_groups = loop_groups;
     let tensor_count = read_u64(&mut r)? as usize;
     {
         let mut tensors = model.tensors_mut();
@@ -1308,7 +1398,9 @@ pub(crate) fn load_checkpoint(
                 if count != values.len() {
                     return Err(FerrisResError::Shape(format!(
                         "tensor `{}` has {} elements, model expects {}",
-                        name, count, values.len()
+                        name,
+                        count,
+                        values.len()
                     )));
                 }
                 let mut buf = vec![0u8; values.len() * 2];
@@ -1488,6 +1580,7 @@ mod schedule_tests {
         tokens: Option<u64>,
     ) -> TrainOptions {
         TrainOptions {
+            loop_range: None,
             config: F32Config {
                 hidden: 16,
                 num_layers: 1,
@@ -1579,8 +1672,19 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-hybrid-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 1, 1.0, Precision::F32, 0x5EED, 1, false, false)
-            .expect("hybrid checkpoint saves");
+        save_checkpoint(
+            &path,
+            &model,
+            &adam,
+            1,
+            1.0,
+            Precision::F32,
+            0x5EED,
+            1,
+            false,
+            false,
+        )
+        .expect("hybrid checkpoint saves");
         let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 1);
         assert_eq!(sampler_seed, Some(0x5EED));
@@ -1617,7 +1721,19 @@ mod schedule_tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let single = dir.join("single.bin");
-        save_checkpoint(&single, &model, &adam, 1, 1.0, Precision::F32, 1, 1, false, false).unwrap();
+        save_checkpoint(
+            &single,
+            &model,
+            &adam,
+            1,
+            1.0,
+            Precision::F32,
+            1,
+            1,
+            false,
+            false,
+        )
+        .unwrap();
         let bytes = std::fs::read(&single).unwrap();
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         assert_eq!(version, 6, "single-rank keeps the historic format");
@@ -1625,7 +1741,19 @@ mod schedule_tests {
         assert_eq!(world, 1);
 
         let multi = dir.join("multi.bin");
-        save_checkpoint(&multi, &model, &adam, 1, 1.0, Precision::F32, 1, 2, false, false).unwrap();
+        save_checkpoint(
+            &multi,
+            &model,
+            &adam,
+            1,
+            1.0,
+            Precision::F32,
+            1,
+            2,
+            false,
+            false,
+        )
+        .unwrap();
         let bytes = std::fs::read(&multi).unwrap();
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         assert_eq!(version, 7);
@@ -1668,8 +1796,19 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-feature-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1, false, false)
-            .expect("feature checkpoint saves");
+        save_checkpoint(
+            &path,
+            &model,
+            &adam,
+            3,
+            1.0,
+            Precision::F32,
+            0x5EED,
+            1,
+            false,
+            false,
+        )
+        .expect("feature checkpoint saves");
 
         let (loaded, loaded_adam, step, _, sampler_seed, _) = load_checkpoint(&path).unwrap();
         assert_eq!(step, 3);
@@ -1682,6 +1821,102 @@ mod schedule_tests {
         assert_eq!(mtp.proj, original.proj);
         assert_eq!(loaded_adam.m.len(), model.param_count());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A checkpoint with loop groups records version 10 and round-trips the
+    /// groups exactly; a checkpoint without them stays on the older version
+    /// and loads with an empty group list (docs/loop-scope-config.md
+    /// acceptance #4).
+    #[test]
+    fn checkpoint_round_trip_preserves_loop_groups() {
+        let cfg = F32Config {
+            hidden: 8,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 8,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits: 1,
+            experts: 1,
+            tie_embeddings: false,
+            attention: crate::model::linear_attention::AttentionPattern::Full,
+        };
+        let mut model = F32Model::new_random(cfg, 7);
+        model.loop_groups = vec![
+            crate::model::cpu_block_attn_res::LoopGroup {
+                start: 0,
+                end: 1,
+                visits: 1,
+                step_embedding: false,
+                exit: false,
+            },
+            crate::model::cpu_block_attn_res::LoopGroup {
+                start: 1,
+                end: 2,
+                visits: 3,
+                step_embedding: false,
+                exit: false,
+            },
+        ];
+        let adam = Adam::new(&model);
+        let path = std::env::temp_dir().join(format!(
+            "frs-loop-groups-checkpoint-{}.bin",
+            std::process::id()
+        ));
+        save_checkpoint(
+            &path,
+            &model,
+            &adam,
+            3,
+            1.0,
+            Precision::F32,
+            0x5EED,
+            1,
+            false,
+            false,
+        )
+        .expect("grouped checkpoint saves");
+
+        // The grouped checkpoint must carry the version-10 block.
+        let bytes = std::fs::read(&path).expect("read checkpoint");
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(version, 10, "grouped checkpoints record version 10");
+
+        let (loaded, _, _, _, _, _) = load_checkpoint(&path).unwrap();
+        assert_eq!(loaded.loop_groups, model.loop_groups);
+        let _ = std::fs::remove_file(&path);
+
+        // The same model without groups saves on the older version and loads
+        // back with an empty group list.
+        model.loop_groups = Vec::new();
+        let plain_path =
+            std::env::temp_dir().join(format!("frs-plain-checkpoint-{}.bin", std::process::id()));
+        save_checkpoint(
+            &plain_path,
+            &model,
+            &adam,
+            3,
+            1.0,
+            Precision::F32,
+            0x5EED,
+            1,
+            false,
+            false,
+        )
+        .expect("plain checkpoint saves");
+        let bytes = std::fs::read(&plain_path).expect("read checkpoint");
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(
+            version, 6,
+            "group-free checkpoints stay on their pre-groups version"
+        );
+        let (loaded, _, _, _, _, _) = load_checkpoint(&plain_path).unwrap();
+        assert!(loaded.loop_groups.is_empty());
+        let _ = std::fs::remove_file(&plain_path);
     }
 
     #[test]
@@ -1715,8 +1950,19 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-halting-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 4, 1.0, Precision::F32, 0x5EED, 1, false, false)
-            .expect("halting checkpoint saves");
+        save_checkpoint(
+            &path,
+            &model,
+            &adam,
+            4,
+            1.0,
+            Precision::F32,
+            0x5EED,
+            1,
+            false,
+            false,
+        )
+        .expect("halting checkpoint saves");
         let bytes = std::fs::read(&path).unwrap();
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         assert_eq!(version, 8, "halting checkpoints use the version 8 header");
@@ -1763,8 +2009,19 @@ mod schedule_tests {
         let adam = Adam::new(&model);
         let path =
             std::env::temp_dir().join(format!("frs-v6-checkpoint-{}.bin", std::process::id()));
-        save_checkpoint(&path, &model, &adam, 3, 1.0, Precision::F32, 0x5EED, 1, false, false)
-            .expect("checkpoint saves");
+        save_checkpoint(
+            &path,
+            &model,
+            &adam,
+            3,
+            1.0,
+            Precision::F32,
+            0x5EED,
+            1,
+            false,
+            false,
+        )
+        .expect("checkpoint saves");
         let bytes = std::fs::read(&path).unwrap();
 
         // Locate the version 6 feature block after the block-boundary list,

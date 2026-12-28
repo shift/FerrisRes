@@ -302,6 +302,7 @@ mod tests {
             vocab_size: vs,
             num_layers,
             visits: 1,
+            loop_groups: Vec::new(),
             attention: AttentionPattern::Full,
             kv_sharing: KvSharing::PerVisit,
             local_window: 0,

@@ -1,0 +1,120 @@
+# Which layers can be looped: research survey
+
+Status: **research, feeds `docs/loop-scope-config.md`.** Question: the loop
+substrate today is a single global `visits: usize` applied to the *whole*
+stored stack. Only some layers are good loop candidates. This document
+collects the evidence for *which* layers, *how* they should be looped, and what
+that implies for the config we need.
+
+Verification convention (as elsewhere in this directory): an arXiv id marked
+**verified** appears in a document this repo has already checked; ids marked
+**unverified** are cited from memory and must be confirmed before being used as
+load-bearing evidence.
+
+## 1. The core finding: not all layers are equal
+
+The literature converges on a consistent picture:
+
+1. **Whole-stack looping works but pays for everything.** Universal
+   Transformers (arXiv:1807.03819, verified) loop the entire stack with learned
+   step embeddings and static/dynamic halting. It demonstrates that recurrence
+   is enough for depth, but every layer — including layers whose job is
+   embedding lookup and output-logit geometry — is re-run on every visit.
+
+2. **Middle layers are the redundant ones.** The consistent empirical signal
+   across depth-pruning and depth-insertion work is that *adjacent middle
+   layers are the most similar* and the first and last blocks are functionally
+   distinct:
+   - **Shortened LLaMA** (arXiv:2310.06694, unverified) prunes depth from the
+     middle and recovers with knowledge-recovery training — i.e. the middle is
+     where removable depth lives.
+   - **LLaMA Pro** (arXiv:2402.00562, unverified) *inserts* new blocks into the
+     middle for depth up-training, leaving the first and last blocks intact —
+     the mirror image of the same observation.
+   - The public looped-MoE recipe already mined in `docs/looped-model-recipes.md`
+     (R5) runs layers 1–5 and 18–24 once and loops the middle 6–17 three
+     times. That is the same shape: **once at the ends, looped in the middle.**
+
+3. **The first block does token-identity work; the last block does
+   output-head work.** The embedding-adjacent layer must map token ids into
+   residual space, and the head-adjacent layer must place the residual in the
+   geometry the (often tied) LM head reads. Re-applying either per visit buys
+   nothing and, with a tied head, the last visit's pre-head state is the one
+   that must be right. Looping them is not just wasted compute, it distorts the
+   two interfaces the rest of the network depends on.
+
+4. **Loops want contiguous blocks, not scattered layers.** Block-Recurrent
+   Transformers (BRT, arXiv:2404.07210, unverified) and Recurrent Depth
+   (arXiv:2404.07210 family, unverified) both define recurrence over a
+   *contiguous block* of layers (a transformer block), repeated k times. This
+   is also what keeps the KV cache and norm structure tractable.
+
+## 2. What must differ per visit, or the loop collapses
+
+A loop that applies the *identical* function with identical inputs converges to
+a fixed point (the NeurIPS 2026 convergence analysis quoted in
+`docs/loop-policy.md`). Every working looped design breaks the symmetry:
+
+| mechanism | source | what it gives the loop |
+|---|---|---|
+| learned step embedding | Universal Transformers (1807.03819) | the model knows which visit it is on |
+| per-visit residual coefficients | Loo-P (arXiv:2611.36567, verified in `docs/roadmap.md`) | visit-wise mixing of residual streams, hyperparameter transfer across recurrence |
+| transition blocks at visit boundaries | HelixLoop (arXiv:2612.24497, verified in `docs/roadmap.md`) | a small trained block between passes instead of raw re-entry |
+| spectral-norm-constrained injection | Parcae (arXiv:2604.12946, verified in `docs/looped-inference-memory.md`) | prevents residual explosion as visits rise |
+| per-visit KV | today's default (`KvSharing::PerVisit`) | each visit attends over its own state |
+| first-visit-shared KV + local window | shared-memory paper (arXiv:2610.02383, verified) | 76–79 % less context memory, acts as a gradient highway to visit 1 |
+
+The config we design must be able to express **all** of these per loop group,
+not just the visit count.
+
+## 3. Which *submodule* to share is a separate axis
+
+"Which layers" is not only about depth ranges:
+
+- **SAV (Sharing Attention and Value)** shares attention and value projections
+  across layers while keeping MLPs unique — showing the sharing axis can be
+  *within* a layer, not just across visits.
+- **Mixture-of-Depths** (arXiv:2404.02258, unverified) routes tokens *past*
+  layers, the complement of looping: per-token depth instead of per-model depth.
+- **LayerSkip** (arXiv:2404.16710, unverified) trains for early exit by dropping
+  layers at random — the training-time analogue of a runtime loop gate (R1 in
+  `docs/looped-model-recipes.md`).
+
+For our checkpoint format the depth-range axis matters first; submodule sharing
+is a later experiment and should not be designed into the first config
+revision.
+
+## 4. What the evidence says about *how many* visits on the looped group
+
+- Fixed `visits` trained end-to-end is the safe default; our own evidence
+  (`docs/looped-model-recipes.md` R1) says sampling R ∈ {2..4} costs nothing in
+  quality, so the looped group should be *trainable* over a visit range even if
+  inference fixes one value.
+- Adaptive exits (halting, already in `HaltingConfig`) and per-token routing
+  (Mixture-of-Recursions, arXiv:2507.10524, verified — needs a trained router)
+  are strictly later layers of the same config surface. The group config should
+  not preclude them, but they are out of scope for the first revision.
+
+## 5. Implications for this repository
+
+1. **The loop scope must be a list of layer ranges, not one integer.**
+   `visits: usize` cannot express "ends once, middle thrice". Design:
+   `docs/loop-scope-config.md`.
+2. **Default must desugar to today's behaviour.** A checkpoint with no explicit
+   groups means "whole stack, `visits`" and must be bit-identical to today.
+3. **The looped group is where the per-visit machinery lives** (step
+   embedding, KV mode, exit). Non-looped groups run once and need none of it.
+4. **Conversion (`ferrisres convert`) gains a `--loop-range` option** so an
+   imported model can be looped in the middle only, matching R5's experiment.
+5. **Acceptance is a loss number at equal tokens**, per the repo's standing
+   rule: middle-only looping must hold loss vs whole-stack looping, or R5 is
+   not adopted.
+
+## 6. Open questions to settle with experiments, not more reading
+
+- Does middle-only looping recover the same PPL as whole-stack looping at
+  equal visits on the 111M smoke run? (R5's acceptance test.)
+- Does a step embedding trained *only* on the looped group beat one applied
+  globally? (Expected: no quality difference, smaller parameter count.)
+- Is `FirstVisitShared` KV better or worse when only the middle group is
+  looped? (The gradient-highway argument predicts it matters most there.)

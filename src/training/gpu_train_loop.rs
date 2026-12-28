@@ -83,6 +83,14 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
+    // The GPU forward runs a uniform visit count and does not read the loop
+    // scope, so a grouped scope would be silently ignored. Refuse by name.
+    if options.loop_range.is_some() {
+        return Err(FerrisResError::Unsupported(
+            "--loop-range is CPU-only today; the GPU trainer runs a uniform visit \n             count and would silently ignore the scope. Use --device cpu or \n             whole-stack --visits. See docs/loop-scope-config.md"
+                .to_string(),
+        ));
+    }
     if options.resume.is_none()
         && options.mtp_loss_weight.is_some()
         && options.precision != Precision::F32
@@ -886,6 +894,7 @@ mod tests {
 
     fn exchange_options(dir: &std::path::Path, exchange_timeout: Duration) -> TrainOptions {
         TrainOptions {
+            loop_range: None,
             config: F32Config {
                 hidden: 8,
                 num_layers: 1,

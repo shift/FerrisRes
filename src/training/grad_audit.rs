@@ -107,6 +107,7 @@ pub fn blocked_lora_model() -> CpuBlockAttnResModel {
         vocab_size: VOCAB,
         num_layers: NUM_BLOCKS * BLOCK_SIZE,
         visits: 1,
+        loop_groups: Vec::new(),
         attention: crate::model::linear_attention::AttentionPattern::default(),
         kv_sharing: crate::model::cpu_block_attn_res::KvSharing::PerVisit,
         local_window: 0,
