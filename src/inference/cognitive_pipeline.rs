@@ -1280,7 +1280,7 @@ impl CognitivePipeline {
         }
         let base = self.config.tool_exploration_epsilon;
         use crate::inference::proactive_controller::AutonomyLevel;
-        match self
+        let scaled = match self
             .proactive_controller
             .as_ref()
             .map(|pc| pc.autonomy_level())
@@ -1290,7 +1290,31 @@ impl CognitivePipeline {
             Some(AutonomyLevel::SemiAutonomous) => base,
             Some(AutonomyLevel::FullyAutonomous) => base * 1.5,
             None => base,
+        };
+        scaled.clamp(0.0, 1.0)
+    }
+
+    /// Pick a registered tool other than `requested` for ε-greedy exploration.
+    ///
+    /// Mutating tools (`file_write`, `shell_exec`, `learn`) are excluded: an
+    /// explored call reuses the original arguments, so it must not be able to
+    /// write to disk, spawn a process, or modify weights with arguments meant
+    /// for a different tool. Selection is uniform over the remaining tools in
+    /// name order, so behaviour is reproducible given the RNG.
+    fn exploration_alternative(&self, requested: &str) -> Option<String> {
+        const NON_EXPLORABLE: &[&str] = &["file_write", "shell_exec", "learn"];
+        let mut candidates: Vec<&str> = self
+            .tool_registry
+            .tool_names()
+            .into_iter()
+            .filter(|name| *name != requested && !NON_EXPLORABLE.contains(name))
+            .collect();
+        candidates.sort_unstable();
+        if candidates.is_empty() {
+            return None;
         }
+        let idx = rand::random::<usize>() % candidates.len();
+        Some(candidates[idx].to_string())
     }
 
     /// Get recent average quality.
@@ -1770,10 +1794,30 @@ impl CognitivePipeline {
         let mut mirror_quality = None;
         let mut retries = 0;
         let mut tool_traces: Vec<ToolTrace> = Vec::new();
+        let mut tool_exploration_used = false;
+        let mut tool_exploration_original = None;
 
         if let Some(call) = self.tool_registry.parse_tool_call(&output) {
-            let name = call.tool_name;
+            let requested_name = call.tool_name;
             let args = call.arguments;
+
+            // ε-greedy exploration: with probability `effective_epsilon`,
+            // substitute a different registered tool, keeping the arguments.
+            let mut name = requested_name.clone();
+            let epsilon = self.effective_epsilon();
+            if epsilon > 0.0 && rand::random::<f32>() < epsilon {
+                if let Some(alternative) = self.exploration_alternative(&requested_name) {
+                    tracing::info!(
+                        event = "tool_exploration",
+                        requested = %requested_name,
+                        substituted = %alternative,
+                        "ε-greedy exploration substituted tool"
+                    );
+                    tool_exploration_used = true;
+                    tool_exploration_original = Some(requested_name);
+                    name = alternative;
+                }
+            }
 
             tool_called = true;
             tool_name = Some(name.clone());
@@ -2179,8 +2223,8 @@ impl CognitivePipeline {
             avg_entropy: estimated_entropy,
             concepts_updated,
             degradation_alert,
-            tool_exploration_used: false, // TODO: wire ε-greedy
-            tool_exploration_original: None,
+            tool_exploration_used,
+            tool_exploration_original,
             // Phase 19-27 fields
             covo_reward,
             detected_domain,
@@ -2522,6 +2566,66 @@ mod tests {
         assert!(result.tool_called);
         assert_eq!(result.tool_name.as_deref(), Some("calm_execute"));
         assert!(result.output.contains("8"), "Should contain CALM result");
+    }
+
+    #[test]
+    fn test_tool_exploration_epsilon_one_substitutes_tool() {
+        let config = CognitivePipelineConfig {
+            tool_exploration_enabled: true,
+            tool_exploration_epsilon: 1.0,
+            ..Default::default()
+        };
+        let mut pipeline = CognitivePipeline::new(config);
+        let output =
+            r#"<tool_call>{"name": "math_eval", "arguments": {"expression": "1+2"}}</tool_call>"#;
+        let result = pipeline.process_generation("compute", |_| output.to_string());
+
+        assert!(result.tool_called);
+        assert!(result.tool_exploration_used, "ε=1 must always explore");
+        assert_eq!(
+            result.tool_exploration_original.as_deref(),
+            Some("math_eval")
+        );
+        let executed = result.tool_name.expect("substituted tool name");
+        assert_ne!(executed, "math_eval");
+        assert!(
+            !matches!(executed.as_str(), "file_write" | "shell_exec" | "learn"),
+            "exploration must not pick mutating tools, got {executed}"
+        );
+        assert!(
+            pipeline.tool_registry().get(&executed).is_some(),
+            "substituted tool must be registered"
+        );
+    }
+
+    #[test]
+    fn test_tool_exploration_epsilon_zero_keeps_requested_tool() {
+        let config = CognitivePipelineConfig {
+            tool_exploration_enabled: true,
+            tool_exploration_epsilon: 0.0,
+            ..Default::default()
+        };
+        let mut pipeline = CognitivePipeline::new(config);
+        let output =
+            r#"<tool_call>{"name": "math_eval", "arguments": {"expression": "1+2"}}</tool_call>"#;
+        let result = pipeline.process_generation("compute", |_| output.to_string());
+
+        assert!(!result.tool_exploration_used);
+        assert_eq!(result.tool_exploration_original, None);
+        assert_eq!(result.tool_name.as_deref(), Some("math_eval"));
+    }
+
+    #[test]
+    fn test_tool_exploration_disabled_by_default() {
+        let mut pipeline = CognitivePipeline::new(CognitivePipelineConfig::default());
+        let output =
+            r#"<tool_call>{"name": "math_eval", "arguments": {"expression": "1+2"}}</tool_call>"#;
+        let result = pipeline.process_generation("compute", |_| output.to_string());
+
+        assert!(result.tool_called);
+        assert!(!result.tool_exploration_used);
+        assert_eq!(result.tool_exploration_original, None);
+        assert_eq!(result.tool_name.as_deref(), Some("math_eval"));
     }
 
     #[test]
