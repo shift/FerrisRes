@@ -7594,6 +7594,7 @@ impl DistilledStudent {
                     Some(gpu),
                     &hidden,
                     layer,
+                    layer_idx,
                     nh,
                     config.num_kv_heads,
                     head_d,
@@ -7618,6 +7619,7 @@ impl DistilledStudent {
                 Some(gpu),
                 &hidden,
                 layer,
+                layer_idx,
                 nh,
                 config.num_kv_heads,
                 head_d,
@@ -7658,6 +7660,7 @@ impl DistilledStudent {
         gpu: Option<&crate::model::gpu_forward::GpuMatmulAccelerator>,
         hidden: &[f32],
         layer: &LayerWeights,
+        layer_idx: usize,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -7667,31 +7670,23 @@ impl DistilledStudent {
     ) -> Vec<f32> {
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
+        let config = &self.model.config;
+        let rope_theta = config.layer_rope_theta(layer_idx);
+        let partial_rotary_factor = config.layer_partial_rotary_factor(layer_idx);
+        let rope_interleaved = config.rope_interleaved;
 
         // Attention block
         let residual = hidden.to_vec();
         let normed = rms_norm(hidden, &layer.attn.input_norm, hd, 1e-6);
 
         // Q/K/V projections on GPU
-        let q = gpu_mm(&normed, &layer.attn.q_proj, seq, hd, q_dim);
-        let k = gpu_mm(&normed, &layer.attn.k_proj, seq, hd, kv_dim);
+        let mut q = gpu_mm(&normed, &layer.attn.q_proj, seq, hd, q_dim);
+        let mut k = gpu_mm(&normed, &layer.attn.k_proj, seq, hd, kv_dim);
         let v = gpu_mm(&normed, &layer.attn.v_proj, seq, hd, kv_dim);
 
-        // RoPE: GPU if pipeline available, else CPU
-        // TODO: Implement GPU RoPE (need to upload Q/K to GPU)
-        let mut q = q;
-        let mut k = k;
-        if let Some(_p) = pipeline {
-            apply_rope(&mut q, seq, num_heads, head_dim, 0, 10000.0, 1.0);
-            apply_rope_gqa(&mut k, seq, num_kv_heads, head_dim, 0, 10000.0, 1.0);
-        } else {
-            apply_rope(&mut q, seq, num_heads, head_dim, 0, 10000.0, 1.0);
-            apply_rope_gqa(&mut k, seq, num_kv_heads, head_dim, 0, 10000.0, 1.0);
-        }
-
-        // Attention: GPU if pipeline available
+        // Attention: GPU path applies RoPE on the GPU before attention.
+        // If any GPU step fails, rotate Q/K on CPU and fall back.
         let attn_out = if let (Some(p), Some(g)) = (pipeline, gpu) {
-            // Try GPU attention
             match self.gpu_attention(
                 &p,
                 g.device(),
@@ -7705,10 +7700,34 @@ impl DistilledStudent {
                 seq,
                 q_dim,
                 kv_dim,
+                0,
+                rope_theta,
+                partial_rotary_factor,
+                rope_interleaved,
             ) {
                 Ok(out) => out,
                 Err(e) => {
                     tracing::warn!(event = "gpu_attention_failed", error = ?e, "falling back to CPU");
+                    apply_rope_configured(
+                        &mut q,
+                        seq,
+                        num_heads,
+                        head_dim,
+                        0,
+                        rope_theta,
+                        partial_rotary_factor,
+                        rope_interleaved,
+                    );
+                    apply_rope_gqa_configured(
+                        &mut k,
+                        seq,
+                        num_kv_heads,
+                        head_dim,
+                        0,
+                        rope_theta,
+                        partial_rotary_factor,
+                        rope_interleaved,
+                    );
                     self.cpu_attention(
                         &q,
                         &k,
@@ -7723,6 +7742,26 @@ impl DistilledStudent {
                 }
             }
         } else {
+            apply_rope_configured(
+                &mut q,
+                seq,
+                num_heads,
+                head_dim,
+                0,
+                rope_theta,
+                partial_rotary_factor,
+                rope_interleaved,
+            );
+            apply_rope_gqa_configured(
+                &mut k,
+                seq,
+                num_kv_heads,
+                head_dim,
+                0,
+                rope_theta,
+                partial_rotary_factor,
+                rope_interleaved,
+            );
             self.cpu_attention(
                 &q,
                 &k,
@@ -8003,6 +8042,10 @@ impl DistilledStudent {
         seq: usize,
         q_dim: usize,
         _kv_dim: usize,
+        offset: usize,
+        rope_theta: f64,
+        partial_rotary_factor: f32,
+        rope_interleaved: bool,
     ) -> std::result::Result<Vec<f32>, crate::error::FerrisResError> {
         use crate::compute::GpuBuffer;
 
@@ -8015,10 +8058,36 @@ impl DistilledStudent {
             GpuBuffer::new_device_local(device, queue, bytemuck::cast_slice(v), Some("attn_v"))?;
         let out_buf = GpuBuffer::new(device, seq * q_dim * 4, Some("attn_out"))?;
 
-        // Create encoder and dispatch
+        // Create encoder and dispatch RoPE in-place on Q/K, then attention.
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("attn"),
         });
+        pipeline.dispatch_rope_configured(
+            device,
+            queue,
+            &mut enc,
+            &q_buf,
+            seq as u32,
+            num_heads as u32,
+            head_dim as u32,
+            offset as u32,
+            rope_theta as f32,
+            partial_rotary_factor,
+            rope_interleaved,
+        )?;
+        pipeline.dispatch_rope_configured(
+            device,
+            queue,
+            &mut enc,
+            &k_buf,
+            seq as u32,
+            num_kv_heads as u32,
+            head_dim as u32,
+            offset as u32,
+            rope_theta as f32,
+            partial_rotary_factor,
+            rope_interleaved,
+        )?;
         pipeline.dispatch_attention(
             device,
             queue,
