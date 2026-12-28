@@ -835,6 +835,132 @@ pub enum KvSharing {
     FirstVisitShared,
 }
 
+/// One loop group: a contiguous layer range that loops together.
+///
+/// Groups are how a checkpoint says *which* layers loop and *how*: the ends of
+/// the stack can run once while the middle loops (R5 in
+/// `docs/looped-model-recipes.md`; design in `docs/loop-scope-config.md`).
+/// An empty group list desugars to the whole-stack `visits` field, so a
+/// checkpoint without groups is bit-identical to the old behaviour.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LoopGroup {
+    /// First layer of the range, inclusive.
+    pub start: usize,
+    /// One past the last layer of the range, exclusive.
+    pub end: usize,
+    /// How many times this range is applied. The weights are shared, never
+    /// copied.
+    pub visits: usize,
+    /// Learned per-visit step embedding. Parsed and persisted, but not yet
+    /// implemented: a group that sets it is refused at load by name.
+    #[serde(default)]
+    pub step_embedding: bool,
+    /// This group's convergence is what the halting head reads. At most one
+    /// group per checkpoint may set it.
+    #[serde(default)]
+    pub exit: bool,
+}
+
+impl LoopGroup {
+    /// Validate one group against a layer count. Returns a named error for
+    /// every defect: empty range, out-of-bounds range, `visits == 0`, or an
+    /// unimplemented `step_embedding`.
+    pub fn validate(&self, num_layers: usize) -> crate::error::Result<()> {
+        if self.start >= self.end {
+            return Err(crate::error::FerrisResError::Unsupported(format!(
+                "loop group {}..{} is empty (start must be < end)",
+                self.start, self.end
+            )));
+        }
+        if self.end > num_layers {
+            return Err(crate::error::FerrisResError::Unsupported(format!(
+                "loop group {}..{} exceeds the {} stored layers",
+                self.start, self.end, num_layers
+            )));
+        }
+        if self.visits == 0 {
+            return Err(crate::error::FerrisResError::Unsupported(format!(
+                "loop group {}..{} records visits=0; a group that runs once must use visits=1",
+                self.start, self.end
+            )));
+        }
+        if self.step_embedding {
+            return Err(crate::error::FerrisResError::Unsupported(
+                "loop group step_embedding is not implemented yet; the format accepts it, \
+                 but a group that sets it is refused at load until the trainer learns it"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate a whole loop-group list: each group valid, ranges non-overlapping
+/// (sorted by start), at most one `exit` group, and agreement with the global
+/// `visits` when both are present.
+/// Per-layer visit budgets from loop groups: the shared desugar both the
+/// inference model and the f32 trainer run on.
+///
+/// Empty groups desugar to the whole-stack `visits` (the historical
+/// behaviour, bit-identical); otherwise each layer takes its covering
+/// group's count and uncovered layers run once.
+pub fn loop_group_budgets(groups: &[LoopGroup], visits: usize, num_layers: usize) -> Vec<usize> {
+    if groups.is_empty() {
+        return vec![visits.max(1); num_layers];
+    }
+    let mut budgets = vec![1usize; num_layers];
+    for group in groups {
+        for slot in budgets.iter_mut().take(group.end).skip(group.start) {
+            *slot = group.visits.max(1);
+        }
+    }
+    budgets
+}
+
+pub fn validate_loop_groups(
+    groups: &[LoopGroup],
+    num_layers: usize,
+    global_visits: usize,
+) -> crate::error::Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let mut sorted: Vec<&LoopGroup> = groups.iter().collect();
+    sorted.sort_by_key(|g| g.start);
+    let mut exits = 0usize;
+    for (i, group) in sorted.iter().enumerate() {
+        group.validate(num_layers)?;
+        if group.exit {
+            exits += 1;
+        }
+        if let Some(prev) = i.checked_sub(1).map(|j| sorted[j]) {
+            if group.start < prev.end {
+                return Err(crate::error::FerrisResError::Unsupported(format!(
+                    "loop groups {}..{} and {}..{} overlap",
+                    prev.start, prev.end, group.start, group.end
+                )));
+            }
+        }
+    }
+    if exits > 1 {
+        return Err(crate::error::FerrisResError::Unsupported(
+            "more than one loop group declares exit; at most one group is the halting exit"
+                .to_string(),
+        ));
+    }
+    if global_visits > 1 {
+        let max_group_visits = sorted.iter().map(|g| g.visits).max().unwrap_or(1);
+        if global_visits != max_group_visits {
+            return Err(crate::error::FerrisResError::Unsupported(format!(
+                "checkpoint records both visits={} and loop groups whose maximum is {}; \
+                 the two must agree or only one may be present",
+                global_visits, max_group_visits
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// How the uncached forward turns per-visit outputs into the state the LM head
 /// reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -859,8 +985,14 @@ pub struct CpuBlockAttnResModel {
     pub vocab_size: usize,
     pub num_layers: usize,
     /// Applications of the stored layer stack (looped depth). `1` is a plain
-    /// transformer; the stored weights are shared by every visit.
+    /// transformer; the stored weights are shared by every visit. Used only
+    /// when [`Self::loop_groups`] is empty; with groups present it must agree
+    /// with the groups' maximum (checked at load).
     pub visits: usize,
+    /// Which layers loop and how. Empty desugars to the whole-stack `visits`;
+    /// otherwise each layer takes its covering group's count and uncovered
+    /// layers run once. See `docs/loop-scope-config.md`.
+    pub loop_groups: Vec<LoopGroup>,
     /// Per-layer attention arrangement. Full attention is the default so an
     /// existing checkpoint keeps its architecture. A hybrid model is a
     /// training-side feature for now; cached decode refuses it by name.
@@ -1016,16 +1148,72 @@ impl CpuBlockAttnResModel {
         Some((logits, hidden))
     }
 
+    /// Per-layer visit budget derived from [`Self::loop_groups`].
+    ///
+    /// Empty groups desugar to the whole-stack `visits` (the historical
+    /// behaviour, bit-identical); otherwise each layer takes its covering
+    /// group's count and uncovered layers run once.
+    pub fn layer_visit_budgets(&self) -> Vec<usize> {
+        loop_group_budgets(&self.loop_groups, self.visits, self.layers.len())
+    }
+
+    /// The loop's upper bound: the largest per-layer budget. This is what the
+    /// visit loops iterate over; a layer with a smaller budget simply skips
+    /// the later visits.
+    pub fn max_layer_visits(&self) -> usize {
+        self.layer_visit_budgets()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Whether the groups give layers different visit counts. The GPU paths
+    /// run a single visit per layer today and refuse a non-uniform scope by
+    /// name rather than silently computing a different function.
+    pub fn has_nonuniform_loop_scope(&self) -> bool {
+        let budgets = self.layer_visit_budgets();
+        budgets
+            .first()
+            .is_none_or(|&first| budgets.iter().any(|&b| b != first))
+    }
+
+    /// Slots one layer owns under the current KV mode and budgets.
+    fn layer_slots(&self, budget: usize) -> usize {
+        match self.kv_sharing {
+            KvSharing::PerVisit => budget.max(1),
+            KvSharing::FirstVisitShared => {
+                if budget > 1 {
+                    1 + self.local_window
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    /// Prefix-sum slot offset of a layer: the number of slots owned by the
+    /// layers before it. Every slot index below is `offset(layer) + k`.
+    fn layer_slot_offset(&self, layer_idx: usize) -> usize {
+        let budgets = self.layer_visit_budgets();
+        budgets[..layer_idx]
+            .iter()
+            .map(|&b| self.layer_slots(b))
+            .sum()
+    }
+
     /// Number of [`LayerKVCache`] slots this model's loop mode needs.
     ///
-    /// `PerVisit` needs `layers × visits`. `FirstVisitShared` needs one shared
-    /// slot per layer plus `local_window` ring slots per layer, i.e.
-    /// `layers × (1 + local_window)`; the visits themselves add no slots.
+    /// `PerVisit` needs one slot per `(visit, layer)` the groups actually run:
+    /// `Σ_layers budget(layer)`. `FirstVisitShared` needs one shared slot per
+    /// looping layer plus `local_window` ring slots for it; a layer that runs
+    /// once needs neither a ring nor extra visits. With no groups this is the
+    /// historical `layers × visits` / `layers × (1 + local_window)`.
     pub fn kv_cache_slots(&self) -> usize {
-        match self.kv_sharing {
-            KvSharing::PerVisit => self.layers.len() * self.visits.max(1),
-            KvSharing::FirstVisitShared => self.layers.len() * (1 + self.local_window),
-        }
+        self.layer_visit_budgets()
+            .iter()
+            .map(|&b| self.layer_slots(b))
+            .sum()
     }
 
     /// Cache slot a visit reads and, when it is the writer, appends to.
@@ -1033,9 +1221,10 @@ impl CpuBlockAttnResModel {
     /// In shared mode every visit reads the first visit's slot for its layer;
     /// later visits never append there.
     fn visit_cache_index(&self, visit: usize, layer_idx: usize) -> usize {
+        let offset = self.layer_slot_offset(layer_idx);
         match self.kv_sharing {
-            KvSharing::PerVisit => visit * self.layers.len() + layer_idx,
-            KvSharing::FirstVisitShared => layer_idx,
+            KvSharing::PerVisit => offset + visit,
+            KvSharing::FirstVisitShared => offset,
         }
     }
 
@@ -1049,7 +1238,8 @@ impl CpuBlockAttnResModel {
         if self.kv_sharing == KvSharing::PerVisit || self.local_window == 0 {
             return None;
         }
-        Some(self.layers.len() + layer_idx * self.local_window + pos % self.local_window)
+        let offset = self.layer_slot_offset(layer_idx);
+        Some(offset + 1 + pos % self.local_window)
     }
 
     /// Grow the KV cache to the slot count this loop mode needs.
@@ -1174,14 +1364,17 @@ impl CpuBlockAttnResModel {
             _ => None,
         };
         let uniform = match policy {
-            VisitPolicy::UniformBlend(visits) => Some(visits.clamp(1, self.visits.max(1))),
+            VisitPolicy::UniformBlend(visits) => Some(visits.clamp(1, self.max_layer_visits())),
             _ => None,
         };
         let max_visits = match (halting, uniform) {
-            (Some((config, _)), _) => config.effective_max_visits(self.visits),
+            (Some((config, _)), _) => config.effective_max_visits(self.max_layer_visits()),
             (None, Some(visits)) => visits,
-            (None, None) => self.visits.max(1),
+            (None, None) => self.max_layer_visits(),
         };
+        // Per-layer visit budgets from the loop groups; a layer whose budget
+        // is already spent skips this visit.
+        let budgets = self.layer_visit_budgets();
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
             None => (1.0, 1),
@@ -1220,6 +1413,9 @@ impl CpuBlockAttnResModel {
                 break;
             }
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if visit >= budgets[layer_idx] {
+                    continue;
+                }
                 // Get PLE slice for this layer
                 let ple_slice = ple_precomputed.as_ref().map(|pre| {
                     let mut slice = vec![0.0f32; seq * ple_dim];
@@ -1447,12 +1643,13 @@ impl CpuBlockAttnResModel {
                     .to_string(),
             ));
         }
-        let blend_visits = uniform_visits.map(|k| k.clamp(1, self.visits.max(1)));
+        let blend_visits = uniform_visits.map(|k| k.clamp(1, self.max_layer_visits()));
         cache.blend_visits = blend_visits;
         let max_visits = match halting {
-            Some((config, _)) => config.effective_max_visits(self.visits),
-            None => blend_visits.unwrap_or(self.visits.max(1)),
+            Some((config, _)) => config.effective_max_visits(self.max_layer_visits()),
+            None => blend_visits.unwrap_or(self.max_layer_visits()),
         };
+        let budgets = self.layer_visit_budgets();
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
             None => (1.0, 1),
@@ -1524,6 +1721,9 @@ impl CpuBlockAttnResModel {
                 break;
             }
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if visit >= budgets[layer_idx] {
+                    continue;
+                }
                 let cache_idx = self.visit_cache_index(visit, layer_idx);
                 let ple_slice = ple_precomputed.as_ref().map(|pre| {
                     let mut slice = vec![0.0f32; seq * ple_dim];
@@ -1745,10 +1945,11 @@ impl CpuBlockAttnResModel {
             ));
         }
         let max_visits = match (halting, blend_visits) {
-            (Some((config, _)), _) => config.effective_max_visits(self.visits),
-            (None, Some(k)) => k.clamp(1, self.visits.max(1)),
-            (None, None) => self.visits.max(1),
+            (Some((config, _)), _) => config.effective_max_visits(self.max_layer_visits()),
+            (None, Some(k)) => k.clamp(1, self.max_layer_visits()),
+            (None, None) => self.max_layer_visits(),
         };
+        let budgets = self.layer_visit_budgets();
         let (halt_threshold, min_visits) = match halting {
             Some((config, _)) => config.normalized(max_visits),
             None => (1.0, 1),
@@ -1855,6 +2056,9 @@ impl CpuBlockAttnResModel {
             };
 
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if visit >= budgets[layer_idx] {
+                    continue;
+                }
                 let cache_idx = self.visit_cache_index(visit, layer_idx);
                 // Later visits in shared mode read the first visit's slot instead
                 // of writing one of their own.
@@ -1915,7 +2119,8 @@ impl CpuBlockAttnResModel {
                     // Use shared K/V — get from source layer cache
                     let kv_source =
                         Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
-                    if let Some(source_kv) = cache.layers.get(kv_source) {
+                    if let Some(source_kv) = cache.layers.get(self.visit_cache_index(0, kv_source))
+                    {
                         let (_sk, _sv) = source_kv.get();
                         // Still need to compute new K/V for this position
                         let mut k_new = layer.k_proj.forward_packed_parallel(&normed, 1);
@@ -2031,7 +2236,7 @@ impl CpuBlockAttnResModel {
                 } else if is_shared {
                     let kv_source =
                         Self::kv_shared_source_layer(layer_idx, first_shared_layer, &self.layers);
-                    let kv_source = visit * self.layers.len() + kv_source;
+                    let kv_source = self.visit_cache_index(visit, kv_source);
                     if let Some(source_kv) = cache.layers.get(kv_source) {
                         source_kv.get()
                     } else {
@@ -2196,6 +2401,13 @@ impl CpuBlockAttnResModel {
         gpu: &crate::model::gpu_forward::GpuMatmulAccelerator,
         _dispatch: &crate::device::DispatchPlan,
     ) -> Vec<f32> {
+        if self.has_nonuniform_loop_scope() {
+            panic!(
+                "{}: per-group loop scopes (layers with different visit counts) are \
+                 CPU-only for now; the GPU forward runs a uniform visit count",
+                "CpuBlockAttnResModel::forward_gpu"
+            );
+        }
         let seq = token_ids.len();
         let hd = self.hidden_dim;
 
@@ -2235,7 +2447,7 @@ impl CpuBlockAttnResModel {
             prefix_sums[0] = embedding_prefix(&hidden, seq, hd);
         }
 
-        for _visit in 0..self.visits.max(1) {
+        for _visit in 0..self.max_layer_visits() {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let ple_slice = ple_precomputed.as_ref().map(|pre| {
                     let mut slice = vec![0.0f32; seq * ple_dim];
@@ -4780,13 +4992,8 @@ impl TernaryBlockAttnResLayer {
         let kv_dim = nkv * head_d;
 
         // Per-head Q/K norms + RoPE
-        let mut q = crate::model::model_mapper::per_head_rms_norm(
-            &q_raw,
-            &self.q_norm,
-            seq,
-            nh,
-            head_d,
-        );
+        let mut q =
+            crate::model::model_mapper::per_head_rms_norm(&q_raw, &self.q_norm, seq, nh, head_d);
         crate::model::model_mapper::apply_rope(
             &mut q,
             seq,
@@ -4800,13 +5007,7 @@ impl TernaryBlockAttnResLayer {
         let mut k = if shared {
             k_raw.clone()
         } else {
-            crate::model::model_mapper::per_head_rms_norm(
-                &k_raw,
-                &self.k_norm,
-                seq,
-                nkv,
-                head_d,
-            )
+            crate::model::model_mapper::per_head_rms_norm(&k_raw, &self.k_norm, seq, nkv, head_d)
         };
         if !shared {
             crate::model::model_mapper::apply_rope_gqa(
@@ -4837,8 +5038,7 @@ impl TernaryBlockAttnResLayer {
                 for s in 0..=q_pos {
                     let mut dot = 0.0f32;
                     for d in 0..head_d {
-                        dot += q[t * q_dim + h * head_d + d]
-                            * k[s * kv_dim + kv_h * head_d + d];
+                        dot += q[t * q_dim + h * head_d + d] * k[s * kv_dim + kv_h * head_d + d];
                     }
                     scores[s] = dot;
                     if scores[s] > max_score {
@@ -5244,6 +5444,7 @@ pub fn mapped_model_to_block_attnres(teacher: &MappedModel) -> CpuBlockAttnResMo
         vocab_size: vs,
         num_layers: config.num_layers,
         visits: 1,
+        loop_groups: Vec::new(),
         attention: crate::model::linear_attention::AttentionPattern::Full,
         kv_sharing: KvSharing::PerVisit,
         local_window: 0,
@@ -5744,6 +5945,7 @@ mod tests {
             vocab_size: TINY_VOCAB,
             num_layers: TINY_LAYERS,
             visits,
+            loop_groups: Vec::new(),
             attention: crate::model::linear_attention::AttentionPattern::Full,
             kv_sharing,
             local_window,
@@ -5884,6 +6086,120 @@ mod tests {
         let mut pv_cache = tiny_cache(&per_visit);
         let _ = per_visit.forward_prefill(&TINY_TOKENS, &mut pv_cache);
         assert_eq!(pv_cache.layers.len(), TINY_LAYERS * 4);
+    }
+
+    /// Empty `loop_groups` desugars to the whole-stack `visits` loop, and a
+    /// group covering the whole stack must be bit-identical to the scalar
+    /// `visits` loop (docs/loop-scope-config.md acceptance #1).
+    #[test]
+    fn loop_groups_desugar_matches_global_visits() {
+        let plain = tiny_model(KvSharing::PerVisit, 0, 3);
+        let mut grouped = tiny_model(KvSharing::PerVisit, 0, 3);
+        grouped.loop_groups = vec![LoopGroup {
+            start: 0,
+            end: TINY_LAYERS,
+            visits: 3,
+            step_embedding: false,
+            exit: false,
+        }];
+
+        // Budgets and slot counts agree with the scalar loop.
+        assert_eq!(plain.layer_visit_budgets(), vec![3; TINY_LAYERS]);
+        assert_eq!(grouped.layer_visit_budgets(), vec![3; TINY_LAYERS]);
+        assert_eq!(plain.kv_cache_slots(), grouped.kv_cache_slots());
+
+        // And the logits are bit-identical.
+        let mut plain_cache = tiny_cache(&plain);
+        let mut grouped_cache = tiny_cache(&grouped);
+        let a = plain.forward_prefill(&TINY_TOKENS, &mut plain_cache);
+        let b = grouped.forward_prefill(&TINY_TOKENS, &mut grouped_cache);
+        assert_eq!(a, b);
+    }
+
+    /// Per-layer slot accounting: Σ over layers of `slots(layer)`, where a
+    /// layer that runs once costs one slot and a looping layer costs
+    /// `visits` (per-visit) or `1 + local_window` (shared) — acceptance #2.
+    #[test]
+    fn loop_groups_slot_count() {
+        let group = |start: usize, end: usize, visits: usize| LoopGroup {
+            start,
+            end,
+            visits,
+            step_embedding: false,
+            exit: false,
+        };
+        let groups = || vec![group(0, 1, 1), group(1, 2, 3)];
+
+        let mut per_visit = tiny_model(KvSharing::PerVisit, 0, 1);
+        per_visit.loop_groups = groups();
+        assert_eq!(per_visit.layer_visit_budgets(), vec![1, 3]);
+        assert_eq!(per_visit.kv_cache_slots(), 1 + 3);
+
+        let mut shared = tiny_model(KvSharing::FirstVisitShared, 1, 1);
+        shared.loop_groups = groups();
+        // Layer 0 runs once: one slot. Layer 1 loops: shared prefix plus a
+        // one-slot ring, so two slots — not three.
+        assert_eq!(shared.kv_cache_slots(), 1 + (1 + 1));
+    }
+
+    /// A grouped scope changes the computation where layers loop: looping one
+    /// layer three times must move the logits away from the single-visit
+    /// model, while the cache still allocates per budget.
+    #[test]
+    fn loop_groups_change_logits_where_layers_loop() {
+        let plain = tiny_model(KvSharing::PerVisit, 0, 1);
+        let mut grouped = tiny_model(KvSharing::PerVisit, 0, 1);
+        grouped.loop_groups = vec![LoopGroup {
+            start: 1,
+            end: 2,
+            visits: 3,
+            step_embedding: false,
+            exit: false,
+        }];
+
+        let mut a_cache = tiny_cache(&plain);
+        let mut b_cache = tiny_cache(&grouped);
+        let a = plain.forward_prefill(&TINY_TOKENS, &mut a_cache);
+        let b = grouped.forward_prefill(&TINY_TOKENS, &mut b_cache);
+        assert_ne!(a, b, "looping layer 1 three times must change the output");
+        assert_eq!(grouped.kv_cache_slots(), 1 + 3);
+    }
+
+    /// Malformed scopes are refused by name: overlap, out-of-bounds, empty
+    /// range, zero visits, two exits, and visits disagreement.
+    #[test]
+    fn loop_groups_validation_refuses_bad_scopes() {
+        let group = |start: usize, end: usize, visits: usize| LoopGroup {
+            start,
+            end,
+            visits,
+            step_embedding: false,
+            exit: false,
+        };
+
+        let err =
+            validate_loop_groups(&[group(0, 2, 3), group(1, 2, 3)], TINY_LAYERS, 0).unwrap_err();
+        assert!(format!("{err}").contains("overlap"), "{err}");
+
+        let err =
+            validate_loop_groups(&[group(0, TINY_LAYERS + 1, 3)], TINY_LAYERS, 0).unwrap_err();
+        assert!(format!("{err}").contains("exceeds"), "{err}");
+
+        let err = validate_loop_groups(&[group(1, 1, 3)], TINY_LAYERS, 0).unwrap_err();
+        assert!(format!("{err}").contains("empty"), "{err}");
+
+        let err = validate_loop_groups(&[group(0, 1, 0)], TINY_LAYERS, 0).unwrap_err();
+        assert!(format!("{err}").contains("visits=0"), "{err}");
+
+        let mut first = group(0, 1, 3);
+        first.exit = true;
+        let mut second = group(1, 2, 3);
+        second.exit = true;
+        let err = validate_loop_groups(&[first, second], TINY_LAYERS, 0).unwrap_err();
+        assert!(format!("{err}").contains("exit"), "{err}");
+
+        let err = validate_loop_groups(&[group(0, 2, 2)], TINY_LAYERS, 3).unwrap_err();
+        assert!(format!("{err}").contains("must agree"), "{err}");
     }
 
     /// Criterion 3: a shared checkpoint decodes at `visits = 4`, and the same

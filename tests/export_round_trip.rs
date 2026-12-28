@@ -51,6 +51,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
 fn train_tiny(dir: &Path) -> PathBuf {
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 7) % 32).collect();
     let options = TrainOptions {
+        loop_range: None,
         config: tiny_config(),
         seq_len: 8,
         batch_size: 1,
@@ -369,6 +370,7 @@ fn exported_model_generates_deterministically_on_cpu() {
 fn export_refuses_unrepresentable_eps_with_a_named_error() {
     let dir = scratch_dir("refuse");
     let mut options = TrainOptions {
+        loop_range: None,
         config: tiny_config(),
         seq_len: 8,
         batch_size: 1,
@@ -428,6 +430,7 @@ fn looped_moe_tied_checkpoint_exports_and_loads() {
     cfg.tie_embeddings = true;
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 5 + 1) % cfg.vocab as u32).collect();
     let options = TrainOptions {
+        loop_range: None,
         config: cfg,
         seq_len: 8,
         batch_size: 1,

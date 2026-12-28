@@ -143,6 +143,12 @@ enum Commands {
         /// `1` is a plain transformer; the weights are shared, never copied.
         #[arg(long, default_value_t = 1)]
         visits: usize,
+        /// Train only this layer range, e.g. `--loop-range 2..6`, `--visits`
+        /// times; layers outside the range run once. Omit for whole-stack
+        /// looping (the historical behaviour). The scope is stored in the
+        /// checkpoint and must match on --resume. See docs/loop-scope-config.md.
+        #[arg(long)]
+        loop_range: Option<String>,
         /// How loop visits share the KV cache: `per_visit` (the original
         /// behaviour) or `first_visit_shared`. Shared KV is learned behaviour,
         /// but the f32 trainer still runs per-visit attention, so
@@ -396,6 +402,11 @@ enum Commands {
         /// plain transformer; the weights are shared, never copied.
         #[arg(long, default_value_t = 1)]
         visits: usize,
+        /// Loop only this layer range, e.g. `--loop-range 2..6`, and run it
+        /// `--visits` times. Layers outside the range run once. Replaces any
+        /// loop scope the source model carried. See docs/loop-scope-config.md.
+        #[arg(long, value_name = "START..END")]
+        loop_range: Option<String>,
         /// Model config preset for HuggingFace-format safetensors input
         /// (ignored for native artefacts, which describe themselves).
         #[arg(long, default_value = "e2b")]
@@ -1401,6 +1412,7 @@ async fn main() -> anyhow::Result<()> {
             head_dim,
             intermediate,
             visits,
+            loop_range,
             kv_sharing,
             local_window,
             experts,
@@ -1455,6 +1467,7 @@ async fn main() -> anyhow::Result<()> {
                 head_dim,
                 intermediate,
                 visits,
+                loop_range,
                 kv_sharing,
                 local_window,
                 experts,
@@ -1532,6 +1545,7 @@ async fn main() -> anyhow::Result<()> {
             input,
             output,
             visits,
+            loop_range,
             config,
             config_path,
             max_seq,
@@ -1539,6 +1553,7 @@ async fn main() -> anyhow::Result<()> {
             &input,
             &output,
             visits,
+            loop_range.as_deref(),
             &config,
             config_path.as_deref(),
             max_seq,
@@ -2415,6 +2430,7 @@ async fn cmd_train(
     head_dim: usize,
     intermediate: Option<usize>,
     visits: usize,
+    loop_range: Option<String>,
     kv_sharing: KvSharingArg,
     local_window: usize,
     experts: usize,
@@ -2694,6 +2710,10 @@ async fn cmd_train(
     let intermediate = intermediate.unwrap_or(4 * hidden_dim);
     anyhow::ensure!(visits > 0, "--visits must be > 0");
     anyhow::ensure!(experts > 0, "--experts must be > 0");
+    let parsed_loop_range = match loop_range.as_deref() {
+        None => None,
+        Some(spec) => Some(parse_loop_range(spec)?),
+    };
     let config = F32Config {
         hidden: hidden_dim,
         num_layers: num_blocks.max(1) * block_size.max(1),
@@ -2810,6 +2830,7 @@ async fn cmd_train(
 
     let options = TrainOptions {
         config,
+        loop_range: parsed_loop_range,
         seq_len,
         batch_size: batch_size as usize,
         epochs,
@@ -2849,7 +2870,14 @@ async fn cmd_train(
             }
             ferrisres::training::train_loop::run(&options, &tokens)?
         }
-        "gpu" => ferrisres::training::gpu_train_loop::run(&options, &tokens).await?,
+        "gpu" => {
+            if options.loop_range.is_some() {
+                anyhow::bail!(
+                    "--loop-range is CPU-only today; the GPU trainer runs a uniform \n                     visit count and would silently ignore the scope. Use --device cpu \n                     or whole-stack --visits. See docs/loop-scope-config.md"
+                );
+            }
+            ferrisres::training::gpu_train_loop::run(&options, &tokens).await?
+        }
         other => anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", other),
     };
 
@@ -2995,6 +3023,33 @@ fn validate_convert_request(
     Ok(())
 }
 
+/// Parse a `START..END` loop-range spec into `(start, end)`.
+///
+/// Refuses malformed specs, empty ranges, and non-numeric bounds by name so
+/// `convert` fails before loading the source model.
+fn parse_loop_range(spec: &str) -> anyhow::Result<(usize, usize)> {
+    let (start_s, end_s) = spec.split_once("..").ok_or_else(|| {
+        anyhow::anyhow!("--loop-range expects START..END (e.g. 2..6), got {}", spec)
+    })?;
+    let start: usize = start_s.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "--loop-range start must be a number, got {}",
+            start_s.trim()
+        )
+    })?;
+    let end: usize = end_s
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--loop-range end must be a number, got {}", end_s.trim()))?;
+    anyhow::ensure!(
+        end > start,
+        "--loop-range {}..{} is empty (end must be > start)",
+        start,
+        end
+    );
+    Ok((start, end))
+}
+
 /// First four bytes are the GGUF magic.
 fn has_gguf_magic(path: &std::path::Path) -> bool {
     use std::io::Read;
@@ -3066,6 +3121,7 @@ fn cmd_convert(
     input: &str,
     output: &str,
     visits: usize,
+    loop_range: Option<&str>,
     config_name: &str,
     config_path: Option<&str>,
     max_seq: Option<usize>,
@@ -3075,6 +3131,10 @@ fn cmd_convert(
     let input_path = std::path::Path::new(input);
     let output_path = std::path::Path::new(output);
     validate_convert_request(input_path, output_path, visits)?;
+    let parsed_loop_range = match loop_range {
+        None => None,
+        Some(spec) => Some(parse_loop_range(spec)?),
+    };
 
     let is_gguf = input_path
         .extension()
@@ -3132,16 +3192,33 @@ fn cmd_convert(
     };
 
     let max_seq = convert_max_seq(input_path, is_gguf, max_seq)?;
-    let written = loop_conversion::write_converted_checkpoint(&model, output_path, visits, max_seq)
-        .map_err(|error| anyhow::anyhow!("{}", error))?;
+    let written = loop_conversion::write_converted_checkpoint_with_loop_range(
+        &model,
+        output_path,
+        visits,
+        max_seq,
+        parsed_loop_range,
+    )
+    .map_err(|error| anyhow::anyhow!("{}", error))?;
 
-    println!(
-        "wrote {} (visits={}, stored_layers={}, parameters={})",
-        output_path.display(),
-        written.visits,
-        written.num_layers,
-        written.param_count()
-    );
+    match parsed_loop_range {
+        Some((start, end)) => println!(
+            "wrote {} (loop_range={}..{}, visits={}, stored_layers={}, parameters={})",
+            output_path.display(),
+            start,
+            end,
+            visits,
+            written.num_layers,
+            written.param_count()
+        ),
+        None => println!(
+            "wrote {} (visits={}, stored_layers={}, parameters={})",
+            output_path.display(),
+            written.visits,
+            written.num_layers,
+            written.param_count()
+        ),
+    }
     if model.block_config.boundary_layers.is_empty() {
         println!(
             "resume with: {}",
@@ -9890,6 +9967,37 @@ mod cli_tests {
             }
             _ => panic!("expected convert"),
         }
+    }
+
+    #[test]
+    fn convert_parses_loop_range() {
+        match Cli::try_parse_from(convert_args(&["--loop-range", "2..6", "--visits", "3"]))
+            .expect("parse")
+            .command
+        {
+            Commands::Convert {
+                visits, loop_range, ..
+            } => {
+                assert_eq!(visits, 3);
+                assert_eq!(loop_range.as_deref(), Some("2..6"));
+            }
+            _ => panic!("expected convert"),
+        }
+    }
+
+    #[test]
+    fn parse_loop_range_names_bad_specs() {
+        assert_eq!(parse_loop_range("2..6").expect("valid"), (2, 6));
+        assert_eq!(parse_loop_range(" 0 .. 4 ").expect("valid"), (0, 4));
+
+        let err = parse_loop_range("2").unwrap_err().to_string();
+        assert!(err.contains("START..END"), "{err}");
+
+        let err = parse_loop_range("6..2").unwrap_err().to_string();
+        assert!(err.contains("empty"), "{err}");
+
+        let err = parse_loop_range("a..b").unwrap_err().to_string();
+        assert!(err.contains("number"), "{err}");
     }
 
     #[test]

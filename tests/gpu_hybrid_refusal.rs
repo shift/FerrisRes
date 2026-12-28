@@ -40,6 +40,7 @@ fn tokens() -> Vec<u32> {
 
 fn options(output: PathBuf, attention: AttentionPattern) -> TrainOptions {
     TrainOptions {
+        loop_range: None,
         config: tiny_config(attention),
         seq_len: 16,
         batch_size: 1,

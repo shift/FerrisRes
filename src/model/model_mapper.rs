@@ -3541,9 +3541,10 @@ pub fn parse_loop_plan(
         let (range, visits) = term.split_once('x').ok_or_else(|| {
             format!("invalid loop plan term '{term}': expected START[-END]xVISITS")
         })?;
-        let visits: usize = visits.trim().parse().map_err(|_| {
-            format!("invalid visit count in '{term}': expected a positive integer")
-        })?;
+        let visits: usize = visits
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid visit count in '{term}': expected a positive integer"))?;
         if visits < 1 {
             return Err(format!("visit count in '{term}' must be >= 1"));
         }
@@ -3551,14 +3552,18 @@ pub fn parse_loop_plan(
             Some((a, b)) => (a, b),
             None => (range, range),
         };
-        let start: usize = start_s.trim().parse().map_err(|_| {
-            format!("invalid layer range in '{term}': expected START or START-END")
-        })?;
-        let end: usize = end_s.trim().parse().map_err(|_| {
-            format!("invalid layer range in '{term}': expected START or START-END")
-        })?;
+        let start: usize = start_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid layer range in '{term}': expected START or START-END"))?;
+        let end: usize = end_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid layer range in '{term}': expected START or START-END"))?;
         if start > end {
-            return Err(format!("invalid layer range '{range}' in '{term}': START > END"));
+            return Err(format!(
+                "invalid layer range '{range}' in '{term}': START > END"
+            ));
         }
         if end >= num_layers {
             return Err(format!(
@@ -3621,11 +3626,7 @@ impl MappedModel {
     /// schedule is `0, 1, ..., n-1` — the standard single pass.
     pub fn layer_schedule(&self) -> Vec<usize> {
         let n = self.layers.len();
-        let plan = self
-            .loop_plan
-            .read()
-            .map(|p| p.clone())
-            .unwrap_or_default();
+        let plan = self.loop_plan.read().map(|p| p.clone()).unwrap_or_default();
         if plan.is_empty() {
             let v = self.loop_visits();
             if v <= 1 {

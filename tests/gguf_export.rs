@@ -66,6 +66,7 @@ fn train_with(
 ) -> PathBuf {
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 7) % cfg.vocab as u32).collect();
     let options = TrainOptions {
+        loop_range: None,
         config: cfg,
         seq_len: 8,
         batch_size: 1,

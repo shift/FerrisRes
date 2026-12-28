@@ -1,9 +1,22 @@
 # Loop scope config: which layers loop, and how
 
-Status: **design.** Feeds on `papers_research/layer_loop_research.md` and
-implements R5 of `docs/looped-model-recipes.md`. Today the loop is one global
+Status: **implemented for inference and training** (config, validation, desugar,
+slot accounting, `convert --loop-range`, `train --loop-range`, checkpoint + GGUF
+round trips, and a trainer forward/backward that learns grouped scopes). The one
+open item is the R5 **loss number**: the middle-only-vs-whole-stack experiment on
+the 111M smoke run has not been run yet, so the recipe's acceptance criterion is
+still pending. Feeds on `papers_research/layer_loop_research.md` and implements
+R5 of `docs/looped-model-recipes.md`. Before this change the loop was one global
 `visits: usize` over the whole stored stack; this document specifies the config
 that lets a subset of layers loop, with per-group control of *how*.
+
+The TOML sketch below is the conceptual shape. The implemented surface is the
+JSON `loop_groups` field on `BlockMoeResConfig` (serde-default empty), the
+`ferrisres convert --loop-range START..END` and `ferrisres train --loop-range
+START..END` flags, and the `ferrisres.loop_groups` GGUF metadata key (flat u64
+triples: start, end, visits). On the GPU paths a non-uniform scope is refused by
+name (`forward_gpu`, and `train --loop-range` with `--device gpu`), because those
+paths run a uniform visit count.
 
 ## 1. The problem
 
@@ -53,27 +66,37 @@ Rules:
 
 ## 3. Code changes
 
-| place | change |
-|---|---|
-| `src/model/checkpoint.rs` | `BlockMoeResConfig` gains `loop_groups: Vec<LoopGroup>` (serde default empty); validation: ranges contiguous, non-overlapping, within `num_layers`, ≤1 `exit` group |
-| `src/model/cpu_block_attn_res.rs` | forward computes a per-layer visit count from the groups; KV slot count becomes `Σ_layers slots(layer)` instead of `layers × visits`; `PerVisit`/`FirstVisitShared` semantics unchanged per looping layer |
-| `src/training/*` | `--visits N` keeps working (whole-stack desugar); new `--loop-groups '2..6:3,+2..6:shared'`-style flag (exact syntax at implementation) writes the groups into the checkpoint |
-| `ferrisres convert` | new `--loop-range START..END --visits N` writes a single middle group instead of the global `visits`; `--visits 1` round trip is unchanged |
-| `ferrisres infer` | reads groups; a checkpoint whose groups the backend cannot run is refused by name, as today |
+| place | change | state |
+|---|---|---|
+| `src/model/checkpoint.rs` | `BlockMoeResConfig` gains `loop_groups: Vec<LoopGroup>` (serde default empty); validation: ranges contiguous, non-overlapping, within `num_layers`, ≤1 `exit` group | done |
+| `src/model/cpu_block_attn_res.rs` | forward computes a per-layer visit count from the groups; KV slot count becomes `Σ_layers slots(layer)` instead of `layers × visits`; `PerVisit`/`FirstVisitShared` semantics unchanged per looping layer; `forward_gpu` refuses non-uniform scopes by name | done |
+| `src/training/*` | `--visits N` keeps working (whole-stack desugar); `F32Model` carries `loop_groups`, its forward skips per-layer visits and its backward reads `visit`/`layer` off the cache entry; `write_converted_checkpoint_with_loop_range` writes one group; halting + grouped scopes is refused by name | done |
+| `ferrisres train` | new `--loop-range START..END` trains only that range `--visits` times (layers outside run once); the scope is stored in the checkpoint and a resume with a different scope is refused by name; `--device gpu` refuses it by name | done |
+| `ferrisres convert` | new `--loop-range START..END` writes a single middle group instead of the global `visits`; `--visits 1` round trip is unchanged | done |
+| `ferrisres infer` | reads groups; a checkpoint whose groups the backend cannot run is refused by name, as today | done |
+| `src/training/train_loop.rs` / `src/training/export.rs` / `src/training/export_gguf.rs` | checkpoint format version 10 carries the groups; GGUF carries them as `ferrisres.loop_groups` u64 triples | done |
 
 ## 4. Acceptance tests
 
 Each row is a test, not a claim. The repo's rule applies: a recipe that cannot
 move its number is not adopted.
 
-| test | asserts |
-|---|---|
-| `loop_groups_desugar_matches_global_visits` | a checkpoint with no groups and `visits = 2` produces **bit-identical** logits to today on a fixed seed — the default changes nothing |
-| `loop_groups_slot_count` | `Σ_layers slots(layer)` equals the hand-computed count for the example config (looped layers × per-group mode), asserted on the cache, not timing |
-| `loop_groups_overlap_refused` | overlapping or gapped-beyond-once ranges are refused at load with a named error |
-| `loop_groups_round_trip` | groups survive `FRTRAIN1` save/load and GGUF export with identical greedy output |
-| `convert_loop_range_round_trip` | `convert --loop-range 2..6 --visits 2` on the synthetic fixture yields a checkpoint whose first/last layers run once (slot count and greedy-output checks) |
-| **R5 acceptance (training)** | at equal tokens, middle-only looping holds validation loss vs whole-stack looping on the 111M smoke run; the delta is recorded. Loss without a number is not a result |
+| test | asserts | state |
+|---|---|---|
+| `loop_groups_desugar_matches_global_visits` | a checkpoint with no groups and `visits = 2` produces **bit-identical** logits to today on a fixed seed — the default changes nothing | done |
+| `loop_groups_slot_count` | `Σ_layers slots(layer)` equals the hand-computed count for the example config (looped layers × per-group mode), asserted on the cache, not timing | done |
+| `loop_groups_validation_refuses_bad_scopes` | overlapping, out-of-bounds, empty, and inverted ranges are refused at load with a named error | done |
+| `loop_groups_change_logits_where_layers_loop` | grouped scopes change logits exactly where the groups differ from whole-stack looping | done |
+| `checkpoint_round_trip_preserves_loop_groups` | groups survive `FRTRAIN1` save/load; version is 10 with groups, unchanged without | done |
+| `convert_gguf_round_trip_preserves_loop_groups` | groups survive GGUF export + reload with the same per-layer budgets | done |
+| `convert_loop_range_round_trip` | `convert --loop-range 2..6 --visits 2` on the synthetic fixture yields a checkpoint whose first/last layers run once (slot count and greedy-output checks); out-of-bounds ranges are refused | done |
+| `gradient_check_with_loop_groups` | the analytic gradient of a grouped-scope forward matches a central finite difference on every tensor (eps 1e-3, the grouped curvature amplifies FD truncation error at 1e-2) | done |
+| `uniform_loop_group_matches_rectangular_gradients` | a single group covering the whole stack produces gradients **bit-identical** to the rectangular `visits` path — the desugar changes no number | done |
+| `f32_forward_matches_cpu_with_loop_groups` | the trainer's grouped forward matches `CpuBlockAttnResModel`'s logits to 1e-4 | done |
+| `halting_with_loop_groups_is_refused` | combining halting with grouped scopes panics by name (halting backward reads a rectangular cache) | done |
+| `trainer_learns_with_loop_groups` | 30 Adam steps on a grouped scope drop the loss by more than 0.05 | done |
+| `train_loop_with_loop_range_reduces_loss_and_stores_scope` | the CLI path trains a grouped scope (loss falls), a same-scope resume continues, and a different-scope resume is refused by name | done |
+| **R5 acceptance (training)** | at equal tokens, middle-only looping holds validation loss vs whole-stack looping on the 111M smoke run; the delta is recorded. Loss without a number is not a result | open |
 
 ## 5. What this does not do
 
@@ -88,7 +111,10 @@ move its number is not adopted.
 
 ## 6. Order
 
-1. Config + validation + desugar test (no behaviour change).
-2. Forward-pass slot accounting and the slot-count test.
-3. `convert --loop-range` and the round-trip test.
-4. Trainer flag + the R5 loss experiment on the 111M smoke run.
+1. Config + validation + desugar test (no behaviour change). — done
+2. Forward-pass slot accounting and the slot-count test. — done
+3. `convert --loop-range` and the round-trip test. — done
+4. Trainer flag (`train --loop-range`) + grouped forward/backward + the
+   gradient/parity/learning tests. — done
+5. The R5 loss experiment on the 111M smoke run (middle-only vs whole-stack at
+   equal tokens). — open

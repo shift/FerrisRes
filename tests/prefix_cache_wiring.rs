@@ -107,6 +107,7 @@ fn tiny_model_with_vocab(vocab: usize) -> CpuBlockAttnResModel {
         vocab_size: vocab,
         num_layers: layers,
         visits: 1,
+        loop_groups: Vec::new(),
         attention: ferrisres::model::linear_attention::AttentionPattern::Full,
         kv_sharing: ferrisres::model::cpu_block_attn_res::KvSharing::PerVisit,
         local_window: 0,

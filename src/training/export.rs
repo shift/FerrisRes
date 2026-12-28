@@ -63,7 +63,7 @@ use crate::training::rirope::{ReindexKind, RopeReindexSpec};
 use crate::training::ternary::Precision;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"FRTRAIN1";
-const CHECKPOINT_VERSION: u32 = 8;
+const CHECKPOINT_VERSION: u32 = 10;
 /// The CPU Block AttnRes loader constructs every `CpuRmsNorm` with this value.
 const CPU_RMS_EPS: f32 = 1e-6;
 
@@ -87,6 +87,9 @@ pub struct TrainedCheckpoint {
     /// Adaptive-halting head rebuilt from the checkpoint's `halting_head.*`
     /// tensors when [`Self::halting`] is set.
     pub halting_head: Option<HaltingHead>,
+    /// Per-group loop scope recorded in a version 10 checkpoint. Empty means
+    /// the whole-stack `config.visits` loop.
+    pub loop_groups: Vec<crate::model::cpu_block_attn_res::LoopGroup>,
     /// Tensors in the checkpoint's declared order, with flat f32 data.
     pub tensors: Vec<(String, Vec<f32>)>,
 }
@@ -288,6 +291,42 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         None
     };
 
+    // Version 9 stores the latent/Adam dtypes; version 10 appends the loop
+    // groups. Both blocks sit between the halting block and the tensor count.
+    let latent_bf16 = if version >= 9 {
+        let latent = read_u32(&mut r)? == 1;
+        let _adam_int8 = read_u32(&mut r)? == 1;
+        latent
+    } else {
+        false
+    };
+    let loop_groups = if version >= 10 {
+        let count = read_u32(&mut r)? as usize;
+        let mut groups = Vec::with_capacity(count);
+        for _ in 0..count {
+            let start = read_u64(&mut r)? as usize;
+            let end = read_u64(&mut r)? as usize;
+            let visits = read_u64(&mut r)? as usize;
+            let step_embedding = read_u32(&mut r)? != 0;
+            let exit = read_u32(&mut r)? != 0;
+            groups.push(crate::model::cpu_block_attn_res::LoopGroup {
+                start,
+                end,
+                visits,
+                step_embedding,
+                exit,
+            });
+        }
+        groups
+    } else {
+        Vec::new()
+    };
+    crate::model::cpu_block_attn_res::validate_loop_groups(
+        &loop_groups,
+        config.num_layers,
+        config.visits,
+    )?;
+
     let mut layout = tensor_layout(&config);
     if mtp_loss_weight.is_some() {
         layout.push(("mtp.norm".to_string(), 2 * config.hidden));
@@ -335,8 +374,24 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
             ));
         }
         let mut values = vec![0.0f32; len];
-        for value in values.iter_mut() {
-            *value = read_f32(&mut r)?;
+        if latent_bf16 {
+            let count = read_u64(&mut r)? as usize;
+            if count != len {
+                return Err(export_error(
+                    "checkpoint_tensor_length",
+                    format!("`{}` has {} elements, config implies {}", name, len, count),
+                ));
+            }
+            let mut buf = vec![0u8; len * 2];
+            r.read_exact(&mut buf)?;
+            for (i, value) in values.iter_mut().enumerate() {
+                let bits = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]) as u32;
+                *value = f32::from_bits(bits << 16);
+            }
+        } else {
+            for value in values.iter_mut() {
+                *value = read_f32(&mut r)?;
+            }
         }
         if name == "halting_head.weight" {
             halting_weight = Some(values.clone());
@@ -372,6 +427,7 @@ pub fn read_checkpoint(path: &Path) -> Result<TrainedCheckpoint> {
         rirope,
         halting,
         halting_head,
+        loop_groups,
         tensors,
     })
 }
@@ -833,6 +889,7 @@ fn build_config(checkpoint: &TrainedCheckpoint) -> Result<BlockMoeResConfig> {
         num_blocks: checkpoint.block_config.num_blocks,
         layers_per_block: checkpoint.block_config.layers_per_block,
         boundary_layers: checkpoint.block_config.boundary_layers.clone(),
+        loop_groups: checkpoint.loop_groups.clone(),
         visits: cfg.visits,
         // The f32 trainer still runs per-visit attention; shared KV is not a
         // trainer feature yet, so an exported checkpoint is per-visit.

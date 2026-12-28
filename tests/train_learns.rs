@@ -47,6 +47,7 @@ fn temp_checkpoint(name: &str) -> PathBuf {
 
 fn options(epochs: u32, output: PathBuf) -> TrainOptions {
     TrainOptions {
+        loop_range: None,
         config: tiny_config(),
         seq_len: 16,
         batch_size: 1,
@@ -281,6 +282,59 @@ fn looped_moe_training_reduces_loss() {
     }
 
     let _ = std::fs::remove_dir_all(output.parent().expect("checkpoint has a parent"));
+}
+
+/// `--loop-range` (a grouped scope) must train end to end through the CLI
+/// path: loss falls, the checkpoint stores the scope, a resume with the same
+/// scope continues, and a resume with a different scope is refused by name.
+#[test]
+fn train_loop_with_loop_range_reduces_loss_and_stores_scope() {
+    let output = temp_checkpoint("loop-range");
+    let mut opts = options(100, output.clone());
+    opts.config.visits = 2;
+    // Loop only the last layer (1..2); layer 0 runs once. This is the
+    // grouped-scope shape the trainer must now learn.
+    opts.loop_range = Some((1, 2));
+    let report = run(&opts, &fixed_tokens()).expect("loop-range training failed");
+
+    println!(
+        "loop-range: initial_loss={:.6} final_loss={:.6} steps={}",
+        report.initial_loss, report.final_loss, report.steps_run
+    );
+    assert!(
+        report.final_loss < report.initial_loss,
+        "loss did not decrease with loop-range: {} -> {}",
+        report.initial_loss,
+        report.final_loss
+    );
+    assert!(report.params_changed, "parameters did not change");
+    assert!(output.exists(), "checkpoint was not written");
+
+    // Resume with the same scope: the stored scope matches, so it continues.
+    let mut resume = opts.clone();
+    resume.resume = Some(output.clone());
+    resume.output = temp_checkpoint("loop-range-resume");
+    let resumed = run(&resume, &fixed_tokens()).expect("matching loop-range resume failed");
+    assert_eq!(
+        resumed.resumed_from, report.total_step,
+        "resume did not continue from the saved step"
+    );
+    assert!(resumed.initial_loss.is_finite());
+
+    // Resume with a different scope is refused by name.
+    let mut wrong = opts.clone();
+    wrong.resume = Some(output.clone());
+    wrong.output = temp_checkpoint("loop-range-wrong");
+    wrong.loop_range = Some((0, 1));
+    let err = run(&wrong, &fixed_tokens()).expect_err("differing loop-range must be refused");
+    assert!(
+        err.to_string().contains("loop"),
+        "error does not name the loop scope: {err}"
+    );
+
+    for name in ["loop-range", "loop-range-resume", "loop-range-wrong"] {
+        let _ = std::fs::remove_dir_all(temp_checkpoint(name).parent().expect("parent"));
+    }
 }
 
 /// A validation pass must actually run on a tiny model and produce a finite
