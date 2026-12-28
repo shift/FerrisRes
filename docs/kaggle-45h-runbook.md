@@ -207,6 +207,11 @@ is readable but from the wrong owner or step is not a resume point.
 - The kernel fails if the checkpoint is pre-v6 or lacks a feature; it does not
   start fresh over a good lineage by accident.
 - A world-size-2 checkpoint is refused by world-size 1 (measured behaviour).
+  The kernel reads `world_size` from the checkpoint and, when
+  `LOCAL_SGD_WORLD` is unset, resumes with the recorded world size so a
+  two-rank session does not fail after the build/probe. An explicit
+  `LOCAL_SGD_WORLD` that disagrees with the checkpoint is refused before the
+  build with the required value in the message.
 
 ## 7. Hard stop rules
 
