@@ -97,7 +97,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `learning-theory.md` | child tutor: learning science, hint ladder, integrity |
 | `long-running.md` | compaction, handoff, recovery |
 | `loop-policy.md` | how the development loop runs |
-| `loop-scope-config.md` | which layers loop and how: per-group loop config (implemented for inference and training; R5 loss number open) |
+| `loop-scope-config.md` | which layers loop and how: per-group loop config (implemented for inference and training; R5 CPU proxy done, 111M loss number open) |
 | `model-card-template.md` | the required release card |
 | `model-catalogue.md` | model lookup and routing, not memorisation |
 | `model-identity.md` | artefact identity vs trained purpose |
