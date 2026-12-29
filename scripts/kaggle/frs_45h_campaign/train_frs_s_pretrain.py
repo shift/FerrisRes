@@ -90,7 +90,7 @@ BRANCH = os.environ.get("FERRISRES_BRANCH", "main")
 # A 45 h campaign must name an exact, already-verified commit on main. The
 # operator edits DEFAULT_COMMIT in the pushed copy, or sets FERRISRES_COMMIT in
 # the session environment. The sentinel fails closed rather than guessing.
-DEFAULT_COMMIT = "8ca5b89c433a866c053755d5e1d62d72d336aa50"
+DEFAULT_COMMIT = "7471f9d341b7c4d71ac2aa868b4258c052d0e981"
 PINNED_COMMIT = os.environ.get("FERRISRES_COMMIT", "").strip() or DEFAULT_COMMIT
 if not re.fullmatch(r"[0-9a-f]{40}", PINNED_COMMIT) or \
         PINNED_COMMIT == "0000000000000000000000000000000000000000":
@@ -263,8 +263,10 @@ FIXED_BATCH_SIZE = int(os.environ.get("FIXED_BATCH_SIZE", "1"))
 # session 2, because session 1 stopped at step 100 after the exchange timeout.
 MIN_RESUME_STEP = int(os.environ.get("MIN_RESUME_STEP", "75"))
 # 1 = one GPU process; 2 = local SGD through `ferrisres workers`, which sets
-# the exchange directory to /dev/shm by default.
-LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2"))
+# the exchange directory to /dev/shm by default. When unset, a resume adopts
+# the world size recorded in the checkpoint (see resume handling below).
+_LOCAL_SGD_ENV = os.environ.get("LOCAL_SGD_WORLD", "").strip()
+LOCAL_SGD_WORLD = int(os.environ.get("LOCAL_SGD_WORLD", "2") or "2")
 # Local SGD resets Adam's moments after every average (the moments describe a
 # different shard). At 25 that wipe is frequent enough to slow convergence over
 # a 45 h run; 100 amortises it. Unmeasured for convergence — revert to 25 if the
@@ -550,17 +552,26 @@ preflight_input_tokenizers()
 
 
 def read_checkpoint_header(path):
-    """Parse the FRTRAIN1 header far enough to see v6 MTP/RiRoPE features.
+    """Parse the FRTRAIN1 header through the trailing world_size field.
 
-    This mirrors the writer in `src/training/train_loop.rs` (version 6). It
-    stops before the tensor section, so it stays cheap even for a multi-GB
-    checkpoint. Any short/unknown file raises and is treated as unusable.
+    This mirrors the writer in `src/training/train_loop.rs` up to v10. Tensor
+    and Adam payloads are skipped by seeking, so inspecting a multi-GB
+    checkpoint only reads names/counts and stays cheap. Any short/unknown file
+    raises and is treated as unusable.
     """
+    file_size = os.path.getsize(path)
+
     def take(handle, size):
         data = handle.read(size)
         if len(data) != size:
             raise ValueError(f"short checkpoint header in {path}")
         return data
+
+    def skip(handle, size):
+        pos = handle.tell()
+        if pos + size > file_size:
+            raise ValueError(f"short checkpoint header in {path}")
+        handle.seek(size, os.SEEK_CUR)
 
     with open(path, "rb") as handle:
         if take(handle, 8) != b"FRTRAIN1":
@@ -598,6 +609,46 @@ def read_checkpoint_header(path):
                 anchor_stride = struct.unpack("<Q", take(handle, 8))[0] if anchor_present else None
                 rirope = {"kind": kind, "block_size": block_size,
                           "anchor_stride": anchor_stride}
+        latent_bf16 = False
+        adam_int8 = False
+        if version >= 8:
+            halting_present = struct.unpack("<I", take(handle, 4))[0]
+            if halting_present:
+                skip(handle, 8 + 4 + 4 + 8)  # max_visits, threshold, ponder, min_visits
+        if version >= 9:
+            latent_bf16 = bool(struct.unpack("<I", take(handle, 4))[0])
+            adam_int8 = bool(struct.unpack("<I", take(handle, 4))[0])
+        if version >= 10:
+            groups = struct.unpack("<I", take(handle, 4))[0]
+            skip(handle, groups * 32)  # 3 x u64 + 2 x u32 per group
+        tensor_count = struct.unpack("<Q", take(handle, 8))[0]
+        total_params = 0
+        elem_bytes = 2 if latent_bf16 else 4
+        for _ in range(tensor_count):
+            name_len = struct.unpack("<Q", take(handle, 8))[0]
+            skip(handle, name_len)
+            count = struct.unpack("<Q", take(handle, 8))[0]
+            total_params += count
+            skip(handle, count * elem_bytes)
+        skip(handle, 4)  # adam.t
+        if adam_int8:
+            for _ in range(2):  # m and v
+                nblocks = struct.unpack("<Q", take(handle, 8))[0]
+                block = struct.unpack("<Q", take(handle, 8))[0]
+                remaining = total_params
+                for _ in range(nblocks):
+                    skip(handle, 4)  # block scale
+                    n = min(block, remaining)
+                    skip(handle, n)
+                    remaining -= n
+        else:
+            for _ in range(2):  # m and v
+                count = struct.unpack("<Q", take(handle, 8))[0]
+                skip(handle, count * 4)
+        skip(handle, 8)  # sampler_seed
+        # Version 7 appends the world size after the Adam state. Older
+        # checkpoints are single-rank by construction.
+        world_size = struct.unpack("<Q", take(handle, 8))[0] if version >= 7 else 1
     return {
         "version": version,
         "step": step,
@@ -606,6 +657,7 @@ def read_checkpoint_header(path):
         "layers_per_block": layers_per_block,
         "mtp_loss_weight": mtp_weight,
         "rirope": rirope,
+        "world_size": world_size,
     }
 
 
@@ -682,6 +734,32 @@ else:
         )
     else:
         log(f"ignoring resume candidate: {RESUME_SKIP_REASON}; starting fresh")
+
+if RESUME is not None and RESUME_HEADER is not None:
+    # The trainer refuses to resume a checkpoint with a different world size
+    # than the run requests. When LOCAL_SGD_WORLD was not set explicitly, adopt
+    # the recorded world size instead of failing after the build/probe.
+    checkpoint_world = int(RESUME_HEADER.get("world_size") or 1)
+    if checkpoint_world not in (1, 2):
+        fail(
+            "resume_world_size",
+            f"checkpoint records unsupported world_size={checkpoint_world}",
+        )
+    if checkpoint_world != LOCAL_SGD_WORLD:
+        if _LOCAL_SGD_ENV:
+            fail(
+                "resume_world_size",
+                f"checkpoint records world_size={checkpoint_world} but "
+                f"LOCAL_SGD_WORLD={LOCAL_SGD_WORLD} was explicitly set; set "
+                f"LOCAL_SGD_WORLD={checkpoint_world} to resume or start fresh",
+            )
+        log(
+            f"checkpoint records world_size={checkpoint_world}; resuming with "
+            f"LOCAL_SGD_WORLD={checkpoint_world} (was {LOCAL_SGD_WORLD})"
+        )
+        LOCAL_SGD_WORLD = checkpoint_world
+        STATE["config"]["local_sgd_world"] = LOCAL_SGD_WORLD
+        STATE["local_sgd_world_auto_matched"] = checkpoint_world
 
 STATE["resume_lookup"] = {
     "origin": resume_origin,

@@ -135,9 +135,10 @@ class CampaignBarrierDefaultsTest(unittest.TestCase):
         defaults = campaign_defaults()
         val_every = defaults["VAL_EVERY"]
         average_every = defaults["AVERAGE_EVERY"]
-        # Halved frequency from 90 to 180 to cut the rank-0-only stall while
-        # keeping the first validation/exchange collision at lcm(180, 100)=900.
-        self.assertEqual(val_every, 180)
+        # VAL_EVERY was restored to 90 after wall-overhead measurements; it
+        # still does not divide AVERAGE_EVERY=100, so the first collision is
+        # lcm(90, 100)=900.
+        self.assertEqual(val_every, 90)
         self.assertEqual(defaults["VAL_WINDOWS"], 16)
         self.assertEqual(average_every, 100)
         self.assertNotEqual(val_every % average_every, 0)
@@ -199,7 +200,7 @@ class CampaignBarrierDefaultsTest(unittest.TestCase):
         defaults = campaign_defaults()
         self.assertEqual(
             defaults["DEFAULT_COMMIT"],
-            "fc8f887244091dda03cb05d7c773cefd4d6d1c34")
+            "7471f9d341b7c4d71ac2aa868b4258c052d0e981")
         self.assertEqual(defaults["CHECKPOINT_EVERY"], 33)
         self.assertEqual(defaults["MIN_RESUME_STEP"], 75)
         self.assertEqual(defaults["UPLOAD_EVERY_SEC"], 3600.0)

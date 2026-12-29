@@ -3,9 +3,10 @@
 **Live status and dataset registry: `docs/45h-campaign-status.md`.** This page is
 the contract; the status page records the current commit, numbers and jobs.
 
-Status: **pre-flight plan, 2026-12-11.** The run has not started. This document
-is the contract for spending ~45 GPU-hours across ~4 sessions on two T4s, and it
-separates what is **verified** from what is **prepared but unverified**.
+Status: **operating contract, updated 2026-12-29.** This document is the
+contract for spending ~45 GPU-hours across ~4 sessions on two T4s, and it
+separates what is **verified** from what is **prepared but unverified**. Live
+numbers and session history are in `docs/45h-campaign-status.md`.
 
 Do not start the campaign until the pre-flight in *§4* passes on the pinned
 commit. A session that cannot resume is worse than no session.
@@ -13,12 +14,18 @@ commit. A session that cannot resume is worse than no session.
 ## 1. What the run is
 
 - Model: `frs-s`, 111M parameters, f32, `--visits 2 --experts 2`, tied
-  embeddings, MTP loss 0.5, RiRoPE `BlockLocal` block 8, seq 4096, batch 1.
+  embeddings, MTP loss 0.5, full causal attention (no RiRoPE), seq 4096,
+  batch 1.
 - Data: `sectionme/ferrisres-pile-60k` re-tokenized with `frs-tokenizer-32k`
-  0.2.0, plus a 4% agentic slice.
-- Kernel: `scripts/kaggle/frs_s_45h/train_frs_s_45h.py`.
-- Checkpoint lineage: FRTRAIN1 **v6** (stores MTP and RiRoPE). A checkpoint that
-  does not carry both is refused for resume rather than silently downgraded.
+  0.2.0, plus the agentic-procedure slice (10% mix).
+- Kernel: `scripts/kaggle/frs_45h_campaign/train_frs_s_pretrain.py`
+  (`sectionme/ferrisres-frs-s-45h-full-attention-campaign`). The legacy
+  `scripts/kaggle/frs_s_45h` kernel is obsolete and lacks the credentials
+  dataset, so it cannot upload or resume checkpoints.
+- Checkpoint lineage: FRTRAIN1 **v6+** (v6 stores MTP/RiRoPE; the current
+  full-attention run stores MTP and no RiRoPE; v7+ appends `world_size` for
+  local-SGD resume). A checkpoint that does not carry the expected features is
+  refused for resume rather than silently downgraded.
 
 ## 2. Prerequisites (must all be true before session 1)
 
@@ -37,15 +44,15 @@ commit. A session that cannot resume is worse than no session.
    - **British English default persona**: inference-only, no training impact.
    - Anything else merged is allowed only after `frs/verify` records a pass on
      that exact hash.
-3. The checkpoint dataset `sectionme/ferrisres-frs-s-pretrain-ckpt` exists and is
-   attached to the kernel. The kernel reads any `/kaggle/input/**/frs-s-pretrain*.ckpt`.
-4. Kaggle secrets **`KAGGLE_USERNAME`** and **`KAGGLE_KEY`** are set on the
-   kernel (Add-ons → Secrets). The kernel reads them with `kaggle_secrets` and
-   writes `~/.kaggle/kaggle.json`, so the periodic upload and `datasets create`
-   can run. This is the fix for the 5.5 h run, which had no credentials, did not
-   upload, and therefore could not resume. Without the secrets the run still
-   trains but logs that a later session cannot resume; that is a single session,
-   not a campaign.
+3. The checkpoint dataset `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt`
+   exists and is attached to the kernel. The kernel reads any
+   `/kaggle/input/**/frs-s-pretrain*.ckpt` and uploads to its owned dataset.
+4. The private credentials dataset `sectionme/ferrisres-kaggle-credentials` is
+   attached to the kernel. Kaggle Secrets are unreachable from this account's
+   kernels; the kernel reads `/kaggle/input/**/kaggle.json` and writes
+   `~/.kaggle/kaggle.json` so periodic uploads and `datasets version` work.
+   Without credentials the run still trains but logs that a later session
+   cannot resume; that is a single session, not a campaign.
 5. `TOTAL_BUDGET_SEC` stays at **11 h** (one session is 12 h).
 
 ## 3. Performance expectations (verified vs. not)
