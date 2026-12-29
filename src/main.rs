@@ -2870,14 +2870,7 @@ async fn cmd_train(
             }
             ferrisres::training::train_loop::run(&options, &tokens)?
         }
-        "gpu" => {
-            if options.loop_range.is_some() {
-                anyhow::bail!(
-                    "--loop-range is CPU-only today; the GPU trainer runs a uniform \n                     visit count and would silently ignore the scope. Use --device cpu \n                     or whole-stack --visits. See docs/loop-scope-config.md"
-                );
-            }
-            ferrisres::training::gpu_train_loop::run(&options, &tokens).await?
-        }
+        "gpu" => ferrisres::training::gpu_train_loop::run(&options, &tokens).await?,
         other => anyhow::bail!("--device must be `cpu` or `gpu`, got {:?}", other),
     };
 

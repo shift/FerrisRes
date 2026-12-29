@@ -224,6 +224,12 @@ pub struct GpuModel {
     /// per-step visit sampling (`--visit-sample-min/--visit-sample-max`) is
     /// active, in which case the training loop sets it before every step.
     visits_this_step: usize,
+    /// Per-layer visit budgets from the configured loop scope
+    /// (`--loop-range`). Empty means whole-stack looping: every layer gets
+    /// `visits_this_step`, which reproduces the uniform path bit-identically.
+    /// Halting refuses to combine with a grouped scope, so the trainer never
+    /// has to reconcile halting exits with these budgets.
+    loop_budgets: Vec<usize>,
     /// Host-side routing statistics from the most recent forward pass, one
     /// entry per layer application with MoE routing. Collected from the
     /// host-readback routing path's `top1_routing` output; empty on the
@@ -523,6 +529,18 @@ impl GpuModel {
             // visit count, not on measured free memory.
             checkpoint_visits: model.config.visits >= 4,
             visits_this_step: model.config.visits,
+            loop_budgets: {
+                let budgets = crate::model::cpu_block_attn_res::loop_group_budgets(
+                    &model.loop_groups,
+                    model.config.visits,
+                    model.config.num_layers,
+                );
+                if model.loop_groups.is_empty() {
+                    Vec::new()
+                } else {
+                    budgets
+                }
+            },
             last_routing_stats: Vec::new(),
             mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight).unwrap_or(0.0),
             rirope: model.rope_reindex,
@@ -908,6 +926,10 @@ impl GpuModel {
         if self.f16_attention {
             tracing::debug!("f16 attention requested; dispatch depends on SHADER_F16 support");
         }
+        // Loop scope: layers whose budget is exhausted at this visit are
+        // skipped, so a grouped scope loops only its layer range. Empty
+        // budgets give the uniform whole-stack path bit-identically.
+        let budgets = self.layer_budgets(self.visits_this_step);
         let h = cfg.hidden;
         let heads = cfg.num_heads;
         let kv_heads = cfg.num_kv_heads;
@@ -918,6 +940,12 @@ impl GpuModel {
         let eps = cfg.eps;
         let mut x = x_in;
         for layer in 0..cfg.num_layers {
+            // Loop scope: a layer whose budget is exhausted at this visit is
+            // skipped, so only the grouped range loops. Uniform budgets skip
+            // nothing and the path is unchanged.
+            if visit >= budgets[layer] {
+                continue;
+            }
             let step = visit * cfg.num_layers + layer;
             let n = |suffix: &str| format!("layer{}.{}", layer, suffix);
             let tag = |name: &str| format!("S{}.L{}.{}", step, layer, name);
@@ -1547,7 +1575,7 @@ impl GpuModel {
             // upstream gradient, so ten visits cost one visit's activations.
             self.visit_checkpoints.clear();
             let mut x_node = x;
-            let visits_now = self.visits_this_step.max(1);
+            let visits_now = self.max_layer_visits();
             for visit in 0..visits_now {
                 let last = visit + 1 == visits_now;
                 let x_out = self.apply_stack(&mut enc, x_node, seq, visit, last)?;
@@ -1599,7 +1627,7 @@ impl GpuModel {
             x = x_final;
         } else {
             self.visit_final_input = None;
-            let visits_now = self.visits_this_step.max(1);
+            let visits_now = self.max_layer_visits();
             for visit in 0..visits_now {
                 x = self.apply_stack(&mut enc, x, seq, visit, true)?;
             }
@@ -1863,6 +1891,37 @@ impl GpuModel {
     /// at `config.visits`.
     pub fn set_visits_this_step(&mut self, visits: usize) {
         self.visits_this_step = visits;
+    }
+
+    /// Per-layer visit budgets for the next forward/backward. Empty means the
+    /// uniform whole-stack path (`visits_this_step` for every layer).
+    pub fn loop_budgets(&self) -> &[usize] {
+        &self.loop_budgets
+    }
+
+    /// The number of visits the deepest layer receives. Visit sampling scales
+    /// this with the sampled depth so a grouped scope keeps its shape.
+    pub fn max_layer_visits(&self) -> usize {
+        self.layer_budgets(self.visits_this_step)
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Resolve per-layer budgets for `visits`, scaling grouped budgets by
+    /// `visits / config.visits` so per-step visit sampling keeps the scope's
+    /// relative shape. Empty groups give the uniform budget for every layer.
+    fn layer_budgets(&self, visits: usize) -> Vec<usize> {
+        if self.loop_budgets.is_empty() {
+            return vec![visits.max(1); self.config.num_layers];
+        }
+        let base = self.config.visits.max(1) as f32;
+        let scale = visits.max(1) as f32 / base;
+        self.loop_budgets
+            .iter()
+            .map(|b| ((*b).max(1) as f32 * scale).round().max(1.0) as usize)
+            .collect()
     }
 
     /// The visit count the next forward pass will apply.
@@ -2729,5 +2788,122 @@ mod grad_clip_tests {
             "scale {scale} expected {expected}"
         );
         assert!(scale < 1.0);
+    }
+}
+
+#[cfg(test)]
+mod loop_scope_budget_tests {
+    //! CPU-side tests for the GPU trainer's loop-scope budget logic. These do
+    //! not need a WGPU device: they exercise the pure budget arithmetic that
+    //! decides which layers loop and how many visits each receives.
+
+    use super::*;
+    use crate::model::cpu_block_attn_res::LoopGroup;
+
+    fn config(num_layers: usize, visits: usize) -> F32Config {
+        F32Config {
+            hidden: 8,
+            num_layers,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 8,
+            intermediate: 16,
+            vocab: 16,
+            max_seq: 4,
+            rope_theta: 10_000.0,
+            eps: 1e-6,
+            visits,
+            experts: 1,
+            tie_embeddings: false,
+            attention: AttentionPattern::Full,
+        }
+    }
+
+    /// A `GpuModel`-shaped holder for the budget arithmetic, so the tests run
+    /// without a device. Mirrors the fields `layer_budgets`/`max_layer_visits`
+    /// read.
+    struct Budgets {
+        config: F32Config,
+        loop_budgets: Vec<usize>,
+        visits_this_step: usize,
+    }
+
+    impl Budgets {
+        fn new(config: F32Config, groups: &[LoopGroup]) -> Self {
+            let loop_budgets = if groups.is_empty() {
+                Vec::new()
+            } else {
+                crate::model::cpu_block_attn_res::loop_group_budgets(
+                    groups,
+                    config.visits,
+                    config.num_layers,
+                )
+            };
+            Self {
+                visits_this_step: config.visits,
+                config,
+                loop_budgets,
+            }
+        }
+
+        fn layer_budgets(&self, visits: usize) -> Vec<usize> {
+            if self.loop_budgets.is_empty() {
+                return vec![visits.max(1); self.config.num_layers];
+            }
+            let base = self.config.visits.max(1) as f32;
+            let scale = visits.max(1) as f32 / base;
+            self.loop_budgets
+                .iter()
+                .map(|b| ((*b).max(1) as f32 * scale).round().max(1.0) as usize)
+                .collect()
+        }
+
+        fn max_layer_visits(&self) -> usize {
+            self.layer_budgets(self.visits_this_step)
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(1)
+        }
+    }
+
+    #[test]
+    fn empty_groups_give_uniform_budgets() {
+        let b = Budgets::new(config(4, 2), &[]);
+        assert_eq!(b.layer_budgets(2), vec![2; 4]);
+        assert_eq!(b.max_layer_visits(), 2);
+    }
+
+    #[test]
+    fn grouped_scope_loops_only_its_range() {
+        let group = LoopGroup {
+            start: 1,
+            end: 3,
+            visits: 2,
+            step_embedding: false,
+            exit: false,
+        };
+        let b = Budgets::new(config(4, 2), &[group]);
+        // Layers 0 and 3 run once; layers 1 and 2 loop twice.
+        assert_eq!(b.layer_budgets(2), vec![1, 2, 2, 1]);
+        assert_eq!(b.max_layer_visits(), 2);
+    }
+
+    #[test]
+    fn visit_sampling_scales_grouped_budgets() {
+        let group = LoopGroup {
+            start: 0,
+            end: 2,
+            visits: 3,
+            step_embedding: false,
+            exit: false,
+        };
+        let b = Budgets::new(config(4, 3), &[group]);
+        // At the configured depth the scope is honoured exactly.
+        assert_eq!(b.layer_budgets(3), vec![3, 3, 1, 1]);
+        // Sampling deeper scales every budget by visits/config.visits.
+        assert_eq!(b.layer_budgets(6), vec![6, 6, 2, 2]);
+        // Sampling shallower never drops a budget below 1.
+        assert_eq!(b.layer_budgets(1), vec![1, 1, 1, 1]);
     }
 }

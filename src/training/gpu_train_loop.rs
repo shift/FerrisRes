@@ -83,14 +83,6 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     // Refuse before creating a device: the point is that no work is done and
     // no checkpoint can be written for an architecture this path cannot run.
     GpuModel::ensure_supported_attention(&cfg)?;
-    // The GPU forward runs a uniform visit count and does not read the loop
-    // scope, so a grouped scope would be silently ignored. Refuse by name.
-    if options.loop_range.is_some() {
-        return Err(FerrisResError::Unsupported(
-            "--loop-range is CPU-only today; the GPU trainer runs a uniform visit \n             count and would silently ignore the scope. Use --device cpu or \n             whole-stack --visits. See docs/loop-scope-config.md"
-                .to_string(),
-        ));
-    }
     if options.resume.is_none()
         && options.mtp_loss_weight.is_some()
         && options.precision != Precision::F32
@@ -153,6 +145,26 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                     path.display()
                 )));
             }
+            // Loop scope: the checkpoint is authoritative. A repeated
+            // --loop-range must match what was stored; omitting it keeps the
+            // stored scope. Changing the scope mid-run is refused by name.
+            if let Some((start, end)) = options.loop_range {
+                let stored = &cpu_model.loop_groups;
+                let matches = stored.len() == 1
+                    && stored[0].start == start
+                    && stored[0].end == end
+                    && stored[0].visits == cfg.visits;
+                if !matches {
+                    return Err(FerrisResError::Unsupported(format!(
+                        "checkpoint {} stores loop scope {:?} but --loop-range {}..{} was given; \
+                         resume with the stored scope or start a fresh run",
+                        path.display(),
+                        stored,
+                        start,
+                        end
+                    )));
+                }
+            }
             ensure_checkpoint_features(path, &cpu_model, options)?;
             if cpu_model.mtp.is_some() && options.precision != Precision::F32 {
                 return Err(FerrisResError::Unsupported(format!(
@@ -180,6 +192,24 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         None => {
             let mut cpu_model =
                 crate::training::f32_trainer::F32Model::new_random(cfg, options.seed);
+            // Loop scope: a grouped scope loops only the given layer range.
+            // Validated here so a bad range fails before the first step, and
+            // stored in the checkpoint (version 10) so a resume keeps it.
+            if let Some((start, end)) = options.loop_range {
+                let group = crate::model::cpu_block_attn_res::LoopGroup {
+                    start,
+                    end,
+                    visits: cfg.visits,
+                    step_embedding: false,
+                    exit: false,
+                };
+                crate::model::cpu_block_attn_res::validate_loop_groups(
+                    std::slice::from_ref(&group),
+                    cfg.num_layers,
+                    cfg.visits,
+                )?;
+                cpu_model.loop_groups = vec![group];
+            }
             if let Some(weight) = options.mtp_loss_weight {
                 // Same seed derivation as the CPU training loop, so a GPU run
                 // initializes the MTP projection identically to a CPU run.

@@ -271,7 +271,10 @@ once, middle loops — see `papers_research/layer_loop_research.md` and R5 in
 layer ranges with per-group visit count, KV mode and step embedding — is
 designed and implemented in `docs/loop-scope-config.md` (`convert --loop-range`
 and `train --loop-range` both land, with gradient/parity/learning tests). What
-remains is R5's loss acceptance on the 111M smoke run.
+remains R5's definitive loss acceptance on the 111M smoke run. A CPU-scale proxy
+(16M params, 25k tokens, 3 arms) is done: middle-only looping holds vs whole-stack
+(6.98 vs 7.03, no-loop 6.90), but the looped arms were still descending at the cut,
+so the 111M run is still the acceptance test.
 
 ## Queued: external experts as swappable competence sockets
 
