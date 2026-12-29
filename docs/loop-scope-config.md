@@ -15,9 +15,11 @@ The TOML sketch below is the conceptual shape. The implemented surface is the
 JSON `loop_groups` field on `BlockMoeResConfig` (serde-default empty), the
 `ferrisres convert --loop-range START..END` and `ferrisres train --loop-range
 START..END` flags, and the `ferrisres.loop_groups` GGUF metadata key (flat u64
-triples: start, end, visits). On the GPU paths a non-uniform scope is refused by
-name (`forward_gpu`, and `train --loop-range` with `--device gpu`), because those
-paths run a uniform visit count.
+triples: start, end, visits). GPU **training** honours a grouped scope
+(`train --loop-range` with `--device gpu`): the forward/backward skip layers
+whose budget is exhausted at a visit, and per-step visit sampling scales the
+budgets so the scope's shape survives. GPU **inference** (`forward_gpu`) still
+refuses a non-uniform scope by name, because it runs a uniform visit count.
 
 ## 1. The problem
 
@@ -72,7 +74,7 @@ Rules:
 | `src/model/checkpoint.rs` | `BlockMoeResConfig` gains `loop_groups: Vec<LoopGroup>` (serde default empty); validation: ranges contiguous, non-overlapping, within `num_layers`, ≤1 `exit` group | done |
 | `src/model/cpu_block_attn_res.rs` | forward computes a per-layer visit count from the groups; KV slot count becomes `Σ_layers slots(layer)` instead of `layers × visits`; `PerVisit`/`FirstVisitShared` semantics unchanged per looping layer; `forward_gpu` refuses non-uniform scopes by name | done |
 | `src/training/*` | `--visits N` keeps working (whole-stack desugar); `F32Model` carries `loop_groups`, its forward skips per-layer visits and its backward reads `visit`/`layer` off the cache entry; `write_converted_checkpoint_with_loop_range` writes one group; halting + grouped scopes is refused by name | done |
-| `ferrisres train` | new `--loop-range START..END` trains only that range `--visits` times (layers outside run once); the scope is stored in the checkpoint and a resume with a different scope is refused by name; `--device gpu` refuses it by name | done |
+| `ferrisres train` | new `--loop-range START..END` trains only that range `--visits` times (layers outside run once); the scope is stored in the checkpoint and a resume with a different scope is refused by name; `--device gpu` honours it (forward/backward skip exhausted layers; visit sampling scales budgets) | done |
 | `ferrisres convert` | new `--loop-range START..END` writes a single middle group instead of the global `visits`; `--visits 1` round trip is unchanged | done |
 | `ferrisres infer` | reads groups; a checkpoint whose groups the backend cannot run is refused by name, as today | done |
 | `src/training/train_loop.rs` / `src/training/export.rs` / `src/training/export_gguf.rs` | checkpoint format version 10 carries the groups; GGUF carries them as `ferrisres.loop_groups` u64 triples | done |

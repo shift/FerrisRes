@@ -200,7 +200,7 @@ if parity.returncode != 0:
     fail("parity", "looped/MoE/tied parity test failed", parity_text)
 
 help_text = run([str(BIN), "train", "--help"], env=ENV).stdout
-for flag in ("--visits", "--experts", "--tie-embeddings", "--precision"):
+for flag in ("--visits", "--experts", "--tie-embeddings", "--precision", "--loop-range"):
     if flag not in help_text:
         fail("build", f"binary has no {flag} in `train --help`", help_text)
 
@@ -276,7 +276,7 @@ LAYER_RE = re.compile(
 )
 FIELDS = ["total", "fwd", "readback", "ce", "bwd", "acc", "opt", "ckpt"]
 
-cmd = [
+COMMON = [
     str(BIN), "train",
     "--data", str(TRAIN_CORPUS),
     "--data-format", "text",
@@ -293,9 +293,6 @@ cmd = [
     "--head-dim", "48",
     "--target-params", "111000000",
     "--seq-len", str(SEQ_LEN),
-    "--visits", "10",
-    "--visit-sample-min", "2",
-    "--visit-sample-max", "10",
     "--experts", "2",
     "--tie-embeddings",
     "--batch-size", "1",
@@ -303,71 +300,117 @@ cmd = [
     "--epochs", "1",
     "--seed", "42",
     "--checkpoint-every", "5",
-    "--output", str(CKPT),
     "--log-every", "1",
     "--device", "gpu",
     "--precision", "ternary",
     "--ternary-group-size", "64",
 ]
-log("TRAIN " + " ".join(cmd))
-train_log = LOG_DIR / "train.log"
-series = []
-losses = []
-layers = {}
-started = time.time()
-proc = subprocess.Popen(
-    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=ENV
-)
-with train_log.open("w") as lf:
-    assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = clean(raw.rstrip("\n"))
-        lf.write(line + "\n")
-        lf.flush()
-        print(line, flush=True)
-        pm = PARAMS_RE.search(line)
-        if pm:
-            STATE["parameters"] = int(pm.group(1))
-        lm = LOSS_RE.search(line)
-        if lm:
-            losses.append({"step": int(lm.group(1)), "total": int(lm.group(2)), "loss": float(lm.group(3))})
-        tm = TIMING_RE.search(line)
-        if tm:
-            series.append({k: (float(v) if v is not None else 0.0) for k, v in zip(FIELDS, tm.groups())})
-        ym = LAYER_RE.search(line)
-        if ym:
-            layers[int(ym.group(2))] = {
-                "step": int(ym.group(1)),
-                "zero_fraction": float(ym.group(3)),
-                "output_norm": float(ym.group(4)),
-            }
-        if time.time() - started > RUN_SECONDS:
-            log(f"reached the {RUN_SECONDS}s budget; stopping the trainer")
-            proc.terminate()
-            break
-try:
-    proc.wait(timeout=180)
-except subprocess.TimeoutExpired:
-    proc.kill()
-    proc.wait(timeout=60)
 
-steady = series[1:] if len(series) > 1 else series
-med = {k: round(statistics.median([s[k] for s in steady]), 3) for k in FIELDS} if steady else {}
-STATE["steps_measured"] = len(series)
-STATE["run_wall_seconds"] = round(time.time() - started, 1)
-STATE["median_ms_steady"] = med
-STATE["s_per_step"] = round(med["total"] / 1e3, 3) if med.get("total") else None
-STATE["tokens_per_s"] = round(SEQ_LEN / STATE["s_per_step"], 2) if STATE.get("s_per_step") else None
-STATE["loss_first"] = losses[0] if losses else None
-STATE["loss_last"] = losses[-1] if losses else None
-STATE["loss_series"] = losses
-STATE["ternary_layers_last"] = layers
-STATE["exit_code"] = proc.returncode
+# R5 acceptance: at equal tokens, does looping only the middle layers hold loss
+# against looping the whole stack? Both arms run the same hyper-parameters and
+# the same token budget; the only difference is the loop scope. Arm A loops the
+# whole stack; arm B loops layers 2..6 (the middle of the 8-layer stack) only.
+# Each arm gets its own checkpoint and loss curve; the summary records both.
+ARMS = {
+    "A_whole_stack": {"visits": "10", "loop_range": None},
+    "B_middle_only": {"visits": "10", "loop_range": "2..6"},
+}
+
+
+def run_arm(name, spec):
+    """Run one training arm under the shared wall-clock budget and return its
+    parsed metrics. Each arm writes its own checkpoint and loss curve."""
+    ckpt = WORK / f"looped-moe-111m-{name}.ckpt"
+    cmd = COMMON + [
+        "--visits", spec["visits"],
+        "--output", str(ckpt),
+    ]
+    if spec["loop_range"]:
+        cmd += ["--loop-range", spec["loop_range"]]
+    log(f"ARM {name}: " + " ".join(cmd))
+    train_log = LOG_DIR / f"train-{name}.log"
+    series = []
+    losses = []
+    layers = {}
+    started = time.time()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=ENV
+    )
+    with train_log.open("w") as lf:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = clean(raw.rstrip("\n"))
+            lf.write(line + "\n")
+            lf.flush()
+            print(f"[{name}] {line}", flush=True)
+            pm = PARAMS_RE.search(line)
+            if pm:
+                STATE["parameters"] = int(pm.group(1))
+            lm = LOSS_RE.search(line)
+            if lm:
+                losses.append({"step": int(lm.group(1)), "total": int(lm.group(2)), "loss": float(lm.group(3))})
+            tm = TIMING_RE.search(line)
+            if tm:
+                series.append({k: (float(v) if v is not None else 0.0) for k, v in zip(FIELDS, tm.groups())})
+            ym = LAYER_RE.search(line)
+            if ym:
+                layers[int(ym.group(2))] = {
+                    "step": int(ym.group(1)),
+                    "zero_fraction": float(ym.group(3)),
+                    "output_norm": float(ym.group(4)),
+                }
+            if time.time() - started > RUN_SECONDS:
+                log(f"[{name}] reached the {RUN_SECONDS}s budget; stopping the trainer")
+                proc.terminate()
+                break
+    try:
+        proc.wait(timeout=180)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=60)
+
+    steady = series[1:] if len(series) > 1 else series
+    med = {k: round(statistics.median([s[k] for s in steady]), 3) for k in FIELDS} if steady else {}
+    return {
+        "checkpoint": str(ckpt),
+        "checkpoint_exists": ckpt.exists(),
+        "steps_measured": len(series),
+        "run_wall_seconds": round(time.time() - started, 1),
+        "median_ms_steady": med,
+        "s_per_step": round(med["total"] / 1e3, 3) if med.get("total") else None,
+        "tokens_per_s": round(SEQ_LEN / (med["total"] / 1e3), 2) if med.get("total") else None,
+        "loss_first": losses[0] if losses else None,
+        "loss_last": losses[-1] if losses else None,
+        "loss_series": losses,
+        "ternary_layers_last": layers,
+        "exit_code": proc.returncode,
+    }
+
+
+STATE["arms"] = {}
+for arm_name, arm_spec in ARMS.items():
+    STATE["arms"][arm_name] = run_arm(arm_name, arm_spec)
+    write_state()
+
+# Keep the whole-stack arm as the primary checkpoint/export target so the
+# existing export step and summary keys stay meaningful.
+primary = STATE["arms"]["A_whole_stack"]
+STATE["steps_measured"] = primary["steps_measured"]
+STATE["run_wall_seconds"] = primary["run_wall_seconds"]
+STATE["median_ms_steady"] = primary["median_ms_steady"]
+STATE["s_per_step"] = primary["s_per_step"]
+STATE["tokens_per_s"] = primary["tokens_per_s"]
+STATE["loss_first"] = primary["loss_first"]
+STATE["loss_last"] = primary["loss_last"]
+STATE["loss_series"] = primary["loss_series"]
+STATE["ternary_layers_last"] = primary["ternary_layers_last"]
+STATE["exit_code"] = primary["exit_code"]
+CKPT = Path(primary["checkpoint"])
 
 # --- export the checkpoint the run actually wrote --------------------------
 
 if not CKPT.exists():
-    fail("export", f"no checkpoint at {CKPT}; the run stopped before the first save", train_log.read_text())
+    fail("export", f"no checkpoint at {CKPT}; the run stopped before the first save", "")
 
 r = run(
     [str(BIN), "export", "--checkpoint", str(CKPT), "--output", str(EXPORT_PREFIX)],
