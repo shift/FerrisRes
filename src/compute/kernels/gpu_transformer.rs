@@ -257,6 +257,11 @@ struct Params {
     seq_len: u32,
     num_heads: u32,
     head_dim: u32,
+    offset: u32,
+    rope_theta: f32,
+    partial_rotary_factor: f32,
+    interleaved: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> data: array<f32>;
@@ -275,20 +280,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = flat / (nh * hd);
     let remainder = flat % (nh * hd);
     let d = remainder % hd;
+    let head = remainder / hd;
 
-    // Only process even dimensions (handle pairs: d, d+1)
-    if (d % 2u != 0u) { return; }
-    let d_pair = d / 2u;
+    // Rotate the first `partial_rotary_factor` of each head. Half-split is
+    // the safetensors/CPU layout `(d, d + half)`; interleaved is the GGUF
+    // layout `(2d, 2d + 1)`.
+    let rotary_dims = u32(f32(hd) * params.partial_rotary_factor);
+    let pairs = rotary_dims / 2u;
+    if (d >= pairs) { return; }
 
-    // Compute rotation frequency
-    let freq = 1.0 / pow(10000.0, f32(d_pair) * 2.0 / f32(hd));
-    let angle = f32(t) * freq;
+    let freq = 1.0 / pow(params.rope_theta, f32(2u * d) / f32(hd));
+    let angle = f32(t + params.offset) * freq;
     let cos_a = cos(angle);
     let sin_a = sin(angle);
 
-    // Apply rotation to pair (d, d+1)
-    let idx_d = flat;
-    let idx_d1 = flat + 1u;
+    let base = (t * nh + head) * hd;
+    var idx_d = base + d;
+    var idx_d1 = base + d + pairs;
+    if (params.interleaved != 0u) {
+        idx_d = base + 2u * d;
+        idx_d1 = base + 2u * d + 1u;
+    }
     let x0 = data[idx_d];
     let x1 = data[idx_d1];
     data[idx_d] = x0 * cos_a - x1 * sin_a;
@@ -1044,7 +1056,7 @@ impl GpuTransformerPipeline {
         Ok(())
     }
 
-    /// RoPE: in-place rotation of Q or K
+    /// RoPE: in-place rotation of Q or K with the default theta and full heads.
     pub fn dispatch_rope(
         &self,
         device: &Device,
@@ -1055,14 +1067,62 @@ impl GpuTransformerPipeline {
         num_heads: u32,
         head_dim: u32,
     ) -> Result<()> {
-        let params_data: [u32; 3] = [seq_len, num_heads, head_dim];
+        self.dispatch_rope_configured(
+            device, queue, encoder, data, seq_len, num_heads, head_dim, 0, 10000.0, 1.0, false,
+        )
+    }
+
+    /// RoPE: in-place rotation of Q or K.
+    ///
+    /// Matches the CPU `apply_rope`/`apply_rope_gqa` convention: for each head,
+    /// dimension `d < rotary_dims/2` is rotated with `d + rotary_dims/2`, with
+    /// `freq[d] = 1 / theta^(2d/head_dim)` and angle `(t + offset) * freq`.
+    /// With `interleaved = true` it matches `apply_rope_configured(..., true)`
+    /// (adjacent pairs `(2d, 2d + 1)`, used by GGUF checkpoints).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_rope_configured(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        data: &GpuBuffer,
+        seq_len: u32,
+        num_heads: u32,
+        head_dim: u32,
+        offset: u32,
+        rope_theta: f32,
+        partial_rotary_factor: f32,
+        interleaved: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct RopeParams {
+            seq_len: u32,
+            num_heads: u32,
+            head_dim: u32,
+            offset: u32,
+            rope_theta: f32,
+            partial_rotary_factor: f32,
+            interleaved: u32,
+            _pad: u32,
+        }
+        let params = RopeParams {
+            seq_len,
+            num_heads,
+            head_dim,
+            offset,
+            rope_theta,
+            partial_rotary_factor,
+            interleaved: if interleaved { 1 } else { 0 },
+            _pad: 0,
+        };
         let params_buf = device.create_buffer(&BufferDescriptor {
             label: Some("rope_params"),
-            size: 12,
+            size: std::mem::size_of::<RopeParams>() as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&params_buf, 0, bytemuck::cast_slice(&params_data));
+        queue.write_buffer(&params_buf, 0, bytemuck::cast_slice(&[params]));
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rope_bg"),
@@ -1095,6 +1155,152 @@ impl GpuTransformerPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gpu_rope_matches_cpu_apply_rope() {
+        use crate::model::model_mapper::{apply_rope_configured, apply_rope_gqa_configured};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            display: None,
+        });
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            })) {
+                Ok(a) => a,
+                Err(_) => {
+                    eprintln!("No GPU adapter, skipping GPU RoPE parity test");
+                    return;
+                }
+            };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("rope_parity"),
+            required_features: wgpu::Features::empty(),
+            required_limits: crate::compute::pipeline::device_limits(
+                &adapter.limits(),
+                wgpu::Features::empty(),
+            ),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        }))
+        .unwrap();
+        let pipeline = GpuTransformerPipeline::new(&device).unwrap();
+
+        let seq = 4usize;
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 8usize;
+        let offset = 3usize;
+        let q_input: Vec<f32> = (0..seq * num_heads * head_dim)
+            .map(|i| (i as f32 * 0.17).sin() * 1.5)
+            .collect();
+        let k_input: Vec<f32> = (0..seq * num_kv_heads * head_dim)
+            .map(|i| (i as f32 * 0.23).cos() * 1.5)
+            .collect();
+
+        for &(theta, partial, interleaved) in &[
+            (10_000.0f64, 1.0f32, false),
+            (500_000.0, 0.25, false),
+            (5_000_000.0, 0.5, true),
+        ] {
+            let q_buf = GpuBuffer::new_device_local(
+                &device,
+                &queue,
+                bytemuck::cast_slice(&q_input),
+                Some("rope_q"),
+            )
+            .unwrap();
+            let k_buf = GpuBuffer::new_device_local(
+                &device,
+                &queue,
+                bytemuck::cast_slice(&k_input),
+                Some("rope_k"),
+            )
+            .unwrap();
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rope_parity"),
+            });
+            pipeline
+                .dispatch_rope_configured(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &q_buf,
+                    seq as u32,
+                    num_heads as u32,
+                    head_dim as u32,
+                    offset as u32,
+                    theta as f32,
+                    partial,
+                    interleaved,
+                )
+                .unwrap();
+            pipeline
+                .dispatch_rope_configured(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &k_buf,
+                    seq as u32,
+                    num_kv_heads as u32,
+                    head_dim as u32,
+                    offset as u32,
+                    theta as f32,
+                    partial,
+                    interleaved,
+                )
+                .unwrap();
+            queue.submit(std::iter::once(enc.finish()));
+
+            let mut q_gpu = vec![0.0f32; q_input.len()];
+            let mut k_gpu = vec![0.0f32; k_input.len()];
+            q_buf
+                .read(&device, &queue, bytemuck::cast_slice_mut(&mut q_gpu))
+                .unwrap();
+            k_buf
+                .read(&device, &queue, bytemuck::cast_slice_mut(&mut k_gpu))
+                .unwrap();
+
+            let mut q_cpu = q_input.clone();
+            let mut k_cpu = k_input.clone();
+            apply_rope_configured(
+                &mut q_cpu,
+                seq,
+                num_heads,
+                head_dim,
+                offset,
+                theta,
+                partial,
+                interleaved,
+            );
+            apply_rope_gqa_configured(
+                &mut k_cpu,
+                seq,
+                num_kv_heads,
+                head_dim,
+                offset,
+                theta,
+                partial,
+                interleaved,
+            );
+
+            for (label, gpu, cpu) in [("q", &q_gpu, &q_cpu), ("k", &k_gpu, &k_cpu)] {
+                for (i, (a, b)) in gpu.iter().zip(cpu.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < 2e-4,
+                        "{label}[{i}] GPU RoPE {a} != CPU {b} for theta={theta} partial={partial} interleaved={interleaved}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_gpu_transformer_pipeline_creation() {

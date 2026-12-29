@@ -1080,8 +1080,11 @@ impl GpuMatmulAccelerator {
                 kv_dim as u32,
             )?;
 
-            // RoPE (in-place)
-            pipeline.dispatch_rope(
+            // RoPE (in-place), using this layer's theta/partial factor/layout.
+            let rope_theta = model.config.layer_rope_theta(layer_idx) as f32;
+            let partial_rotary = model.config.layer_partial_rotary_factor(layer_idx);
+            let interleaved = model.config.rope_interleaved;
+            pipeline.dispatch_rope_configured(
                 &self.device,
                 &self.queue,
                 &mut enc,
@@ -1089,8 +1092,12 @@ impl GpuMatmulAccelerator {
                 seq as u32,
                 nh as u32,
                 head_d as u32,
+                0,
+                rope_theta,
+                partial_rotary,
+                interleaved,
             )?;
-            pipeline.dispatch_rope(
+            pipeline.dispatch_rope_configured(
                 &self.device,
                 &self.queue,
                 &mut enc,
@@ -1098,6 +1105,10 @@ impl GpuMatmulAccelerator {
                 seq as u32,
                 nkv as u32,
                 head_d as u32,
+                0,
+                rope_theta,
+                partial_rotary,
+                interleaved,
             )?;
 
             // Causal attention with GQA
