@@ -1,20 +1,78 @@
 # 45-hour campaign — live status
 
-Last updated: 2026-12-13. This is the handover page: what is validated, what is
+Last updated: 2026-12-29. This is the handover page: what is validated, what is
 running, and what an operator must do next.
 
-> **Read this section before anything below it.** The pin, the step constants
-> and the session budget all changed on 2026-12-13 after session 1 failed at
-> step 100 and the step-75 checkpoint was destroyed. Everything after
-> [Session 1, 2026-12-13](#session-1-2026-12-13) is history, not instructions.
+> **Read this section before anything below it.** The campaign is now on
+> FRTRAIN1 v7 checkpoints (v6 features plus `world_size`), and the quota counts
+> one hour per wall-clock hour even when both T4s are used. Everything from
+> [Session 1, 2026-12-13](#session-1-2026-12-13) onward is retained as history;
+> its session-1 quota arithmetic used a mistaken two-GPU-hours-per-wall-hour
+> assumption and is superseded by [Current state](#current-state-2026-12-29).
 
-## Pin
+## Current state (2026-12-29)
+
+- **Script and pin.** `scripts/kaggle/frs_45h_campaign/train_frs_s_pretrain.py`
+  on `main` at `457f3de9` pins
+  `DEFAULT_COMMIT=7471f9d341b7c4d71ac2aa868b4258c052d0e981` (the merge of PR
+  #288, which added the configurable-layout GPU RoPE fix). The campaign script
+  parses FRTRAIN1 through v10, including the trailing `world_size` field, and
+  adopts the checkpoint's world size on resume unless `LOCAL_SGD_WORLD` is
+  explicitly set; an explicit mismatch is refused before the build.
+- **Kernel.** `sectionme/ferrisres-frs-s-45h-full-attention-campaign`. Kernel
+  version 8 was launched on 2026-12-29 12:29 UTC, started running at 13:59:57
+  UTC, and resumes from checkpoint step 9141 with an 11 h session budget.
+- **Checkpoint.** `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` was last
+  published 2026-12-29 11:22:20 UTC (1,342,937,424 bytes). Its summary has
+  `status=ok`, `stop_reason=wall_clock_budget`, `resumed_from=6402`,
+  `checkpoint_header={step: 9141, version: 7, world_size: 2,
+  mtp_loss_weight: 0.5, rirope: null}`, `checkpoint_upload.ok=true`, and
+  `kaggle_credentials.ok=true`. `v6_features_preserved=true`.
+- **Defaults.** `LOCAL_SGD_WORLD=2`, `FIXED_BATCH_SIZE=1`, `CHECKPOINT_EVERY=33`,
+  `VAL_EVERY=90`, `VAL_WINDOWS=16`, `TOTAL_BUDGET_SEC=39600`,
+  `UPLOAD_EVERY_SEC=3600`, `BACKGROUND_UPLOAD=1`, `AVERAGE_EVERY=100`,
+  `EXCHANGE_TIMEOUT_SEC=1800`, `MIN_RESUME_STEP=75`, and
+  `FERRISRES_ATTN_TILED=1`.
+- **Attached datasets.** `sectionme/ferrisres-common-pile-packed`,
+  `sectionme/ferrisres-agentic-procedure`,
+  `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt`, and
+  `sectionme/ferrisres-kaggle-credentials`. The legacy
+  `sectionme/ferrisres-frs-s-pretrain-45h` kernel was deleted on 2026-12-28;
+  it lacked the credentials dataset and no longer resolves.
+
+### Quota (2026-12-29)
+
+Kaggle's `/api/v1/kernels/quota` reported `totalTimeAllowed=162000 s` (45 h),
+`timeUsed=44069.293 s` (~12.24 h), `timeReserved=0`, and refresh at
+`2027-01-02T00:00:00Z`. Remaining quota is therefore ~32.76 h. Quota is charged
+per wall-clock session hour, **not** per GPU: using two ranks consumes one
+quota hour per wall hour and doubles throughput per quota hour. An 11 h session
+therefore costs ~11 h of quota, not ~22 h.
+
+### Session log since session 3
+
+Sessions 4–5 are not separately recorded in this file; together they advanced
+the checkpoint from step 2376 to step 3696.
+
+| session | window (UTC) | resumed | finished | steps | train loss | val loss | result |
+|---|---|---:|---:|---:|---:|---:|---|
+| 6 | 2026-12-25 05:16 → 16:04 | 3696 | 6402 | 2705 | 4.588 → 2.863 | 5.544 → 4.681 | ok; 82 checkpoints, 30 validations, 10 uploads (0 failures); wall 38909.2 s |
+| 7 | 2026-12-29 00:37 → 11:22 | 6402 | 9141 | 2739 | 3.280 → 1.711 | 5.306 → 4.847 | ok; 83 checkpoints, 30 validations, 11 uploads (0 failures); wall 38702.2 s |
+
+Both sessions ended by `wall_clock_budget` and re-uploaded the newest checkpoint
+(background mode); session 7 trained 11,218,944 tokens and preserved the v6
+features in a v7 `world_size=2` checkpoint. The checkpoint at step 9141 is the
+resume point for session 8.
+
+## Historical pin (session 1–3)
 
 **`fc8f887244091dda03cb05d7c773cefd4d6d1c34`** on `main`
 (`feat(train): make the local-SGD exchange deadline a CLI option`, PR #163).
 
-The previous pin, `19f3723b`, cannot pass `--exchange-timeout` and carries the
-step constants that failed. Do not run the campaign on it.
+This was the pin for the sessions recorded below; it is superseded by the pin
+in [Current state](#current-state-2026-12-29). The earlier `19f3723b` could not
+pass `--exchange-timeout` and carried the step constants that failed at step
+100. Do not run new sessions on either old pin.
 
 ## Session 1, 2026-12-13
 
@@ -58,10 +116,15 @@ checkpoint is below `MIN_RESUME_STEP=75`; the kernel skips it by design with a
 logged reason and the campaign starts from step 0. Cost: ~1.4 GPU-hours to redo
 steps 0–75, about 3 % of the budget.
 
-### Quota arithmetic (this is the constraint)
+### Quota arithmetic (historical; corrected 2026-12-29)
 
-42 h 50 m of GPU time remained after session 1's loss. Two T4s consume **two**
-GPU-hours per wall hour, so:
+> **Correction.** This section assumed two T4s consume two GPU-hours per wall
+> hour. Kaggle charges **one** quota hour per wall-clock hour regardless of
+> rank count; two ranks only double throughput per quota hour. The original
+> calculation is retained below as history.
+
+42 h 50 m of GPU quota remained after session 1's loss. The original estimate
+incorrectly treated two T4s as consuming **two** GPU-hours per wall hour:
 
 | quantity | value |
 |---|---|
@@ -153,11 +216,12 @@ converged. This is the expected outcome at this budget, not a failure.
 
 ### Quota
 
-The weekly GPU quota is fresh again as of 2026-12-22 (45 h), so the campaign
-continues rather than stopping: sessions use `TOTAL_BUDGET_SEC=39600` (11 h)
-with `UPLOAD_EVERY_SEC=3600`, `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`, and
-resume from the newest checkpoint. Two sessions at two ranks spend ~44 of the
-45 GPU-hours.
+The quota refreshed for 2026-12-22 with 45 h. Sessions use
+`TOTAL_BUDGET_SEC=39600` (11 h) with `UPLOAD_EVERY_SEC=3600`,
+`EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`, `VAL_WINDOWS=16`, and resume from
+the newest checkpoint. Each 11 h session costs ~11 h of quota even at two
+ranks; the quota position on 2026-12-29 is in
+[Current state](#quota-2026-12-29).
 
 ### Parked, with the reason
 
@@ -166,9 +230,10 @@ resume from the newest checkpoint. Two sessions at two ranks spend ~44 of the
   fused ternary matmul and gradient accumulation would raise tokens per
   GPU-hour substantially; none of it fits around a running campaign on four
   cores. Parked until the quota is spent, not abandoned.
-- **A third session.** Not possible: 42 h 50 m at two ranks is two sessions.
-  A single-rank run would double wall clock and halve nothing else; it buys the
-  same tokens, which is why two ranks were kept.
+- **A third session.** The old claim that 42 h 50 m is only two sessions used
+  the mistaken per-GPU quota arithmetic above. At one quota hour per wall hour,
+  the 45 h quota fits about four 11 h sessions; the remaining quota is tracked
+  in [Current state](#quota-2026-12-29).
 - **Host-mediated plugin network.** Belongs to agentic-loop, not this repository;
   design recorded in `agentic-loop` `docs/wasm-plugin-network.md`.
 
@@ -203,7 +268,7 @@ BlockLocal 8 (rejected for this model) improved 1.863× from the same fix
 | `sectionme/ferrisres-common-pile-packed` | 99,594,240 tokens, u16 LE, 0.2.0, seq 4096; 11 Common Pile subsets | 190 MB shard |
 | `sectionme/ferrisres-agentic-procedure` | 64 workflows (128 rows) + 37 verified teacher traces, agentic span order | ~500 KB |
 | `sectionme/ferrisres-agentic-loop-workflow-pairs` | earlier workflow-only dataset (superseded) | ~475 KB |
-| `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` | placeholder; the kernel versions it every 30 min | — |
+| `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` | full-attention campaign checkpoint + summary; the kernel versions it every `UPLOAD_EVERY_SEC` (1 h) at a checkpoint boundary | 1.34 GB |
 
 `ferrisres-common-pile-packed` was built from a 604.6 MB sample of the 152 GiB
 Common Pile drive with `scripts/agentic_corpus/sample_common_pile.py`:

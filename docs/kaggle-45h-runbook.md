@@ -16,8 +16,10 @@ commit. A session that cannot resume is worse than no session.
 - Model: `frs-s`, 111M parameters, f32, `--visits 2 --experts 2`, tied
   embeddings, MTP loss 0.5, full causal attention (no RiRoPE), seq 4096,
   batch 1.
-- Data: `sectionme/ferrisres-pile-60k` re-tokenized with `frs-tokenizer-32k`
-  0.2.0, plus the agentic-procedure slice (10% mix).
+- Data: the prebuilt `sectionme/ferrisres-common-pile-packed` u16 shard plus the
+  agentic-procedure slice (10% mix), assembled with `frs-tokenizer-32k` 0.2.0;
+  the kernel falls back to re-tokenizing `sectionme/ferrisres-pile-60k` only if
+  the packed shard is not attached.
 - Kernel: `scripts/kaggle/frs_45h_campaign/train_frs_s_pretrain.py`
   (`sectionme/ferrisres-frs-s-45h-full-attention-campaign`). The legacy
   `scripts/kaggle/frs_s_45h` kernel is obsolete and lacks the credentials
@@ -79,8 +81,10 @@ a full-attention run). Session 1 starts at step 0.
 
 Two costs are easy to get wrong:
 
-- `--checkpoint-every 1` writes 1.3 GB every step (~10.6 s); the kernel uses 25.
-- Validation every 50 steps is ~3 s/step amortised; the kernel sets 100.
+- `--checkpoint-every 1` writes 1.3 GB every step (~10.6 s); the campaign uses
+  `CHECKPOINT_EVERY=33`.
+- Validation every 50 steps is ~3 s/step amortised; the campaign uses
+  `VAL_EVERY=90` with `VAL_WINDOWS=16`.
 
 So the planning rate under full attention is **~130 tok/s**, not 324.
 
@@ -146,14 +150,18 @@ If two-rank at 4096 fails or is slower, set `LOCAL_SGD_WORLD=1` and run one rank
 
 ## 5. Session procedure
 
-1. Kernel settings: `FERRISRES_COMMIT=<pinned hash>`, `LOCAL_SGD_WORLD=2|1`,
+1. Kernel settings: `FERRISRES_COMMIT=<pinned hash>`, `LOCAL_SGD_WORLD=2|1`
+   (leave unset to adopt a v7+ checkpoint's recorded world size),
    `TOTAL_BUDGET_SEC=39600`, `UPLOAD_EVERY_SEC=3600`, `CHECKPOINT_EVERY=33`,
-   `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=180`, `VAL_WINDOWS=16`. 33 does not
-   divide the 100-step exchange, so a checkpoint never shares the step that
-   averages weights; 1800 s covers rank-0-only work (validation and any inline
-   upload) and keeps the barrier bounded. Periodic uploads are staged and run
-   in the background by default; `BACKGROUND_UPLOAD=0` restores inline uploads.
-2. Attach `ferrisres-pile-60k` and the checkpoint dataset. The kernel discovers
+   `EXCHANGE_TIMEOUT_SEC=1800`, `VAL_EVERY=90`, `VAL_WINDOWS=16`,
+   `FIXED_BATCH_SIZE=1`, `AVERAGE_EVERY=100`, `MIN_RESUME_STEP=75`,
+   `FERRISRES_ATTN_TILED=1`. 33 does not divide the 100-step exchange, so a
+   checkpoint never shares the step that averages weights; 1800 s covers
+   rank-0-only work (validation and any inline upload) and keeps the barrier
+   bounded. Periodic uploads are staged and run in the background by default;
+   `BACKGROUND_UPLOAD=0` restores inline uploads.
+2. Attach `ferrisres-common-pile-packed`, `ferrisres-agentic-procedure`, the
+   checkpoint dataset, and `ferrisres-kaggle-credentials`. The kernel discovers
    the newest `frs-s-pretrain*.ckpt` under `/kaggle/input`.
 3. Start. The kernel stops itself at 11 h, waits for the next checkpoint, uploads,
    and writes `frs-s-pretrain-summary.json`.
@@ -164,8 +172,9 @@ If two-rank at 4096 fails or is slower, set `LOCAL_SGD_WORLD=1` and run one rank
 5. Do not start session N+1 until session N's dataset version is readable and its
    `checkpoint_header.step` is greater than the previous session's.
 
-The periodic upload runs every 30 min at a checkpoint boundary. A crashed session
-therefore loses at most ~30 min, not 11 h.
+The periodic upload runs every `UPLOAD_EVERY_SEC` (default 1 h) at a
+checkpoint boundary. A crashed session therefore loses at most about one upload
+interval (plus unfinalized steps), not 11 h.
 
 ### 5.1 One checkpoint dataset per kernel
 
@@ -197,9 +206,10 @@ slug ending in `-smoke-ckpt` or `-validation-ckpt`; the validation and smoke
 kernels likewise refuse the campaign's slug. A copied environment variable is
 therefore a startup failure, not a publish.
 
-The two new slugs do not exist yet. The first publish tries `datasets version`,
-and on failure runs `datasets create`; Kaggle rejects a create for an existing
-slug, so the fallback cannot overwrite another dataset.
+The campaign slug exists; if a validation or smoke slug is absent, the first
+publish tries `datasets version` and on failure runs `datasets create`. Kaggle
+rejects a create for an existing slug, so the fallback cannot overwrite another
+dataset.
 
 Before session N+1, download the newest version of the campaign's dataset and
 check `checkpoint_header.step` is the step the session expected. A version that
@@ -209,10 +219,12 @@ is readable but from the wrong owner or step is not a resume point.
 
 - `--resume` is passed with the discovered checkpoint, and the MTP/RiRoPE flags
   are **omitted** so the trainer inherits the stored spec.
-- The kernel fails the session if a resumed run does not re-persist v6 MTP +
-  RiRoPE (`v6_features_preserved`).
-- The kernel fails if the checkpoint is pre-v6 or lacks a feature; it does not
-  start fresh over a good lineage by accident.
+- The kernel fails the session if a resumed run does not preserve the v6
+  feature contract (`v6_features_preserved`); for this full-attention run that
+  means MTP present and no RiRoPE.
+- The kernel fails if the checkpoint is pre-v6, lacks a feature, or carries a
+  RiRoPE spec for this full-attention run; it does not start fresh over a good
+  lineage by accident.
 - A world-size-2 checkpoint is refused by world-size 1 (measured behaviour).
   The kernel reads `world_size` from the checkpoint and, when
   `LOCAL_SGD_WORLD` is unset, resumes with the recorded world size so a
@@ -263,13 +275,16 @@ is readable but from the wrong owner or step is not a resume point.
 
 ## 9. What is *not* verified
 
-- Two-rank seq 4096 throughput.
-- The host-sync readback fix's end-to-end speedup.
-- The f32 SGEMM branch's end-to-end effect.
-- Kaggle checkpoint upload under the periodic path (end-of-session upload is
-  the only path that has run before).
-- Session-to-session resume with a dataset version that was published *during*
-  training (the 5.5 h kernel only published at the end).
+The original open items — two-rank seq 4096 throughput, periodic upload,
+session-to-session resume from a mid-run upload, and the v7 `world_size`
+resume contract — are now measured by the campaign sessions (see
+`docs/45h-campaign-status.md`). Still not verified:
 
-These are the reasons §4 exists. Do not convert any of them into a claim before
-the pre-flight prints the number.
+- the f32 SGEMM branch's end-to-end effect;
+- the GPU sparse ternary matmul dispatch (not implemented; see
+  `src/model/gpu_forward.rs`);
+- downstream M1.4/M2.5 evaluation on the campaign checkpoint.
+
+The host-sync readback fix was measured and rejected (see §3). Keep §4 as the
+pre-flight for any new kernel or commit; do not convert an unmeasured item into
+a claim.
