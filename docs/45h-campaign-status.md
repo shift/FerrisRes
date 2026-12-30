@@ -1,6 +1,6 @@
 # 45-hour campaign — live status
 
-Last updated: 2026-12-29. This is the handover page: what is validated, what is
+Last updated: 2026-12-31. This is the handover page: what is validated, what is
 running, and what an operator must do next.
 
 > **Read this section before anything below it.** The campaign is now on
@@ -20,14 +20,15 @@ running, and what an operator must do next.
   adopts the checkpoint's world size on resume unless `LOCAL_SGD_WORLD` is
   explicitly set; an explicit mismatch is refused before the build.
 - **Kernel.** `sectionme/ferrisres-frs-s-45h-full-attention-campaign`. Kernel
-  version 8 was launched on 2026-12-29 12:29 UTC, started running at 13:59:57
-  UTC, and resumes from checkpoint step 9141 with an 11 h session budget.
+  versions 8, 9, and 10 ran consecutively on 2026-12-29 and 2026-12-30; version
+  10 completed at 22:56:43 UTC on 2026-12-30. No campaign session is running.
 - **Checkpoint.** `sectionme/ferrisres-frs-s-pretrain-fullattn-ckpt` was last
-  published 2026-12-29 11:22:20 UTC (1,342,937,424 bytes). Its summary has
-  `status=ok`, `stop_reason=wall_clock_budget`, `resumed_from=6402`,
-  `checkpoint_header={step: 9141, version: 7, world_size: 2,
-  mtp_loss_weight: 0.5, rirope: null}`, `checkpoint_upload.ok=true`, and
-  `kaggle_credentials.ok=true`. `v6_features_preserved=true`.
+  published 2026-12-30 22:57:07 UTC (1,342,937,364 bytes). Its summary has
+  `status=ok`, `stop_reason=wall_clock_budget`, `resumed_from=14751`,
+  `checkpoint_header={step: 17523, version: 7, world_size: 2,
+  mtp_loss_weight: 0.5, rirope: null}`, `checkpoint_upload.ok=true`,
+  `kaggle_credentials.ok=true`, and `v6_features_preserved=true`. This step
+  17523 checkpoint is the campaign endpoint for the 2026-12 quota.
 - **Defaults.** `LOCAL_SGD_WORLD=2`, `FIXED_BATCH_SIZE=1`, `CHECKPOINT_EVERY=33`,
   `VAL_EVERY=90`, `VAL_WINDOWS=16`, `TOTAL_BUDGET_SEC=39600`,
   `UPLOAD_EVERY_SEC=3600`, `BACKGROUND_UPLOAD=1`, `AVERAGE_EVERY=100`,
@@ -40,14 +41,15 @@ running, and what an operator must do next.
   `sectionme/ferrisres-frs-s-pretrain-45h` kernel was deleted on 2026-12-28;
   it lacked the credentials dataset and no longer resolves.
 
-### Quota (2026-12-29)
+### Quota (2026-12-30)
 
 Kaggle's `/api/v1/kernels/quota` reported `totalTimeAllowed=162000 s` (45 h),
-`timeUsed=44069.293 s` (~12.24 h), `timeReserved=0`, and refresh at
-`2027-01-02T00:00:00Z`. Remaining quota is therefore ~32.76 h. Quota is charged
-per wall-clock session hour, **not** per GPU: using two ranks consumes one
-quota hour per wall hour and doubles throughput per quota hour. An 11 h session
-therefore costs ~11 h of quota, not ~22 h.
+`timeUsed=160785.164 s` (44.663 h), `timeReserved=0`, and refresh at
+`2027-01-02T00:00:00Z`. Remaining quota is therefore 1214.8 s (~0.34 h, ~20
+min), not enough for another training session. Quota is charged per wall-clock
+session hour, **not** per GPU: using two ranks consumes one quota hour per wall
+hour and doubles throughput per quota hour. An 11 h session therefore costs
+about 10.8 h of quota, not 22 h.
 
 ### Session log since session 3
 
@@ -58,11 +60,19 @@ the checkpoint from step 2376 to step 3696.
 |---|---|---:|---:|---:|---:|---:|---|
 | 6 | 2026-12-25 05:16 → 16:04 | 3696 | 6402 | 2705 | 4.588 → 2.863 | 5.544 → 4.681 | ok; 82 checkpoints, 30 validations, 10 uploads (0 failures); wall 38909.2 s |
 | 7 | 2026-12-29 00:37 → 11:22 | 6402 | 9141 | 2739 | 3.280 → 1.711 | 5.306 → 4.847 | ok; 83 checkpoints, 30 validations, 11 uploads (0 failures); wall 38702.2 s |
+| 8 | 2026-12-29 13:59 → 2026-12-30 00:50 | 9141 | 11946 | 2804 | 3.616 → 2.895 | 4.743 → 4.549 | ok; 85 checkpoints, 31 validations, 10 uploads (0 failures); wall 39055.8 s |
+| 9 | 2026-12-30 00:52 → 11:38 | 11946 | 14751 | 2804 | 3.001 → 3.038 | 4.431 → 4.291 | ok; validation-loss guard passed (`regressed: false`), 85 checkpoints, 31 validations, 10 uploads (0 failures); wall 38752.1 s |
+| 10 | 2026-12-30 12:09 → 22:56 | 14751 | 17523 | 2771 | 3.221 → 2.147 | 4.334 → 4.226 | ok; 84 checkpoints, 31 validations, 10 uploads (0 failures); wall 38823.6 s |
 
-Both sessions ended by `wall_clock_budget` and re-uploaded the newest checkpoint
-(background mode); session 7 trained 11,218,944 tokens and preserved the v6
-features in a v7 `world_size=2` checkpoint. The checkpoint at step 9141 is the
-resume point for session 8.
+Every session ended by `wall_clock_budget` and re-uploaded the newest checkpoint
+in background mode; every summary recorded `checkpoint_upload.ok=true`,
+`kaggle_credentials.ok=true`, and `v6_features_preserved=true`. Session 9's last
+single-batch train loss was slightly above its first (3.001 → 3.038) while
+validation improved (4.431 → 4.291), so the validation-based loss guard did not
+flag a regression. The quota-limited campaign ended at **step 17523**, about
+**71.8M rank-0 tokens** (17,523 × 4,096) over the 45 h quota. Downstream M1.4
+and M2.5 evaluation remain to be run on this checkpoint; the 2026-12 quota has
+only ~20 min left.
 
 ## Historical pin (session 1–3)
 
