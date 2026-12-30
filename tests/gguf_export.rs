@@ -64,6 +64,16 @@ fn train_with(
     cfg: F32Config,
     precision: ferrisres::training::ternary::Precision,
 ) -> PathBuf {
+    train_with_mtp(dir, name, cfg, precision, None)
+}
+
+fn train_with_mtp(
+    dir: &Path,
+    name: &str,
+    cfg: F32Config,
+    precision: ferrisres::training::ternary::Precision,
+    mtp_loss_weight: Option<f32>,
+) -> PathBuf {
     let tokens: Vec<u32> = (0..64u32).map(|i| (i * 7) % cfg.vocab as u32).collect();
     let options = TrainOptions {
         loop_range: None,
@@ -86,7 +96,7 @@ fn train_with(
         val_every: 0,
         rirope_block_size: None,
         rirope_anchor_stride: None,
-        mtp_loss_weight: None,
+        mtp_loss_weight,
         rank: 0,
         world_size: 1,
         exchange_dir: None,
@@ -731,6 +741,72 @@ fn ternary_export_round_trips_and_loads() {
         f32_report.bytes_written,
         f32_report.bytes_written as f64 / report.bytes_written as f64
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn gguf_export_preserves_and_loads_mtp_head() {
+    let dir = scratch_dir("mtp");
+    let cfg = tiny_config();
+    let checkpoint_path = train_with_mtp(
+        &dir,
+        "mtp.bin",
+        cfg.clone(),
+        ferrisres::training::ternary::Precision::F32,
+        Some(0.5),
+    );
+    let checkpoint = read_checkpoint(&checkpoint_path).expect("read checkpoint");
+    let expected_norm = checkpoint
+        .tensors
+        .iter()
+        .find(|(name, _)| name == "mtp.norm")
+        .map(|(_, values)| values.clone())
+        .expect("checkpoint has mtp.norm");
+    let expected_proj = checkpoint
+        .tensors
+        .iter()
+        .find(|(name, _)| name == "mtp.proj")
+        .map(|(_, values)| values.clone())
+        .expect("checkpoint has mtp.proj");
+
+    let f32_prefix = dir.join("mtp-f32");
+    let report = export_checkpoint_gguf(&checkpoint_path, &f32_prefix, GgufQuant::F32, None)
+        .expect("f32 GGUF export with MTP");
+    let gguf = load_gguf(&report.gguf_path).unwrap();
+    assert!(meta_bool(&gguf.metadata, "ferrisres.mtp_present"));
+    assert_eq!(meta_f32(&gguf.metadata, "ferrisres.mtp_loss_weight"), 0.5);
+    assert!(gguf.tensor_infos.contains_key("ferrisres.mtp.norm"));
+    assert!(gguf.tensor_infos.contains_key("ferrisres.mtp.proj"));
+    assert_eq!(
+        report.tensor_count,
+        gguf.tensor_infos.len(),
+        "all exported tensors including MTP are written"
+    );
+    let model = load_gguf_model(&report.gguf_path).expect("load f32 GGUF with MTP");
+    assert!(model.supports_mtp());
+    let mtp = model.mtp.as_ref().expect("MTP head loaded");
+    assert_eq!(mtp.loss_weight, 0.5);
+    assert_eq!(mtp.norm_w, expected_norm);
+    assert_eq!(mtp.proj, expected_proj);
+    let (logits, hidden) = model
+        .mtp_step(&vec![0.1f32; cfg.hidden], 1)
+        .expect("MTP step runs");
+    assert_eq!(hidden.len(), cfg.hidden);
+    assert_eq!(logits.len(), cfg.vocab);
+    assert!(logits.iter().all(|v| v.is_finite()));
+
+    let ternary_prefix = dir.join("mtp-ternary");
+    let ternary = export_checkpoint_ternary(&checkpoint_path, &ternary_prefix, None)
+        .expect("ternary GGUF export with MTP");
+    let ternary_model = load_gguf_model(&ternary.gguf_path).expect("load ternary GGUF with MTP");
+    assert!(ternary_model.supports_mtp());
+    let (logits, hidden) = ternary_model
+        .mtp_step(&vec![0.1f32; cfg.hidden], 1)
+        .expect("ternary MTP step runs");
+    assert_eq!(hidden.len(), cfg.hidden);
+    assert_eq!(logits.len(), cfg.vocab);
+    assert!(logits.iter().all(|v| v.is_finite()));
 
     std::fs::remove_dir_all(&dir).ok();
 }

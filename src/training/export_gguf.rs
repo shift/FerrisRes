@@ -23,6 +23,7 @@
 //! | `layers.N.ffn_gate` / `ffn_up` / `ffn_down` | `blk.N.ffn_gate.weight` / `ffn_up.weight` / `ffn_down.weight` |
 //! | `block_config.attn_res_norm` | `ferrisres.attn_res_norm` |
 //! | `block_config.attn_res_proj` | `ferrisres.attn_res_proj` (synthetic identity) |
+//! | `mtp.norm` / `mtp.proj` (optional) | `ferrisres.mtp.norm` / `ferrisres.mtp.proj` |
 //!
 //! GGUF dimensions are the reverse of the row-major shape: a row-major
 //! `[rows, cols]` tensor is written with `dimensions = [cols, rows]`. The
@@ -827,6 +828,13 @@ fn push_common_metadata(
         metadata.push(("ferrisres.ternary_group_size".into(), MetaValue::U64(128)));
     }
     metadata.push((
+        "ferrisres.mtp_present".into(),
+        MetaValue::Bool(checkpoint.mtp_loss_weight.is_some()),
+    ));
+    if let Some(weight) = checkpoint.mtp_loss_weight {
+        metadata.push(("ferrisres.mtp_loss_weight".into(), MetaValue::F32(weight)));
+    }
+    metadata.push((
         "ferrisres.checkpoint_step".into(),
         MetaValue::U64(checkpoint.step),
     ));
@@ -886,6 +894,16 @@ fn map_tensors_to_gguf(mapped: &[TensorToWrite]) -> Result<Vec<GgufTensorOut>> {
             ),
             "block_config.attn_res_proj" => (
                 "ferrisres.attn_res_proj".to_string(),
+                tensor.shape.clone(),
+                tensor.data_f32.clone(),
+            ),
+            "mtp.norm" => (
+                "ferrisres.mtp.norm".to_string(),
+                tensor.shape.clone(),
+                tensor.data_f32.clone(),
+            ),
+            "mtp.proj" => (
+                "ferrisres.mtp.proj".to_string(),
                 tensor.shape.clone(),
                 tensor.data_f32.clone(),
             ),
@@ -1723,6 +1741,37 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
         });
     }
 
+    let mtp_present = match gguf.metadata.get("ferrisres.mtp_present") {
+        Some(GgufValue::Bool(v)) => *v,
+        Some(_) => {
+            return Err(loader_error(
+                "metadata_type",
+                "`ferrisres.mtp_present` must be a bool".into(),
+            ))
+        }
+        None => false,
+    };
+    let mtp_loss_weight = match gguf.metadata.get("ferrisres.mtp_loss_weight") {
+        Some(GgufValue::Float32(v)) => *v,
+        Some(GgufValue::Float64(v)) => *v as f32,
+        Some(_) => {
+            return Err(loader_error(
+                "metadata_type",
+                "`ferrisres.mtp_loss_weight` must be a float".into(),
+            ))
+        }
+        None => 0.0,
+    };
+    let mtp = if mtp_present {
+        Some(crate::model::cpu_block_attn_res::MtpHead {
+            norm_w: load_named_tensor(&gguf, "ferrisres.mtp.norm", &[2 * hidden])?,
+            proj: load_named_tensor(&gguf, "ferrisres.mtp.proj", &[2 * hidden, hidden])?,
+            loss_weight: mtp_loss_weight,
+        })
+    } else {
+        None
+    };
+
     let model = CpuBlockAttnResModel {
         halting: None,
         halting_head: None,
@@ -1752,7 +1801,7 @@ pub fn load_gguf_model(path: &Path) -> Result<CpuBlockAttnResModel> {
         ple_projection_norm: None,
         embed_tokens_per_layer: None,
         lora_manager: None,
-        mtp: None,
+        mtp,
     };
     let _ = max_seq;
     Ok(model)
@@ -1836,8 +1885,15 @@ pub fn gguf_config_from_metadata(gguf: &GgufFile) -> Result<BlockMoeResConfig> {
         local_window: 0,
         rirope: None,
         tie_embeddings,
-        mtp_present: false,
-        mtp_loss_weight: None,
+        mtp_present: matches!(
+            gguf.metadata.get("ferrisres.mtp_present"),
+            Some(GgufValue::Bool(true))
+        ),
+        mtp_loss_weight: match gguf.metadata.get("ferrisres.mtp_loss_weight") {
+            Some(GgufValue::Float32(v)) => Some(*v),
+            Some(GgufValue::Float64(v)) => Some(*v as f32),
+            _ => None,
+        },
         use_packed_moe_experts: false,
         moe_skip_expert: false,
         moe_skip_bias: 0.0,
