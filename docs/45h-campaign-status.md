@@ -41,15 +41,17 @@ running, and what an operator must do next.
   `sectionme/ferrisres-frs-s-pretrain-45h` kernel was deleted on 2026-12-28;
   it lacked the credentials dataset and no longer resolves.
 
-### Quota (2026-12-30)
+### Quota (2026-12-31)
 
-Kaggle's `/api/v1/kernels/quota` reported `totalTimeAllowed=162000 s` (45 h),
-`timeUsed=160785.164 s` (44.663 h), `timeReserved=0`, and refresh at
-`2027-01-02T00:00:00Z`. Remaining quota is therefore 1214.8 s (~0.34 h, ~20
-min), not enough for another training session. Quota is charged per wall-clock
-session hour, **not** per GPU: using two ranks consumes one quota hour per wall
-hour and doubles throughput per quota hour. An 11 h session therefore costs
-about 10.8 h of quota, not 22 h.
+On 2026-12-30 Kaggle's `/api/v1/kernels/quota` reported
+`totalTimeAllowed=162000 s` (45 h), `timeUsed=160785.164 s` (44.663 h),
+`timeReserved=0`, and refresh at `2027-01-02T00:00:00Z` (remaining 1214.8 s,
+~0.34 h). That remaining quota was spent on the 2026-12-31 same-checkpoint M2.5
+seq-4096 T4 kernel (session wall time 595.9 s); `kaggle quota` then reported GPU
+used 45.06 h, remaining 0.00 h, refresh `2027-01-02T00:00:00Z`. Quota is
+charged per wall-clock session hour, **not** per GPU: using two ranks consumes
+one quota hour per wall hour and doubles throughput per quota hour. An 11 h
+session therefore costs about 10.8 h of quota, not 22 h.
 
 ### Session log since session 3
 
@@ -76,8 +78,9 @@ and M2.5 were evaluated on 2026-12-31: see
 exports and loads, and the checkpoint beats random-init on held-out NLL, but
 greedy fixed-prompt output is degenerate repetition so the M1.4 coherence
 sub-gate is not met. M2.5 measured a 2.64× step speedup with tiled attention on
-the same checkpoint at seq 2048 on the local HD 530; a same-checkpoint seq-4096
-T4 run remains unmeasured.
+the same checkpoint at seq 2048 on the local HD 530, and a 1.70× step speedup
+at the production seq-4096 shape on a Kaggle T4 (21.024 s/step row → 12.345
+s/step tiled, identical loss 11.734490, `params_changed=false`).
 
 ## Historical pin (session 1–3)
 

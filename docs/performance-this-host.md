@@ -229,8 +229,10 @@ discrete-GPU run is unmeasured (Kaggle queue).
 - **111M final campaign checkpoint, Intel HD 530, release binary, seq 2048
   (2026-12-31):** same step-17523 checkpoint resumed for one lr-0 step; row
   attention **211.971 s/step** vs tiled attention **80.192 s/step** (2.64×),
-  identical loss 11.775414. This is a single-step local M2.5 check, not a T4
-  number. Details and the seq-4096 limitation are in
+  identical loss 11.775414. The companion same-checkpoint T4 run at production
+  seq 4096 measured 21.024 s/step row vs 12.345 s/step tiled (1.70×) at
+  identical loss 11.734490. Both are single-step checks, not steady-state
+  averages; details are in
   [`frs-s-downstream-gates.md`](frs-s-downstream-gates.md).
 - **GPU loop, Intel HD 530 (local dev host):** tiny config, 200 steps, loss
   3.557→0.0026 in **32.8 s** on the wgpu path (`73a6902`). This is a smoke
