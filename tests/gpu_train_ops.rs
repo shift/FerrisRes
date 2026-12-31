@@ -771,3 +771,66 @@ fn router_top1_and_mask_match_cpu() {
         "gate gradients did not partition: {got_dgate:?}"
     );
 }
+
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn router_balance_backward_matches_cpu_and_accumulates() {
+    let (device, queue) = setup();
+    let ops = TrainOps::new(Arc::clone(&device), Arc::clone(&queue));
+    let (rows, experts) = (37usize, 4usize);
+    let logits = values(rows * experts, 0x5678u32);
+    let mut probs = vec![0.0f32; rows * experts];
+    let mut fractions = vec![0.0f32; experts];
+    for t in 0..rows {
+        let row = &logits[t * experts..(t + 1) * experts];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = row.iter().map(|&z| (z - max).exp()).sum();
+        let mut best = 0usize;
+        let mut best_p = -1.0f32;
+        for e in 0..experts {
+            let p = (row[e] - max).exp() / sum;
+            probs[t * experts + e] = p;
+            if p > best_p {
+                best_p = p;
+                best = e;
+            }
+        }
+        fractions[best] += 1.0 / rows as f32;
+    }
+    let weight = 0.37f32;
+    let baseline = values(rows * experts, 0x9abcu32);
+    let probs_b = buf(&device, &queue, &probs);
+    let fractions_b = buf(&device, &queue, &fractions);
+    let dlogits_b = buf(&device, &queue, &baseline);
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    ops.router_balance_backward(
+        &mut enc,
+        &probs_b,
+        &fractions_b,
+        &dlogits_b,
+        rows as u32,
+        experts as u32,
+        weight,
+    )
+    .unwrap();
+    queue.submit([enc.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+
+    let mut want = baseline.clone();
+    let scale = weight * experts as f32 / rows as f32;
+    for t in 0..rows {
+        let f_dot_p: f32 = (0..experts)
+            .map(|e| fractions[e] * probs[t * experts + e])
+            .sum();
+        for j in 0..experts {
+            want[t * experts + j] += scale * probs[t * experts + j] * (fractions[j] - f_dot_p);
+        }
+    }
+    let got = read(&device, &queue, &dlogits_b, rows * experts);
+    assert!(
+        max_abs(&got, &want) < 1e-5,
+        "router balance gradient differs: max_abs={}",
+        max_abs(&got, &want)
+    );
+}

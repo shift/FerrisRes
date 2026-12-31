@@ -2039,6 +2039,8 @@ impl BackwardPass {
                 experts,
                 selected,
                 probs,
+                balance_weight,
+                balance_fractions,
             } => {
                 let logits_id = inputs[0];
                 let (dgate, dgate_size) = Self::node_grad_info(graph, output_id)?;
@@ -2060,10 +2062,34 @@ impl BackwardPass {
                     &GpuBuffer::from_existing(dgate, dgate_size),
                     &probs_buf,
                     &selected_buf,
-                    &GpuBuffer::from_existing(dlogits, dlogits_size),
+                    &GpuBuffer::from_existing(dlogits.clone(), dlogits_size),
                     *rows,
                     *experts,
                 )?;
+                if *balance_weight > 0.0 {
+                    if balance_fractions.len() != *experts as usize {
+                        return Err(FerrisResError::Shape(format!(
+                            "router balance fractions has {} entries for {} experts",
+                            balance_fractions.len(),
+                            experts
+                        )));
+                    }
+                    let fractions_buf = GpuBuffer::new_device_local(
+                        &self.device,
+                        &self.queue,
+                        bytemuck::cast_slice(balance_fractions),
+                        Some("router_balance_fractions"),
+                    )?;
+                    self.ops.router_balance_backward(
+                        encoder,
+                        &probs_buf,
+                        &fractions_buf,
+                        &GpuBuffer::from_existing(dlogits, dlogits_size),
+                        *rows,
+                        *experts,
+                        *balance_weight,
+                    )?;
+                }
             }
 
             NodeKind::TiedHead { m, k, n } => {

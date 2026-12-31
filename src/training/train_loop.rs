@@ -103,6 +103,11 @@ pub struct TrainOptions {
     /// target model and cannot be added to a finished checkpoint. Only
     /// supported at `Precision::F32` and on fresh runs (no resume).
     pub mtp_loss_weight: Option<f32>,
+    /// Coefficient of the MoE load-balance auxiliary loss
+    /// `num_experts * sum_e(f_e * P_e)`, averaged over the routing sites in a
+    /// forward pass. `0.0` (default) disables it and reproduces the historical
+    /// path. GPU host-routing path only; the CPU trainer refuses it.
+    pub moe_load_balance_weight: f32,
     /// Local-SGD rank and world size. `1/0` is the original single-process
     /// path. A world size above one requires `--device gpu`; the GPU loop owns
     /// sharding and the weight exchange.
@@ -206,6 +211,12 @@ const ADAM_EPS: f32 = 1e-8;
 /// be a valid index into `options.config.vocab`.
 pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
     validate(options, tokens)?;
+    if options.moe_load_balance_weight > 0.0 {
+        return Err(FerrisResError::Unsupported(
+            "CPU training does not implement --moe-load-balance-weight; use --device gpu or pass 0.0"
+                .to_string(),
+        ));
+    }
     let cfg = options.config;
     let ternary_config = TernaryConfig::with_group_size(options.ternary_group_size);
     ternary_config.validate().map_err(FerrisResError::Shape)?;
@@ -687,6 +698,11 @@ pub(crate) fn validate(options: &TrainOptions, tokens: &[u32]) -> Result<()> {
     }
     if options.config.experts == 0 {
         return Err(FerrisResError::Shape("experts must be > 0".to_string()));
+    }
+    if !options.moe_load_balance_weight.is_finite() || options.moe_load_balance_weight < 0.0 {
+        return Err(FerrisResError::Shape(
+            "moe_load_balance_weight must be finite and >= 0".to_string(),
+        ));
     }
     if tokens.len() < options.seq_len + 1 {
         return Err(FerrisResError::Shape(format!(
@@ -1616,6 +1632,7 @@ mod schedule_tests {
             rirope_block_size: None,
             rirope_anchor_stride: None,
             mtp_loss_weight: None,
+            moe_load_balance_weight: 0.0,
             rank: 0,
             world_size: 1,
             exchange_dir: None,
@@ -1626,6 +1643,25 @@ mod schedule_tests {
             latent_bf16: false,
             adam_int8: false,
         }
+    }
+
+    #[test]
+    fn load_balance_weight_is_validated_and_cpu_refuses_nonzero() {
+        let tokens: Vec<u32> = (0..9).map(|i| i as u32).collect();
+        let mut opts = options(1, 8, 1, Some(8));
+
+        opts.moe_load_balance_weight = -0.1;
+        let err = validate(&opts, &tokens).expect_err("negative weight must be refused");
+        assert!(err.to_string().contains("moe_load_balance_weight"));
+
+        opts.moe_load_balance_weight = f32::NAN;
+        let err = validate(&opts, &tokens).expect_err("NaN weight must be refused");
+        assert!(err.to_string().contains("moe_load_balance_weight"));
+
+        opts.moe_load_balance_weight = 0.01;
+        validate(&opts, &tokens).expect("positive weight is valid at the shared layer");
+        let err = run(&opts, &tokens).expect_err("CPU trainer must refuse nonzero weight");
+        assert!(err.to_string().contains("--moe-load-balance-weight"));
     }
 
     #[test]

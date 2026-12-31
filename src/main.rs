@@ -163,6 +163,12 @@ enum Commands {
         /// Experts per FFN block, top-1 routed. `1` is dense.
         #[arg(long, default_value_t = 1)]
         experts: usize,
+        /// Coefficient of the MoE load-balance auxiliary loss
+        /// `num_experts * sum_e(f_e * P_e)`, averaged over routing sites.
+        /// `0.0` (default) disables it and leaves the historical path
+        /// unchanged. GPU host-routing path only; the CPU path refuses it.
+        #[arg(long, default_value_t = 0.0)]
+        moe_load_balance_weight: f32,
         /// Tie the LM head to the embedding table (one parameter tensor).
         #[arg(long)]
         tie_embeddings: bool,
@@ -1416,6 +1422,7 @@ async fn main() -> anyhow::Result<()> {
             kv_sharing,
             local_window,
             experts,
+            moe_load_balance_weight,
             tie_embeddings,
             rirope_block_size,
             rirope_anchor_stride,
@@ -1471,6 +1478,7 @@ async fn main() -> anyhow::Result<()> {
                 kv_sharing,
                 local_window,
                 experts,
+                moe_load_balance_weight,
                 tie_embeddings,
                 rirope_block_size,
                 rirope_anchor_stride,
@@ -2434,6 +2442,7 @@ async fn cmd_train(
     kv_sharing: KvSharingArg,
     local_window: usize,
     experts: usize,
+    moe_load_balance_weight: f32,
     tie_embeddings: bool,
     rirope_block_size: Option<usize>,
     rirope_anchor_stride: Option<usize>,
@@ -2521,6 +2530,17 @@ async fn cmd_train(
         "--local-window is only meaningful with --kv-sharing first_visit_shared; the trainer \
          has no shared-KV local window"
     );
+
+    anyhow::ensure!(
+        moe_load_balance_weight.is_finite() && moe_load_balance_weight >= 0.0,
+        "--moe-load-balance-weight must be finite and >= 0, got {}",
+        moe_load_balance_weight
+    );
+    if device == "cpu" && moe_load_balance_weight > 0.0 {
+        anyhow::bail!(
+            "--moe-load-balance-weight is GPU-only today; rerun with --device gpu or pass 0.0"
+        );
+    }
 
     let precision: Precision = precision.parse().map_err(|e| anyhow::anyhow!("{}", e))?;
     let ternary_quantise_device = match ternary_quantise.as_str() {
@@ -2850,6 +2870,7 @@ async fn cmd_train(
         rirope_block_size,
         rirope_anchor_stride,
         mtp_loss_weight,
+        moe_load_balance_weight,
         rank: rank as usize,
         world_size: world_size as usize,
         exchange_dir: exchange_dir.map(std::path::PathBuf::from),

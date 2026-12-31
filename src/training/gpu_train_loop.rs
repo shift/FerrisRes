@@ -111,6 +111,15 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
     let device = std::sync::Arc::new(compute.device().clone());
     let queue = std::sync::Arc::new(compute.queue().clone());
 
+    if options.moe_load_balance_weight > 0.0
+        && cfg.experts > 1
+        && std::env::var_os("FERRISRES_GPU_ROUTING").is_some()
+    {
+        return Err(FerrisResError::Unsupported(
+            "--moe-load-balance-weight currently requires the host MoE routing path; unset FERRISRES_GPU_ROUTING"
+                .to_string(),
+        ));
+    }
     let (mut model, start_step, sampler_seed) = match &options.resume {
         Some(path) => {
             let (
@@ -256,6 +265,16 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
         (lo, hi)
     });
 
+    model.moe_load_balance_weight = options.moe_load_balance_weight;
+    if options.moe_load_balance_weight > 0.0 && cfg.experts > 1 {
+        tracing::info!(
+            event = "moe_load_balance_enabled",
+            weight = options.moe_load_balance_weight,
+            experts = cfg.experts,
+            "MoE load-balance auxiliary loss enabled"
+        );
+    }
+
     // Opt-in global-norm clipping. `0.0` leaves the step path untouched.
     model.grad_clip = options.grad_clip;
     if model.grad_clip > 0.0 {
@@ -373,8 +392,10 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
             ms_accumulate += t.elapsed().as_secs_f64() * 1e3;
         }
 
-        // MoE gate statistics: one line per routing site per step, so the
-        // M0 gate can check that expert utilisation does not collapse.
+        // MoE gate statistics: one line per routing site per rank and step, so
+        // the M0 gate can check that expert utilisation does not collapse.
+        // Routing stats are recorded during the forward visits only; backward
+        // recomputation must not append duplicate lines.
         if cfg.experts > 1 {
             for stats in model.routing_stats() {
                 let frac: Vec<String> = stats
@@ -384,11 +405,14 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                     .collect();
                 let gate_prob_mean = stats.gate_prob_sum / stats.tokens.max(1) as f32;
                 println!(
-                    "moe_gate: step={} application={} expert_frac={} gate_prob_mean={:.4}",
+                    "moe_gate: step={} rank={}/{} application={} expert_frac={} gate_prob_mean={:.4} balance_loss={:.4}",
                     step,
+                    options.rank,
+                    options.world_size,
                     stats.application,
                     frac.join("/"),
-                    gate_prob_mean
+                    gate_prob_mean,
+                    stats.load_balance_loss
                 );
             }
         }
@@ -960,6 +984,7 @@ mod tests {
             rirope_block_size: None,
             rirope_anchor_stride: None,
             mtp_loss_weight: None,
+            moe_load_balance_weight: 0.0,
             rank: 0,
             world_size: 2,
             exchange_dir: Some(dir.to_path_buf()),
