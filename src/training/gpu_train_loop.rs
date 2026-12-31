@@ -174,6 +174,21 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                     )));
                 }
             }
+            if let Some(schedule) = &options.loop_schedule {
+                let stored = &cpu_model.loop_groups;
+                let groups = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+                    schedule,
+                    cfg.visits,
+                    cfg.num_layers,
+                )?;
+                if *stored != groups {
+                    return Err(FerrisResError::Unsupported(format!(
+                        "checkpoint {} stores loop scope {:?} but --loop-schedule was given; \n                         resume with the stored scope or start a fresh run",
+                        path.display(),
+                        stored
+                    )));
+                }
+            }
             ensure_checkpoint_features(path, &cpu_model, options)?;
             if cpu_model.mtp.is_some() && options.precision != Precision::F32 {
                 return Err(FerrisResError::Unsupported(format!(
@@ -218,6 +233,14 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                     cfg.visits,
                 )?;
                 cpu_model.loop_groups = vec![group];
+            }
+            if let Some(schedule) = &options.loop_schedule {
+                cpu_model.loop_groups =
+                    crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+                        schedule,
+                        cfg.visits,
+                        cfg.num_layers,
+                    )?;
             }
             if let Some(weight) = options.mtp_loss_weight {
                 // Same seed derivation as the CPU training loop, so a GPU run
@@ -949,6 +972,7 @@ mod tests {
     fn exchange_options(dir: &std::path::Path, exchange_timeout: Duration) -> TrainOptions {
         TrainOptions {
             loop_range: None,
+            loop_schedule: None,
             config: F32Config {
                 hidden: 8,
                 num_layers: 1,

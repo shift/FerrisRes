@@ -2970,6 +2970,25 @@ mod loop_scope_budget_tests {
         assert_eq!(b.max_layer_visits(), 2);
     }
 
+    /// A U-Loop-style contracting schedule (arXiv 2612.41726) is just
+    /// adjacent groups with different visit counts: the tail of the looped
+    /// range drops out on the last visit.
+    #[test]
+    fn contracting_schedule_gives_per_layer_budgets() {
+        let groups = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+            &[(1, 2, Some(2)), (2, 4, Some(1))],
+            2,
+            4,
+        )
+        .expect("valid contracting schedule");
+        let b = Budgets::new(config(4, 2), &groups);
+        // Layer 1 loops twice; layers 2 and 3 run once.
+        assert_eq!(b.layer_budgets(2), vec![1, 2, 1, 1]);
+        assert_eq!(b.max_layer_visits(), 2);
+        // Sampling shallower scales the looping layer down, never below 1.
+        assert_eq!(b.layer_budgets(1), vec![1, 1, 1, 1]);
+    }
+
     #[test]
     fn visit_sampling_scales_grouped_budgets() {
         let group = LoopGroup {

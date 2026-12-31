@@ -1196,6 +1196,7 @@ mod tests {
 
         let options = TrainOptions {
             loop_range: None,
+            loop_schedule: None,
             config: converted.config,
             seq_len: 4,
             batch_size: 1,

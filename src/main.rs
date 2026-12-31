@@ -149,6 +149,14 @@ enum Commands {
         /// checkpoint and must match on --resume. See docs/loop-scope-config.md.
         #[arg(long)]
         loop_range: Option<String>,
+        /// Per-visit loop schedule (U-Loop style, arXiv 2612.41726): comma
+        /// separated `START..END[@VISITS]` segments, e.g.
+        /// `--loop-schedule 2..4@3,4..6@2`. Adjacent segments with different
+        /// counts give the looped span a contracting/expanding schedule
+        /// across visits; a segment without `@VISITS` runs `--visits` times.
+        /// Mutually exclusive with --loop-range. See docs/loop-scope-config.md.
+        #[arg(long)]
+        loop_schedule: Option<String>,
         /// How loop visits share the KV cache: `per_visit` (the original
         /// behaviour) or `first_visit_shared`. Shared KV is learned behaviour,
         /// but the f32 trainer still runs per-visit attention, so
@@ -1419,6 +1427,7 @@ async fn main() -> anyhow::Result<()> {
             intermediate,
             visits,
             loop_range,
+            loop_schedule,
             kv_sharing,
             local_window,
             experts,
@@ -1475,6 +1484,7 @@ async fn main() -> anyhow::Result<()> {
                 intermediate,
                 visits,
                 loop_range,
+                loop_schedule,
                 kv_sharing,
                 local_window,
                 experts,
@@ -2439,6 +2449,7 @@ async fn cmd_train(
     intermediate: Option<usize>,
     visits: usize,
     loop_range: Option<String>,
+    loop_schedule: Option<String>,
     kv_sharing: KvSharingArg,
     local_window: usize,
     experts: usize,
@@ -2734,6 +2745,14 @@ async fn cmd_train(
         None => None,
         Some(spec) => Some(parse_loop_range(spec)?),
     };
+    let parsed_loop_schedule = match loop_schedule.as_deref() {
+        None => None,
+        Some(spec) => Some(parse_loop_schedule(spec)?),
+    };
+    anyhow::ensure!(
+        parsed_loop_range.is_none() || parsed_loop_schedule.is_none(),
+        "--loop-range and --loop-schedule are mutually exclusive; give one loop scope"
+    );
     let config = F32Config {
         hidden: hidden_dim,
         num_layers: num_blocks.max(1) * block_size.max(1),
@@ -2851,6 +2870,7 @@ async fn cmd_train(
     let options = TrainOptions {
         config,
         loop_range: parsed_loop_range,
+        loop_schedule: parsed_loop_schedule,
         seq_len,
         batch_size: batch_size as usize,
         epochs,
@@ -3041,6 +3061,61 @@ fn validate_convert_request(
 ///
 /// Refuses malformed specs, empty ranges, and non-numeric bounds by name so
 /// `convert` fails before loading the source model.
+/// Parse `--loop-schedule`: comma separated `START..END[@VISITS]` segments.
+/// A segment without `@VISITS` runs the global `--visits` times.
+fn parse_loop_schedule(spec: &str) -> anyhow::Result<Vec<(usize, usize, Option<usize>)>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        anyhow::ensure!(
+            !part.is_empty(),
+            "--loop-schedule has an empty segment in {}",
+            spec
+        );
+        let (range_s, visits_s) = match part.split_once('@') {
+            Some((r, v)) => (r, Some(v)),
+            None => (part, None),
+        };
+        let (start_s, end_s) = range_s.split_once("..").ok_or_else(|| {
+            anyhow::anyhow!(
+                "--loop-schedule expects START..END[@VISITS] segments, got {}",
+                part
+            )
+        })?;
+        let start: usize = start_s.trim().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "--loop-schedule start must be a number, got {}",
+                start_s.trim()
+            )
+        })?;
+        let end: usize = end_s.trim().parse().map_err(|_| {
+            anyhow::anyhow!("--loop-schedule end must be a number, got {}", end_s.trim())
+        })?;
+        anyhow::ensure!(
+            end > start,
+            "--loop-schedule {}..{} is empty (end must be > start)",
+            start,
+            end
+        );
+        let visits = match visits_s {
+            Some(v) => {
+                let n: usize = v.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("--loop-schedule visits must be a number, got {}", v.trim())
+                })?;
+                anyhow::ensure!(n > 0, "--loop-schedule visits must be > 0, got {}", n);
+                Some(n)
+            }
+            None => None,
+        };
+        out.push((start, end, visits));
+    }
+    anyhow::ensure!(
+        !out.is_empty(),
+        "--loop-schedule needs at least one segment"
+    );
+    Ok(out)
+}
+
 fn parse_loop_range(spec: &str) -> anyhow::Result<(usize, usize)> {
     let (start_s, end_s) = spec.split_once("..").ok_or_else(|| {
         anyhow::anyhow!("--loop-range expects START..END (e.g. 2..6), got {}", spec)
@@ -10012,6 +10087,37 @@ mod cli_tests {
 
         let err = parse_loop_range("a..b").unwrap_err().to_string();
         assert!(err.contains("number"), "{err}");
+    }
+
+    #[test]
+    fn parse_loop_schedule_parses_segments_and_names_bad_specs() {
+        assert_eq!(
+            parse_loop_schedule("2..4@3,4..6@2").expect("valid"),
+            vec![(2, 4, Some(3)), (4, 6, Some(2))]
+        );
+        assert_eq!(
+            parse_loop_schedule(" 2..6 ").expect("valid"),
+            vec![(2, 6, None)]
+        );
+        assert_eq!(
+            parse_loop_schedule("2..4@3,4..6").expect("valid"),
+            vec![(2, 4, Some(3)), (4, 6, None)]
+        );
+
+        let err = parse_loop_schedule("2").unwrap_err().to_string();
+        assert!(err.contains("START..END[@VISITS]"), "{err}");
+
+        let err = parse_loop_schedule("6..2@3").unwrap_err().to_string();
+        assert!(err.contains("empty"), "{err}");
+
+        let err = parse_loop_schedule("2..6@x").unwrap_err().to_string();
+        assert!(err.contains("number"), "{err}");
+
+        let err = parse_loop_schedule("2..6@0").unwrap_err().to_string();
+        assert!(err.contains("> 0"), "{err}");
+
+        let err = parse_loop_schedule("2..4@3,,4..6").unwrap_err().to_string();
+        assert!(err.contains("empty segment"), "{err}");
     }
 
     #[test]

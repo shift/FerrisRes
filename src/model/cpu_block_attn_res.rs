@@ -917,6 +917,31 @@ pub fn loop_group_budgets(groups: &[LoopGroup], visits: usize, num_layers: usize
     budgets
 }
 
+/// Build loop groups from a per-segment schedule `(start, end,
+/// Option<visits>)`: a segment with `None` visits runs `global_visits`
+/// times. Adjacent segments with different counts give the looped span a
+/// contracting/expanding schedule across visits (U-Loop style, arXiv
+/// 2612.41726). Validated with [`validate_loop_groups`], so a bad schedule
+/// fails before the first step.
+pub fn loop_groups_from_schedule(
+    schedule: &[(usize, usize, Option<usize>)],
+    global_visits: usize,
+    num_layers: usize,
+) -> crate::error::Result<Vec<LoopGroup>> {
+    let groups: Vec<LoopGroup> = schedule
+        .iter()
+        .map(|(start, end, visits)| LoopGroup {
+            start: *start,
+            end: *end,
+            visits: visits.unwrap_or(global_visits).max(1),
+            step_embedding: false,
+            exit: false,
+        })
+        .collect();
+    validate_loop_groups(&groups, num_layers, global_visits)?;
+    Ok(groups)
+}
+
 pub fn validate_loop_groups(
     groups: &[LoopGroup],
     num_layers: usize,
@@ -6114,6 +6139,61 @@ mod tests {
         let a = plain.forward_prefill(&TINY_TOKENS, &mut plain_cache);
         let b = grouped.forward_prefill(&TINY_TOKENS, &mut grouped_cache);
         assert_eq!(a, b);
+    }
+
+    /// A per-visit schedule (U-Loop style, arXiv 2612.41726) desugars to the
+    /// same per-layer budgets as the equivalent explicit groups, and a bad
+    /// schedule is refused by name before training starts.
+    #[test]
+    fn loop_schedule_desugars_to_per_layer_budgets() {
+        // Contracting schedule: layer 0 loops twice, layer 0ne once.
+        let groups = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+            &[(0, 1, Some(2)), (1, 2, Some(1))],
+            2,
+            TINY_LAYERS,
+        )
+        .expect("valid schedule");
+        assert_eq!(
+            groups,
+            vec![
+                LoopGroup {
+                    start: 0,
+                    end: 1,
+                    visits: 2,
+                    step_embedding: false,
+                    exit: false
+                },
+                LoopGroup {
+                    start: 1,
+                    end: 2,
+                    visits: 1,
+                    step_embedding: false,
+                    exit: false
+                },
+            ]
+        );
+        assert_eq!(loop_group_budgets(&groups, 2, TINY_LAYERS), vec![2, 1]);
+
+        // Overlapping segments are refused by name.
+        let err = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+            &[(0, 2, Some(2)), (1, 2, Some(2))],
+            2,
+            TINY_LAYERS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("overlap"), "{err}");
+
+        // A schedule whose maximum visits disagrees with the global visits
+        // is refused by name (same rule as explicit groups).
+        let err = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+            &[(0, 1, Some(3)), (1, 2, Some(1))],
+            2,
+            TINY_LAYERS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("must agree"), "{err}");
     }
 
     /// Per-layer slot accounting: Σ over layers of `slots(layer)`, where a
