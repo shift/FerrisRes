@@ -107,6 +107,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `multi-gpu-training.md` | process-per-GPU local-SGD, flags, exchange sizing, Kaggle 2×T4 |
 | `mtp-inference.md` | native MTP speculative decode, metrics, rollback and gaps |
 | `molt.md` | Mixture-of-Loops assessment and clean-room rule |
+| `../papers_research/layer_loop_research.md` | research survey: which layers loop and how (December 2026 wave, MoE load-balancing and speculative-decoding clusters) |
 | `naming.md` | ids, versions, artefacts, specialists |
 | `performance-this-host.md` | measured prefill/decode/context curve with host caveats |
 | `vulkan-gguf.md` | Vulkan GGUF quant kernels, conformance and the measured CPU-vs-GPU matrix |
