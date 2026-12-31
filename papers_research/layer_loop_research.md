@@ -110,7 +110,32 @@ revision.
    rule: middle-only looping must hold loss vs whole-stack looping, or R5 is
    not adopted.
 
-## 6. Open questions to settle with experiments, not more reading
+## 6. The December 2026 wave: new papers to review
+
+A live arXiv search on 2026-12-31 (`recurrent depth`, `weight-tied`, `looped
+transformer`, `depth recurrent`, sorted by submission date) turned up a burst
+of looped-transformer papers in the last two weeks. All ids below were
+confirmed against the arXiv export API this session — **verified** per the
+convention above. Ranked by relevance to this repo:
+
+| paper | id | finding | implication for us |
+|---|---|---|---|
+| Post-Training Loops Do Work in Hybrid LLMs | 2612.36244 | On 9B/27B hybrids, post-training the *middle* layers to run twice with frozen surroundings and a small gate on the second pass improves math/science | Closest prior art to R5; the gate is a per-visit mechanism the group config should be able to express |
+| U-Loop | 2612.41726 | Training-free; recurrent spans contract/expand across iterations with a common terminal layer | Directly generalises our static `loop_groups`: each visit could get its own range. Candidate recipe R6 |
+| Does Looping Really Reduce CoT Length? | 2612.45939 | Ablation isolating parameter reuse from depth across six open-weight models | Keeps our claims honest: attribute gains to depth, not reuse, until measured |
+| DLA: Decomposed Latent Attention | 2612.02990 | Stores the full-dimensional mean across loops, compresses per-visit variation into low-rank contrast codes | Attacks the per-loop KV memory blowup documented in `docs/looped-inference-memory.md` |
+| Good Readers Can Be Poor Writers | 2612.41143 | On frozen Ouro/ARLoop, read and write roles separate across visits: strong readers can be poor writers | Read/write role separation is a per-visit axis we do not model yet |
+| LeapStep | 2612.45988 | A linear map of the first residual update explains 23–83% of the variance in later updates (Huginn-3.5B) | Magnitude-based visit skipping is a new exit criterion alongside halting; measurable on our trained checkpoints |
+| LoopServe | 2612.20507 | Serving at loop-step granularity with step-indexed 2D KV policies | Systems reference for when we serve looped models |
+| From Weight Sharing to Circuit Reuse | 2612.46180 | Reversal blocking in serial composition traced to transfer failure between operators, across 37 models | Explains why looped models stall on serial tasks; relevant to R5 acceptance beyond loss |
+
+**New thing to try:** per-visit loop scope (U-Loop style). Our groups are
+static — the same ranges every visit. Per-visit ranges are a small extension
+of the per-layer budget machinery already shipped, and no repo experiment has
+tested a varying schedule. Acceptance: loss at equal tokens vs the R5
+middle-only baseline (CPU proxy 6.98; 111M number pending).
+
+## 7. Open questions to settle with experiments, not more reading
 
 - Does middle-only looping recover the same PPL as whole-stack looping at
   equal visits on the 111M smoke run? (R5's acceptance test.)
@@ -118,3 +143,5 @@ revision.
   globally? (Expected: no quality difference, smaller parameter count.)
 - Is `FirstVisitShared` KV better or worse when only the middle group is
   looped? (The gradient-highway argument predicts it matters most there.)
+- Does a per-visit scope schedule (U-Loop style, §6) beat a static middle-only
+  group at equal tokens? (Candidate recipe R6.)
