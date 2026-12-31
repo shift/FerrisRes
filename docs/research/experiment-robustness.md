@@ -29,6 +29,7 @@ for the same reasoning in a slightly different coat.
 1. **Multi-seed replication (perturbation test).** Run ≥3 seeds (e.g. 42, 7, 123)
    and report mean *and* spread. A single-seed delta is a hypothesis, not a
    result. This is the direct analog of "tanks if you reword the prompt."
+   Runner: `scripts/experiments/r6-multiseed.sh` (`SEEDS="42 7 123"`).
 
 2. **Held-out validation (fresh distribution).** Every proxy run passes
    `--val-data` on a split disjoint from training, and the win must hold on val
