@@ -1575,10 +1575,23 @@ impl GpuModel {
             // upstream gradient, so ten visits cost one visit's activations.
             self.visit_checkpoints.clear();
             let mut x_node = x;
-            let visits_now = self.max_layer_visits();
+            // Per-layer budget decides which visit is that layer's last one.
+            // A grouped scope gives non-looping layers budget 1, so they run
+            // only at visit 0; reading their norm at the final visit would
+            // miss them and desync `last_layer_norms` from layer indices.
+            let budgets = self.layer_budgets(self.visits_this_step);
+            let last_visit: Vec<usize> = budgets.iter().map(|b| b.saturating_sub(1)).collect();
+            let visits_now = budgets.iter().copied().max().unwrap_or(1);
+            // Indexed by layer so a grouped scope's early-stopping layers keep
+            // their own slot instead of shifting the vector.
+            self.last_layer_norms = vec![f32::NAN; cfg.num_layers];
             for visit in 0..visits_now {
                 let last = visit + 1 == visits_now;
-                let x_out = self.apply_stack(&mut enc, x_node, seq, visit, last)?;
+                // Trace the visit when some layer's last application happens
+                // here, so the diagnostic below can read it. For a uniform
+                // scope that is only the final visit, unchanged.
+                let trace_here = last_visit.contains(&visit);
+                let x_out = self.apply_stack(&mut enc, x_node, seq, visit, trace_here)?;
                 let cp = self.alloc(seq * h, "visit_checkpoint")?;
                 enc.copy_buffer_to_buffer(
                     self.node_buf(x_out).buffer(),
@@ -1593,11 +1606,17 @@ impl GpuModel {
                 // synchronous round-trips per f32 forward and was a measured
                 // host gap at seq 4096. Keep it for ternary, where
                 // `ternary_layer_stats` consumes it every step; skip it for
-                // f32/bf16, whose checkpoint does not carry the value.
-                if last && self.precision == Precision::Ternary {
+                // f32/bf16, whose checkpoint does not carry the value. Each
+                // layer is read at its own last visit and stored at its layer
+                // index, so a grouped scope's non-looping layers (which stop
+                // early) still get a finite norm instead of a false NaN.
+                if self.precision == Precision::Ternary {
                     let host_sync_started = std::time::Instant::now();
-                    let mut norms = Vec::with_capacity(cfg.num_layers);
+                    let mut read_any = false;
                     for layer in 0..cfg.num_layers {
+                        if last_visit[layer] != visit {
+                            continue;
+                        }
                         let step = visit * cfg.num_layers + layer;
                         if let Some(&id) = self.trace.get(&format!("S{}.L{}.x_out", step, layer)) {
                             let buf = self.node_buf(id);
@@ -1608,11 +1627,13 @@ impl GpuModel {
                                 buf.size() / std::mem::size_of::<f32>(),
                             )?;
                             self.host_sync_norm_calls += 1;
-                            norms.push(ternary::l2_norm(&values));
+                            self.last_layer_norms[layer] = ternary::l2_norm(&values);
+                            read_any = true;
                         }
                     }
-                    self.host_sync_norm_ms += host_sync_started.elapsed().as_secs_f64() * 1e3;
-                    self.last_layer_norms = norms;
+                    if read_any {
+                        self.host_sync_norm_ms += host_sync_started.elapsed().as_secs_f64() * 1e3;
+                    }
                 }
                 self.graph.clear_activations();
                 self.trace.clear();
