@@ -226,6 +226,12 @@ discrete-GPU run is unmeasured (Kaggle queue).
 - **111M gate run (T4):** 977 steps, loss 7.87→3.50, **460 tok/s**, GPU parity
   5/5, MTP + RiRoPE, FRTRAIN1 v6 resume. There is still no validated shipping
   checkpoint; the gate corpus was ~1.7M unique tokens.
+- **111M final campaign checkpoint, Intel HD 530, release binary, seq 2048
+  (2026-12-31):** same step-17523 checkpoint resumed for one lr-0 step; row
+  attention **211.971 s/step** vs tiled attention **80.192 s/step** (2.64×),
+  identical loss 11.775414. This is a single-step local M2.5 check, not a T4
+  number. Details and the seq-4096 limitation are in
+  [`frs-s-downstream-gates.md`](frs-s-downstream-gates.md).
 - **GPU loop, Intel HD 530 (local dev host):** tiny config, 200 steps, loss
   3.557→0.0026 in **32.8 s** on the wgpu path (`73a6902`). This is a smoke
   test, not a model benchmark. No T4 training row exists for this shape.

@@ -105,6 +105,13 @@ the validation that remains is the per-tensor shape/unmapped checks in
 - Round-trip: re-export → re-load → identical logits (within f32 rounding from
   dequantisation).
 
+### Result on the final step-17523 checkpoint (2026-12-31)
+
+Ternary GGUF export, size, load, and held-out perplexity beat random-init; the
+fixed prompts do **not** answer coherently. See
+[`frs-s-downstream-gates.md`](frs-s-downstream-gates.md) for the measured
+numbers, artefact hashes, and outputs. The M1.4 coherence sub-gate remains open.
+
 ## Out of scope for v1
 
 - GPU residency of ternary weights (M2).

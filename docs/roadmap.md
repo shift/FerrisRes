@@ -91,7 +91,10 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 3. **Train to the plan**: 20 284 steps with resume across the 9 h session limit; record steps,
    tokens/s, loss, zero-fraction, and the wall clock.
 4. **Gate**: the exported artefact answers a fixed prompt set coherently enough to beat
-   random-init at the same config; the checkpoint resumes to the same loss.
+   random-init at the same config; the checkpoint resumes to the same loss. **Evaluated
+   2026-12-31 on the final step-17523 checkpoint** — export, size, load, resume, and held-out
+   NLL vs random-init pass; fixed-prompt greedy outputs are degenerate repetition, so the
+   coherence sub-gate remains unmet. See [`frs-s-downstream-gates.md`](frs-s-downstream-gates.md).
 
 ## M2 — speed
 
@@ -102,6 +105,11 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 4. Fix the two 8k blockers: 1-D dispatch grid over 65 535 (`rmsnorm_no_scale_fwd`) and the
    256/128 MiB `device_limits()` defaults.
 5. Gate: measured s/step at the real shape, before vs after, on the same checkpoint.
+   **Measured 2026-12-31** — release binary, final step-17523 checkpoint, same real model
+   shape at seq 2048 on the local HD 530: row attention 211.971 s/step → tiled attention
+   80.192 s/step (**2.64×**) at identical loss; see
+   [`frs-s-downstream-gates.md`](frs-s-downstream-gates.md). The same-checkpoint seq-4096
+   T4 measurement is still open (local seq 4096 lost the device; quota exhausted).
 
 ## M3 — numerics
 
