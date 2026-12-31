@@ -71,8 +71,13 @@ single-batch train loss was slightly above its first (3.001 → 3.038) while
 validation improved (4.431 → 4.291), so the validation-based loss guard did not
 flag a regression. The quota-limited campaign ended at **step 17523**, about
 **71.8M rank-0 tokens** (17,523 × 4,096) over the 45 h quota. Downstream M1.4
-and M2.5 evaluation remain to be run on this checkpoint; the 2026-12 quota has
-only ~20 min left.
+and M2.5 were evaluated on 2026-12-31: see
+[`frs-s-downstream-gates.md`](frs-s-downstream-gates.md). The ternary GGUF
+exports and loads, and the checkpoint beats random-init on held-out NLL, but
+greedy fixed-prompt output is degenerate repetition so the M1.4 coherence
+sub-gate is not met. M2.5 measured a 2.64× step speedup with tiled attention on
+the same checkpoint at seq 2048 on the local HD 530; a same-checkpoint seq-4096
+T4 run remains unmeasured.
 
 ## Historical pin (session 1–3)
 
