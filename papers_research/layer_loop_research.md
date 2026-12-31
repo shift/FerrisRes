@@ -135,7 +135,40 @@ of the per-layer budget machinery already shipped, and no repo experiment has
 tested a varying schedule. Acceptance: loss at equal tokens vs the R5
 middle-only baseline (CPU proxy 6.98; 111M number pending).
 
-## 7. Open questions to settle with experiments, not more reading
+## 7. Adjacent December 2026 clusters: MoE load balancing and speculative decoding
+
+Two more live arXiv searches (2026-12-31, sorted by submission date) surfaced
+clusters that sit beside the loop-scope question but bear on runs we are about
+to do. All ids below confirmed against the arXiv export API — **verified**.
+
+### 7.1 MoE load balancing (bears on the 111M run we are about to redo)
+
+| paper | id | finding | implication for us |
+|---|---|---|---|
+| When a Load-Balancing Loss Rewards Dead Experts | 2612.49105 | Sharp global geometry of Switch routing: the aux loss can *reward* dead experts | Warning shot for our aux-loss design (merged in `d89a471d`); check expert-usage entropy on the 111M run, not just the loss term |
+| Starved by Attention | 2612.17604 | Silent expert death, mitigated with a transient language-modeling auxiliary loss | A concrete, cheap alternative/extension to our aux loss if the 111M run shows expert collapse |
+| StaVER | 2612.31670 | Probabilistic formulation for stable routing | Reference if routing instability appears at scale |
+
+### 7.2 Speculative decoding for looped LMs (our inference shape)
+
+Looped models can self-speculate *across visits* — a whole December cluster:
+
+| paper | id | finding | implication for us |
+|---|---|---|---|
+| CASS | 2612.46493 | Critical-path-aware scheduling for self-speculative decoding | Scheduling reference for visits-as-draft-steps |
+| The Generalist Edge | 2612.41996 | Revisits speculative decoding for looped transformers | Baseline comparison for any visit-skipping work |
+| Pipelining the Loop Lattice | 2612.33353 | Exact block-speculative decoding | Exactness reference — matches our bit-identical bar |
+| Coherent Parallel Drafting | 2612.19421 | Parallel drafting for looped LMs | Drafting strategy if we parallelise visits |
+
+### 7.3 Ternary training lead
+
+- **Learning Layer-Specific Ternary Thresholds via Hypernetwork
+  Meta-Optimization** (`2612.36638`, verified) — learns per-layer ternary
+  thresholds instead of a global one; relevant to our ternary GPU training
+  (group size 64, refresh every 10 steps). Read before the next ternary
+  experiment.
+
+## 8. Open questions to settle with experiments, not more reading
 
 - Does middle-only looping recover the same PPL as whole-stack looping at
   equal visits on the 111M smoke run? (R5's acceptance test.)
@@ -145,3 +178,5 @@ middle-only baseline (CPU proxy 6.98; 111M number pending).
   looped? (The gradient-highway argument predicts it matters most there.)
 - Does a per-visit scope schedule (U-Loop style, §6) beat a static middle-only
   group at equal tokens? (Candidate recipe R6.)
+- Does our MoE aux loss collapse expert usage on the 111M run? (§7.1 predicts
+  it can; measure expert-usage entropy, not just the loss term.)
