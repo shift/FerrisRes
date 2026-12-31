@@ -78,6 +78,12 @@ pub struct RoutingStats {
     /// where `f_e` is the routed token fraction and `P_e` the mean full-softmax
     /// probability of expert e. `1.0` is perfectly balanced.
     pub load_balance_loss: f32,
+    /// Normalised Shannon entropy of the routed-token fractions,
+    /// `-sum_e f_e ln f_e / ln(experts)`: `1.0` is perfectly balanced,
+    /// `0.0` is one expert taking every token. The aux loss can *reward*
+    /// dead experts (arXiv 2612.49105), so collapse is measured here, not
+    /// inferred from the loss term alone.
+    pub usage_entropy: f32,
     /// Tokens that were routed at all.
     pub tokens: usize,
 }
@@ -1293,6 +1299,7 @@ impl GpuModel {
                         expert_counts,
                         gate_prob_sum: gate_scale.iter().sum(),
                         load_balance_loss,
+                        usage_entropy: expert_usage_entropy(&fractions),
                         tokens: seq,
                     });
                 }
@@ -2872,6 +2879,27 @@ mod grad_clip_tests {
     }
 }
 
+/// Normalised Shannon entropy of per-expert routed-token fractions:
+/// `-sum_e f_e ln f_e / ln(experts)`, in `[0, 1]` with `1.0` perfectly
+/// balanced and `0.0` one expert taking every token. Pure so the collapse
+/// metric has a device-free test (arXiv 2612.49105: the aux loss can reward
+/// dead experts, so utilisation entropy is measured directly).
+pub fn expert_usage_entropy(fractions: &[f32]) -> f32 {
+    let live: Vec<f32> = fractions.iter().copied().filter(|f| *f > 0.0).collect();
+    if live.len() <= 1 || fractions.is_empty() {
+        // One live expert (or none): zero entropy is the collapse signal;
+        // an empty site has no routing to measure and reports NaN.
+        return if fractions.is_empty() {
+            f32::NAN
+        } else {
+            0.0
+        };
+    }
+    let h = -live.iter().map(|f| f * f.ln()).sum::<f32>();
+    let norm = (fractions.len() as f32).ln();
+    (h / norm).clamp(0.0, 1.0)
+}
+
 /// Per-layer last-visit plan for the looped forward: `last_visit[layer]` is
 /// the visit index at which that layer runs for the last time. A grouped
 /// scope gives non-looping layers budget 1, so their last visit is 0 — the
@@ -2988,6 +3016,24 @@ mod loop_scope_budget_tests {
         // one, so the final-visit trace reads every slot.
         let uniform = last_visit_plan(&[3, 3, 3]);
         assert_eq!(uniform, vec![2, 2, 2]);
+    }
+
+    /// The aux loss can *reward* dead experts (arXiv 2612.49105), so the
+    /// collapse metric is the routed-token entropy itself: 1.0 balanced,
+    /// 0.0 one expert taking everything.
+    #[test]
+    fn expert_usage_entropy_measures_collapse() {
+        // Perfectly balanced.
+        assert!((expert_usage_entropy(&[0.5, 0.5]) - 1.0).abs() < 1e-6);
+        assert!((expert_usage_entropy(&[1.0 / 3.0; 3]) - 1.0).abs() < 1e-6);
+        // One expert dead: entropy drops below the balanced value.
+        let mixed = expert_usage_entropy(&[0.75, 0.25]);
+        assert!(mixed < 1.0 && mixed > 0.8, "mixed entropy {mixed}");
+        // Total collapse reads 0.0, the signal the M0 gate watches.
+        assert_eq!(expert_usage_entropy(&[1.0, 0.0]), 0.0);
+        assert_eq!(expert_usage_entropy(&[0.0, 0.0]), 0.0);
+        // An empty site has no routing to measure.
+        assert!(expert_usage_entropy(&[]).is_nan());
     }
 
     #[test]

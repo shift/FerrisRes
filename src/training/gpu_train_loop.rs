@@ -428,14 +428,15 @@ pub async fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> 
                     .collect();
                 let gate_prob_mean = stats.gate_prob_sum / stats.tokens.max(1) as f32;
                 println!(
-                    "moe_gate: step={} rank={}/{} application={} expert_frac={} gate_prob_mean={:.4} balance_loss={:.4}",
+                    "moe_gate: step={} rank={}/{} application={} expert_frac={} gate_prob_mean={:.4} balance_loss={:.4} usage_entropy={:.4}",
                     step,
                     options.rank,
                     options.world_size,
                     stats.application,
                     frac.join("/"),
                     gate_prob_mean,
-                    stats.load_balance_loss
+                    stats.load_balance_loss,
+                    stats.usage_entropy
                 );
             }
         }
