@@ -48,6 +48,7 @@ fn temp_checkpoint(name: &str) -> PathBuf {
 fn options(epochs: u32, output: PathBuf) -> TrainOptions {
     TrainOptions {
         loop_range: None,
+        loop_schedule: None,
         config: tiny_config(),
         seq_len: 16,
         batch_size: 1,
@@ -334,6 +335,65 @@ fn train_loop_with_loop_range_reduces_loss_and_stores_scope() {
     );
 
     for name in ["loop-range", "loop-range-resume", "loop-range-wrong"] {
+        let _ = std::fs::remove_dir_all(temp_checkpoint(name).parent().expect("parent"));
+    }
+}
+
+/// `--loop-schedule` (U-Loop style per-visit scope, arXiv 2612.41726) must
+/// train end to end through the CLI path: a contracting schedule (layer 0
+/// loops twice, layer 1 runs once) reduces loss, the checkpoint stores the
+/// scope, and a resume with a different schedule is refused by name.
+#[test]
+fn train_loop_with_loop_schedule_reduces_loss_and_stores_scope() {
+    let output = temp_checkpoint("loop-schedule");
+    let mut opts = options(100, output.clone());
+    opts.config.visits = 2;
+    // Contracting schedule: layer 0 loops twice, layer 1 drops out after
+    // the first visit.
+    opts.loop_schedule = Some(vec![(0, 1, Some(2)), (1, 2, Some(1))]);
+    let report = run(&opts, &fixed_tokens()).expect("loop-schedule training failed");
+
+    println!(
+        "loop-schedule: initial_loss={:.6} final_loss={:.6} steps={}",
+        report.initial_loss, report.final_loss, report.steps_run
+    );
+    assert!(
+        report.final_loss < report.initial_loss,
+        "loss did not decrease with loop-schedule: {} -> {}",
+        report.initial_loss,
+        report.final_loss
+    );
+    assert!(report.params_changed, "parameters did not change");
+    assert!(output.exists(), "checkpoint was not written");
+
+    // Resume with the same schedule: the stored scope matches, so it
+    // continues.
+    let mut resume = opts.clone();
+    resume.resume = Some(output.clone());
+    resume.output = temp_checkpoint("loop-schedule-resume");
+    let resumed = run(&resume, &fixed_tokens()).expect("matching loop-schedule resume failed");
+    assert_eq!(
+        resumed.resumed_from, report.total_step,
+        "resume did not continue from the saved step"
+    );
+    assert!(resumed.initial_loss.is_finite());
+
+    // Resume with a different schedule is refused by name.
+    let mut wrong = opts.clone();
+    wrong.resume = Some(output.clone());
+    wrong.output = temp_checkpoint("loop-schedule-wrong");
+    wrong.loop_schedule = Some(vec![(0, 2, Some(2))]);
+    let err = run(&wrong, &fixed_tokens()).expect_err("differing loop-schedule must be refused");
+    assert!(
+        err.to_string().contains("loop"),
+        "error does not name the loop scope: {err}"
+    );
+
+    for name in [
+        "loop-schedule",
+        "loop-schedule-resume",
+        "loop-schedule-wrong",
+    ] {
         let _ = std::fs::remove_dir_all(temp_checkpoint(name).parent().expect("parent"));
     }
 }

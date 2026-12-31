@@ -41,6 +41,12 @@ pub struct TrainOptions {
     /// stack (the historical behaviour). The scope is stored in the checkpoint
     /// and must match on resume. CPU trainer only.
     pub loop_range: Option<(usize, usize)>,
+    /// Per-visit loop schedule (U-Loop style, arXiv 2612.41726): segments
+    /// `(start, end, Option<visits>)`; a segment with `None` visits runs
+    /// `config.visits` times. Adjacent segments with different counts give
+    /// the looped span a contracting/expanding schedule. Mutually exclusive
+    /// with `loop_range`; stored in the checkpoint and must match on resume.
+    pub loop_schedule: Option<Vec<(usize, usize, Option<usize>)>>,
     /// Window length in tokens. One step predicts `tokens[i + 1]` from
     /// `tokens[..=i]` inside the window.
     pub seq_len: usize,
@@ -262,6 +268,21 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                     )));
                 }
             }
+            if let Some(schedule) = &options.loop_schedule {
+                let stored = &model.loop_groups;
+                let groups = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+                    schedule,
+                    cfg.visits,
+                    cfg.num_layers,
+                )?;
+                if *stored != groups {
+                    return Err(FerrisResError::Unsupported(format!(
+                        "checkpoint {} stores loop scope {:?} but --loop-schedule was given; \n                         resume with the stored scope or start a fresh run",
+                        path.display(),
+                        stored
+                    )));
+                }
+            }
             ensure_checkpoint_features(path, &model, options)?;
             ensure_mtp_precision(path, &model, options.precision)?;
             tracing::info!(
@@ -291,6 +312,13 @@ pub fn run(options: &TrainOptions, tokens: &[u32]) -> Result<TrainReport> {
                     cfg.visits,
                 )?;
                 model.loop_groups = vec![group];
+            }
+            if let Some(schedule) = &options.loop_schedule {
+                model.loop_groups = crate::model::cpu_block_attn_res::loop_groups_from_schedule(
+                    schedule,
+                    cfg.visits,
+                    cfg.num_layers,
+                )?;
             }
             // RiRoPE: reindexing must be native, so the model learns the
             // compressed phase geometry it will use at inference
@@ -1597,6 +1625,7 @@ mod schedule_tests {
     ) -> TrainOptions {
         TrainOptions {
             loop_range: None,
+            loop_schedule: None,
             config: F32Config {
                 hidden: 16,
                 num_layers: 1,
