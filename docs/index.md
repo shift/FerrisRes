@@ -124,6 +124,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `release-runbook.md` | preconditions, artefacts, sign-off |
 | `reproducibility.md` | pinned hashes, determinism, run records |
 | `research/` | research notes |
+| `research/experiment-robustness.md` | anti-benchmaxing protocol: multi-seed, held-out val, budget/shape counterfactuals and process checks before a loop-scope "win" is reported |
 | `response-modes.md` | instant/balanced/deliberate |
 | `runtime-caches.md` | what to cache and how to invalidate |
 | `security-training.md` | secure development and vuln finding as theory + tools |

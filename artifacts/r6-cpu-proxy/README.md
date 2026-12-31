@@ -41,8 +41,20 @@ Raw loss curves: `arm-*.csv` (step, train_loss).
 
 ## Caveats
 
+**Under `docs/research/experiment-robustness.md` this run is preliminary, not
+confirmatory.** It is single-seed, train-loss-only, with no held-out split — so
+the 0.022 C-vs-B delta is within the range one seed can produce by noise, and no
+val, budget, or shape counterfactual has been run. It is evidence the machinery
+works and the effect is worth testing, not a settled win.
+
 - 25k tokens at 16M params is a smoke scale; the effect size (0.02) is within
   the range where a 111M run could differ.
-- One seed. The 111M R5/R6 comparison on Kaggle is the real acceptance test.
+- One seed (42). The protocol requires ≥3 seeds with mean *and* spread before a
+  delta is a result; the 111M R5/R6 comparison on Kaggle is the real acceptance
+  test.
+- No `--val-data`: the win has not been checked on a held-out split, the
+  strongest anti-benchmaxing control. Re-running with val NLL is an open item.
 - Visits=3 here (vs visits=2 in the R5 proxy), so these numbers are not
   directly comparable to `artifacts/r5-cpu-proxy/`.
+- No equal-visit control, so schedule *shape* is not yet isolated from loop
+  *budget* (arXiv 2612.28220 confound).
