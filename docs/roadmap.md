@@ -105,11 +105,11 @@ Anything that says "documented limitation" in place of 1–3 is not a milestone.
 4. Fix the two 8k blockers: 1-D dispatch grid over 65 535 (`rmsnorm_no_scale_fwd`) and the
    256/128 MiB `device_limits()` defaults.
 5. Gate: measured s/step at the real shape, before vs after, on the same checkpoint.
-   **Measured 2026-12-31** — release binary, final step-17523 checkpoint, same real model
-   shape at seq 2048 on the local HD 530: row attention 211.971 s/step → tiled attention
-   80.192 s/step (**2.64×**) at identical loss; see
-   [`frs-s-downstream-gates.md`](frs-s-downstream-gates.md). The same-checkpoint seq-4096
-   T4 measurement is still open (local seq 4096 lost the device; quota exhausted).
+   **Measured 2026-12-31** — release binary, final step-17523 checkpoint: at the
+   production seq-4096 shape on a Kaggle T4, row attention 21.024 s/step → tiled
+   attention 12.345 s/step (**1.70×**) at identical loss 11.734490; at seq 2048 on the
+   local HD 530, 211.971 s/step → 80.192 s/step (**2.64×**). See
+   [`frs-s-downstream-gates.md`](frs-s-downstream-gates.md).
 
 ## M3 — numerics
 
