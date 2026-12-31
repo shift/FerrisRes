@@ -1640,7 +1640,7 @@ impl GpuModel {
             // only at visit 0; reading their norm at the final visit would
             // miss them and desync `last_layer_norms` from layer indices.
             let budgets = self.layer_budgets(self.visits_this_step);
-            let last_visit: Vec<usize> = budgets.iter().map(|b| b.saturating_sub(1)).collect();
+            let last_visit = last_visit_plan(&budgets);
             let visits_now = budgets.iter().copied().max().unwrap_or(1);
             // Indexed by layer so a grouped scope's early-stopping layers keep
             // their own slot instead of shifting the vector.
@@ -2872,6 +2872,16 @@ mod grad_clip_tests {
     }
 }
 
+/// Per-layer last-visit plan for the looped forward: `last_visit[layer]` is
+/// the visit index at which that layer runs for the last time. A grouped
+/// scope gives non-looping layers budget 1, so their last visit is 0 — the
+/// ternary diagnostic must read each layer at *its own* last visit and store
+/// it at its layer index (PR #296). Extracted as a pure function so the
+/// indexing invariant has a device-free regression guard.
+pub(crate) fn last_visit_plan(budgets: &[usize]) -> Vec<usize> {
+    budgets.iter().map(|b| b.saturating_sub(1)).collect()
+}
+
 #[cfg(test)]
 mod loop_scope_budget_tests {
     //! CPU-side tests for the GPU trainer's loop-scope budget logic. These do
@@ -2946,6 +2956,38 @@ mod loop_scope_budget_tests {
                 .max()
                 .unwrap_or(1)
         }
+    }
+
+    /// Regression guard for PR #296: `last_layer_norms` must stay indexed by
+    /// layer. The bug was building the vector by pushing only the layers that
+    /// ran at the *final* visit, which under a grouped scope (non-looping
+    /// layers have budget 1) produced a vector shorter than `num_layers` and
+    /// shifted every index after the first early-stopping layer.
+    #[test]
+    fn grouped_scope_last_visit_plan_keeps_layer_indices() {
+        // Grouped scope: layers 1 and 3 loop twice, layers 0 and 2 run once.
+        let budgets = vec![1, 2, 1, 2];
+        let plan = last_visit_plan(&budgets);
+        // One slot per layer, each at its own last visit — never a compacted
+        // vector of "layers that ran at the final visit".
+        assert_eq!(plan, vec![0, 1, 0, 1]);
+        assert_eq!(plan.len(), budgets.len());
+        // The old buggy construction would have yielded [1, 3] (only the
+        // layers running at the final visit); assert that desync is gone.
+        let final_visit = *budgets.iter().max().unwrap() - 1;
+        let buggy: Vec<usize> = budgets
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.saturating_sub(1) == final_visit)
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(buggy, vec![1, 3], "guard setup: buggy path must be shorter");
+        assert_ne!(plan, buggy, "plan must not desync like the buggy push");
+
+        // Uniform scope is unchanged: every layer's last visit is the final
+        // one, so the final-visit trace reads every slot.
+        let uniform = last_visit_plan(&[3, 3, 3]);
+        assert_eq!(uniform, vec![2, 2, 2]);
     }
 
     #[test]
