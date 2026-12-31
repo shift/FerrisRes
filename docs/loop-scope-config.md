@@ -1,25 +1,34 @@
 # Loop scope config: which layers loop, and how
 
 Status: **implemented for inference and training** (config, validation, desugar,
-slot accounting, `convert --loop-range`, `train --loop-range`, checkpoint + GGUF
-round trips, and a trainer forward/backward that learns grouped scopes). The one
-open item is the definitive R5 **loss number** on the 111M smoke run. A CPU-scale
-proxy has been run (16M params, 25k tokens, 3 arms): middle-only looping holds vs
-whole-stack (6.98 vs 7.03, no-loop 6.90), but the looped arms were still
-descending at the cut, so the 111M run remains the acceptance test. Feeds on `papers_research/layer_loop_research.md` and implements
-R5 of `docs/looped-model-recipes.md`. Before this change the loop was one global
+slot accounting, `convert --loop-range`, `train --loop-range`, `train
+--loop-schedule`, checkpoint + GGUF round trips, and a trainer forward/backward
+that learns grouped scopes). The one open item is the definitive R5 **loss
+number** on the 111M smoke run. CPU-scale proxies have been run (16M params, 25k
+tokens, seed 42): R5 middle-only looping holds vs whole-stack (6.98 vs 7.03,
+no-loop 6.90); R6 per-visit contracting schedule beats static middle-only (6.995
+vs 7.017, whole-stack 7.123). Both proxy arms were still descending at the cut,
+so the 111M run remains the acceptance test. Feeds on
+`papers_research/layer_loop_research.md` and implements R5 of
+`docs/looped-model-recipes.md`. Before this change the loop was one global
 `visits: usize` over the whole stored stack; this document specifies the config
 that lets a subset of layers loop, with per-group control of *how*.
 
-The TOML sketch below is the conceptual shape. The implemented surface is the
-JSON `loop_groups` field on `BlockMoeResConfig` (serde-default empty), the
-`ferrisres convert --loop-range START..END` and `ferrisres train --loop-range
-START..END` flags, and the `ferrisres.loop_groups` GGUF metadata key (flat u64
-triples: start, end, visits). GPU **training** honours a grouped scope
-(`train --loop-range` with `--device gpu`): the forward/backward skip layers
-whose budget is exhausted at a visit, and per-step visit sampling scales the
-budgets so the scope's shape survives. GPU **inference** (`forward_gpu`) still
-refuses a non-uniform scope by name, because it runs a uniform visit count.
+The TOML sketch below is the *conceptual* shape only. The implemented surface
+is the JSON `loop_groups` field on `BlockMoeResConfig` (serde-default empty),
+whose per-group fields are **`start`** (inclusive), **`end`** (exclusive),
+**`visits`**, plus the optional **`step_embedding`** (parsed, but a group that
+sets it is refused at load by name — not yet implemented) and **`exit`** (the
+halting group, at most one). The CLI surface is `ferrisres convert
+--loop-range START..END`, `ferrisres train --loop-range START..END`, and
+`ferrisres train --loop-schedule START..END[@VISITS],...` (per-visit schedule,
+see §2.1). GGUF carries the groups as the `ferrisres.loop_groups` metadata key
+(flat u64 triples: start, end, visits). GPU **training** honours a grouped
+scope (`train --loop-range` with `--device gpu`): the forward/backward skip
+layers whose budget is exhausted at a visit, and per-step visit sampling scales
+the budgets so the scope's shape survives. GPU **inference** (`forward_gpu`)
+still refuses a non-uniform scope by name, because it runs a uniform visit
+count.
 
 ## 1. The problem
 
@@ -37,17 +46,48 @@ A checkpoint gains an optional list of **loop groups**. Each group names a
 contiguous, non-overlapping range of stored layers and how that range loops:
 
 ```toml
+# CONCEPTUAL ONLY — see the note above for the implemented JSON field names.
 [model.loop]
 # Desugars to today's behaviour when absent (whole stack, `visits`).
 groups = [
-  { layers = 0..2,  visits = 1 },
-  { layers = 2..6,  visits = 3,
-    kv_sharing = "first_visit_shared",   # per_visit | first_visit_shared
-    local_window = 0,
-    step_embedding = true },             # learned per-visit bias, trained
-  { layers = 6..8,  visits = 1 },
+  { start = 0, end = 2, visits = 1 },
+  { start = 2, end = 6, visits = 3 },
+  { start = 6, end = 8, visits = 1 },
 ]
 ```
+
+The implemented JSON shape (what a checkpoint / GGUF actually carries) is:
+
+```json
+{
+  "loop_groups": [
+    { "start": 0, "end": 2, "visits": 1 },
+    { "start": 2, "end": 6, "visits": 3 },
+    { "start": 6, "end": 8, "visits": 1 }
+  ]
+}
+```
+
+### 2.1 Per-visit schedule (`--loop-schedule`)
+
+A static group gives every layer in the range the same visit count on every
+iteration. U-Loop (arXiv 2612.41726) instead contracts/expands the recurrent
+span across iterations. `ferrisres train --loop-schedule` expresses that:
+comma-separated `START..END[@VISITS]` segments, where a segment without
+`@VISITS` runs `--visits` times. Adjacent segments with different counts give
+the looped span a schedule. Example — layers 2–3 loop three times, layers 4–5
+twice (a contracting schedule):
+
+```
+ferrisres train --loop-schedule 2..4@3,4..6@2 --visits 3 ...
+```
+
+This desugars to the same `loop_groups` config (one group per segment), so it
+is stored in the checkpoint and round-trips through GGUF exactly like
+`--loop-range`. It is mutually exclusive with `--loop-range`. CPU-scale proxy
+result (16M params, 25k tokens, seed 42, visits 3): contracting schedule
+**6.995** ≤ static middle-only **7.017** ≤ whole-stack **7.123** — see
+`artifacts/r6-cpu-proxy/`.
 
 Rules:
 
@@ -75,6 +115,7 @@ Rules:
 | `src/model/cpu_block_attn_res.rs` | forward computes a per-layer visit count from the groups; KV slot count becomes `Σ_layers slots(layer)` instead of `layers × visits`; `PerVisit`/`FirstVisitShared` semantics unchanged per looping layer; `forward_gpu` refuses non-uniform scopes by name | done |
 | `src/training/*` | `--visits N` keeps working (whole-stack desugar); `F32Model` carries `loop_groups`, its forward skips per-layer visits and its backward reads `visit`/`layer` off the cache entry; `write_converted_checkpoint_with_loop_range` writes one group; halting + grouped scopes is refused by name | done |
 | `ferrisres train` | new `--loop-range START..END` trains only that range `--visits` times (layers outside run once); the scope is stored in the checkpoint and a resume with a different scope is refused by name; `--device gpu` honours it (forward/backward skip exhausted layers; visit sampling scales budgets) | done |
+| `ferrisres train` | new `--loop-schedule START..END[@VISITS],...` gives each segment of the looped span its own visit count (U-Loop style, arXiv 2612.41726); desugars to the same `loop_groups` config, mutually exclusive with `--loop-range`, resume with a differing schedule refused by name | done |
 | `ferrisres convert` | new `--loop-range START..END` writes a single middle group instead of the global `visits`; `--visits 1` round trip is unchanged | done |
 | `ferrisres infer` | reads groups; a checkpoint whose groups the backend cannot run is refused by name, as today | done |
 | `src/training/train_loop.rs` / `src/training/export.rs` / `src/training/export_gguf.rs` | checkpoint format version 10 carries the groups; GGUF carries them as `ferrisres.loop_groups` u64 triples | done |
@@ -100,6 +141,7 @@ move its number is not adopted.
 | `trainer_learns_with_loop_groups` | 30 Adam steps on a grouped scope drop the loss by more than 0.05 | done |
 | `train_loop_with_loop_range_reduces_loss_and_stores_scope` | the CLI path trains a grouped scope (loss falls), a same-scope resume continues, and a different-scope resume is refused by name | done |
 | **R5 acceptance (training)** | at equal tokens, middle-only looping holds loss vs whole-stack looping. CPU-scale proxy (16M params, 25k tokens, 3 arms, seed 42): middle-only **6.98** ≤ whole-stack **7.03**, no-loop **6.90**; the looped arms were still descending at the cut, so the 111M smoke run stays the definitive number. Loss without a number is not a result | CPU proxy done; 111M open |
+| **R6 acceptance (training)** | a per-visit contracting schedule holds or beats a static middle-only group at equal tokens. CPU-scale proxy (16M params, 25k tokens, seed 42, visits 3): contracting **6.995** ≤ static middle-only **7.017** ≤ whole-stack **7.123** (`artifacts/r6-cpu-proxy/`); the 111M smoke run stays the definitive number | CPU proxy done; 111M open |
 
 ## 5. What this does not do
 
@@ -121,4 +163,7 @@ move its number is not adopted.
    gradient/parity/learning tests. — done
 5. The R5 loss experiment (middle-only vs whole-stack at equal tokens). — CPU
    proxy done (16M params, 25k tokens: middle-only 6.98 vs whole-stack 7.03);
+   the 111M smoke run is still open
+6. The R6 per-visit schedule (`--loop-schedule`, U-Loop style). — implemented
+   and CPU proxy done (contracting 6.995 ≤ static 7.017 ≤ whole-stack 7.123);
    the 111M smoke run is still open
