@@ -776,6 +776,7 @@ fn mtp_rirope_checkpoint_resumes_on_gpu_like_cpu() {
         rirope_block_size: Some(4),
         rirope_anchor_stride: None,
         mtp_loss_weight: Some(0.5),
+        moe_load_balance_weight: 0.0,
         rank: 0,
         world_size: 1,
         exchange_dir: None,
@@ -1815,5 +1816,99 @@ fn diagnostic_768_batch_step1_sign_flip_isolation() {
     eprintln!(
         "BATCHISO step2 from identical params: grad_abs={same_param_grad_abs:.3e} \
          ({same_param_grad_name}) vs 2.55e-2 from the diverged batch run"
+    );
+}
+
+/// Routing telemetry is recorded during forward visits only (backward visit
+/// recomputation must not duplicate it), reports the selected gate probability
+/// (never the full-softmax sum of 1.0 per token), and the opt-in load-balance
+/// loss changes the router gradient without corrupting the rest of the step.
+#[test]
+#[ignore = "needs a Vulkan/WGPU device; run with VK_ICD_FILENAMES set"]
+fn routing_stats_and_load_balance_auxiliary_loss() {
+    let cfg = F32Config {
+        hidden: 32,
+        num_layers: 2,
+        num_heads: 2,
+        num_kv_heads: 1,
+        head_dim: 16,
+        intermediate: 64,
+        vocab: 32,
+        max_seq: 12,
+        rope_theta: 10_000.0,
+        eps: 1e-6,
+        visits: 3,
+        experts: 2,
+        tie_embeddings: true,
+        attention: ferrisres::model::linear_attention::AttentionPattern::Full,
+    };
+    let toks = tokens(cfg.vocab, 10, 11);
+    let (dev, queue) = device();
+    let cpu = F32Model::new_random(cfg, 0x0BAD_F00D);
+
+    let mut gpu =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+    gpu.set_visit_checkpointing(true);
+    let (logits_node, loss_node) = gpu.forward(&toks).expect("gpu forward");
+    let gpu_logits = gpu
+        .read_logits(logits_node, toks.len() * cfg.vocab)
+        .expect("read logits");
+    let stats_after_forward = gpu.routing_stats();
+    assert_eq!(
+        stats_after_forward.len(),
+        cfg.visits * cfg.num_layers,
+        "one routing site per layer application"
+    );
+    for stats in &stats_after_forward {
+        let gate_mean = stats.gate_prob_sum / stats.tokens.max(1) as f32;
+        assert!(
+            gate_mean > 0.0 && gate_mean <= 1.0 + 1e-5,
+            "selected gate mean {} out of range at {}",
+            gate_mean,
+            stats.application
+        );
+        assert!(
+            stats.load_balance_loss.is_finite() && stats.load_balance_loss >= 1.0 - 1e-5,
+            "load-balance loss {} below 1 at {}",
+            stats.load_balance_loss,
+            stats.application
+        );
+    }
+    gpu.backward(loss_node).expect("gpu backward");
+    assert_eq!(
+        gpu.routing_stats().len(),
+        stats_after_forward.len(),
+        "backward visit recomputation duplicated routing stats"
+    );
+
+    let mut balanced =
+        GpuModel::from_f32_model(Arc::clone(&dev), Arc::clone(&queue), &cpu).expect("upload model");
+    balanced.set_visit_checkpointing(true);
+    balanced.moe_load_balance_weight = 0.5;
+    let (b_logits, b_loss) = balanced.forward(&toks).expect("gpu forward");
+    let b_values = balanced
+        .read_logits(b_logits, toks.len() * cfg.vocab)
+        .expect("read logits");
+    assert_eq!(
+        max_abs(&b_values, &gpu_logits),
+        0.0,
+        "auxiliary loss must not change the forward logits"
+    );
+    assert_eq!(
+        balanced.routing_stats().len(),
+        stats_after_forward.len(),
+        "weighted forward stats duplicated"
+    );
+    balanced.backward(b_loss).expect("gpu backward");
+    assert!(balanced
+        .read_grad("layer0.gate")
+        .expect("gate grad")
+        .iter()
+        .all(|v| v.is_finite()));
+    let base_grad = gpu.read_grad("layer0.gate").expect("gate grad");
+    let aux_grad = balanced.read_grad("layer0.gate").expect("gate grad");
+    assert!(
+        max_abs(&base_grad, &aux_grad) > 1e-8,
+        "load-balance loss did not reach the router gradient"
     );
 }

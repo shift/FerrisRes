@@ -25,10 +25,10 @@ The literature converges on a consistent picture:
    across depth-pruning and depth-insertion work is that *adjacent middle
    layers are the most similar* and the first and last blocks are functionally
    distinct:
-   - **Shortened LLaMA** (arXiv:2310.06694, unverified) prunes depth from the
+   - **Shortened LLaMA** (arXiv:2402.02834, verified) prunes depth from the
      middle and recovers with knowledge-recovery training — i.e. the middle is
      where removable depth lives.
-   - **LLaMA Pro** (arXiv:2402.00562, unverified) *inserts* new blocks into the
+   - **LLaMA Pro** (arXiv:2401.02415, verified) *inserts* new blocks into the
      middle for depth up-training, leaving the first and last blocks intact —
      the mirror image of the same observation.
    - The public looped-MoE recipe already mined in `docs/looped-model-recipes.md`
@@ -44,9 +44,9 @@ The literature converges on a consistent picture:
    two interfaces the rest of the network depends on.
 
 4. **Loops want contiguous blocks, not scattered layers.** Block-Recurrent
-   Transformers (BRT, arXiv:2404.07210, unverified) and Recurrent Depth
-   (arXiv:2404.07210 family, unverified) both define recurrence over a
-   *contiguous block* of layers (a transformer block), repeated k times. This
+   Transformers (BRT, arXiv:2203.07852, verified) — the recurrent-depth
+   framing — define recurrence over a *contiguous block* of layers (a
+   transformer block), repeated k times. This
    is also what keeps the KV cache and norm structure tractable.
 
 ## 2. What must differ per visit, or the loop collapses
@@ -74,9 +74,9 @@ not just the visit count.
 - **SAV (Sharing Attention and Value)** shares attention and value projections
   across layers while keeping MLPs unique — showing the sharing axis can be
   *within* a layer, not just across visits.
-- **Mixture-of-Depths** (arXiv:2404.02258, unverified) routes tokens *past*
+- **Mixture-of-Depths** (arXiv:2404.02258, verified) routes tokens *past*
   layers, the complement of looping: per-token depth instead of per-model depth.
-- **LayerSkip** (arXiv:2404.16710, unverified) trains for early exit by dropping
+- **LayerSkip** (arXiv:2404.16710, verified) trains for early exit by dropping
   layers at random — the training-time analogue of a runtime loop gate (R1 in
   `docs/looped-model-recipes.md`).
 

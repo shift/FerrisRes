@@ -197,6 +197,8 @@ AGENTIC_FRACTION = float(os.environ.get("AGENTIC_FRACTION", "0.10"))
 GENERATE_BYTES = int(os.environ.get("GENERATE_BYTES", "16000000"))
 VAL_TOKENS = int(os.environ.get("VAL_TOKENS", "2000000"))
 MTP_WEIGHT = os.environ.get("MTP_WEIGHT", "0.5")
+# Opt-in Switch-style MoE load-balance auxiliary loss coefficient.
+MOE_LOAD_BALANCE_WEIGHT = os.environ.get("MOE_LOAD_BALANCE_WEIGHT", "0.01")
 RIROPE_BLOCK = os.environ.get("RIROPE_BLOCK", "8")
 CHECKPOINT_EVERY = int(os.environ.get("CHECKPOINT_EVERY", "33"))
 # Checkpoints and weight exchanges must not share a step. At 25, step 100 was
@@ -324,6 +326,7 @@ STATE = {
         "min_resume_step": MIN_RESUME_STEP,
         "agentic_fraction": AGENTIC_FRACTION,
         "mtp_loss_weight": MTP_WEIGHT,
+        "moe_load_balance_weight": MOE_LOAD_BALANCE_WEIGHT,
         "rirope_block_size": RIROPE_BLOCK,
         "precision": "f32",
         "device": "gpu",
@@ -1279,6 +1282,7 @@ def train_cmd(batch_size, token_target, output, checkpoint_every, log_every,
         "--val-every", str(VAL_EVERY),
         "--val-windows", str(VAL_WINDOWS),
         "--target-params", "111000000",
+        "--moe-load-balance-weight", str(MOE_LOAD_BALANCE_WEIGHT),
     ]
     if resume is None:
         # A fresh run creates the MTP module. RiRoPE is a training decision:
@@ -2231,6 +2235,7 @@ STATE.update({
     },
     "feature_flags_passed": RESUME is None,
     "effective_mtp_loss_weight": header.get("mtp_loss_weight"),
+    "moe_load_balance_weight": MOE_LOAD_BALANCE_WEIGHT,
     "effective_rirope": header.get("rirope"),
     "v6_features_preserved": v6_features_preserved,
     "resume_note": (

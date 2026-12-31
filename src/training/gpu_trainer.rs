@@ -72,8 +72,12 @@ pub struct RoutingStats {
     pub application: String,
     /// Tokens routed to each expert, in expert order.
     pub expert_counts: Vec<usize>,
-    /// Sum of the selected experts' gate probabilities over all tokens.
+    /// Sum of the selected expert's gate probability over all tokens.
     pub gate_prob_sum: f32,
+    /// Per-site unweighted load-balance loss `experts * sum_e(f_e * P_e)`,
+    /// where `f_e` is the routed token fraction and `P_e` the mean full-softmax
+    /// probability of expert e. `1.0` is perfectly balanced.
+    pub load_balance_loss: f32,
     /// Tokens that were routed at all.
     pub tokens: usize,
 }
@@ -244,6 +248,10 @@ pub struct GpuModel {
     /// *and* the `mtp.norm`/`mtp.proj` parameters were uploaded. The main LM
     /// loss always uses scale `1.0`, so this never changes the existing path.
     mtp_loss_weight: f32,
+    /// Coefficient of the MoE load-balance auxiliary loss. The per-site share
+    /// is divided by the number of routing applications in the forward pass.
+    /// `0.0` (default) leaves the router gradient bit-identical.
+    pub moe_load_balance_weight: f32,
     /// RiRoPE reindexing spec. `None` keeps the standard absolute-position
     /// RoPE path bit-identical; `Some` switches q/k rotation to reindexed
     /// per-token positions and restricts attention to block-local keys.
@@ -543,6 +551,7 @@ impl GpuModel {
             },
             last_routing_stats: Vec::new(),
             mtp_loss_weight: model.mtp.as_ref().map(|m| m.loss_weight).unwrap_or(0.0),
+            moe_load_balance_weight: 0.0,
             rirope: model.rope_reindex,
             grad_clip: 0.0,
             adam,
@@ -917,6 +926,7 @@ impl GpuModel {
         seq: usize,
         visit: usize,
         trace: bool,
+        record_stats: bool,
     ) -> Result<NodeId> {
         let cfg = self.config;
 
@@ -930,6 +940,12 @@ impl GpuModel {
         // skipped, so a grouped scope loops only its layer range. Empty
         // budgets give the uniform whole-stack path bit-identically.
         let budgets = self.layer_budgets(self.visits_this_step);
+        let routing_sites = budgets.iter().sum::<usize>().max(1);
+        let balance_weight = if cfg.experts > 1 && self.moe_load_balance_weight > 0.0 {
+            self.moe_load_balance_weight / routing_sites as f32
+        } else {
+            0.0
+        };
         let h = cfg.hidden;
         let heads = cfg.num_heads;
         let kv_heads = cfg.num_kv_heads;
@@ -1240,18 +1256,51 @@ impl GpuModel {
                 // host, so record per-expert utilisation for the gate
                 // statistics the M0 gate checks (collapse = one expert takes
                 // every token, or gate probabilities decay toward zero).
+                let need_counts = record_stats || balance_weight > 0.0;
                 let mut expert_counts = vec![0usize; cfg.experts];
-                for &s in selected.iter() {
-                    if (s as usize) < expert_counts.len() {
-                        expert_counts[s as usize] += 1;
+                if need_counts {
+                    for &s in selected.iter() {
+                        if (s as usize) < expert_counts.len() {
+                            expert_counts[s as usize] += 1;
+                        }
                     }
                 }
-                self.last_routing_stats.push(RoutingStats {
-                    application: tag("router"),
-                    expert_counts,
-                    gate_prob_sum: probs.iter().sum(),
-                    tokens: seq,
-                });
+                let fractions: Vec<f32> = if need_counts {
+                    let denom = seq.max(1) as f32;
+                    expert_counts.iter().map(|&c| c as f32 / denom).collect()
+                } else {
+                    Vec::new()
+                };
+                if record_stats {
+                    let denom = seq.max(1) as f32;
+                    let mut mean_probs = vec![0.0f32; cfg.experts];
+                    for t in 0..seq {
+                        for e in 0..cfg.experts {
+                            mean_probs[e] += probs[t * cfg.experts + e];
+                        }
+                    }
+                    for p in &mut mean_probs {
+                        *p /= denom;
+                    }
+                    let load_balance_loss = cfg.experts as f32
+                        * fractions
+                            .iter()
+                            .zip(mean_probs.iter())
+                            .map(|(f, p)| f * p)
+                            .sum::<f32>();
+                    self.last_routing_stats.push(RoutingStats {
+                        application: tag("router"),
+                        expert_counts,
+                        gate_prob_sum: gate_scale.iter().sum(),
+                        load_balance_loss,
+                        tokens: seq,
+                    });
+                }
+                let balance_fractions = if balance_weight > 0.0 {
+                    fractions
+                } else {
+                    Vec::new()
+                };
 
                 let gate_buf = self.alloc(seq, "router_gate")?;
                 self.queue
@@ -1263,6 +1312,8 @@ impl GpuModel {
                     cfg.experts as u32,
                     selected.clone(),
                     probs,
+                    balance_weight,
+                    balance_fractions,
                 )?;
                 if trace {
                     self.trace.insert(tag("router_logits"), router_logits);
@@ -1544,6 +1595,15 @@ impl GpuModel {
             )));
         }
         let h = cfg.hidden;
+        if cfg.experts > 1
+            && self.moe_load_balance_weight > 0.0
+            && std::env::var_os("FERRISRES_GPU_ROUTING").is_some()
+        {
+            return Err(FerrisResError::Unsupported(
+                "MoE load-balance auxiliary loss requires the host routing path; unset FERRISRES_GPU_ROUTING"
+                    .to_string(),
+            ));
+        }
 
         self.graph.clear_activations();
         self.trace.clear();
@@ -1591,7 +1651,7 @@ impl GpuModel {
                 // here, so the diagnostic below can read it. For a uniform
                 // scope that is only the final visit, unchanged.
                 let trace_here = last_visit.contains(&visit);
-                let x_out = self.apply_stack(&mut enc, x_node, seq, visit, trace_here)?;
+                let x_out = self.apply_stack(&mut enc, x_node, seq, visit, trace_here, true)?;
                 let cp = self.alloc(seq * h, "visit_checkpoint")?;
                 enc.copy_buffer_to_buffer(
                     self.node_buf(x_out).buffer(),
@@ -1650,7 +1710,7 @@ impl GpuModel {
             self.visit_final_input = None;
             let visits_now = self.max_layer_visits();
             for visit in 0..visits_now {
-                x = self.apply_stack(&mut enc, x, seq, visit, true)?;
+                x = self.apply_stack(&mut enc, x, seq, visit, true, true)?;
             }
         }
 
@@ -2071,7 +2131,7 @@ impl GpuModel {
                 let checkpoint = self.visit_checkpoints[visit - 1].clone();
                 self.graph.add_input("visit_back_in", checkpoint)?
             };
-            let x_out = self.apply_stack(&mut enc, x_in, seq, visit, false)?;
+            let x_out = self.apply_stack(&mut enc, x_in, seq, visit, false, false)?;
             self.backward
                 .run_seeded(&mut self.graph, &mut enc, x_out, &dx)?;
             let next = self.alloc(seq * h, "dx_visit")?;

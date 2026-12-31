@@ -74,6 +74,7 @@ fn train_tiny(dir: &Path, rirope: Option<RopeReindexSpec>) -> PathBuf {
         rirope_block_size: rirope.map(|spec| spec.block_size),
         rirope_anchor_stride: rirope.and_then(|spec| spec.anchor_stride),
         mtp_loss_weight: None,
+        moe_load_balance_weight: 0.0,
         rank: 0,
         world_size: 1,
         exchange_dir: None,

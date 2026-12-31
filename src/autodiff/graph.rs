@@ -172,6 +172,11 @@ pub enum NodeKind {
         experts: u32,
         selected: Vec<u32>,
         probs: Vec<f32>,
+        /// Per-site coefficient of the MoE load-balance auxiliary loss. Zero
+        /// keeps the historical router gradient bit-identical.
+        balance_weight: f32,
+        /// Routed token fraction per expert for that auxiliary loss.
+        balance_fractions: Vec<f32>,
     },
     /// GPU top-1 router: the selection and probabilities never leave the
     /// device. Inputs are `[logits, probs, selected]`; `gate` is the output
@@ -1183,6 +1188,8 @@ impl ComputationGraph {
         experts: u32,
         selected: Vec<u32>,
         probs: Vec<f32>,
+        balance_weight: f32,
+        balance_fractions: Vec<f32>,
     ) -> Result<NodeId> {
         self.record_op(
             NodeKind::RouterTop1 {
@@ -1190,6 +1197,8 @@ impl ComputationGraph {
                 experts,
                 selected,
                 probs,
+                balance_weight,
+                balance_fractions,
             },
             vec![logits_id],
             output_buf,

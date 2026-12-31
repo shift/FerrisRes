@@ -2543,6 +2543,33 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }
 "#;
 
+/// Gradient of the Switch-style top-1 MoE load-balance loss
+/// `experts * sum_e(f_e * P_e)` with respect to router logits. `f_e` is the
+/// fraction of tokens routed to expert e and `P_e` the mean router probability.
+/// The site weight and site averaging are folded into `weight` by the caller.
+const ROUTER_BALANCE_BWD: &str = r#"
+struct P { numel: u32, experts: u32, weight: f32, rows: u32, grid_x: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> probs: array<f32>;
+@group(0) @binding(1) var<storage, read> fractions: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dlogits: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = (wid.y * p.grid_x + wid.x) * 256u + lid.x;
+    if (i >= p.numel) { return; }
+    let t = i / p.experts;
+    let j = i % p.experts;
+    let base = t * p.experts;
+    var f_dot_p = 0.0;
+    for (var e: u32 = 0u; e < p.experts; e = e + 1u) {
+        f_dot_p = f_dot_p + fractions[e] * probs[base + e];
+    }
+    // dL/dz_j = weight * experts / rows * p_j * (f_j - sum_e f_e p_e)
+    let scale = p.weight * f32(p.experts) / f32(max(p.rows, 1u));
+    dlogits[i] = dlogits[i] + scale * probs[i] * (fractions[j] - f_dot_p);
+}
+"#;
+
 /// Mean cross-entropy of a row-major `[batch, vocab]` logit block, written as
 /// one `f32` so the training loop can log the loss without copying the logits
 /// back to the host. The backward pass uses the same log-sum-exp; this is the
@@ -2685,6 +2712,7 @@ pub struct TrainOps {
     router_mask_fwd: Kernel,
     router_mask_bwd: Kernel,
     router_top1_bwd: Kernel,
+    router_balance_bwd: Kernel,
     loss_rows: Kernel,
     loss_mean: Kernel,
     /// Tiled products for the LM head and its gradients.
@@ -3050,6 +3078,14 @@ impl TrainOps {
                 ROUTER_TOP1_BWD,
                 "main",
                 &[true, true, true, false],
+                true,
+            ),
+            router_balance_bwd: kernel(
+                d,
+                "router_balance_bwd",
+                ROUTER_BALANCE_BWD,
+                "main",
+                &[true, true, false],
                 true,
             ),
             loss_rows: kernel(
@@ -4611,6 +4647,30 @@ impl TrainOps {
         )
     }
 
+    pub fn router_balance_backward(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        probs: &GpuBuffer,
+        fractions: &GpuBuffer,
+        dlogits: &GpuBuffer,
+        rows: u32,
+        experts: u32,
+        weight: f32,
+    ) -> Result<()> {
+        let total = rows * experts;
+        let g = groups(total, 256);
+        let (gx, gy) = grid(g);
+        let p = params_router_balance(total, experts, weight, rows, gx);
+        self.dispatch(
+            &self.router_balance_bwd,
+            enc,
+            &[probs, fractions, dlogits],
+            &p,
+            total,
+            (gx, gy, 1),
+        )
+    }
+
     pub fn tied_head_forward(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -4676,6 +4736,20 @@ fn params_router(numel: u32, experts: u32, grid_x: u32) -> Vec<u8> {
         experts.to_le_bytes(),
         0u32.to_le_bytes(),
         0u32.to_le_bytes(),
+        grid_x.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+        0u32.to_le_bytes(),
+    ]
+    .concat()
+}
+
+fn params_router_balance(numel: u32, experts: u32, weight: f32, rows: u32, grid_x: u32) -> Vec<u8> {
+    [
+        numel.to_le_bytes(),
+        experts.to_le_bytes(),
+        weight.to_le_bytes(),
+        rows.to_le_bytes(),
         grid_x.to_le_bytes(),
         0u32.to_le_bytes(),
         0u32.to_le_bytes(),
