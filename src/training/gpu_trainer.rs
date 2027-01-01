@@ -2889,11 +2889,7 @@ pub fn expert_usage_entropy(fractions: &[f32]) -> f32 {
     if live.len() <= 1 || fractions.is_empty() {
         // One live expert (or none): zero entropy is the collapse signal;
         // an empty site has no routing to measure and reports NaN.
-        return if fractions.is_empty() {
-            f32::NAN
-        } else {
-            0.0
-        };
+        return if fractions.is_empty() { f32::NAN } else { 0.0 };
     }
     let h = -live.iter().map(|f| f * f.ln()).sum::<f32>();
     let norm = (fractions.len() as f32).ln();
