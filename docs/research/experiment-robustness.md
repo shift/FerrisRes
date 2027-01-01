@@ -49,6 +49,11 @@ for the same reasoning in a slightly different coat.
      `src/training/f32_trainer.rs`): are residual updates structured enough that
      visit 2 predicts visit 3? A schedule that "wins" with no mechanistic support
      is suspect.
+   - **Logit-lens reportable content** (`logit_lens_probe_reportable_content_profile`,
+     `src/training/f32_trainer.rs`): does the reportable content shift across
+     visits and layers, read out through the tied head (J-space style)? First run
+     is a **null result** on a toy task (content formed by visit 0); recorded in
+     `artifacts/logit-lens-probe/README.md` as a baseline, not a confirmation.
    - **Shortcut-learning diagnostic** (arXiv `2612.44395`): does the looped model
      actually use depth, or does it learn a shallow shortcut across recurrent
      depths? Not yet built — an open item.
@@ -81,3 +86,8 @@ run (`docs/research/111m-first-run-plan.md`) executed under this protocol.
 - [ ] Add equal-visit controls to isolate schedule shape from budget (2612.28220).
 - [x] Wire the LeapStep probe's R² into a committed artifact — done:
   `artifacts/leapstep-probe/README.md` records R² = 0.9403 over 32 dims.
+- [x] Wire the logit-lens probe into a committed artifact — done:
+  `artifacts/logit-lens-probe/README.md` records the null result (content formed
+  by visit 0 on a toy task) and the tied-embeddings methodology note.
+- [ ] Re-run the logit-lens probe on a harder task where visit 0 cannot solve it,
+  so the per-visit question (does the loop change what is reportable?) is answerable.
