@@ -79,4 +79,5 @@ run (`docs/research/111m-first-run-plan.md`) executed under this protocol.
 - [ ] Build the shortcut-learning diagnostic (2612.44395) as a second process check.
 - [ ] Re-run R5/R6 proxies with ≥3 seeds and `--val-data` once a build is allowed.
 - [ ] Add equal-visit controls to isolate schedule shape from budget (2612.28220).
-- [ ] Wire the LeapStep probe's R² into a committed artifact (currently prints only).
+- [x] Wire the LeapStep probe's R² into a committed artifact — done:
+  `artifacts/leapstep-probe/README.md` records R² = 0.9403 over 32 dims.
