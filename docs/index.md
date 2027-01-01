@@ -97,7 +97,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `learning-theory.md` | child tutor: learning science, hint ladder, integrity |
 | `long-running.md` | compaction, handoff, recovery |
 | `loop-policy.md` | how the development loop runs |
-| `loop-scope-config.md` | which layers loop and how: per-group loop config (implemented for inference and training; R5 CPU proxy done, 111M loss number open) |
+| `loop-scope-config.md` | which layers loop and how: per-group loop config + per-visit `--loop-schedule` (implemented for inference and training; R5 and R6 CPU proxies done, 111M loss number open) |
 | `model-card-template.md` | the required release card |
 | `model-catalogue.md` | model lookup and routing, not memorisation |
 | `model-identity.md` | artefact identity vs trained purpose |
@@ -107,7 +107,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `multi-gpu-training.md` | process-per-GPU local-SGD, flags, exchange sizing, Kaggle 2×T4 |
 | `mtp-inference.md` | native MTP speculative decode, metrics, rollback and gaps |
 | `molt.md` | Mixture-of-Loops assessment and clean-room rule |
-| `../papers_research/layer_loop_research.md` | research survey: which layers loop and how (December 2026 wave, MoE load-balancing and speculative-decoding clusters) |
+| `../papers_research/layer_loop_research.md` | research survey: which layers loop and how (December 2026 wave, per-visit computation and loop dynamics, MoE load-balancing and speculative-decoding clusters) |
 | `naming.md` | ids, versions, artefacts, specialists |
 | `performance-this-host.md` | measured prefill/decode/context curve with host caveats |
 | `vulkan-gguf.md` | Vulkan GGUF quant kernels, conformance and the measured CPU-vs-GPU matrix |
@@ -124,6 +124,7 @@ Start here. Current model support is `feature-matrix.md`; measured throughput is
 | `release-runbook.md` | preconditions, artefacts, sign-off |
 | `reproducibility.md` | pinned hashes, determinism, run records |
 | `research/` | research notes |
+| `research/experiment-robustness.md` | anti-benchmaxing protocol: multi-seed, held-out val, budget/shape counterfactuals and process checks before a loop-scope "win" is reported |
 | `response-modes.md` | instant/balanced/deliberate |
 | `runtime-caches.md` | what to cache and how to invalidate |
 | `security-training.md` | secure development and vuln finding as theory + tools |

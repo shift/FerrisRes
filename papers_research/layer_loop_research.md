@@ -135,6 +135,29 @@ of the per-layer budget machinery already shipped, and no repo experiment has
 tested a varying schedule. Acceptance: loss at equal tokens vs the R5
 middle-only baseline (CPU proxy 6.98; 111M number pending).
 
+**Update (this session):** implemented as `--loop-schedule` (PR #300) and run
+as a CPU-scale proxy — a contracting schedule (`2..4@3,4..6@2`) reached **6.995**
+vs static middle-only **7.017** and whole-stack **7.123** (`artifacts/r6-cpu-proxy/`).
+The hypothesis survived its first test; the 111M number is still pending.
+
+### 6.1 Second search pass: per-visit computation and loop dynamics
+
+A second live search (2026-12-31, `looped transformer` / `recurrent depth` /
+`early exit`+`loop`, sorted by submission date) surfaced a cluster that bears
+directly on the per-visit question R6 opens and on the instrumentation just
+added. All ids confirmed against the arXiv export API — **verified**.
+
+| paper | id | finding | implication for us |
+|---|---|---|---|
+| How Much Can Loops Replace Parameters? | 2612.29078 | Sharp parameter-computation frontier for multi-stage looped nets: how much accuracy a `J`-module stack buys at `T` calls | Theoretical grounding for visit counts — check R5/R6 budgets against the frontier instead of picking `T` by taste |
+| Shortcut Learning Across Recurrent Depths | 2612.44395 | Looped models with nearly identical accuracy can differ substantially in whether they follow answer labels or their definitions | Loss-at-equal-tokens (R5/R6) can mask shortcut reliance; add a diagnostic for *how* depth is used, not just final loss |
+| SelfLoop-RL | 2612.28220 | Accuracy gains and token savings come from largely distinct problems; reusing a baseline response to both group and score can reverse the apparent sign | R6's loss gain must be checked as a real accuracy gain, not a budget-exhaustion artefact; watch the eval practice |
+| TransLoopMPC | 2612.45637 | Model predictive control measures intermediate output distributions and hidden-representation changes, then predicts the effect of adjusting residual strength at inference, no retraining | Inference-time control of loop dynamics; a reference for adaptive halting and for the LeapStep probe's update prediction |
+| LoopDAS | 2612.15005 | Delta-guided activation sparsity that exploits projections shared across adjacent visits to pick per-step channel subsets | Confirms deltas across visits are structured and exploitable — supports the LeapStep probe's premise and suggests a sparsity exit criterion |
+| Loop Connections (LT-LC) | 2612.48093 | Links each layer's update in one visit separately rather than accumulating in a shared hidden state, curbing hidden-state norm growth | Directly relevant to the #296 NaN (norm growth across visits); a candidate architectural fix if norms keep growing |
+| Late Entry in Looped LMs | 2611.24576 | New tokens skip initial passes and enter directly into the final `K<T` passes over a deep context cache, after a fine-tune resolves norm mismatch at the entry boundary | An inference-side loop-scope variant (which passes new tokens enter); complements our training-side groups |
+| Looping Can Improve LLM Self-Assessment | 2612.36998 | Looped LLMs improve self-assessment by increasing recurrent depth without generating more intermediate tokens | Another looping benefit beyond loss; relevant if we ever target calibration / self-checking |
+
 ## 7. Adjacent December 2026 clusters: MoE load balancing and speculative decoding
 
 Two more live arXiv searches (2026-12-31, sorted by submission date) surfaced
@@ -177,6 +200,17 @@ Looped models can self-speculate *across visits* — a whole December cluster:
 - Is `FirstVisitShared` KV better or worse when only the middle group is
   looped? (The gradient-highway argument predicts it matters most there.)
 - Does a per-visit scope schedule (U-Loop style, §6) beat a static middle-only
-  group at equal tokens? (Candidate recipe R6.)
+  group at equal tokens? (Recipe R6 — implemented as `--loop-schedule`, PR
+  #300; CPU proxy 6.995 vs 7.017, see `artifacts/r6-cpu-proxy/`. 111M pending.)
 - Does our MoE aux loss collapse expert usage on the 111M run? (§7.1 predicts
-  it can; measure expert-usage entropy, not just the loss term.)
+  it can; measure expert-usage entropy, not just the loss term — instrumentation
+  added this session, `expert_usage_entropy` in `gpu_trainer.rs`.)
+- Is the looped model learning real depth or shortcuts? (2612.44395: identical
+  accuracy can mask label-vs-definition reliance. Loss-at-equal-tokens is not
+  enough; add a probe for *how* depth is used.)
+- Do hidden-state norms grow across visits on the 111M run? (2612.48093 ties
+  norm growth to a shared-hidden-state design; the #296 NaN was a norm symptom.
+  If norms grow, LT-LC-style per-visit update links are a candidate fix.)
+- Is R6's loss gain a real accuracy gain or a budget artefact? (2612.28220:
+  accuracy gains and token savings come from distinct problems; verify the eval
+  practice before claiming the win.)

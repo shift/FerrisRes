@@ -4614,6 +4614,99 @@ mod tests {
         );
     }
 
+    /// LeapStep predictability probe (arXiv 2612.45988): in a trained looped
+    /// model, how well does the first residual update predict later updates?
+    /// The paper reports 23–83% of variance explained on Huginn-3.5B. This is
+    /// the CPU-scale measurement: a per-dimension affine fit of the second
+    /// update on the first, R² reported. It is a *measurement*, not a gate —
+    /// it prints the number and only fails if the fit is degenerate.
+    #[test]
+    fn leapstep_probe_first_update_predicts_later_updates() {
+        let mut cfg = tiny_config(4, 1);
+        cfg.hidden = 32;
+        cfg.max_seq = 32;
+        cfg.vocab = 32;
+        cfg.intermediate = 64;
+        cfg.head_dim = 8;
+        cfg.visits = 3;
+        let mut model =
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x1EA);
+        let mut adam = Adam::new(&model);
+        // Train on a deterministic pattern so the loop has structure to learn.
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+        let mut loss = f32::NAN;
+        for _ in 0..300 {
+            let (logits, cache) = model.forward(&tokens);
+            let (l, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+            loss = l;
+            let grads = model.backward(&cache, &d_logits);
+            adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+        }
+        assert!(
+            loss.is_finite() && loss < 10.0,
+            "probe model failed to train: {loss}"
+        );
+
+        // Per-visit residual states: x_out of the last layer at each visit.
+        // With empty loop groups the cache is visit-major: step =
+        // visit * num_layers + layer.
+        let (_, cache) = model.forward(&tokens);
+        let last = cfg.num_layers - 1;
+        let h = |v: usize| &cache.layers[v * cfg.num_layers + last].x_out;
+        let (h0, h1, h2) = (h(0), h(1), h(2));
+        let seq = cfg.max_seq;
+        let hid = cfg.hidden;
+
+        // Per-dimension affine fit: d2[:, i] ≈ a_i * d1[:, i] + b_i, where
+        // d1 = h1 - h0 and d2 = h2 - h1. Pool explained/total variation over
+        // the dimensions that carry signal in both updates.
+        let mut tot = 0.0f32;
+        let mut expl = 0.0f32;
+        let mut dims = 0;
+        for i in 0..hid {
+            let xs: Vec<f32> = (0..seq)
+                .map(|t| h1[t * hid + i] - h0[t * hid + i])
+                .collect();
+            let ys: Vec<f32> = (0..seq)
+                .map(|t| h2[t * hid + i] - h1[t * hid + i])
+                .collect();
+            let n = seq as f32;
+            let mx = xs.iter().sum::<f32>() / n;
+            let my = ys.iter().sum::<f32>() / n;
+            let mut sxx = 0.0f32;
+            let mut sxy = 0.0f32;
+            let mut syy = 0.0f32;
+            for t in 0..seq {
+                let dx = xs[t] - mx;
+                let dy = ys[t] - my;
+                sxx += dx * dx;
+                sxy += dx * dy;
+                syy += dy * dy;
+            }
+            if sxx <= 0.0 || syy <= 0.0 {
+                continue; // dimension with no signal in one of the updates
+            }
+            let a = sxy / sxx;
+            let b = my - a * mx;
+            let mut ss_res = 0.0f32;
+            for t in 0..seq {
+                let pred = a * xs[t] + b;
+                ss_res += (ys[t] - pred) * (ys[t] - pred);
+            }
+            tot += syy;
+            expl += syy - ss_res;
+            dims += 1;
+        }
+        let r2 = expl / tot.max(1e-12);
+        println!(
+            "leapstep_probe: per-dim affine R² of the second update predicted from the first = {r2:.4} over {dims} dims"
+        );
+        assert!(dims > 0, "probe found no dimensions with signal");
+        assert!(r2.is_finite(), "probe R² is not finite: {r2}");
+    }
+
     /// Visits must reuse the stored tensors, not allocate a copy per visit.
     /// Checked three ways: the parameter count does not grow, the tensor list
     /// still has exactly one `layer0.*`, and perturbing the one stored tensor

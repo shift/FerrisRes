@@ -66,6 +66,9 @@ All three started at ~10.49 (= ln 32768, random init) and fell to ~6.9–7.0.
   exact. More tokens/scale is expected to let looping pay off.
 - **Caveats:** single seed, tiny model, training (not held-out validation) loss,
   98 steps. Directional evidence only; the 111M smoke run is the acceptance test.
+  Under `docs/research/experiment-robustness.md` this run is **preliminary, not
+  confirmatory**: no ≥3-seed spread, no held-out split, no budget/shape
+  counterfactual.
 
 ## Reproduce
 
