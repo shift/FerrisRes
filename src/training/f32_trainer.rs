@@ -4707,6 +4707,115 @@ mod tests {
         assert!(r2.is_finite(), "probe R² is not finite: {r2}");
     }
 
+    /// Logit-lens probe for the J-space line of work (Orhan et al., the
+    /// "reportable content" subspace): read out what each layer and each
+    /// visit can already name, via the tied head (`x_out @ embed^T`), and
+    /// report top-1 agreement with the final prediction. It is a
+    /// *measurement*, not a gate — it prints the profile and only fails if
+    /// the readout is degenerate. Complements the LeapStep probe: LeapStep
+    /// asks whether visits compute something structured; this asks whether
+    /// the reportable content shifts across visits and layers.
+    #[test]
+    fn logit_lens_probe_reportable_content_profile() {
+        let mut cfg = tiny_config(4, 1);
+        cfg.hidden = 32;
+        cfg.max_seq = 32;
+        cfg.vocab = 32;
+        cfg.intermediate = 64;
+        cfg.head_dim = 8;
+        cfg.visits = 3;
+        // The lens readout is `x_out @ embed^T`, so the head must BE the
+        // embedding; with the default untied head the readout would use an
+        // unrelated matrix and agree at chance by construction.
+        cfg.tie_embeddings = true;
+        let mut model =
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x1EA);
+        let mut adam = Adam::new(&model);
+        // Same deterministic pattern as the LeapStep probe so the two
+        // numbers describe the same trained state.
+        let tokens: Vec<u32> = (0..cfg.max_seq)
+            .map(|t| ((t * 3 + 1) % cfg.vocab) as u32)
+            .collect();
+        let mut loss = f32::NAN;
+        for _ in 0..300 {
+            let (logits, cache) = model.forward(&tokens);
+            let (l, d_logits) = F32Model::cross_entropy(&logits, &tokens, cfg.vocab);
+            loss = l;
+            let grads = model.backward(&cache, &d_logits);
+            adam.step(&mut model, &grads, 1e-2, 0.9, 0.999, 1e-8);
+        }
+        assert!(
+            loss.is_finite() && loss < 10.0,
+            "probe model failed to train: {loss}"
+        );
+
+        let (final_logits, cache) = model.forward(&tokens);
+        let seq = cfg.max_seq;
+        let h = cfg.hidden;
+        let vocab = cfg.vocab;
+        let last = cfg.num_layers - 1;
+
+        let argmax_row = |row: &[f32]| -> usize {
+            (0..row.len())
+                .max_by(|&a, &b| row[a].total_cmp(&row[b]))
+                .unwrap()
+        };
+        let final_top: Vec<usize> = (0..seq)
+            .map(|t| argmax_row(&final_logits[t * vocab..(t + 1) * vocab]))
+            .collect();
+
+        // Lens readout for one cache step: x_out @ embed^T, top-1 agreement
+        // with the final prediction over all positions.
+        let lens_agreement = |step: usize| -> f32 {
+            let mut lens = vec![0.0f32; seq * vocab];
+            matmul_tied_head(
+                &cache.layers[step].x_out,
+                &model.embed,
+                seq,
+                h,
+                vocab,
+                &mut lens,
+            );
+            let mut agree = 0usize;
+            for t in 0..seq {
+                if argmax_row(&lens[t * vocab..(t + 1) * vocab]) == final_top[t] {
+                    agree += 1;
+                }
+            }
+            agree as f32 / seq as f32
+        };
+
+        // Empty loop groups: the cache is visit-major, step =
+        // visit * num_layers + layer.
+        let final_visit = cfg.visits - 1;
+        let mut profile = Vec::new();
+        for l in 0..cfg.num_layers {
+            let step = final_visit * cfg.num_layers + l;
+            profile.push(format!("L{l}={:.3}", lens_agreement(step)));
+        }
+        let mut visits = Vec::new();
+        for v in 0..cfg.visits {
+            visits.push(format!(
+                "v{v}={:.3}",
+                lens_agreement(v * cfg.num_layers + last)
+            ));
+        }
+
+        println!(
+            "logit_lens_probe: final loss = {loss:.4}; per-layer top-1 agreement with the final prediction (final visit): [{}]; per-visit agreement at the last layer: [{}]",
+            profile.join(" "),
+            visits.join(" ")
+        );
+        assert!(
+            profile.iter().all(|s| !s.contains("nan")),
+            "lens readout degenerate: {profile:?}"
+        );
+        assert!(
+            visits.iter().all(|s| !s.contains("nan")),
+            "lens readout degenerate: {visits:?}"
+        );
+    }
+
     /// Visits must reuse the stored tensors, not allocate a copy per visit.
     /// Checked three ways: the parameter count does not grow, the tensor list
     /// still has exactly one `layer0.*`, and perturbing the one stored tensor
