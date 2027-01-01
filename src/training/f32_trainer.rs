@@ -4630,7 +4630,7 @@ mod tests {
         cfg.head_dim = 8;
         cfg.visits = 3;
         let mut model =
-            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x1EAP);
+            F32Model::new_random_with_blocks(cfg.clone(), F32BlockConfig::plain(), 0x1EA);
         let mut adam = Adam::new(&model);
         // Train on a deterministic pattern so the loop has structure to learn.
         let tokens: Vec<u32> = (0..cfg.max_seq)
